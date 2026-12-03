@@ -37,11 +37,14 @@ mod tests {
             assert!(l.windows(2).all(|w| w[0] <= w[1]), "{bd}-bit");
             assert!(l[1] > 0, "{bd}-bit");
         }
-        // 10-bit samples are 4 times larger, so their squared errors 16 times: lambda follows.
-        for q in [32u8, 128, 255] {
+        // 10-bit samples are 4 times larger, so their squared errors 16 times: lambda follows
+        // the 10-bit quantizer, which is about 4 times the 8-bit one at high qindex (and less
+        // at low qindex, where the tables differ more).
+        for q in [128u8, 255] {
             let (l8, l10) = (lambda(q, 8), lambda(q, 10));
             assert!(l10 > 12 * l8 && l10 < 20 * l8, "q {q}: {l8} {l10}");
         }
+        assert!(lambda(32, 10) > 4 * lambda(32, 8));
     }
 
     #[test]

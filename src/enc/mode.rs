@@ -253,23 +253,31 @@ mod tests {
     use std::cell::RefCell;
 
     thread_local! {
-        /// Per block searched, whether the winner's luma prediction equals the `V_PRED`
-        /// prediction (luma blocks of one transform block only).
-        static SAME_AS_V: RefCell<Vec<bool>> = const { RefCell::new(Vec::new()) };
+        /// Per block searched: whether it has a row above, the winner, and the largest
+        /// difference between its luma prediction and the `V_PRED` prediction (luma blocks of
+        /// one transform block only).
+        static SAME_AS_V: RefCell<Vec<(bool, PlaneMode, u16)>> = const { RefCell::new(Vec::new()) };
     }
 
-    /// Records whether the luma prediction of `best` equals that of `V_PRED` for the current
+    /// Records how far the luma prediction of `best` is from that of `V_PRED` for the current
     /// block (whose luma is one transform block: the largest transform size).
     pub(super) fn record_luma(te: &mut TileEncoder<'_>, best: PlaneMode) {
         let v = PlaneMode { mode: V_PRED, ..DC };
         let a = te.predict_luma(v);
         let b = te.predict_luma(best);
-        SAME_AS_V.with(|r| r.borrow_mut().push(a == b));
+        let diff = a
+            .iter()
+            .zip(&b)
+            .map(|(x, y)| x.abs_diff(*y))
+            .max()
+            .unwrap_or(0);
+        SAME_AS_V.with(|r| r.borrow_mut().push((te.avail_u, best, diff)));
     }
 
     /// Vertical stripes: `V_PRED` (or `PAETH_PRED`, which predicts the same there) continues
-    /// the row above, so in most blocks the chosen luma prediction is that of `V_PRED`. The
-    /// first row of 64x64 blocks has no row above (every mode predicts a flat block there).
+    /// the row above, so in most blocks with a row above the chosen luma prediction is that of
+    /// `V_PRED`. The first row of 64x64 blocks has no row above, where the modes predict flat
+    /// blocks from the left column or the mid value, so it is not counted.
     #[test]
     fn rd_picks_vertical() {
         use crate::enc::{EncodeOptions, Image, Layout};
@@ -297,13 +305,14 @@ mod tests {
         SAME_AS_V.with(|r| r.borrow_mut().clear());
         let cancel = std::sync::atomic::AtomicBool::new(false);
         crate::enc::encode(&img, &EncodeOptions::default(), &Limits::default(), &cancel).unwrap();
-        let same = SAME_AS_V.with(|r| r.take());
-        let hits = same.iter().filter(|&&s| s).count();
-        assert_eq!(same.len(), 16, "one 64x64 block each");
+        let all = SAME_AS_V.with(|r| r.take());
+        assert_eq!(all.len(), 16, "one 64x64 block each");
+        let below: Vec<_> = all.iter().filter(|r| r.0).collect();
+        let hits = below.iter().filter(|r| r.2 == 0).count();
         assert!(
-            hits * 4 >= same.len() * 3,
-            "{hits} of {} blocks",
-            same.len()
+            hits * 4 >= below.len() * 3,
+            "{hits} of {} blocks: {all:?}",
+            below.len()
         );
     }
 }
