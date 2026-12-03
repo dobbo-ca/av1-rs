@@ -98,9 +98,6 @@ const CFL_SIGN_NEG: usize = 1;
 /// to a multiple of it so a block that overhangs the frame edge still writes in bounds.
 const MAX_SB4: usize = 32;
 
-/// Side of the `BlockDecoded` array: `sbSize4 + 1` entries plus the -1 row and column.
-const BD: usize = 35;
-
 /// The state of the decode of one tile. See the module documentation for the entry point.
 pub(crate) struct TileDecoder<'a> {
     /// The symbol decoder over the tile's bytes.
@@ -179,9 +176,8 @@ pub(crate) struct TileDecoder<'a> {
     /// `LeftSegPredContext[ y4 ]`.
     pub left_seg_pred_context: Vec<u8>,
 
-    /// `BlockDecoded[ plane ][ y ][ x ]` stored at `[ y + 1 ][ x + 1 ]`; use
-    /// [`TileDecoder::block_decoded_at`] and [`TileDecoder::set_block_decoded`].
-    pub block_decoded: [[[bool; BD]; BD]; 3],
+    /// `BlockDecoded[ plane ][ y ][ x ]`; see [`ctx::BlockDecoded`].
+    pub block_decoded: ctx::BlockDecoded,
 
     /// The reconstruction buffers (fixed size, reused by every transform block).
     pub itx: Box<ItxScratch>,
@@ -566,7 +562,7 @@ impl<'a> TileDecoder<'a> {
             left_level_context: s.left_level_context,
             left_dc_context: s.left_dc_context,
             left_seg_pred_context: s.left_seg_pred_context,
-            block_decoded: [[[false; BD]; BD]; 3],
+            block_decoded: [[[false; ctx::BD]; ctx::BD]; 3],
             itx: s.itx,
             quant: s.quant,
             levels: s.levels,
@@ -605,7 +601,15 @@ impl<'a> TileDecoder<'a> {
             for c in (self.mi_col_start..self.mi_col_end).step_by(sb_size4) {
                 self.read_deltas = self.fh.delta_q_present;
                 self.clear_cdef(r, c);
-                self.clear_block_decoded_flags(r, c, sb_size4);
+                ctx::clear_block_decoded_flags(
+                    &mut self.block_decoded,
+                    self.fs,
+                    r,
+                    c,
+                    sb_size4,
+                    self.mi_row_end,
+                    self.mi_col_end,
+                );
                 self.read_lr(r, c, sb_size)?;
                 self.decode_partition(r, c, sb_size)?;
             }
@@ -670,34 +674,6 @@ impl<'a> TileDecoder<'a> {
         row * self.fs.mi_cols + col
     }
 
-    /// `BlockDecoded[ plane ][ y ][ x ]`; false outside the stored range (`y`, `x` from -1).
-    pub(crate) fn block_decoded_at(&self, plane: usize, y: i32, x: i32) -> bool {
-        let (Ok(y), Ok(x)) = (usize::try_from(y + 1), usize::try_from(x + 1)) else {
-            return false;
-        };
-        self.block_decoded
-            .get(plane)
-            .and_then(|p| p.get(y))
-            .and_then(|row| row.get(x))
-            .copied()
-            .unwrap_or(false)
-    }
-
-    /// Sets `BlockDecoded[ plane ][ y ][ x ]` to `value`; ignored outside the stored range.
-    pub(crate) fn set_block_decoded(&mut self, plane: usize, y: i32, x: i32, value: bool) {
-        let (Ok(y), Ok(x)) = (usize::try_from(y + 1), usize::try_from(x + 1)) else {
-            return;
-        };
-        if let Some(b) = self
-            .block_decoded
-            .get_mut(plane)
-            .and_then(|p| p.get_mut(y))
-            .and_then(|row| row.get_mut(x))
-        {
-            *b = value;
-        }
-    }
-
     /// `clear_above_context( )` (spec 5.11.2): the above context arrays
     /// are set to 0.
     pub(crate) fn clear_above_context(&mut self) {
@@ -733,28 +709,6 @@ impl<'a> TileDecoder<'a> {
                     self.fs.cdef_idx[rr * mi_cols + cc] = -1;
                 }
             }
-        }
-    }
-
-    /// `clear_block_decoded_flags( r, c, sbSize4 )` (spec 5.11.3).
-    fn clear_block_decoded_flags(&mut self, r: usize, c: usize, sb_size4: usize) {
-        for plane in 0..self.fs.num_planes {
-            let (sub_x, sub_y) = if plane > 0 {
-                (self.fs.subsampling_x, self.fs.subsampling_y)
-            } else {
-                (0, 0)
-            };
-            let sb_width4 = ((self.mi_col_end - c) >> sub_x) as i32;
-            let sb_height4 = ((self.mi_row_end - r) >> sub_y) as i32;
-            let ymax = (sb_size4 >> sub_y) as i32;
-            let xmax = (sb_size4 >> sub_x) as i32;
-            for y in -1..=ymax {
-                for x in -1..=xmax {
-                    let v = (y < 0 && x < sb_width4) || (x < 0 && y < sb_height4);
-                    self.set_block_decoded(plane, y, x, v);
-                }
-            }
-            self.set_block_decoded(plane, ymax, -1, false);
         }
     }
 

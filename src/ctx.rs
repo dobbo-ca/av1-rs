@@ -3,7 +3,9 @@
 //! the encoder writes each symbol with the context the decoder derives. Each function takes the
 //! frame state or context arrays it reads and the block position. Also `get_tx_size`, which
 //! both sides need to walk the transform blocks of a block, `get_tx_set` and the intra
-//! transform type symbol maps.
+//! transform type symbol maps, and the prediction inputs of a transform block that both sides
+//! derive: `BlockDecoded` with `haveAboveRt` / `haveBelowLft`, `get_filter_type` and
+//! `compute_tx_type`.
 //!
 //! The padded levels array behind the `coeff_base` and `coeff_br` contexts ([`LevelCtx`]) is
 //! ported from dav1d's `src/recon_tmpl.c` (`decode_coefs`; Copyright 2018-2019, VideoLAN and
@@ -15,9 +17,10 @@ use crate::consts::*;
 use crate::frame::FrameState;
 use crate::tables::{
     ADJUSTED_TX_SIZE, BLOCK_HEIGHT, BLOCK_WIDTH, MAX_TX_SIZE_RECT, MI_HEIGHT_LOG2, MI_WIDTH_LOG2,
-    SIG_REF_DIFF_OFFSET, SUBSAMPLED_SIZE, TX_HEIGHT, TX_SIZE_SQR, TX_SIZE_SQR_UP, TX_WIDTH,
-    TX_WIDTH_LOG2,
+    MODE_TO_TXFM, SIG_REF_DIFF_OFFSET, SUBSAMPLED_SIZE, TX_HEIGHT, TX_SIZE_SQR, TX_SIZE_SQR_UP,
+    TX_WIDTH, TX_WIDTH_LOG2,
 };
+use crate::tile::fill_cols;
 
 /// `Intra_Mode_Context` (spec 9.3, `intra_frame_y_mode`).
 const INTRA_MODE_CONTEXT: [usize; INTRA_MODES] = [0, 1, 2, 3, 4, 4, 4, 4, 3, 0, 1, 2, 0];
@@ -581,6 +584,272 @@ pub(crate) fn all_zero_ctx(
             ctx += 3;
         }
         ctx
+    }
+}
+
+/// `Tx_Type_In_Set_Intra` (spec 5.11.40).
+const TX_TYPE_IN_SET_INTRA: [[u8; TX_TYPES]; TX_SET_TYPES_INTRA] = [
+    [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    [1, 1, 1, 1, 0, 0, 0, 0, 0, 1, 1, 1, 0, 0, 0, 0],
+    [1, 1, 1, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0],
+];
+
+/// `Tx_Type_In_Set_Inter` (spec 5.11.40).
+const TX_TYPE_IN_SET_INTER: [[u8; TX_TYPES]; TX_SET_TYPES_INTER] = [
+    [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1],
+    [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0],
+    [1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0],
+];
+
+/// `is_tx_type_in_set( txSet, txType )` for an intra block (spec 5.11.40); false for a set or
+/// type out of range.
+pub(crate) fn is_tx_type_in_set(tx_set: usize, tx_type: usize) -> bool {
+    TX_TYPE_IN_SET_INTRA
+        .get(tx_set)
+        .and_then(|s| s.get(tx_type))
+        .is_some_and(|&v| v != 0)
+}
+
+/// `is_tx_type_in_set( txSet, txType )` for an inter block (spec 5.11.40).
+fn is_tx_type_in_set_inter(tx_set: usize, tx_type: usize) -> bool {
+    TX_TYPE_IN_SET_INTER[tx_set][tx_type] != 0
+}
+
+/// Spec 5.11.40 `compute_tx_type( plane, txSz, blockX, blockY )`, with `blockX` and `blockY`
+/// the `x4` and `y4` of the transform block. `luma_tx_type` is `TxTypes[ blockY ][ blockX ]`
+/// of the luma transform block just coded (only read when `plane` is 0); `mi_row`, `mi_col`,
+/// `uv_mode`, `is_inter` and `lossless` are those of the block. An inter block's chroma reads
+/// the luma type back from `fs.tx_types`.
+pub(crate) fn compute_tx_type(
+    fs: &FrameState,
+    plane: usize,
+    tx_sz: usize,
+    block_x: usize,
+    block_y: usize,
+    luma_tx_type: usize,
+    mi_row: usize,
+    mi_col: usize,
+    uv_mode: usize,
+    is_inter: bool,
+    lossless: bool,
+    reduced_tx_set: bool,
+) -> usize {
+    if lossless || TX_SIZE_SQR_UP[tx_sz] > TX_32X32 {
+        return DCT_DCT;
+    }
+    let tx_set = get_tx_set(tx_sz, is_inter, reduced_tx_set);
+    if plane == 0 {
+        return luma_tx_type;
+    }
+    if is_inter {
+        let x4 = mi_col.max(block_x << fs.subsampling_x);
+        let y4 = mi_row.max(block_y << fs.subsampling_y);
+        let tx_type = fs
+            .tx_types
+            .get(mi_idx(fs, y4, x4))
+            .map_or(DCT_DCT, |&t| usize::from(t));
+        return if is_tx_type_in_set_inter(tx_set, tx_type) {
+            tx_type
+        } else {
+            DCT_DCT
+        };
+    }
+    let tx_type = MODE_TO_TXFM.get(uv_mode).copied().unwrap_or(DCT_DCT);
+    if is_tx_type_in_set(tx_set, tx_type) {
+        tx_type
+    } else {
+        DCT_DCT
+    }
+}
+
+/// `get_filter_type( plane )` (spec 7.11.2.8) of the block at (`mi_row`, `mi_col`), with
+/// `avail_u` and `avail_l` those of `plane` (`AvailU` / `AvailUChroma`, `AvailL` /
+/// `AvailLChroma`).
+pub(crate) fn get_filter_type(
+    fs: &FrameState,
+    plane: usize,
+    mi_row: usize,
+    mi_col: usize,
+    avail_u: bool,
+    avail_l: bool,
+) -> bool {
+    let ssx = fs.subsampling_x != 0;
+    let ssy = fs.subsampling_y != 0;
+    let mut above_smooth = false;
+    let mut left_smooth = false;
+    if avail_u {
+        let mut r = mi_row as isize - 1;
+        let mut c = mi_col as isize;
+        if plane > 0 {
+            if ssx && mi_col & 1 == 0 {
+                c += 1;
+            }
+            if ssy && mi_row & 1 != 0 {
+                r -= 1;
+            }
+        }
+        above_smooth = is_smooth(fs, r, c, plane);
+    }
+    if avail_l {
+        let mut r = mi_row as isize;
+        let mut c = mi_col as isize - 1;
+        if plane > 0 {
+            if ssx && mi_col & 1 != 0 {
+                c -= 1;
+            }
+            if ssy && mi_row & 1 == 0 {
+                r += 1;
+            }
+        }
+        left_smooth = is_smooth(fs, r, c, plane);
+    }
+    above_smooth || left_smooth
+}
+
+/// `is_smooth( row, col, plane )` (spec 7.11.2.8). Every block of an intra frame is intra, so
+/// the `RefFrames` test of the spec never returns early. A position outside the frame is not
+/// smooth.
+fn is_smooth(fs: &FrameState, row: isize, col: isize, plane: usize) -> bool {
+    let (Ok(row), Ok(col)) = (usize::try_from(row), usize::try_from(col)) else {
+        return false;
+    };
+    if row >= fs.mi_rows || col >= fs.mi_cols {
+        return false;
+    }
+    let i = mi_idx(fs, row, col);
+    let mode = if plane == 0 {
+        fs.y_modes.get(i)
+    } else {
+        fs.uv_modes.get(i)
+    };
+    matches!(
+        mode.map(|&m| usize::from(m)),
+        Some(SMOOTH_PRED | SMOOTH_V_PRED | SMOOTH_H_PRED)
+    )
+}
+
+/// Side of the `BlockDecoded` array: `sbSize4 + 1` entries plus the -1 row and column.
+pub(crate) const BD: usize = 35;
+
+/// `BlockDecoded[ plane ][ y ][ x ]` (spec 5.11.3) stored at `[ y + 1 ][ x + 1 ]`; read and
+/// written through [`block_decoded_at`] and [`set_block_decoded`].
+pub(crate) type BlockDecoded = [[[bool; BD]; BD]; 3];
+
+/// `BlockDecoded[ plane ][ y ][ x ]`; false outside the stored range (`y`, `x` from -1).
+pub(crate) fn block_decoded_at(bd: &BlockDecoded, plane: usize, y: i32, x: i32) -> bool {
+    let (Ok(y), Ok(x)) = (usize::try_from(y + 1), usize::try_from(x + 1)) else {
+        return false;
+    };
+    bd.get(plane)
+        .and_then(|p| p.get(y))
+        .and_then(|row| row.get(x))
+        .copied()
+        .unwrap_or(false)
+}
+
+/// Sets `BlockDecoded[ plane ][ y ][ x ]` to `value`; ignored outside the stored range.
+pub(crate) fn set_block_decoded(bd: &mut BlockDecoded, plane: usize, y: i32, x: i32, value: bool) {
+    let (Ok(y), Ok(x)) = (usize::try_from(y + 1), usize::try_from(x + 1)) else {
+        return;
+    };
+    if let Some(b) = bd
+        .get_mut(plane)
+        .and_then(|p| p.get_mut(y))
+        .and_then(|row| row.get_mut(x))
+    {
+        *b = value;
+    }
+}
+
+/// `clear_block_decoded_flags( r, c, sbSize4 )` (spec 5.11.3) in a tile whose mode info ends
+/// at `mi_row_end`, `mi_col_end`.
+pub(crate) fn clear_block_decoded_flags(
+    bd: &mut BlockDecoded,
+    fs: &FrameState,
+    r: usize,
+    c: usize,
+    sb_size4: usize,
+    mi_row_end: usize,
+    mi_col_end: usize,
+) {
+    for plane in 0..fs.num_planes {
+        let (sub_x, sub_y) = if plane > 0 {
+            (fs.subsampling_x, fs.subsampling_y)
+        } else {
+            (0, 0)
+        };
+        let sb_width4 = ((mi_col_end - c) >> sub_x) as i32;
+        let sb_height4 = ((mi_row_end - r) >> sub_y) as i32;
+        let ymax = (sb_size4 >> sub_y) as i32;
+        let xmax = (sb_size4 >> sub_x) as i32;
+        for y in -1..=ymax {
+            for x in -1..=xmax {
+                let v = (y < 0 && x < sb_width4) || (x < 0 && y < sb_height4);
+                set_block_decoded(bd, plane, y, x, v);
+            }
+        }
+        set_block_decoded(bd, plane, ymax, -1, false);
+    }
+}
+
+/// `subBlockMiRow` and `subBlockMiCol` (spec 5.11.35) of the transform block at (`start_x`,
+/// `start_y`) of a plane with subsampling (`sub_x`, `sub_y`).
+pub(crate) fn sub_block_mi(
+    start_x: usize,
+    start_y: usize,
+    sub_x: usize,
+    sub_y: usize,
+    use_128x128_superblock: bool,
+) -> (i32, i32) {
+    let row = (start_y << sub_y) >> MI_SIZE_LOG2;
+    let col = (start_x << sub_x) >> MI_SIZE_LOG2;
+    let sb_mask = if use_128x128_superblock { 31 } else { 15 };
+    (
+        ((row & sb_mask) >> sub_y) as i32,
+        ((col & sb_mask) >> sub_x) as i32,
+    )
+}
+
+/// `haveAboveRt` (spec 5.11.35) of a transform block of size `tx_sz` at `sub_block_mi` (`sb`).
+pub(crate) fn have_above_right(
+    bd: &BlockDecoded,
+    plane: usize,
+    sb: (i32, i32),
+    tx_sz: usize,
+) -> bool {
+    let step_x = (TX_WIDTH[tx_sz] >> MI_SIZE_LOG2) as i32;
+    block_decoded_at(bd, plane, sb.0 - 1, sb.1 + step_x)
+}
+
+/// `haveBelowLft` (spec 5.11.35) of a transform block of size `tx_sz` at `sub_block_mi` (`sb`).
+pub(crate) fn have_below_left(
+    bd: &BlockDecoded,
+    plane: usize,
+    sb: (i32, i32),
+    tx_sz: usize,
+) -> bool {
+    let step_y = (TX_HEIGHT[tx_sz] >> MI_SIZE_LOG2) as i32;
+    block_decoded_at(bd, plane, sb.0 + step_y, sb.1 - 1)
+}
+
+/// The end of spec 5.11.35: `BlockDecoded` set for the transform block of size `tx_sz` at
+/// `sub_block_mi` (`sb`, not negative).
+pub(crate) fn set_tx_block_decoded(
+    bd: &mut BlockDecoded,
+    plane: usize,
+    sb: (i32, i32),
+    tx_sz: usize,
+) {
+    let step_x = TX_WIDTH[tx_sz] >> MI_SIZE_LOG2;
+    let step_y = TX_HEIGHT[tx_sz] >> MI_SIZE_LOG2;
+    let (bd_row, bd_col) = (sb.0 as usize + 1, sb.1 as usize + 1);
+    let Some(p) = bd.get_mut(plane) else {
+        return;
+    };
+    for r in p.iter_mut().skip(bd_row).take(step_y) {
+        let end = (bd_col + step_x).min(r.len());
+        fill_cols(&mut r[bd_col.min(end)..end], true);
     }
 }
 
