@@ -1,13 +1,21 @@
-//! The intra encoder: bit writing, OBU framing and headers, the mirror of the decoder's parsers;
+//! The intra encoder: the public entry point ([`encode`]), the tile and block syntax with the
+//! reconstruction, bit writing, OBU framing and headers (the mirror of the decoder's parsers),
 //! the range encoder and symbol costs.
 
+mod api;
 mod bitwriter;
 mod cost;
 mod headers;
 mod symbol;
+mod tile;
+
+#[cfg(feature = "fuzzing")]
+pub use api::DebugHooks;
+#[cfg(feature = "fuzzing")]
+pub(crate) use api::encode_frame;
+pub use api::{EncodeOptions, Encoded, Image, Speed, encode};
 
 /// The sample layout of an image.
-#[allow(dead_code)] // only the header tests use it until the encoder entry point lands
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Layout {
     /// Three planes, chroma halved in both directions.

@@ -32,6 +32,7 @@
 use crate::cdf::CdfContext;
 use crate::coef::{LEVELS_LEN, QUANT_LEN};
 use crate::consts::*;
+use crate::ctx;
 use crate::error::Error;
 use crate::frame::{Charged, FrameState};
 use crate::header::FrameHeader;
@@ -41,8 +42,8 @@ use crate::symbol::SymbolDecoder;
 use crate::tables::{
     BLOCK_HEIGHT, BLOCK_WIDTH, MAX_TX_DEPTH, MAX_TX_SIZE_RECT, MI_HEIGHT_LOG2, MI_WIDTH_LOG2,
     NUM_4X4_BLOCKS_HIGH, NUM_4X4_BLOCKS_WIDE, PALETTE_COLOR_CONTEXT,
-    PALETTE_COLOR_HASH_MULTIPLIERS, PARTITION_SUBSIZE, SPLIT_TX_SIZE, SUBSAMPLED_SIZE, TX_HEIGHT,
-    TX_SIZE_SQR_UP, TX_WIDTH,
+    PALETTE_COLOR_HASH_MULTIPLIERS, PARTITION_SUBSIZE, SPLIT_TX_SIZE, TX_HEIGHT, TX_SIZE_SQR_UP,
+    TX_WIDTH,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -78,9 +79,6 @@ const SGR_PARAMS: [[u8; 4]; 16] = [
     [2, 30, 0, 0],
     [2, 75, 0, 0],
 ];
-
-/// `Intra_Mode_Context` (spec 9.3, `intra_frame_y_mode`).
-const INTRA_MODE_CONTEXT: [usize; INTRA_MODES] = [0, 1, 2, 3, 4, 4, 4, 4, 3, 0, 1, 2, 0];
 
 /// `signU` / `signV` values (spec 5.11.45).
 const CFL_SIGN_ZERO: usize = 0;
@@ -847,23 +845,6 @@ impl<'a> TileDecoder<'a> {
         Ok(())
     }
 
-    /// The `ctx` of the `partition`, `split_or_horz` and `split_or_vert` CDF selection (spec 9.3).
-    fn partition_ctx(
-        &self,
-        r: usize,
-        c: usize,
-        b_size: usize,
-        avail_u: bool,
-        avail_l: bool,
-    ) -> usize {
-        let bsl = MI_WIDTH_LOG2[b_size];
-        let above =
-            avail_u && MI_WIDTH_LOG2[usize::from(self.fs.mi_sizes[self.mi_idx(r - 1, c)])] < bsl;
-        let left =
-            avail_l && MI_HEIGHT_LOG2[usize::from(self.fs.mi_sizes[self.mi_idx(r, c - 1)])] < bsl;
-        usize::from(left) * 2 + usize::from(above)
-    }
-
     /// The `partition` syntax element (spec 9.3 CDF selection).
     fn read_partition(
         &mut self,
@@ -873,16 +854,9 @@ impl<'a> TileDecoder<'a> {
         avail_u: bool,
         avail_l: bool,
     ) -> usize {
-        let ctx = self.partition_ctx(r, c, b_size, avail_u, avail_l);
-        let cdf = &mut *self.cdf;
-        let row: &mut [u16] = match MI_WIDTH_LOG2[b_size] {
-            1 => &mut cdf.partition_w8_cdf[ctx][..],
-            2 => &mut cdf.partition_w16_cdf[ctx][..],
-            3 => &mut cdf.partition_w32_cdf[ctx][..],
-            4 => &mut cdf.partition_w64_cdf[ctx][..],
-            _ => &mut cdf.partition_w128_cdf[ctx][..],
-        };
-        self.sd.read_symbol(row)
+        let ctx = ctx::partition_ctx(self.fs, r, c, b_size, avail_u, avail_l);
+        self.sd
+            .read_symbol(ctx::partition_cdf(&mut self.cdf, b_size, ctx))
     }
 
     /// The `split_or_horz` (`horz` true) or `split_or_vert` syntax element (spec 9.3): returns
@@ -896,41 +870,9 @@ impl<'a> TileDecoder<'a> {
         avail_l: bool,
         horz: bool,
     ) -> bool {
-        let ctx = self.partition_ctx(r, c, b_size, avail_u, avail_l);
-        let cdf = &self.cdf;
-        let row: &[u16] = match MI_WIDTH_LOG2[b_size] {
-            1 => &cdf.partition_w8_cdf[ctx][..],
-            2 => &cdf.partition_w16_cdf[ctx][..],
-            3 => &cdf.partition_w32_cdf[ctx][..],
-            4 => &cdf.partition_w64_cdf[ctx][..],
-            _ => &cdf.partition_w128_cdf[ctx][..],
-        };
-        let p = |x: usize| -> i32 {
-            let a = i32::from(row.get(x).copied().unwrap_or(0));
-            let b = i32::from(row.get(x - 1).copied().unwrap_or(0));
-            a - b
-        };
-        let mut psum = if horz {
-            p(PARTITION_VERT)
-                + p(PARTITION_SPLIT)
-                + p(PARTITION_HORZ_A)
-                + p(PARTITION_VERT_A)
-                + p(PARTITION_VERT_B)
-        } else {
-            p(PARTITION_HORZ)
-                + p(PARTITION_SPLIT)
-                + p(PARTITION_HORZ_A)
-                + p(PARTITION_HORZ_B)
-                + p(PARTITION_VERT_A)
-        };
-        if b_size != BLOCK_128X128 {
-            psum += if horz {
-                p(PARTITION_VERT_4)
-            } else {
-                p(PARTITION_HORZ_4)
-            };
-        }
-        let mut tmp = [((1 << 15) - psum) as u16, 1 << 15, 0];
+        let ctx = ctx::partition_ctx(self.fs, r, c, b_size, avail_u, avail_l);
+        let row = ctx::partition_cdf(&mut self.cdf, b_size, ctx);
+        let mut tmp = ctx::split_or_cdf(row, b_size, horz);
         self.sd.read_symbol(&mut tmp) != 0
     }
 
@@ -1132,30 +1074,20 @@ impl<'a> TileDecoder<'a> {
             return Ok(());
         }
         self.is_inter = false;
-        let above_mode = if self.avail_u {
-            usize::from(self.fs.y_modes[self.mi_idx(self.mi_row - 1, self.mi_col)])
-        } else {
-            DC_PRED
-        };
-        let left_mode = if self.avail_l {
-            usize::from(self.fs.y_modes[self.mi_idx(self.mi_row, self.mi_col - 1)])
-        } else {
-            DC_PRED
-        };
-        let above_ctx = INTRA_MODE_CONTEXT[above_mode.min(INTRA_MODES - 1)];
-        let left_ctx = INTRA_MODE_CONTEXT[left_mode.min(INTRA_MODES - 1)];
+        let (above_ctx, left_ctx) = ctx::intra_y_mode_ctx(
+            self.fs,
+            self.mi_row,
+            self.mi_col,
+            self.avail_u,
+            self.avail_l,
+        );
         self.y_mode = self
             .sd
             .read_cdf(&mut self.cdf.intra_frame_y_mode_cdf[above_ctx][left_ctx]);
         self.intra_angle_info_y();
         if self.has_chroma {
             let (ssx, ssy) = (self.fs.subsampling_x, self.fs.subsampling_y);
-            let cfl_allowed = if self.lossless {
-                SUBSAMPLED_SIZE[self.mi_size][ssx][ssy] == BLOCK_4X4
-            } else {
-                BLOCK_WIDTH[self.mi_size].max(BLOCK_HEIGHT[self.mi_size]) <= 32
-            };
-            self.uv_mode = if cfl_allowed {
+            self.uv_mode = if ctx::cfl_allowed(self.lossless, self.mi_size, ssx, ssy) {
                 self.sd
                     .read_cdf(&mut self.cdf.uv_mode_cfl_allowed_cdf[self.y_mode])
             } else {
@@ -1235,13 +1167,13 @@ impl<'a> TileDecoder<'a> {
         if self.fh.seg_id_pre_skip && self.seg_feature_active(SEG_LVL_SKIP) {
             self.skip = true;
         } else {
-            let mut ctx = 0;
-            if self.avail_u {
-                ctx += usize::from(self.fs.skips[self.mi_idx(self.mi_row - 1, self.mi_col)]);
-            }
-            if self.avail_l {
-                ctx += usize::from(self.fs.skips[self.mi_idx(self.mi_row, self.mi_col - 1)]);
-            }
+            let ctx = ctx::skip_ctx(
+                self.fs,
+                self.mi_row,
+                self.mi_col,
+                self.avail_u,
+                self.avail_l,
+            );
             self.skip = self.sd.read_cdf(&mut self.cdf.skip_cdf[ctx]) != 0;
         }
     }
@@ -1783,48 +1715,20 @@ impl<'a> TileDecoder<'a> {
         let max_tx_depth = MAX_TX_DEPTH[self.mi_size];
         self.tx_size = max_rect_tx_size;
         if self.mi_size > BLOCK_4X4 && allow_select && self.fh.tx_mode == TX_MODE_SELECT {
-            let ctx = self.tx_depth_ctx(max_rect_tx_size);
-            let cdf = &mut *self.cdf;
-            let row: &mut [u16] = match max_tx_depth {
-                4 => &mut cdf.tx_64x64_cdf[ctx][..],
-                3 => &mut cdf.tx_32x32_cdf[ctx][..],
-                2 => &mut cdf.tx_16x16_cdf[ctx][..],
-                _ => &mut cdf.tx_8x8_cdf[ctx][..],
-            };
+            let ctx = ctx::tx_depth_ctx(
+                self.fs,
+                self.mi_row,
+                self.mi_col,
+                self.avail_u,
+                self.avail_l,
+                max_rect_tx_size,
+            );
+            let row = ctx::tx_depth_cdf(&mut self.cdf, max_tx_depth, ctx);
             let tx_depth = self.sd.read_symbol(row);
             for _ in 0..tx_depth {
                 self.tx_size = SPLIT_TX_SIZE[self.tx_size];
             }
         }
-    }
-
-    /// The `ctx` of the `tx_depth` CDF selection (spec 9.3). `get_above_tx_width` and
-    /// `get_left_tx_height` are evaluated at the block's own row and column, where a skipped
-    /// inter neighbour has already been handled by the `IsInters` test.
-    fn tx_depth_ctx(&self, max_rect_tx_size: usize) -> usize {
-        let max_tx_width = TX_WIDTH[max_rect_tx_size];
-        let max_tx_height = TX_HEIGHT[max_rect_tx_size];
-        let above_w = if self.avail_u {
-            let i = self.mi_idx(self.mi_row - 1, self.mi_col);
-            if self.fs.is_inters[i] {
-                BLOCK_WIDTH[usize::from(self.fs.mi_sizes[i])]
-            } else {
-                TX_WIDTH[usize::from(self.fs.tx_sizes[i])]
-            }
-        } else {
-            0
-        };
-        let left_h = if self.avail_l {
-            let i = self.mi_idx(self.mi_row, self.mi_col - 1);
-            if self.fs.is_inters[i] {
-                BLOCK_HEIGHT[usize::from(self.fs.mi_sizes[i])]
-            } else {
-                TX_HEIGHT[usize::from(self.fs.tx_sizes[i])]
-            }
-        } else {
-            0
-        };
-        usize::from(above_w >= max_tx_width) + usize::from(left_h >= max_tx_height)
     }
 
     /// Spec 5.11.57 `read_lr( r, c, bSize )`.

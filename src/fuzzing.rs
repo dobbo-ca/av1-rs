@@ -1,4 +1,5 @@
-//! Cross-tier checks for the fuzz targets in `tests/fuzz` (feature `fuzzing`, not for users).
+//! Cross-tier checks for the fuzz targets in `tests/fuzz`, and the encoder entry point with its
+//! reconstruction for tests (feature `fuzzing`, not for users).
 //!
 //! Each kernel family adds one `pub fn <family>(data: &[u8])`: it builds valid kernel inputs
 //! from the bytes (any bytes give some input), runs the kernel on every tier of
@@ -360,4 +361,48 @@ pub fn alloc(data: &[u8]) {
             Err(_) => break,
         }
     }
+}
+
+pub use crate::enc::DebugHooks;
+
+/// What one [`encode_debug`] call measured.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct EncodeStats {
+    /// The most bytes booked in the call's ledger at once.
+    pub ledger_peak: usize,
+    /// The most threads that encoded at once (the tiles run on the calling thread for now).
+    pub max_live_threads: usize,
+}
+
+/// [`crate::encode`] with test `hooks`, for tests, examples and fuzz targets. Also returns the
+/// encoder's reconstruction, one `Vec` per plane cropped to the image (rows packed), which a
+/// decode of the output must equal, and what the call measured.
+pub fn encode_debug(
+    img: &crate::Image<'_>,
+    opts: &crate::EncodeOptions,
+    limits: &crate::Limits,
+    cancel: &std::sync::atomic::AtomicBool,
+    hooks: &DebugHooks,
+) -> Result<(crate::Encoded, Vec<Vec<u16>>, EncodeStats), crate::Error> {
+    let (encoded, fs) = crate::enc::encode_frame(img, opts, limits, cancel, hooks)?;
+    let mut recon = Vec::new();
+    for (plane, p) in fs.curr_frame.iter().enumerate() {
+        let (sx, sy) = if plane == 0 {
+            (0, 0)
+        } else {
+            (fs.subsampling_x, fs.subsampling_y)
+        };
+        let w = (img.width as usize + sx) >> sx;
+        let h = (img.height as usize + sy) >> sy;
+        let mut v = Vec::with_capacity(w * h);
+        for y in 0..h {
+            v.extend_from_slice(&p.px[y * p.stride..y * p.stride + w]);
+        }
+        recon.push(v);
+    }
+    let stats = EncodeStats {
+        ledger_peak: usize::try_from(fs.ledger.peak()).unwrap_or(usize::MAX),
+        max_live_threads: 1,
+    };
+    Ok((encoded, recon, stats))
 }

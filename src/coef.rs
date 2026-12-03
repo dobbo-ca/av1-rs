@@ -1,8 +1,8 @@
 //! Residual decoding and reconstruction wiring of an intra block: `residual( )` (spec 5.11.34),
-//! `transform_block( )` (5.11.35) with the intra, palette and CFL prediction calls, `get_tx_size`
-//! (5.11.37), `coeffs( )` (5.11.39) with its CDF selection (9.3), `compute_tx_type` (5.11.40),
-//! `transform_type( )` (5.11.47) and `get_tx_set( )` (5.11.48), and the call of the
-//! reconstruction process (7.12.3) with the quantizers of 7.12.2.
+//! `transform_block( )` (5.11.35) with the intra, palette and CFL prediction calls, `coeffs( )`
+//! (5.11.39) with its CDF selection (9.3), `compute_tx_type` (5.11.40), `transform_type( )`
+//! (5.11.47) and `get_tx_set( )` (5.11.48), and the call of the reconstruction process (7.12.3)
+//! with the quantizers of 7.12.2. `get_tx_size` (5.11.37) is in `crate::ctx`.
 //!
 //! The only inter blocks of the frames this decoder handles are intra block copy blocks
 //! (`is_inter` 1, spec 5.11.7), so the inter branches of the spec are the ones an intrabc
@@ -27,9 +27,9 @@ use crate::recon::{Dequant, ReconParams, transform_dq};
 use crate::scan::get_scan;
 use crate::symbol::SymbolDecoder;
 use crate::tables::{
-    ADJUSTED_TX_SIZE, BLOCK_HEIGHT, BLOCK_WIDTH, MAX_TX_SIZE_RECT, MODE_TO_TXFM,
-    NUM_4X4_BLOCKS_HIGH, NUM_4X4_BLOCKS_WIDE, SIG_REF_DIFF_OFFSET, SUBSAMPLED_SIZE, TX_HEIGHT,
-    TX_HEIGHT_LOG2, TX_SIZE_SQR, TX_SIZE_SQR_UP, TX_WIDTH, TX_WIDTH_LOG2,
+    ADJUSTED_TX_SIZE, BLOCK_HEIGHT, BLOCK_WIDTH, MODE_TO_TXFM, NUM_4X4_BLOCKS_HIGH,
+    NUM_4X4_BLOCKS_WIDE, SIG_REF_DIFF_OFFSET, SUBSAMPLED_SIZE, TX_HEIGHT, TX_HEIGHT_LOG2,
+    TX_SIZE_SQR, TX_SIZE_SQR_UP, TX_WIDTH, TX_WIDTH_LOG2,
 };
 use crate::tile::{TileDecoder, fill_cols, fill_rows};
 use crate::transform::{DQ_LEN, DQ_STRIDE};
@@ -548,7 +548,8 @@ impl TileDecoder<'_> {
                     let tx_sz = if self.lossless {
                         TX_4X4
                     } else {
-                        self.get_tx_size(plane, self.tx_size)
+                        let (ssx, ssy) = self.plane_subsampling(plane);
+                        crate::ctx::get_tx_size(self.mi_size, plane, self.tx_size, ssx, ssy)
                     };
                     let step_x = TX_WIDTH[tx_sz] >> 2;
                     let step_y = TX_HEIGHT[tx_sz] >> 2;
@@ -637,24 +638,6 @@ impl TileDecoder<'_> {
     fn get_plane_residual_size(&self, subsize: usize, plane: usize) -> usize {
         let (sub_x, sub_y) = self.plane_subsampling(plane);
         SUBSAMPLED_SIZE[subsize][sub_x][sub_y]
-    }
-
-    /// Spec 5.11.37 `get_tx_size( plane, txSz )`.
-    fn get_tx_size(&self, plane: usize, tx_sz: usize) -> usize {
-        if plane == 0 {
-            return tx_sz;
-        }
-        let uv_tx = MAX_TX_SIZE_RECT[self.get_plane_residual_size(self.mi_size, plane)];
-        if TX_WIDTH[uv_tx] == 64 || TX_HEIGHT[uv_tx] == 64 {
-            if TX_WIDTH[uv_tx] == 16 {
-                return TX_16X32;
-            }
-            if TX_HEIGHT[uv_tx] == 16 {
-                return TX_32X16;
-            }
-            return TX_32X32;
-        }
-        uv_tx
     }
 
     /// Spec 5.11.35 `transform_block( plane, baseX, baseY, txSz, x, y )`. An inter block was

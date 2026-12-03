@@ -1,6 +1,5 @@
 //! The sequence header (spec 5.5), the frame header (spec 5.9) and the `av1C` bytes the encoder
 //! writes: the field order mirrors `crate::seq` and `crate::header`.
-#![allow(dead_code)]
 
 use super::Layout;
 use super::bitwriter::BitWriter;
@@ -285,6 +284,17 @@ pub(crate) fn tile_layout_valid(width: u32, height: u32, t: TileLayout) -> bool 
     let sb_rows = height.div_ceil(64);
     let tile_cols = count(sb_cols, cols);
     tile_cols <= max_tile_cols && tile_cols * count(sb_rows, rows) <= max_tiles
+}
+
+/// The layout with the fewest tiles that spec 5.9.15 allows for a `width` x `height` frame:
+/// `minLog2TileCols` columns, then rows up to `minLog2Tiles`.
+pub(crate) fn min_tile_layout(width: u32, height: u32) -> TileLayout {
+    let (min_cols, _, _, min_tiles) = tile_bounds(width, height);
+    // Both are at most 16 (tile_log2 of a superblock count below 2^16).
+    TileLayout {
+        cols_log2: min_cols as u8,
+        rows_log2: min_tiles.saturating_sub(min_cols) as u8,
+    }
 }
 
 /// `increment_tile_*_log2` bits (spec 5.9.15): from `min` up to `want`, then a 0 unless `want`
