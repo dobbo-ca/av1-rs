@@ -12,7 +12,8 @@
 //! monochrome writes Y only (`dav1d -o x.yuv` and `aomdec --rawvideo` both do).
 //!
 //! The images are those of `tests/encode.rs`: noise at odd sizes, photo-like gradients, a flat
-//! image and one wider than 4096 (two tile columns). Prints the number of images written.
+//! image, the structured images of the RD test and one wider than 4096 (two tile columns).
+//! Prints the number of images written.
 
 use av1::fuzzing::{DebugHooks, encode_debug};
 use av1::{ColorInfo, EncodeOptions, Image, Layout, Limits};
@@ -172,6 +173,40 @@ fn main() {
                 let name = format!("photo_{w}x{h}_{l}_{bit_depth}b_q{quality}");
                 out.write(&name, (w, h, bit_depth, layout), &planes, &opts);
             }
+        }
+    }
+
+    // The structured images of `rd_cost_drops`.
+    type Gen = fn(usize, usize, usize) -> u16;
+    let structured: [(&str, Gen); 5] = [
+        ("gradient", |p, x, y| (20 + x + y / 2 + p * 10) as u16),
+        ("edge", |p, x, y| {
+            if x > y {
+                200 - p as u16 * 20
+            } else {
+                40 + p as u16 * 20
+            }
+        }),
+        ("vstripes", |_, x, _| {
+            60 + 20 * (x % 12).min(12 - x % 12) as u16
+        }),
+        ("hstripes", |p, _, y| {
+            60 + p as u16 * 10 + 25 * (y % 10).min(10 - y % 10) as u16
+        }),
+        ("box", |p, x, y| {
+            if (24..88).contains(&x) && (40..100).contains(&y) {
+                180 - p as u16 * 30
+            } else {
+                50 + p as u16 * 30
+            }
+        }),
+    ];
+    for (name, f) in structured {
+        for (layout, l, bit_depth) in [(Layout::Yuv420, "420", 8u8), (Layout::Yuv444, "444", 10)] {
+            let scale = 1u16 << (bit_depth - 8);
+            let planes = make_planes(128, 128, layout, |p, x, y| f(p, x, y) * scale);
+            let name = format!("{name}_128x128_{l}_{bit_depth}b");
+            out.write(&name, (128, 128, bit_depth, layout), &planes, &opts);
         }
     }
 

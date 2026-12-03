@@ -4,15 +4,21 @@
 //! of each block is the decoder's own prediction (`crate::predict`), dequantization and inverse
 //! transform (`crate::recon`) into `CurrFrame`.
 //!
-//! The decisions are fixed: every 64x64 superblock is `PARTITION_NONE`, split only where the
-//! block crosses the frame edge (spec 5.11.4); every block is `DC_PRED` for luma and chroma,
-//! not `skip`, with the largest transform size (`tx_depth` 0) and `DCT_DCT`. The residual of
-//! each transform block is coded (an all-zero block codes `all_zero`).
+//! The partition is fixed: every 64x64 superblock is `PARTITION_NONE`, split only where the
+//! block crosses the frame edge (spec 5.11.4). Every block is not `skip`, with the largest
+//! transform size (`tx_depth` 0) and `DCT_DCT` for luma. The luma and chroma modes are chosen
+//! by the RD search of `crate::enc::mode`, which runs the transform blocks of each candidate
+//! through [`TileEncoder::plane_pass`] without writing; the winner is then written and
+//! reconstructed by the same path. The residual of each transform block is coded (an all-zero
+//! block codes `all_zero`).
 
 use super::Image;
-use super::coefw::{CoefCtx, write_coeffs};
+use super::coefw::{CoefCtx, coeff_cost, write_coeffs};
+use super::cost::symbol_cost;
 use super::fdct::forward;
+use super::mode::{self, PlaneMode};
 use super::quantize::quantize;
+use super::rdo::{lambda, rd_cost};
 use super::symbol::SymbolEncoder;
 use crate::cdf::CdfContext;
 use crate::coef::{QUANT_LEN, recon_params, set_ctx};
@@ -22,7 +28,7 @@ use crate::ctx::ctx_run;
 use crate::error::Error;
 use crate::frame::{Charged, FrameState};
 use crate::header::FrameHeader;
-use crate::predict::{IntraEdges, IntraParams, predict_intra};
+use crate::predict::{IntraEdges, IntraParams, predict_cfl, predict_intra};
 use crate::recon::{ItxScratch, reconstruct};
 use crate::scan::get_scan;
 use crate::seq::SequenceHeader;
@@ -42,9 +48,10 @@ const LEVEL_SYMBOLS: usize = 45;
 const MAX_SB4: usize = 32;
 
 /// Most symbols one 64x64 superblock codes: a partition symbol at each of the 85 nodes of its
-/// quad tree down to 8x8, and `skip`, `y_mode`, `uv_mode` and `tx_depth` for each of its at
-/// most 64 blocks.
-const SB_SYMBOLS: usize = 85 + 64 * 4;
+/// quad tree down to 8x8, and `skip`, `y_mode`, `angle_delta_y`, `uv_mode`, `cfl_alpha_signs`,
+/// `cfl_alpha_u`, `cfl_alpha_v`, `angle_delta_uv` and `tx_depth` for each of its at most 64
+/// blocks.
+const SB_SYMBOLS: usize = 85 + 64 * 9;
 
 /// The state of the encode of one tile.
 pub(crate) struct TileEncoder<'a> {
@@ -84,6 +91,18 @@ pub(crate) struct TileEncoder<'a> {
     pub left_level_context: [Vec<u8>; 3],
     /// `LeftDcContext[ plane ][ y4 ]`.
     pub left_dc_context: [Vec<u8>; 3],
+    /// `BlockDecoded` of the current superblock (`crate::ctx`).
+    block_decoded: ctx::BlockDecoded,
+    /// `MaxLumaW` and `MaxLumaH` (spec 5.11.35) of the current block, for CFL.
+    max_luma_w: usize,
+    max_luma_h: usize,
+
+    /// The multiplier of the RD search (`crate::enc::rdo::lambda`).
+    pub lambda: u64,
+    /// `DebugHooks::fixed_modes`: the search tries `DC_PRED` only.
+    pub fixed_modes: bool,
+    /// The sum of the RD cost of the coded blocks (`EncodeStats::rd_cost`).
+    rd_cost: u64,
 
     /// Ledger bytes of the symbol encoder's buffer.
     out_charged: usize,
@@ -165,6 +184,12 @@ impl<'a> TileEncoder<'a> {
             above_dc_context,
             left_level_context,
             left_dc_context,
+            block_decoded: [[[false; ctx::BD]; ctx::BD]; 3],
+            max_luma_w: 0,
+            max_luma_h: 0,
+            lambda: lambda(fh.base_q_idx, seq.bit_depth),
+            fixed_modes: false,
+            rd_cost: 0,
             out_charged: 0,
             _charged: charged,
         })
@@ -172,7 +197,7 @@ impl<'a> TileEncoder<'a> {
 
     /// Spec 5.11.2 `decode_tile( )` written: the superblocks in raster order, then the symbol
     /// encoder's flush. Returns the tile's bytes (`tileSize` bytes of `tile_group_obu`), which
-    /// stay charged to the ledger.
+    /// stay charged to the ledger, and the sum of the RD cost of its blocks.
     ///
     /// `cancel` is checked once per superblock row. `sb_rows` counts the superblock rows done
     /// in all tiles of the frame; when it reaches `cancel_after_sb_rows` the encoder sets
@@ -185,7 +210,7 @@ impl<'a> TileEncoder<'a> {
         cancel: &AtomicBool,
         cancel_after_sb_rows: Option<u32>,
         sb_rows: &mut u32,
-    ) -> Result<Vec<u8>, Error> {
+    ) -> Result<(Vec<u8>, u64), Error> {
         let ledger = std::sync::Arc::clone(&self.fs.ledger);
         // Superblocks are 64x64 (`use_128x128_superblock` is 0).
         let sb_size4 = NUM_4X4_BLOCKS_WIDE[BLOCK_64X64];
@@ -203,6 +228,15 @@ impl<'a> TileEncoder<'a> {
                 self.out_charged = self
                     .out_charged
                     .saturating_add(self.enc.reserve(2 * SB_SYMBOLS + 2, &ledger)?);
+                ctx::clear_block_decoded_flags(
+                    &mut self.block_decoded,
+                    self.fs,
+                    r,
+                    c,
+                    sb_size4,
+                    self.mi_row_end,
+                    self.mi_col_end,
+                );
                 self.encode_partition(r, c, BLOCK_64X64)?;
             }
             *sb_rows = sb_rows.saturating_add(1);
@@ -212,10 +246,10 @@ impl<'a> TileEncoder<'a> {
         }
         // The flush adds at most 2 bytes to what is pending.
         ledger.reserve(self.enc.pending().saturating_add(2))?;
-        let out_charged = self.out_charged;
+        let (out_charged, rd) = (self.out_charged, self.rd_cost);
         let bytes = self.enc.finish()?;
         ledger.release(out_charged);
-        Ok(bytes)
+        Ok((bytes, rd))
     }
 
     /// `is_inside( candidateR, candidateC )` (spec 5.11.51).
@@ -303,47 +337,88 @@ impl<'a> TileEncoder<'a> {
             self.avail_l_chroma = false;
         }
 
+        // The decisions: the transform size (the largest), then the modes.
+        let max_rect_tx_size = MAX_TX_SIZE_RECT[sub_size];
+        self.tx_size = max_rect_tx_size;
+        let y = mode::search_luma(self)?;
+        let uv = if self.has_chroma {
+            mode::search_chroma(self, y.mode)?
+        } else {
+            [mode::DC; 2]
+        };
+
         // intra_frame_mode_info( ) (spec 5.11.7). This frame has no segmentation, delta q / lf,
         // intra block copy, palette or filter intra, and cdef_idx is a literal of cdef_bits = 0
-        // bits.
+        // bits. `rate` sums the costs of the mode symbols (EncodeStats::rd_cost).
         let ctx = ctx::skip_ctx(self.fs, r, c, self.avail_u, self.avail_l);
         self.enc.symbol(0, &mut self.cdf.skip_cdf[ctx]);
         let (above_ctx, left_ctx) =
             ctx::intra_y_mode_ctx(self.fs, r, c, self.avail_u, self.avail_l);
-        self.enc.symbol(
-            DC_PRED,
-            &mut self.cdf.intra_frame_y_mode_cdf[above_ctx][left_ctx],
+        let enc = &mut self.enc;
+        let cdf = &mut *self.cdf;
+        let mut rate = put(
+            enc,
+            y.mode,
+            &mut cdf.intra_frame_y_mode_cdf[above_ctx][left_ctx],
         );
+        if let Some((row, s)) = mode::angle_symbol(sub_size, y) {
+            rate += put(enc, s, &mut cdf.angle_delta_cdf[row]);
+        }
         if self.has_chroma {
-            // DC_PRED is not directional: no angle delta; not UV_CFL_PRED: no alphas.
-            if ctx::cfl_allowed(false, sub_size, ssx, ssy) {
-                self.enc
-                    .symbol(DC_PRED, &mut self.cdf.uv_mode_cfl_allowed_cdf[DC_PRED]);
+            let u = uv[0];
+            rate += if ctx::cfl_allowed(false, sub_size, ssx, ssy) {
+                put(enc, u.mode, &mut cdf.uv_mode_cfl_allowed_cdf[y.mode])
             } else {
-                self.enc
-                    .symbol(DC_PRED, &mut self.cdf.uv_mode_cfl_not_allowed_cdf[DC_PRED]);
+                put(enc, u.mode, &mut cdf.uv_mode_cfl_not_allowed_cdf[y.mode])
+            };
+            if u.mode == UV_CFL_PRED {
+                let (signs, alphas) = mode::cfl_symbols(u.cfl_alpha, uv[1].cfl_alpha);
+                rate += put(enc, signs, &mut cdf.cfl_sign_cdf);
+                for (row, s) in alphas.into_iter().flatten() {
+                    rate += put(enc, s, &mut cdf.cfl_alpha_cdf[row]);
+                }
+            }
+            if let Some((row, s)) = mode::angle_symbol(sub_size, u) {
+                rate += put(enc, s, &mut cdf.angle_delta_cdf[row]);
             }
         }
 
         // read_block_tx_size( ) of an intra block: read_tx_size( 1 ), tx_depth 0.
-        let max_rect_tx_size = MAX_TX_SIZE_RECT[sub_size];
         if sub_size > BLOCK_4X4 && self.fh.tx_mode == TX_MODE_SELECT {
             let ctx =
                 ctx::tx_depth_ctx(self.fs, r, c, self.avail_u, self.avail_l, max_rect_tx_size);
             let row = ctx::tx_depth_cdf(&mut self.cdf, MAX_TX_DEPTH[sub_size], ctx);
             self.enc.symbol(0, row);
         }
-        self.tx_size = max_rect_tx_size;
 
         let mi_cols = self.fs.mi_cols;
         let rows = bh4.min(self.fs.mi_rows.saturating_sub(r));
         let cols = bw4.min(mi_cols.saturating_sub(c));
         let fs = &mut *self.fs;
-        fill_rows(&mut fs.y_modes, mi_cols, r, c, rows, cols, DC_PRED as u8);
+        fill_rows(&mut fs.y_modes, mi_cols, r, c, rows, cols, y.mode as u8);
         if self.has_chroma {
-            fill_rows(&mut fs.uv_modes, mi_cols, r, c, rows, cols, DC_PRED as u8);
+            fill_rows(
+                &mut fs.uv_modes,
+                mi_cols,
+                r,
+                c,
+                rows,
+                cols,
+                uv[0].mode as u8,
+            );
         }
-        self.residual()?;
+        // residual( ) (spec 5.11.34): blocks are at most 64x64 here, so there is one chunk.
+        let mut sse = 0u64;
+        for (plane, m) in [y, uv[0], uv[1]]
+            .into_iter()
+            .enumerate()
+            .take(if self.has_chroma { 3 } else { 1 })
+        {
+            let (s, bits) = self.plane_pass(plane, m, true)?;
+            sse = sse.saturating_add(s);
+            rate = rate.saturating_add(bits);
+        }
+        self.rd_cost = self.rd_cost.saturating_add(rd_cost(sse, rate, self.lambda));
         let fs = &mut *self.fs;
         fill_rows(&mut fs.skips, mi_cols, r, c, rows, cols, false);
         fill_rows(
@@ -368,38 +443,97 @@ impl<'a> TileEncoder<'a> {
         }
     }
 
-    /// Spec 5.11.34 `residual( )` written: the transform blocks of each plane in the decoder's
-    /// order. Blocks are at most 64x64 here, so there is one chunk.
+    /// The transform blocks of `plane` of the current block in the decoder's order (spec 5.11.34
+    /// `residual( )`, one 64x64 chunk), with the prediction `m`: each is predicted, transformed,
+    /// quantized and reconstructed into `CurrFrame` ([`TileEncoder::transform_block`]). With
+    /// `write` the levels are coded; without (a trial of the mode search) they are only costed,
+    /// and the above / left contexts and `BlockDecoded` the trial changes are put back after
+    /// it, so the trial sees what the coded block will. Returns the sum of squared errors
+    /// against the source inside the image and the rate of the coefficients in 1/512 bit.
     ///
     /// # Errors
-    /// `AllocLimit` / `OutOfMemory` from the output buffer.
-    fn residual(&mut self) -> Result<(), Error> {
-        let planes = if self.has_chroma { 3 } else { 1 };
-        for plane in 0..planes {
-            let (sub_x, sub_y) = self.plane_subsampling(plane);
-            let tx_sz = ctx::get_tx_size(self.mi_size, plane, self.tx_size, sub_x, sub_y);
-            let step_x = TX_WIDTH[tx_sz] >> 2;
-            let step_y = TX_HEIGHT[tx_sz] >> 2;
-            let plane_sz = SUBSAMPLED_SIZE[self.mi_size][sub_x][sub_y];
-            let num4x4_w = NUM_4X4_BLOCKS_WIDE[plane_sz];
-            let num4x4_h = NUM_4X4_BLOCKS_HIGH[plane_sz];
-            let base_x = (self.mi_col >> sub_x) * MI_SIZE;
-            let base_y = (self.mi_row >> sub_y) * MI_SIZE;
+    /// `AllocLimit` / `OutOfMemory` from the output buffer, `Invalid` from `write_coeffs`.
+    pub(crate) fn plane_pass(
+        &mut self,
+        plane: usize,
+        m: PlaneMode,
+        write: bool,
+    ) -> Result<(u64, u32), Error> {
+        let (sub_x, sub_y) = self.plane_subsampling(plane);
+        let tx_sz = ctx::get_tx_size(self.mi_size, plane, self.tx_size, sub_x, sub_y);
+        let step_x = TX_WIDTH[tx_sz] >> 2;
+        let step_y = TX_HEIGHT[tx_sz] >> 2;
+        let plane_sz = SUBSAMPLED_SIZE[self.mi_size][sub_x][sub_y];
+        let num4x4_w = NUM_4X4_BLOCKS_WIDE[plane_sz];
+        let num4x4_h = NUM_4X4_BLOCKS_HIGH[plane_sz];
+        let base_x = (self.mi_col >> sub_x) * MI_SIZE;
+        let base_y = (self.mi_row >> sub_y) * MI_SIZE;
+        // The context entries over the block: (x4, w4) above, (y4, h4) left, at most 16.
+        let spans = [
+            (base_x >> 2, num4x4_w.min(16)),
+            (base_x >> 2, num4x4_w.min(16)),
+            (base_y >> 2, num4x4_h.min(16)),
+            (base_y >> 2, num4x4_h.min(16)),
+        ];
+        let mut saved = [[0u8; 16]; 4];
+        if !write {
+            let arrays = [
+                &self.above_level_context[plane],
+                &self.above_dc_context[plane],
+                &self.left_level_context[plane],
+                &self.left_dc_context[plane],
+            ];
+            for ((v, s), (start, n)) in arrays.into_iter().zip(&mut saved).zip(spans) {
+                let src = v.get(start..(start + n).min(v.len())).unwrap_or_default();
+                s[..src.len()].copy_from_slice(src);
+            }
+        }
+        let (mut sse, mut rate) = (0u64, 0u32);
+        for y in (0..num4x4_h).step_by(step_y) {
+            for x in (0..num4x4_w).step_by(step_x) {
+                let (s, bits) =
+                    self.transform_block(plane, base_x, base_y, tx_sz, x, y, m, write)?;
+                sse = sse.saturating_add(s);
+                rate = rate.saturating_add(bits);
+            }
+        }
+        if !write {
+            let arrays = [
+                &mut self.above_level_context[plane],
+                &mut self.above_dc_context[plane],
+                &mut self.left_level_context[plane],
+                &mut self.left_dc_context[plane],
+            ];
+            for ((v, s), (start, n)) in arrays.into_iter().zip(&saved).zip(spans) {
+                let end = (start + n).min(v.len());
+                if let Some(dst) = v.get_mut(start..end) {
+                    dst.copy_from_slice(&s[..dst.len()]);
+                }
+            }
+            // The block's transform blocks were not decoded before the trial.
             for y in (0..num4x4_h).step_by(step_y) {
                 for x in (0..num4x4_w).step_by(step_x) {
-                    self.transform_block(plane, base_x, base_y, tx_sz, x, y)?;
+                    let sb = ctx::sub_block_mi(
+                        base_x + 4 * x,
+                        base_y + 4 * y,
+                        sub_x,
+                        sub_y,
+                        self.seq.use_128x128_superblock,
+                    );
+                    ctx::set_tx_block_decoded(&mut self.block_decoded, plane, sb, tx_sz, false);
                 }
             }
         }
-        Ok(())
+        Ok((sse, rate))
     }
 
-    /// Spec 5.11.35 `transform_block( plane, baseX, baseY, txSz, x, y )` written: the
-    /// prediction for `DC_PRED`, which reads neither `haveAboveRt`, `haveBelowLft` nor the
-    /// filter type, then the residual ([`TileEncoder::code_residual`]).
+    /// Spec 5.11.35 `transform_block( plane, baseX, baseY, txSz, x, y )`: the prediction `m`
+    /// ([`TileEncoder::predict`]), then the residual ([`TileEncoder::code_residual`]), coded
+    /// when `write`. Returns the squared error and the coefficient rate (0 for a transform block
+    /// outside the frame).
     ///
     /// # Errors
-    /// `AllocLimit` / `OutOfMemory` from the output buffer.
+    /// `AllocLimit` / `OutOfMemory` from the output buffer, `Invalid` from `write_coeffs`.
     fn transform_block(
         &mut self,
         plane: usize,
@@ -408,59 +542,160 @@ impl<'a> TileEncoder<'a> {
         tx_sz: usize,
         x: usize,
         y: usize,
-    ) -> Result<(), Error> {
+        m: PlaneMode,
+        write: bool,
+    ) -> Result<(u64, u32), Error> {
         let start_x = base_x + 4 * x;
         let start_y = base_y + 4 * y;
         let (sub_x, sub_y) = self.plane_subsampling(plane);
         let max_x = (self.fs.mi_cols * MI_SIZE) >> sub_x;
         let max_y = (self.fs.mi_rows * MI_SIZE) >> sub_y;
         if start_x >= max_x || start_y >= max_y {
-            return Ok(());
+            return Ok((0, 0));
         }
+        let sb = self.predict(plane, start_x, start_y, tx_sz, x > 0, y > 0, m);
+        if plane == 0 {
+            self.max_luma_w = start_x + TX_WIDTH[tx_sz];
+            self.max_luma_h = start_y + TX_HEIGHT[tx_sz];
+        }
+        let tx_type = ctx::compute_tx_type(
+            self.fs,
+            plane,
+            tx_sz,
+            start_x >> 2,
+            start_y >> 2,
+            DCT_DCT,
+            self.mi_row,
+            self.mi_col,
+            m.mode,
+            false,
+            false,
+            self.fh.reduced_tx_set,
+        );
+        let r = self.code_residual(plane, start_x, start_y, tx_sz, tx_type, m.mode, write)?;
+        // Set in a trial too, for the next transform blocks of the block; plane_pass clears
+        // them after it.
+        ctx::set_tx_block_decoded(&mut self.block_decoded, plane, sb, tx_sz, true);
+        Ok(r)
+    }
+
+    /// The intra prediction of spec 5.11.35 for the transform block of size `tx_sz` at
+    /// (`start_x`, `start_y`) of `plane` with `m` (`DC_PRED` then CFL for `UV_CFL_PRED`), into
+    /// `CurrFrame`, by the decoder's `crate::predict`. `inner_x` / `inner_y`: not the first
+    /// transform block column / row of the block. Returns `subBlockMiRow` and `subBlockMiCol`.
+    fn predict(
+        &mut self,
+        plane: usize,
+        start_x: usize,
+        start_y: usize,
+        tx_sz: usize,
+        inner_x: bool,
+        inner_y: bool,
+        m: PlaneMode,
+    ) -> (i32, i32) {
+        let (sub_x, sub_y) = self.plane_subsampling(plane);
+        let max_x = (self.fs.mi_cols * MI_SIZE) >> sub_x;
+        let max_y = (self.fs.mi_rows * MI_SIZE) >> sub_y;
         let (avail_l, avail_u) = if plane == 0 {
             (self.avail_l, self.avail_u)
         } else {
             (self.avail_l_chroma, self.avail_u_chroma)
         };
+        let is_cfl = plane > 0 && m.mode == UV_CFL_PRED;
+        let pred_mode = if is_cfl { DC_PRED } else { m.mode };
+        // Only the directional modes read haveAboveRt, haveBelowLft and the filter type.
+        let dir = mode::is_directional(pred_mode);
+        let sb = ctx::sub_block_mi(
+            start_x,
+            start_y,
+            sub_x,
+            sub_y,
+            self.seq.use_128x128_superblock,
+        );
         let edges = IntraEdges {
-            have_left: avail_l || x > 0,
-            have_above: avail_u || y > 0,
-            have_above_right: false,
-            have_below_left: false,
+            have_left: avail_l || inner_x,
+            have_above: avail_u || inner_y,
+            have_above_right: dir && ctx::have_above_right(&self.block_decoded, plane, sb, tx_sz),
+            have_below_left: dir && ctx::have_below_left(&self.block_decoded, plane, sb, tx_sz),
         };
+        let bit_depth = u32::from(self.seq.bit_depth);
         let params = IntraParams {
-            mode: DC_PRED,
-            angle_delta: 0,
+            mode: pred_mode,
+            angle_delta: m.angle_delta,
             log2w: TX_WIDTH_LOG2[tx_sz],
             log2h: TX_HEIGHT_LOG2[tx_sz],
             use_filter_intra: false,
             filter_intra_mode: 0,
             enable_intra_edge_filter: self.seq.enable_intra_edge_filter,
-            smooth_neighbor: false,
+            smooth_neighbor: dir
+                && self.seq.enable_intra_edge_filter
+                && ctx::get_filter_type(self.fs, plane, self.mi_row, self.mi_col, avail_u, avail_l),
             max_x: max_x - 1,
             max_y: max_y - 1,
-            bit_depth: u32::from(self.seq.bit_depth),
+            bit_depth,
         };
         let fp = &mut self.fs.curr_frame[plane];
         predict_intra(&mut fp.px, fp.stride, start_x, start_y, edges, &params);
-        self.code_residual(plane, start_x, start_y, tx_sz)
+        if is_cfl {
+            let (luma, chroma) = self.fs.curr_frame.split_at_mut(1);
+            let (luma, chroma) = (&luma[0], &mut chroma[plane - 1]);
+            predict_cfl(
+                &mut chroma.px,
+                chroma.stride,
+                &luma.px,
+                luma.stride,
+                start_x,
+                start_y,
+                TX_WIDTH[tx_sz],
+                TX_HEIGHT[tx_sz],
+                sub_x != 0,
+                sub_y != 0,
+                self.max_luma_w,
+                self.max_luma_h,
+                m.cfl_alpha,
+                bit_depth,
+                &mut self.itx.ac,
+            );
+        }
+        sb
+    }
+
+    /// The luma prediction of `m` for the current block, whose luma is one transform block (a
+    /// test hook of the mode search): predicted into `CurrFrame` and copied out.
+    #[cfg(test)]
+    pub(crate) fn predict_luma(&mut self, m: PlaneMode) -> Vec<u16> {
+        let (x, y) = (self.mi_col * MI_SIZE, self.mi_row * MI_SIZE);
+        self.predict(0, x, y, self.tx_size, false, false, m);
+        let fp = &self.fs.curr_frame[0];
+        (0..TX_HEIGHT[self.tx_size])
+            .flat_map(|i| {
+                let row = (y + i) * fp.stride + x;
+                fp.px[row..row + TX_WIDTH[self.tx_size]].to_vec()
+            })
+            .collect()
     }
 
     /// The residual of a transform block at (`start_x`, `start_y`) of `plane`, predicted in
-    /// `CurrFrame`: the forward transform of the source minus the prediction (0 outside the
-    /// image), quantization, `coeffs( )` written with the above and left contexts updated as
-    /// the decoder updates them, then the decoder's reconstruction of the levels. The type is
-    /// `DCT_DCT`, which `compute_tx_type` also gives the chroma of `UV_DC_PRED`.
+    /// `CurrFrame`: the forward transform of type `tx_type` (`PlaneTxType`) of the source minus
+    /// the prediction (0 outside the image), quantization, the cost of `coeffs( )` and, when
+    /// `write`, `coeffs( )` written with the above and left contexts updated as the decoder
+    /// updates them, then the decoder's reconstruction of the levels. `intra_dir` is `YMode`
+    /// (the CDF of the luma transform type). In a trial the contexts are updated too, for the
+    /// next transform blocks; [`TileEncoder::plane_pass`] puts them back. Returns the squared
+    /// error of the reconstruction against the source inside the image and the cost.
     ///
     /// # Errors
-    /// `AllocLimit` / `OutOfMemory` from the output buffer.
+    /// `AllocLimit` / `OutOfMemory` from the output buffer, `Invalid` from `write_coeffs`.
     fn code_residual(
         &mut self,
         plane: usize,
         start_x: usize,
         start_y: usize,
         tx_sz: usize,
-    ) -> Result<(), Error> {
+        tx_type: usize,
+        intra_dir: usize,
+        write: bool,
+    ) -> Result<(u64, u32), Error> {
         let (sub_x, sub_y) = self.plane_subsampling(plane);
         let (w, h) = (TX_WIDTH[tx_sz], TX_HEIGHT[tx_sz]);
         let pw = (self.img.width as usize + sub_x) >> sub_x;
@@ -493,10 +728,10 @@ impl<'a> TileEncoder<'a> {
             qindex,
             false,
             tx_sz,
-            DCT_DCT,
+            tx_type,
         );
         let mut coefs = [0i32; QUANT_LEN];
-        forward(DCT_DCT, tx_sz, bit_depth, &resid[..w * h], &mut coefs);
+        forward(tx_type, tx_sz, bit_depth, &resid[..w * h], &mut coefs);
         let mut quant = [0i32; QUANT_LEN];
         let eob = quantize(
             &coefs,
@@ -504,7 +739,7 @@ impl<'a> TileEncoder<'a> {
             p.dc_q,
             p.ac_q,
             tx_sz,
-            get_scan(tx_sz, DCT_DCT),
+            get_scan(tx_sz, tx_type),
         );
 
         let (x4, y4, w4, h4) = (start_x >> 2, start_y >> 2, w >> 2, h >> 2);
@@ -527,23 +762,26 @@ impl<'a> TileEncoder<'a> {
             dc_sign: ctx::dc_sign_ctx(above_dc, left_dc),
             tx_set: ctx::get_tx_set(tx_sz, false, fh.reduced_tx_set),
             qindex: fh.get_qindex(true, 0, qindex),
-            intra_dir: DC_PRED,
+            intra_dir,
         };
-        let n = eob.saturating_mul(LEVEL_SYMBOLS).saturating_add(16);
-        let ledger = std::sync::Arc::clone(&self.fs.ledger);
-        self.out_charged = self
-            .out_charged
-            .saturating_add(self.enc.reserve(2 * n, &ledger)?);
-        let word = write_coeffs(
-            &mut self.enc,
-            &mut self.cdf,
-            &cc,
-            &quant,
-            eob,
-            tx_sz,
-            DCT_DCT,
-            plane,
-        );
+        let (rate, mut word) = coeff_cost(&mut self.cdf, &cc, &quant, eob, tx_sz, tx_type, plane);
+        if write {
+            let n = eob.saturating_mul(LEVEL_SYMBOLS).saturating_add(16);
+            let ledger = std::sync::Arc::clone(&self.fs.ledger);
+            self.out_charged = self
+                .out_charged
+                .saturating_add(self.enc.reserve(2 * n, &ledger)?);
+            word = write_coeffs(
+                &mut self.enc,
+                &mut self.cdf,
+                &cc,
+                &quant,
+                eob,
+                tx_sz,
+                tx_type,
+                plane,
+            )?;
+        }
         let (cul_level, dc_category) = (word & 63, word >> 6);
         set_ctx(&mut self.above_level_context[plane], x4, w4, cul_level);
         set_ctx(&mut self.above_dc_context[plane], x4, w4, dc_category);
@@ -563,6 +801,23 @@ impl<'a> TileEncoder<'a> {
                 simd,
             );
         }
-        Ok(())
+        let fp = &self.fs.curr_frame[plane];
+        let mut sse = 0u64;
+        for y in start_y..(start_y + h).min(ph) {
+            for x in start_x..(start_x + w).min(pw) {
+                let r = fp.px.get(y * fp.stride + x).copied().unwrap_or(0);
+                let s = src.get(y * src_stride + x).copied().unwrap_or(r);
+                let d = u64::from(r.abs_diff(s));
+                sse = sse.saturating_add(d * d);
+            }
+        }
+        Ok((sse, rate))
     }
+}
+
+/// Codes symbol `s` of `cdf` and returns its cost before the adaptation.
+fn put(enc: &mut SymbolEncoder, s: usize, cdf: &mut [u16]) -> u32 {
+    let cost = symbol_cost(cdf, s);
+    enc.symbol(s, cdf);
+    cost
 }

@@ -1,0 +1,325 @@
+//! The intra mode search (rate-distortion): every candidate mode of a block is predicted,
+//! transformed, quantized, costed and reconstructed by the tile encoder's own transform block
+//! path ([`TileEncoder::plane_pass`], which calls the decoder's prediction and reconstruction),
+//! and the one of least `D + lambda * R` (`crate::enc::rdo`) wins. Ties go to the earlier
+//! candidate, so the search is deterministic. Luma is searched first and its winner is left
+//! in `CurrFrame`, because chroma from luma (CFL) predicts from it.
+
+use super::cost::symbol_cost;
+use super::rdo::rd_cost;
+use super::tile::TileEncoder;
+use crate::consts::*;
+use crate::ctx;
+use crate::error::Error;
+use crate::tables::{BLOCK_HEIGHT, BLOCK_WIDTH, SUBSAMPLED_SIZE};
+
+/// The prediction of one plane of a block: `YMode` or `UVMode`, the angle delta (directional
+/// modes only), and the CFL alpha of that plane (`UV_CFL_PRED` only).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PlaneMode {
+    pub mode: usize,
+    pub angle_delta: i32,
+    pub cfl_alpha: i32,
+}
+
+/// `DC_PRED`, no angle delta, no alpha: the fixed decision of `DebugHooks::fixed_modes`.
+pub(crate) const DC: PlaneMode = PlaneMode {
+    mode: DC_PRED,
+    angle_delta: 0,
+    cfl_alpha: 0,
+};
+
+/// `is_directional_mode( mode )` (spec 5.11.44).
+pub(crate) fn is_directional(mode: usize) -> bool {
+    (V_PRED..=D67_PRED).contains(&mode)
+}
+
+/// Whether the block codes angle deltas (`intra_angle_info_y` / `_uv`, spec 5.11.42).
+fn has_angle_delta(mi_size: usize, mode: usize) -> bool {
+    mi_size >= BLOCK_8X8 && is_directional(mode)
+}
+
+/// The candidates of the search, in the order they are tried: `DC_PRED`, `V_PRED`, ...,
+/// `PAETH_PRED`, each directional mode with every angle delta the block codes (-3..=3 from
+/// 8x8 up). Only `DC_PRED` when `fixed`.
+fn candidates(mi_size: usize, fixed: bool) -> impl Iterator<Item = PlaneMode> {
+    let last = if fixed { DC_PRED } else { PAETH_PRED };
+    (DC_PRED..=last).flat_map(move |mode| {
+        let n = if has_angle_delta(mi_size, mode) {
+            MAX_ANGLE_DELTA as i32
+        } else {
+            0
+        };
+        (-n..=n).map(move |angle_delta| PlaneMode {
+            mode,
+            angle_delta,
+            cfl_alpha: 0,
+        })
+    })
+}
+
+/// The `angle_delta_y` / `angle_delta_uv` symbol of `m`, with its CDF row, if the block codes
+/// one.
+pub(crate) fn angle_symbol(mi_size: usize, m: PlaneMode) -> Option<(usize, usize)> {
+    has_angle_delta(mi_size, m.mode).then(|| {
+        (
+            m.mode - V_PRED,
+            (m.angle_delta + MAX_ANGLE_DELTA as i32) as usize,
+        )
+    })
+}
+
+/// The symbols of `read_cfl_alphas( )` (spec 5.11.45) for the alphas `alpha_u` and
+/// `alpha_v` (-16..=16, not both 0): `cfl_alpha_signs`, then `cfl_alpha_u` and `cfl_alpha_v`
+/// (when that sign is not zero) with the row of `cfl_alpha_cdf` each is coded with.
+pub(crate) fn cfl_symbols(alpha_u: i32, alpha_v: i32) -> (usize, [Option<(usize, usize)>; 2]) {
+    // CFL_SIGN_ZERO, CFL_SIGN_NEG, CFL_SIGN_POS.
+    let sign = |a: i32| match a {
+        0 => 0usize,
+        ..0 => 1,
+        _ => 2,
+    };
+    let (su, sv) = (sign(alpha_u), sign(alpha_v));
+    let part = |s: usize, other: usize, a: i32| {
+        (s != 0).then(|| {
+            (
+                (s - 1) * 3 + other,
+                (a.unsigned_abs() as usize).saturating_sub(1),
+            )
+        })
+    };
+    (
+        (su * 3 + sv).saturating_sub(1),
+        [part(su, sv, alpha_u), part(sv, su, alpha_v)],
+    )
+}
+
+/// Searches `YMode` and `AngleDeltaY` of the current block of `te` and leaves the winner's
+/// luma reconstruction in `CurrFrame`.
+///
+/// # Errors
+/// `AllocLimit` / `OutOfMemory`, `Invalid` from the transform block path.
+pub(crate) fn search_luma(te: &mut TileEncoder<'_>) -> Result<PlaneMode, Error> {
+    let (above, left) = ctx::intra_y_mode_ctx(te.fs, te.mi_row, te.mi_col, te.avail_u, te.avail_l);
+    let y_cost: [u32; INTRA_MODES] =
+        std::array::from_fn(|m| symbol_cost(&te.cdf.intra_frame_y_mode_cdf[above][left], m));
+    let angle_cost = angle_costs(te);
+    let mut best = (u64::MAX, DC);
+    let mut last = None;
+    for m in candidates(te.mi_size, te.fixed_modes) {
+        let rate = y_cost[m.mode].saturating_add(mode_angle_cost(&angle_cost, te.mi_size, m));
+        let (sse, r) = te.plane_pass(0, m, false)?;
+        let cost = rd_cost(sse, rate.saturating_add(r), te.lambda);
+        if cost < best.0 {
+            best = (cost, m);
+        }
+        last = Some(m);
+    }
+    #[cfg(test)]
+    tests::record_luma(te, best.1);
+    if cfg!(test) || last != Some(best.1) {
+        te.plane_pass(0, best.1, false)?;
+    }
+    Ok(best.1)
+}
+
+/// Searches `UVMode`, `AngleDeltaUV` and the CFL alphas of the current block of `te`, whose
+/// luma mode is `y_mode` and whose luma reconstruction is in `CurrFrame`. Returns the
+/// prediction of U and of V (the same mode, each with its own alpha).
+///
+/// # Errors
+/// `AllocLimit` / `OutOfMemory`, `Invalid` from the transform block path.
+pub(crate) fn search_chroma(
+    te: &mut TileEncoder<'_>,
+    y_mode: usize,
+) -> Result<[PlaneMode; 2], Error> {
+    let (ssx, ssy) = (te.fs.subsampling_x, te.fs.subsampling_y);
+    let cfl = ctx::cfl_allowed(false, te.mi_size, ssx, ssy);
+    let uv_cost: [u32; UV_INTRA_MODES_CFL_ALLOWED] = std::array::from_fn(|m| {
+        if cfl {
+            symbol_cost(&te.cdf.uv_mode_cfl_allowed_cdf[y_mode], m)
+        } else {
+            symbol_cost(&te.cdf.uv_mode_cfl_not_allowed_cdf[y_mode], m)
+        }
+    });
+    let angle_cost = angle_costs(te);
+    let mut best = (u64::MAX, [DC; 2]);
+    for m in candidates(te.mi_size, te.fixed_modes) {
+        let rate = uv_cost[m.mode].saturating_add(mode_angle_cost(&angle_cost, te.mi_size, m));
+        try_chroma(te, [m; 2], rate, &mut best)?;
+    }
+    if cfl && !te.fixed_modes {
+        let (alpha_u, alpha_v) = (cfl_alpha(te, 1), cfl_alpha(te, 2));
+        if (alpha_u, alpha_v) != (0, 0) {
+            let (signs, alphas) = cfl_symbols(alpha_u, alpha_v);
+            let mut rate =
+                uv_cost[UV_CFL_PRED].saturating_add(symbol_cost(&te.cdf.cfl_sign_cdf, signs));
+            for (row, s) in alphas.into_iter().flatten() {
+                rate = rate.saturating_add(symbol_cost(&te.cdf.cfl_alpha_cdf[row], s));
+            }
+            let m = |cfl_alpha| PlaneMode {
+                mode: UV_CFL_PRED,
+                angle_delta: 0,
+                cfl_alpha,
+            };
+            try_chroma(te, [m(alpha_u), m(alpha_v)], rate, &mut best)?;
+        }
+    }
+    Ok(best.1)
+}
+
+/// Runs the chroma candidate `ms` (U, V) whose mode symbols cost `rate`, and makes it `best`
+/// if its RD cost is lower.
+fn try_chroma(
+    te: &mut TileEncoder<'_>,
+    ms: [PlaneMode; 2],
+    rate: u32,
+    best: &mut (u64, [PlaneMode; 2]),
+) -> Result<(), Error> {
+    let (su, ru) = te.plane_pass(1, ms[0], false)?;
+    let (sv, rv) = te.plane_pass(2, ms[1], false)?;
+    let rate = rate.saturating_add(ru).saturating_add(rv);
+    let cost = rd_cost(su.saturating_add(sv), rate, te.lambda);
+    if cost < best.0 {
+        *best = (cost, ms);
+    }
+    Ok(())
+}
+
+/// The costs of every `angle_delta` symbol of every directional mode, from the current CDFs.
+fn angle_costs(te: &TileEncoder<'_>) -> [[u32; 2 * MAX_ANGLE_DELTA + 1]; DIRECTIONAL_MODES] {
+    std::array::from_fn(|d| std::array::from_fn(|s| symbol_cost(&te.cdf.angle_delta_cdf[d], s)))
+}
+
+/// The cost of the angle delta of `m`, 0 when the block codes none.
+fn mode_angle_cost(
+    costs: &[[u32; 2 * MAX_ANGLE_DELTA + 1]; DIRECTIONAL_MODES],
+    mi_size: usize,
+    m: PlaneMode,
+) -> u32 {
+    angle_symbol(mi_size, m).map_or(0, |(row, s)| costs[row][s])
+}
+
+/// The CFL alpha of chroma `plane` for the current block of `te`: the least-squares fit of the
+/// source samples (less their mean) by the subsampled luma reconstruction (less its mean), as
+/// the CFL prediction of spec 7.11.5 adds `alpha * L / 64` to the DC prediction (`L` the luma
+/// average in 1/8). Rounded to the nearest integer and clamped to -16..=16. Only samples
+/// inside the image count; this chooses a candidate, the prediction itself is the decoder's.
+fn cfl_alpha(te: &TileEncoder<'_>, plane: usize) -> i32 {
+    let (sx, sy) = (te.fs.subsampling_x, te.fs.subsampling_y);
+    let plane_sz = SUBSAMPLED_SIZE[te.mi_size][sx][sy];
+    let (Some(&bw), Some(&bh)) = (BLOCK_WIDTH.get(plane_sz), BLOCK_HEIGHT.get(plane_sz)) else {
+        return 0;
+    };
+    let x0 = (te.mi_col >> sx) * MI_SIZE;
+    let y0 = (te.mi_row >> sy) * MI_SIZE;
+    let pw = (te.img.width as usize + sx) >> sx;
+    let ph = (te.img.height as usize + sy) >> sy;
+    let (src, stride) = (te.img.planes[plane], te.img.strides[plane]);
+    let luma = &te.fs.curr_frame[0];
+    let shift = 3 - sx - sy;
+    let (mut n, mut sl, mut ss, mut sll, mut sls) = (0i64, 0i64, 0i64, 0i64, 0i64);
+    for y in y0..(y0 + bh).min(ph) {
+        for x in x0..(x0 + bw).min(pw) {
+            let mut l = 0i64;
+            for dy in 0..=sy {
+                for dx in 0..=sx {
+                    let i = ((y << sy) + dy) * luma.stride + (x << sx) + dx;
+                    l += i64::from(luma.px.get(i).copied().unwrap_or(0));
+                }
+            }
+            let l = l << shift;
+            let s = i64::from(src.get(y * stride + x).copied().unwrap_or(0));
+            n += 1;
+            sl += l;
+            ss += s;
+            sll += l * l;
+            sls += l * s;
+        }
+    }
+    // alpha = 64 * cov(L, S) / var(L), both times n^2.
+    let var = n * sll - sl * sl;
+    if var <= 0 {
+        return 0;
+    }
+    let num = 64 * (n * sls - sl * ss);
+    let alpha = (num + num.signum() * (var / 2)) / var;
+    alpha.clamp(-16, 16) as i32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    thread_local! {
+        /// Per block searched: whether it has a row above, the winner, and the largest
+        /// difference between its luma prediction and the `V_PRED` prediction (luma blocks of
+        /// one transform block only).
+        static SAME_AS_V: RefCell<Vec<(bool, PlaneMode, u16)>> = const { RefCell::new(Vec::new()) };
+    }
+
+    /// Records how far the luma prediction of `best` is from that of `V_PRED` for the current
+    /// block (whose luma is one transform block: the largest transform size).
+    pub(super) fn record_luma(te: &mut TileEncoder<'_>, best: PlaneMode) {
+        let v = PlaneMode { mode: V_PRED, ..DC };
+        let a = te.predict_luma(v);
+        let b = te.predict_luma(best);
+        let diff = a
+            .iter()
+            .zip(&b)
+            .map(|(x, y)| x.abs_diff(*y))
+            .max()
+            .unwrap_or(0);
+        SAME_AS_V.with(|r| r.borrow_mut().push((te.avail_u, best, diff)));
+    }
+
+    /// Vertical stripes: `V_PRED` (or `PAETH_PRED`, which predicts the same there) continues
+    /// the row above, so in most blocks with a row above the chosen luma prediction is that of
+    /// `V_PRED`. The first row of 64x64 blocks has no row above, where the modes predict flat
+    /// blocks from the left column or the mid value, so it is not counted. The stripes are a
+    /// triangle wave: a 64x64 transform keeps only the lowest 32x32 coefficients, which cannot
+    /// code sharp stripe edges, and the error left over would swamp the differences between
+    /// modes.
+    #[test]
+    fn rd_picks_vertical() {
+        use crate::enc::{EncodeOptions, Image, Layout};
+        use crate::{ColorInfo, Limits};
+        let (w, h) = (256u32, 256u32);
+        let y: Vec<u16> = (0..w * h)
+            .map(|i| {
+                let t = (i % w) % 16;
+                50 + 25 * t.min(16 - t) as u16
+            })
+            .collect();
+        let c = vec![128u16; (w as usize / 2) * (h as usize / 2)];
+        let img = Image {
+            width: w,
+            height: h,
+            bit_depth: 8,
+            layout: Layout::Yuv420,
+            planes: [&y[..], &c[..], &c[..]],
+            strides: [w as usize, w as usize / 2, w as usize / 2],
+            color: ColorInfo {
+                color_primaries: 2,
+                transfer_characteristics: 2,
+                matrix_coefficients: 2,
+                color_range: false,
+                chroma_sample_position: 0,
+            },
+        };
+        SAME_AS_V.with(|r| r.borrow_mut().clear());
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        crate::enc::encode(&img, &EncodeOptions::default(), &Limits::default(), &cancel).unwrap();
+        let all = SAME_AS_V.with(|r| r.take());
+        assert_eq!(all.len(), 16, "one 64x64 block each");
+        let below: Vec<_> = all.iter().filter(|r| r.0).collect();
+        assert_eq!(below.len(), 12, "blocks with a row above");
+        let hits = below.iter().filter(|r| r.2 == 0).count();
+        assert!(
+            hits * 4 >= below.len() * 3,
+            "{hits} of {} blocks: {all:?}",
+            below.len()
+        );
+    }
+}

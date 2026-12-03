@@ -372,6 +372,10 @@ pub struct EncodeStats {
     pub ledger_peak: usize,
     /// The most threads that encoded at once (the tiles run on the calling thread for now).
     pub max_live_threads: usize,
+    /// The sum over the coded blocks of `D + lambda * R` (scaled by 2^17): `D` the squared
+    /// error of the reconstruction against the source, `R` the cost of the block's mode and
+    /// coefficient symbols in 1/512 bit, `lambda` that of the frame's `base_q_idx`.
+    pub rd_cost: u64,
 }
 
 /// [`crate::encode`] with test `hooks`, for tests, examples and fuzz targets. Also returns the
@@ -384,7 +388,7 @@ pub fn encode_debug(
     cancel: &std::sync::atomic::AtomicBool,
     hooks: &DebugHooks,
 ) -> Result<(crate::Encoded, Vec<Vec<u16>>, EncodeStats), crate::Error> {
-    let (encoded, fs) = crate::enc::encode_frame(img, opts, limits, cancel, hooks)?;
+    let (encoded, fs, rd_cost) = crate::enc::encode_frame(img, opts, limits, cancel, hooks)?;
     let mut recon = Vec::new();
     for (plane, p) in fs.curr_frame.iter().enumerate() {
         let (sx, sy) = if plane == 0 {
@@ -403,6 +407,7 @@ pub fn encode_debug(
     let stats = EncodeStats {
         ledger_peak: usize::try_from(fs.ledger.peak()).unwrap_or(usize::MAX),
         max_live_threads: 1,
+        rd_cost,
     };
     Ok((encoded, recon, stats))
 }

@@ -1,7 +1,7 @@
 //! The intra encoder: the public entry point ([`encode`]), the tile and block syntax with the
 //! reconstruction, bit writing, OBU framing and headers (the mirror of the decoder's parsers),
-//! the range encoder and symbol costs, the forward transforms, quantization and the
-//! coefficient syntax.
+//! the range encoder and symbol costs, the forward transforms, quantization, the coefficient
+//! syntax and the RD mode search.
 
 mod api;
 mod bitwriter;
@@ -9,7 +9,9 @@ mod coefw;
 mod cost;
 mod fdct;
 mod headers;
+mod mode;
 mod quantize;
+mod rdo;
 mod symbol;
 mod tile;
 

@@ -1,7 +1,5 @@
 //! Symbol costs for the rate-distortion search, in 1/512 bit, integer only.
 
-#![allow(dead_code)] // used from Task 7 (RD modes)
-
 /// The cost of a symbol of probability 1/32768 (15 bits), the most a valid CDF gives.
 pub(crate) const MAX_COST: u32 = 15 * 512;
 

@@ -9,8 +9,9 @@ use crate::cdf::CdfContext;
 use crate::consts::*;
 use crate::ctx::{
     LEVELS_LEN, LevelCtx, TX_TYPE_INTRA_INV_SET1, TX_TYPE_INTRA_INV_SET2, coeff_base_eob_ctx,
-    get_tx_class, pack_level, tx_sz_ctx,
+    get_tx_class, is_tx_type_in_set, pack_level, tx_sz_ctx,
 };
+use crate::error::Error;
 use crate::scan::get_scan;
 use crate::tables::{TX_HEIGHT_LOG2, TX_SIZE_SQR, TX_WIDTH_LOG2};
 
@@ -57,11 +58,20 @@ impl Sink for Cost {
     }
 }
 
+/// The largest level the syntax carries: `golomb_length_bit` stops at a length of 20, and the
+/// decoder keeps the low 20 bits of a level (spec 5.11.39).
+const MAX_LEVEL: u32 = (1 << 20) - 1;
+
 /// Writes `coeffs( plane, startX, startY, txSz )` (spec 5.11.39) for the levels `coefs`
 /// (signed, layout of `Quant[ ]`, as `crate::enc::quantize::quantize` makes them) with end of
 /// block `eob`, transform type `tx_type` (`PlaneTxType`; for luma also the coded type, which
 /// must be in `ctx.tx_set`). Returns the context word the decoder stores for the block:
 /// `culLevel` in the low 6 bits, `dcCategory` in the top 2.
+///
+/// # Errors
+/// `Invalid` when the levels are outside what the syntax codes, before anything is written:
+/// `eob` past the scan of `tx_size` and `tx_type`, a luma `tx_type` outside `ctx.tx_set`, a
+/// zero level at `scan[ eob - 1 ]`, or a level above 2^20 - 1.
 pub(crate) fn write_coeffs(
     enc: &mut SymbolEncoder,
     cdf: &mut CdfContext,
@@ -71,13 +81,30 @@ pub(crate) fn write_coeffs(
     tx_sz: usize,
     tx_type: usize,
     plane: usize,
-) -> u8 {
-    code(enc, cdf, ctx, coefs, eob, tx_sz, tx_type, plane)
+) -> Result<u8, Error> {
+    let scan = get_scan(tx_sz, tx_type)
+        .get(..eob)
+        .ok_or(Error::Invalid("eob past the scan"))?;
+    if plane == 0 && !is_tx_type_in_set(ctx.tx_set, tx_type) {
+        return Err(Error::Invalid("luma transform type outside the set"));
+    }
+    if scan
+        .last()
+        .is_some_and(|&pos| level_at(coefs, usize::from(pos)) == 0)
+    {
+        return Err(Error::Invalid("zero level at the end of block"));
+    }
+    if scan
+        .iter()
+        .any(|&pos| level_at(coefs, usize::from(pos)) > MAX_LEVEL)
+    {
+        return Err(Error::Invalid("level above the Golomb limit"));
+    }
+    Ok(code(enc, cdf, ctx, coefs, eob, tx_sz, tx_type, plane))
 }
 
-/// The cost in 1/512 bit of [`write_coeffs`] with the same arguments, from the current CDFs.
-/// `cdf` is not changed.
-#[allow(dead_code)] // the RD search (Task 7) costs the candidates
+/// The cost in 1/512 bit of [`write_coeffs`] with the same arguments, from the current CDFs,
+/// and the context word it would return. `cdf` is not changed.
 pub(crate) fn coeff_cost(
     cdf: &mut CdfContext,
     ctx: &CoefCtx,
@@ -86,10 +113,10 @@ pub(crate) fn coeff_cost(
     tx_sz: usize,
     tx_type: usize,
     plane: usize,
-) -> u32 {
+) -> (u32, u8) {
     let mut cost = Cost(0);
-    code(&mut cost, cdf, ctx, coefs, eob, tx_sz, tx_type, plane);
-    cost.0
+    let word = code(&mut cost, cdf, ctx, coefs, eob, tx_sz, tx_type, plane);
+    (cost.0, word)
 }
 
 /// The level of `coefs[ pos ]`, 0 outside.
@@ -282,7 +309,8 @@ mod tests {
                 }
                 let mut enc = SymbolEncoder::new(false);
                 let mut wcdf = cdf.clone();
-                write_coeffs(&mut enc, &mut wcdf, &ctx, &coefs, eob, tx_sz, DCT_DCT, 0);
+                let word = write_coeffs(&mut enc, &mut wcdf, &ctx, &coefs, eob, tx_sz, DCT_DCT, 0)
+                    .unwrap();
                 let bytes = enc.finish().unwrap();
                 let mut sd = SymbolDecoder::new(&bytes, false).unwrap();
                 let mut rcdf = cdf.clone();
@@ -290,18 +318,61 @@ mod tests {
                 let all_zero = sd.read_symbol(&mut rcdf.txb_skip_cdf[tsc][1]) == 1;
                 assert_eq!(all_zero, eob == 0, "tx_sz {tx_sz} eob {eob}");
                 let before = cdf.clone();
-                let cost = coeff_cost(&mut cdf, &ctx, &coefs, eob, tx_sz, DCT_DCT, 0);
+                let (cost, cost_word) = coeff_cost(&mut cdf, &ctx, &coefs, eob, tx_sz, DCT_DCT, 0);
                 assert!(
                     cdf.coeff_base_cdf == before.coeff_base_cdf
                         && cdf.txb_skip_cdf == before.txb_skip_cdf
                 );
                 assert!(cost > 0);
+                assert_eq!(cost_word, word);
                 if eob > 0 {
                     let mut more = coefs.clone();
                     more[0] += 1000;
-                    assert!(coeff_cost(&mut cdf, &ctx, &more, eob, tx_sz, DCT_DCT, 0) > cost);
+                    assert!(coeff_cost(&mut cdf, &ctx, &more, eob, tx_sz, DCT_DCT, 0).0 > cost);
                 }
             }
         }
+    }
+
+    /// Levels outside the syntax are an error and write nothing.
+    #[test]
+    fn write_contract() {
+        let mut ctx = CoefCtx {
+            all_zero: 1,
+            dc_sign: 0,
+            tx_set: TX_SET_INTRA_1,
+            qindex: 100,
+            intra_dir: DC_PRED,
+        };
+        let mut cdf = CdfContext::new_boxed();
+        cdf.init_coeff_cdfs(100);
+        let scan = get_scan(TX_4X4, DCT_DCT);
+        let mut coefs = [0i32; 16];
+        coefs[usize::from(scan[2])] = 3;
+        // Position 0 is first in every scan, so eob = 1 isolates the set check.
+        coefs[0] = 1;
+        let mut try_write = |ctx: &CoefCtx, coefs: &[i32], eob: usize, tx_type: usize| {
+            let mut enc = SymbolEncoder::new(false);
+            let before = cdf.txb_skip_cdf;
+            let r = write_coeffs(&mut enc, &mut cdf, ctx, coefs, eob, TX_4X4, tx_type, 0);
+            if r.is_err() {
+                // The first symbol (all_zero) adapts its CDF when written.
+                assert!(cdf.txb_skip_cdf == before, "nothing written");
+            }
+            r.is_ok()
+        };
+        assert!(try_write(&ctx, &coefs, 3, DCT_DCT));
+        assert!(!try_write(&ctx, &coefs, 17, DCT_DCT), "eob past the scan");
+        assert!(!try_write(&ctx, &coefs, 2, DCT_DCT), "zero at eob - 1");
+        assert!(!try_write(&ctx, &coefs, 4, DCT_DCT), "zero at eob - 1");
+        assert!(!try_write(&ctx, &coefs, 1, V_ADST), "type outside the set");
+        assert!(try_write(&ctx, &coefs, 1, H_DCT), "type in the set");
+        ctx.tx_set = TX_SET_INTRA_2;
+        assert!(!try_write(&ctx, &coefs, 1, H_DCT), "type outside the set");
+        let mut big = coefs;
+        big[usize::from(scan[0])] = -(1 << 20);
+        assert!(!try_write(&ctx, &big, 3, DCT_DCT), "level above 2^20 - 1");
+        big[usize::from(scan[0])] = -((1 << 20) - 1);
+        assert!(try_write(&ctx, &big, 3, DCT_DCT));
     }
 }

@@ -1,8 +1,9 @@
 //! Residual decoding and reconstruction wiring of an intra block: `residual( )` (spec 5.11.34),
 //! `transform_block( )` (5.11.35) with the intra, palette and CFL prediction calls, `coeffs( )`
-//! (5.11.39), `compute_tx_type` (5.11.40), `transform_type( )` (5.11.47), and the call of the
-//! reconstruction process (7.12.3) with the quantizers of 7.12.2. `get_tx_size` (5.11.37),
-//! `get_tx_set( )` (5.11.48) and the CDF selection of `coeffs( )` (9.3) are in `crate::ctx`.
+//! (5.11.39), `transform_type( )` (5.11.47), and the call of the reconstruction process
+//! (7.12.3) with the quantizers of 7.12.2. `get_tx_size` (5.11.37), `compute_tx_type`
+//! (5.11.40), `get_tx_set( )` (5.11.48), the CDF selection of `coeffs( )` (9.3) and the
+//! prediction inputs `haveAboveRt`, `haveBelowLft` and `get_filter_type` are in `crate::ctx`.
 //!
 //! The only inter blocks of the frames this decoder handles are intra block copy blocks
 //! (`is_inter` 1, spec 5.11.7), so the inter branches of the spec are the ones an intrabc
@@ -31,27 +32,11 @@ use crate::recon::{Dequant, ReconParams, transform_dq};
 use crate::scan::get_scan;
 use crate::symbol::SymbolDecoder;
 use crate::tables::{
-    BLOCK_HEIGHT, BLOCK_WIDTH, MODE_TO_TXFM, NUM_4X4_BLOCKS_HIGH, NUM_4X4_BLOCKS_WIDE,
-    SUBSAMPLED_SIZE, TX_HEIGHT, TX_HEIGHT_LOG2, TX_SIZE_SQR, TX_SIZE_SQR_UP, TX_WIDTH,
-    TX_WIDTH_LOG2,
+    BLOCK_HEIGHT, BLOCK_WIDTH, NUM_4X4_BLOCKS_HIGH, NUM_4X4_BLOCKS_WIDE, SUBSAMPLED_SIZE,
+    TX_HEIGHT, TX_HEIGHT_LOG2, TX_SIZE_SQR, TX_WIDTH, TX_WIDTH_LOG2,
 };
 use crate::tile::{TileDecoder, fill_cols, fill_rows};
 use crate::transform::{DQ_LEN, DQ_STRIDE};
-
-/// `Tx_Type_In_Set_Intra` (spec 5.11.40).
-const TX_TYPE_IN_SET_INTRA: [[u8; TX_TYPES]; TX_SET_TYPES_INTRA] = [
-    [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-    [1, 1, 1, 1, 0, 0, 0, 0, 0, 1, 1, 1, 0, 0, 0, 0],
-    [1, 1, 1, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0],
-];
-
-/// `Tx_Type_In_Set_Inter` (spec 5.11.40).
-const TX_TYPE_IN_SET_INTER: [[u8; TX_TYPES]; TX_SET_TYPES_INTER] = [
-    [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-    [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1],
-    [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0],
-    [1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0],
-];
 
 /// `Tx_Type_Inter_Inv_Set1` (spec 5.11.47).
 const TX_TYPE_INTER_INV_SET1: [usize; 16] = [
@@ -107,16 +92,6 @@ struct ResidualScratch {
     /// `MaxLumaW` and `MaxLumaH` (spec 5.11.35).
     max_luma_w: usize,
     max_luma_h: usize,
-}
-
-/// `is_tx_type_in_set( txSet, txType )` for an intra block (spec 5.11.40).
-fn is_tx_type_in_set(tx_set: usize, tx_type: usize) -> bool {
-    TX_TYPE_IN_SET_INTRA[tx_set][tx_type] != 0
-}
-
-/// `is_tx_type_in_set( txSet, txType )` for an inter block (spec 5.11.40).
-fn is_tx_type_in_set_inter(tx_set: usize, tx_type: usize) -> bool {
-    TX_TYPE_IN_SET_INTER[tx_set][tx_type] != 0
 }
 
 /// `find_tx_size( w, h )` (spec 5.11.36): the transform size of `w` x `h` samples, if any.
@@ -391,13 +366,13 @@ impl TileDecoder<'_> {
         let (sub_x, sub_y) = self.plane_subsampling(plane);
         let row = (start_y << sub_y) >> MI_SIZE_LOG2;
         let col = (start_x << sub_x) >> MI_SIZE_LOG2;
-        let sb_mask = if self.seq.use_128x128_superblock {
-            31
-        } else {
-            15
-        };
-        let sub_block_mi_row = ((row & sb_mask) >> sub_y) as i32;
-        let sub_block_mi_col = ((col & sb_mask) >> sub_x) as i32;
+        let sb = crate::ctx::sub_block_mi(
+            start_x,
+            start_y,
+            sub_x,
+            sub_y,
+            self.seq.use_128x128_superblock,
+        );
         let step_x = TX_WIDTH[tx_sz] >> MI_SIZE_LOG2;
         let step_y = TX_HEIGHT[tx_sz] >> MI_SIZE_LOG2;
         let max_x = (self.fs.mi_cols * MI_SIZE) >> sub_x;
@@ -460,17 +435,9 @@ impl TileDecoder<'_> {
                 have_left: avail_l || x > 0,
                 have_above: avail_u || y > 0,
                 have_above_right: dir
-                    && self.block_decoded_at(
-                        plane,
-                        sub_block_mi_row - 1,
-                        sub_block_mi_col + step_x as i32,
-                    ),
+                    && crate::ctx::have_above_right(&self.block_decoded, plane, sb, tx_sz),
                 have_below_left: dir
-                    && self.block_decoded_at(
-                        plane,
-                        sub_block_mi_row + step_y as i32,
-                        sub_block_mi_col - 1,
-                    ),
+                    && crate::ctx::have_below_left(&self.block_decoded, plane, sb, tx_sz),
             };
             let params = IntraParams {
                 mode,
@@ -482,7 +449,14 @@ impl TileDecoder<'_> {
                 enable_intra_edge_filter: self.seq.enable_intra_edge_filter,
                 smooth_neighbor: dir
                     && self.seq.enable_intra_edge_filter
-                    && self.get_filter_type(plane),
+                    && crate::ctx::get_filter_type(
+                        self.fs,
+                        plane,
+                        self.mi_row,
+                        self.mi_col,
+                        avail_u,
+                        avail_l,
+                    ),
                 max_x: max_x - 1,
                 max_y: max_y - 1,
                 bit_depth,
@@ -551,17 +525,7 @@ impl TileDecoder<'_> {
             cols,
             tx_sz as u8,
         );
-        // BlockDecoded[ plane ][ y ][ x ] is stored at [ y + 1 ][ x + 1 ] (set_block_decoded);
-        // the subblock position is not negative.
-        let (bd_row, bd_col) = (sub_block_mi_row as usize + 1, sub_block_mi_col as usize + 1);
-        for r in self.block_decoded[plane]
-            .iter_mut()
-            .skip(bd_row)
-            .take(step_y)
-        {
-            let end = (bd_col + step_x).min(r.len());
-            fill_cols(&mut r[bd_col.min(end)..end], true);
-        }
+        crate::ctx::set_tx_block_decoded(&mut self.block_decoded, plane, sb, tx_sz, true);
         Ok(())
     }
 
@@ -606,116 +570,9 @@ impl TileDecoder<'_> {
         )
     }
 
-    /// `get_filter_type( plane )` (spec 7.11.2.8).
-    fn get_filter_type(&self, plane: usize) -> bool {
-        let ssx = self.fs.subsampling_x != 0;
-        let ssy = self.fs.subsampling_y != 0;
-        let mut above_smooth = false;
-        let mut left_smooth = false;
-        let avail_u = if plane == 0 {
-            self.avail_u
-        } else {
-            self.avail_u_chroma
-        };
-        let avail_l = if plane == 0 {
-            self.avail_l
-        } else {
-            self.avail_l_chroma
-        };
-        if avail_u {
-            let mut r = self.mi_row as isize - 1;
-            let mut c = self.mi_col as isize;
-            if plane > 0 {
-                if ssx && self.mi_col & 1 == 0 {
-                    c += 1;
-                }
-                if ssy && self.mi_row & 1 != 0 {
-                    r -= 1;
-                }
-            }
-            above_smooth = self.is_smooth(r, c, plane);
-        }
-        if avail_l {
-            let mut r = self.mi_row as isize;
-            let mut c = self.mi_col as isize - 1;
-            if plane > 0 {
-                if ssx && self.mi_col & 1 != 0 {
-                    c -= 1;
-                }
-                if ssy && self.mi_row & 1 == 0 {
-                    r += 1;
-                }
-            }
-            left_smooth = self.is_smooth(r, c, plane);
-        }
-        above_smooth || left_smooth
-    }
-
-    /// `is_smooth( row, col, plane )` (spec 7.11.2.8). Every block of an intra frame is intra, so
-    /// the `RefFrames` test of the spec never returns early. A position outside the frame is not
-    /// smooth.
-    fn is_smooth(&self, row: isize, col: isize, plane: usize) -> bool {
-        let (Ok(row), Ok(col)) = (usize::try_from(row), usize::try_from(col)) else {
-            return false;
-        };
-        if row >= self.fs.mi_rows || col >= self.fs.mi_cols {
-            return false;
-        }
-        let i = self.mi_idx(row, col);
-        let mode = if plane == 0 {
-            self.fs.y_modes[i]
-        } else {
-            self.fs.uv_modes[i]
-        };
-        matches!(
-            usize::from(mode),
-            SMOOTH_PRED | SMOOTH_V_PRED | SMOOTH_H_PRED
-        )
-    }
-
     /// Spec 5.11.48 `get_tx_set( txSz )`.
     fn get_tx_set(&self, tx_sz: usize) -> usize {
         crate::ctx::get_tx_set(tx_sz, self.is_inter, self.fh.reduced_tx_set)
-    }
-
-    /// Spec 5.11.40 `compute_tx_type( plane, txSz, blockX, blockY )`, with `blockX` and `blockY`
-    /// the `x4` and `y4` of the transform block. `luma_tx_type` is `TxTypes[ blockY ][ blockX ]`
-    /// of the luma transform block just decoded (only read when `plane` is 0).
-    fn compute_tx_type(
-        &self,
-        plane: usize,
-        tx_sz: usize,
-        block_x: usize,
-        block_y: usize,
-        luma_tx_type: usize,
-    ) -> usize {
-        if self.lossless || TX_SIZE_SQR_UP[tx_sz] > TX_32X32 {
-            return DCT_DCT;
-        }
-        let tx_set = self.get_tx_set(tx_sz);
-        if plane == 0 {
-            return luma_tx_type;
-        }
-        if self.is_inter {
-            let x4 = self.mi_col.max(block_x << self.fs.subsampling_x);
-            let y4 = self.mi_row.max(block_y << self.fs.subsampling_y);
-            let tx_type = self
-                .fs
-                .tx_types
-                .get(self.mi_idx(y4, x4))
-                .map_or(DCT_DCT, |&t| usize::from(t));
-            return if is_tx_type_in_set_inter(tx_set, tx_type) {
-                tx_type
-            } else {
-                DCT_DCT
-            };
-        }
-        let tx_type = MODE_TO_TXFM[self.uv_mode];
-        if is_tx_type_in_set(tx_set, tx_type) {
-            tx_type
-        } else {
-            DCT_DCT
-        }
     }
 
     /// Spec 5.11.47 `transform_type( x4, y4, txSz )`: returns `TxType`. The caller stores it in
@@ -861,7 +718,20 @@ impl TileDecoder<'_> {
             } else {
                 DCT_DCT
             };
-            plane_tx_type = self.compute_tx_type(plane, tx_sz, x4, y4, luma_tx_type);
+            plane_tx_type = crate::ctx::compute_tx_type(
+                self.fs,
+                plane,
+                tx_sz,
+                x4,
+                y4,
+                luma_tx_type,
+                self.mi_row,
+                self.mi_col,
+                self.uv_mode,
+                self.is_inter,
+                self.lossless,
+                self.fh.reduced_tx_set,
+            );
             let tx_class = get_tx_class(plane_tx_type);
             let scan = get_scan(tx_sz, plane_tx_type);
 
@@ -1015,6 +885,7 @@ mod tests {
 
     #[test]
     fn tx_type_sets_of_intra_blocks() {
+        use crate::ctx::is_tx_type_in_set;
         assert!(is_tx_type_in_set(TX_SET_INTRA_1, IDTX));
         assert!(is_tx_type_in_set(TX_SET_INTRA_1, H_DCT));
         assert!(!is_tx_type_in_set(TX_SET_INTRA_2, H_DCT));
