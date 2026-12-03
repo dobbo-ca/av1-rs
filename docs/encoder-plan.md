@@ -76,7 +76,7 @@ CI oracles: dav1d, aomdec, aomenc, libjxl `ssimulacra2`, in `.github/ci/Dockerfi
 **Interfaces:**
 - Produces:
   - `pub(crate) struct BitWriter` with `new() -> Self`, `f(&mut self, n: u32, v: u64)`,
-    `uvlc(&mut self, v: u32)`, `su(&mut self, n: u32, v: i32)`,
+    `su(&mut self, n: u32, v: i32)`,
     `leb128(&mut self, v: u64)`, `trailing_bits(&mut self)` (spec 5.3.4),
     `bit_len(&self) -> usize`, `into_bytes(self) -> Vec<u8>`.
   - `pub(crate) fn write_obu(out: &mut Vec<u8>, obu_type: u8, payload: &[u8]) -> Result<(), Error>`
@@ -103,7 +103,7 @@ CI oracles: dav1d, aomdec, aomenc, libjxl `ssimulacra2`, in `.github/ci/Dockerfi
   - `pub enum Layout { Yuv420, Yuv444, Mono }` (public, `src/enc/mod.rs`, re-exported).
 
 - [ ] **Step 1: Tests.** `bitwriter_round_trip`: 1000 xorshift records of (kind, n, value) written
-  by `BitWriter` then read by `crate::bits::BitReader` give the same values (f, uvlc, su,
+  by `BitWriter` then read by `crate::bits::BitReader` give the same values (f, su,
   leb128). `sequence_header_parses`: for each of {8, 10} x {Yuv420, Yuv444, Mono} x
   {still, not still} x sizes {1x1, 4000x3000, 8192x4352}, `crate::seq` parses the payload and
   its fields equal `SeqParams` (width-1, bit depth, mono, subsampling, CICP, range, level;
@@ -163,6 +163,7 @@ image is the DC prediction only, but every header, partition and mode symbol pat
   pub struct EncodeOptions { pub quality: u8, pub speed: Speed, pub still_picture: bool }
                                                      // Default: quality from Task 10 (75 until then), Default, true
   pub struct Encoded { pub obus: Vec<u8>, pub sequence_header: Vec<u8>, pub av1c: [u8; 4] }
+  impl Encoded { pub fn sample(&self) -> &[u8] }  // obus without the 2-byte temporal delimiter
   pub fn encode(img: &Image, opts: &EncodeOptions, limits: &Limits, cancel: &AtomicBool)
       -> Result<Encoded, Error>;
   ```
@@ -235,7 +236,8 @@ image is the DC prediction only, but every header, partition and mode symbol pat
 
 **Files:** Create `examples/encx.rs` (`required-features = ["fuzzing"]`, built with
 `--features fuzzing`; encodes every synthetic image the test generator makes, writes
-`<name>.obu` and `<name>.recon.yuv` from `encode_debug`); modify `.github/ci/Dockerfile` (stage `enc-oracle`
+`<name>.obu` (the whole `obus`, temporal delimiter first) and `<name>.recon.yuv` from
+`encode_debug`); modify `Cargo.toml` (`[[example]] encx`), `.github/ci/Dockerfile` (stage `enc-oracle`
 from the existing dav1d/aomdec stages), `.github/workflows/ci.yml` (job `enc-oracle`, push to
 `main` and dispatch, like `parity`), `docs/parity.md` (encoder section).
 
@@ -246,7 +248,14 @@ from the existing dav1d/aomdec stages), `.github/workflows/ci.yml` (job `enc-ora
 
 ### Task 7: RD mode decision
 
-**Files:** Create `src/enc/rdo.rs`, `src/enc/mode.rs`; modify `src/enc/tile.rs`.
+**Files:** Create `src/enc/rdo.rs`, `src/enc/mode.rs`; modify `src/enc/tile.rs`, `src/ctx.rs`,
+`src/coef.rs`, `src/tile.rs`.
+
+First commit, no behaviour change (decoder tests and `parity` green): move into `src/ctx.rs` the
+prediction inputs that `TileDecoder::transform_block` derives today: `have_above_right` /
+`have_below_left` (from `block_decoded_at`), the smooth-neighbour filter type
+(`get_filter_type` / `is_smooth`) and `compute_tx_type` (chroma transform type from the chroma
+mode). The encoder calls these; it never re-derives them.
 
 **Interfaces:**
 - Produces: `pub(crate) fn lambda(base_q_idx: u8, bit_depth: u8) -> u64` (fixed point, 1/512 bit
@@ -263,7 +272,9 @@ from the existing dav1d/aomdec stages), `.github/workflows/ci.yml` (job `enc-ora
 
 ### Task 8: Partition, transform size and type search
 
-**Files:** Create `src/enc/partition.rs`, `src/enc/txfm.rs`; modify `src/enc/tile.rs`.
+**Files:** Create `src/enc/partition.rs`, `src/enc/txfm.rs`; modify `src/enc/tile.rs`, and
+`src/ctx.rs` / `src/tile.rs` for any further `TileDecoder` context (for example `tx_depth_ctx`)
+the search needs, moved first in a no-behaviour-change commit as in Task 7.
 
 - Partition search: recursive RD over NONE, HORZ, VERT, SPLIT at every size from 64 down to 8
   (`Speed::Slow` adds 4x4 and HORZ_A/B, VERT_A/B, HORZ_4, VERT_4); `Speed::Fast` stops at 16.
@@ -278,8 +289,10 @@ from the existing dav1d/aomdec stages), `.github/workflows/ci.yml` (job `enc-ora
 
 ### Task 9: Loop filter and CDEF search, tiles, threads, cancel, limits
 
-**Files:** Create `src/enc/filters.rs`; modify `src/enc/api.rs`, `src/enc/tile.rs`; test
-`tests/encode.rs`, `tests/alloc.rs`.
+**Files:** Create `src/enc/filters.rs`, `src/enc/blocks.rs` (the per-tile block records of the
+design: partition, modes, angle deltas, CFL alphas, tx sizes and types, quantized coefficients up
+to eob; grown with `try_reserve` after a ledger charge); modify `src/enc/api.rs`,
+`src/enc/tile.rs`; test `tests/encode.rs`.
 
 - Two passes (design "Encoder structure"): pass 1 decides and reconstructs into `FrameState`;
   then the filter search; pass 2 writes the symbols, `cdef_idx` included. Tasks 4 to 8 write in
@@ -321,7 +334,9 @@ aomenc), `src/enc/api.rs` (qindex table and default `quality`), `docs/parity.md`
 - [ ] **Step 2:** Set the default `quality` to the lowest value with p5 >= 80 for 8-bit and
   10-bit, 4:2:0 and 4:4:4; alpha PSNR >= 45 dB check for Mono. Gate fails below.
 - [ ] **Step 3:** Dispatch on the branch; green; numbers in the PR description; commit
-  `enc: quality gate and default quality`.
+  `enc: quality gate and default quality`. The new default changes the bytes: update the stored
+  hashes of `same_bytes_every_cpu` in `tests/encode.rs` in the same PR (any later task that
+  changes the bytes, Task 11 and the tuning PRs included, does the same and says so).
 
 ### Task 11: Speed bench and SIMD
 
@@ -339,10 +354,12 @@ kernel, kept only at about 1% or more gain.
 ### Task 12: Fuzz target and docs
 
 **Files:** Create `tests/fuzz/fuzz_targets/encode.rs` (image from fuzz bytes, up to 256x256,
-every layout and depth; encode; decode; equal to reconstruction), modify `fuzz.yml` matrix,
+every layout and depth; encode; decode; equal to reconstruction), modify `tests/fuzz/Cargo.toml`
+(`[[bin]] encode`, `features = ["fuzzing"]` on the `av1` dependency), `fuzz.yml` matrix,
 `README.md` (encoder quick start with explicit `Limits`, still within about 60 lines),
 `docs/limits.md`, `docs/threading.md`, `docs/fuzzing.md`, `NOTICE` (ported libaom pieces).
 
+- [ ] `grep -rn "allow(dead_code)" src/enc` prints nothing.
 - [ ] Fuzz dispatch 900 s, 0 crashes; docs PR merged. Commit `enc: fuzz target and docs`.
 
 ### After v1 (each its own PR, only while the compression target of the design is not met)

@@ -58,7 +58,10 @@ pub fn encode(img: &Image, opts: &EncodeOptions, limits: &Limits, cancel: &Atomi
     -> Result<Encoded, Error>;
 ```
 
-- `obus` is one Section 5 temporal unit (temporal delimiter omitted for `still_picture`).
+- `obus` is one Section 5 temporal unit: a temporal delimiter OBU (`0x12 0x00`), the sequence
+  header OBU, the frame OBU. dav1d and aomdec read it as is. An ISOBMFF sample or AVIF item
+  holds no temporal delimiter: `Encoded::sample(&self) -> &[u8]` is `obus` without its first
+  2 bytes.
   `sequence_header` is the whole sequence header OBU (OBU header, size and payload), the same
   bytes as in `obus`; with `av1c` it is what an AVIF `av1C` box needs (`configOBUs`).
 - Colour: the CICP is written as given, with these rules from `color_config` (spec 5.5.2):
@@ -87,7 +90,7 @@ encode()
         partition search (RD, recursive) --> per block:
           luma mode search  --> tx size + tx type search --> quantize --> recon (decoder code)
           chroma mode search (incl. CFL)  --> same
-        decisions stored in a FrameState; CDFs adapted as the decoder adapts them (costs only)
+        decisions stored (FrameState + per-tile block list); CDFs adapted as the decoder does
   frame filters: deblock level search, CDEF strength search (on the recon, decoder code)
   pass 2, per tile in parallel: write the stored decisions as symbols, cdef_idx included
   write sequence header, frame header (filter params), tile group(s)
@@ -96,7 +99,10 @@ encode()
 Two passes because `cdef_idx` is coded inside the tile data (spec 5.11.56, an `L(cdef_bits)`
 literal) and `cdef_bits` and the strengths are only known after the filter search. Pass 2 makes
 no decision; `cdef_idx` is a literal, so the CDFs follow the same path in both passes.
-The decisions live in the decoder's `FrameState` (`src/frame.rs`); the filter search calls
+The decisions the decoder's filters read live in its `FrameState` (`src/frame.rs`). What only
+the syntax needs (partition, angle deltas, CFL alphas, transform types, the quantized
+coefficients up to each eob) is a per-tile list of block records in coding order, charged to
+the ledger; pass 2 walks that list. The filter search calls
 `crate::lf::loop_filter_frame` and `crate::cdef` with that state and with the
 `SequenceHeader` / `FrameHeader` parsed back from the headers the encoder wrote.
 
@@ -105,7 +111,7 @@ Modules (`src/enc/`):
 | Module | Content |
 |---|---|
 | `mod.rs` | `encode`, `Image`, `EncodeOptions`, `Encoded`, input checks |
-| `bitwriter.rs` | f(n), uvlc, leb128, su, trailing bits; OBU framing |
+| `bitwriter.rs` | f(n), leb128, su, trailing bits; OBU framing |
 | `headers.rs` | sequence header, frame header (KEY_FRAME, reduced still header) |
 | `symbol.rs` | range encoder (spec 8.2 inverse, libaom `od_ec_enc` shape), CDF adaptation shared with `crate::symbol::adapt_cdf` |
 | `cost.rs` | symbol costs in 1/512 bit from the current CDFs |
@@ -135,7 +141,7 @@ catch it.
   the block size down by RD (depth up to 2); the transform types of the intra set that
   `get_tx_set` (spec 5.11.48) gives for each size (TX_SET_INTRA_1, TX_SET_INTRA_2, or DCT only
   when the size squared up is 32 or more; flipADST is never an intra type; reduced_tx_set off); one base qindex, delta-q for chroma from a table; deblocking and CDEF with
-  searched strengths. Loop restoration, palette, filter intra, quantizer matrices and RDOQ come
+  searched strengths. Loop restoration, RDOQ, palette, filter intra and quantizer matrices come
   after the quality and speed gates show where they pay.
 - **Quality knob.** `quality` maps to `base_q_idx` by a table per bit depth. The default value
   is the lowest-rate setting whose SSIMULACRA2 on the corpus is >= 80 at the 5th percentile
@@ -192,7 +198,7 @@ catch it.
    SIMD may come before quality tuning when the profile shows it is needed.
 4. Compression: at the default, the median file size is within 1.25x of `aomenc --allintra
    --cpu-used=6` at the same SSIMULACRA2. This target ends the tuning work (loop restoration,
-   palette, filter intra, quantizer matrices, RDOQ are added in that order of expected gain until
+   RDOQ, palette, filter intra, quantizer matrices are added in that order of expected gain until
    it holds), but it does not block first use: a correct encoder that meets the floor ships first.
 
 ## Levels and profiles
