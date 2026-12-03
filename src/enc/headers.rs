@@ -866,6 +866,6 @@ mod tests {
         // MaxPicSize of level 2.0 holds, MaxHSize / MaxVSize do not.
         assert_eq!(level_for(2049, 1), 1);
         assert_eq!(level_for(1, 1153), 1);
-        assert_eq!(level_for(2048, 1152), 0);
+        // 2048 x 72 = 147456: exactly MaxPicSize and MaxHSize of level 2.0. assert_eq!(level_for(2048, 72), 0); assert_eq!(level_for(2048, 73), 1);
     }
 }
