@@ -1,0 +1,37 @@
+#!/bin/sh
+# Encoder oracle: av1-rs's encoder output (examples/encx.rs) decoded by dav1d and aomdec must equal
+# the encoder's own reconstruction, byte for byte.
+#   enc-oracle.sh <encx-binary> <report-dir>
+# Writes <report-dir>/summary.md and, on a difference, <report-dir>/enc.diff. Exit status 1 on a
+# difference, a failed decode, or fewer than MIN files compared.
+set -u
+ENCX=$1
+REP=$2
+MIN=110
+W=/work-enc
+rm -rf "$W"; mkdir -p "$W" "$REP"
+: > "$W/diff"
+"$ENCX" "$W" || { echo "encx failed" >> "$W/diff"; }
+n=0
+for o in "$W"/*.obu; do
+  [ -f "$o" ] || break
+  s=${o##*/}; s=${s%.obu}
+  n=$((n + 1))
+  dav1d -q --threads 1 --demuxer section5 -i "$o" -o "$W/$s.dav1d.yuv" 2>"$W/err" \
+    || echo "$s: dav1d failed: $(head -c 160 "$W/err" | tr '\n' ' ')" >> "$W/diff"
+  aomdec --rawvideo -o "$W/$s.aomdec.yuv" "$o" 2>"$W/err" \
+    || echo "$s: aomdec failed: $(head -c 160 "$W/err" | tr '\n' ' ')" >> "$W/diff"
+  for t in dav1d aomdec; do
+    r=$(cmp "$W/$s.$t.yuv" "$W/$s.recon.yuv" 2>&1) || echo "$s: $t differs from the reconstruction: $r" >> "$W/diff"
+  done
+  rm -f "$W/$s.dav1d.yuv" "$W/$s.aomdec.yuv"
+done
+[ "$n" -ge "$MIN" ] || echo "only $n files compared, expected at least $MIN" >> "$W/diff"
+{
+  echo "enc-oracle: $n encoded files, each decoded by dav1d and by aomdec and compared with the encoder's reconstruction"
+  echo
+  if [ "$(wc -l < "$W/diff")" -eq 0 ]; then echo "All $n files equal in both decoders."; else echo "FAIL, $(wc -l < "$W/diff") lines (see enc.diff)."; fi
+} > "$REP/summary.md"
+[ "$(wc -l < "$W/diff")" -eq 0 ] && exit 0
+head -n 300 "$W/diff" > "$REP/enc.diff"
+exit 1

@@ -8,11 +8,11 @@ RUN rustup component add rustfmt clippy
 WORKDIR /src
 COPY tests/fuzz/Cargo.toml tests/fuzz/Cargo.lock tests/fuzz/
 COPY Cargo.toml Cargo.lock ./
-RUN mkdir -p src tests/fuzz/fuzz_targets && touch src/lib.rs tests/encode.rs \
+RUN mkdir -p src examples tests/fuzz/fuzz_targets && touch src/lib.rs tests/encode.rs examples/encx.rs \
     && for t in probe decode frames_threads avif simd_lf simd_grain simd_lr simd_cdef simd_ipred simd_itx simd_threads simd_entropy simd_alloc; do touch tests/fuzz/fuzz_targets/$t.rs; done
 RUN CARGO_NET_GIT_FETCH_WITH_CLI=true cargo fetch --locked \
     && CARGO_NET_GIT_FETCH_WITH_CLI=true cargo fetch --locked --manifest-path tests/fuzz/Cargo.toml \
-    && rm -rf src tests/encode.rs tests/fuzz/fuzz_targets
+    && rm -rf src examples tests/encode.rs tests/fuzz/fuzz_targets
 
 FROM toolchain AS src
 ENV CARGO_NET_OFFLINE=true
@@ -26,7 +26,7 @@ RUN --mount=type=cache,id=av1-rs-target-ci,sharing=locked,target=/src/target \
     find src examples tests -name '*.rs' -exec touch {} + && cargo fmt --check
 RUN --mount=type=cache,id=av1-rs-target-ci,sharing=locked,target=/src/target \
     find src examples tests -name '*.rs' -exec touch {} + && cargo clippy --locked --all-targets -- -D warnings \
-    && cargo clippy --locked --lib --test encode --features fuzzing -- -D warnings
+    && cargo clippy --locked --lib --test encode --example encx --features fuzzing -- -D warnings
 # The fuzz targets (their own workspace, built for fuzzing only by fuzz.yml) must still compile.
 RUN --mount=type=cache,id=av1-rs-target-ci,sharing=locked,target=/src/target \
     find src examples tests -name '*.rs' -exec touch {} + \
@@ -111,6 +111,20 @@ RUN --mount=type=cache,id=av1-rs-data,target=/data,sharing=locked \
 
 FROM scratch AS parity-report
 COPY --from=parity /report /
+
+# Encoder oracle (tests/parity/enc-oracle.sh): examples/encx.rs encodes the synthetic images of
+# tests/encode.rs; dav1d and aomdec decode each stream and the output must equal the encoder's
+# reconstruction. Same layout as `parity`: the report (summary.md, enc.diff, status) is the build
+# output (target enc-oracle-report), and the workflow fails on `status`.
+FROM oracles AS enc-oracle
+COPY . .
+RUN --mount=type=cache,id=av1-rs-target-enc-oracle,sharing=locked,target=/src/target \
+    find src examples tests -name '*.rs' -exec touch {} + \
+    && cargo build --locked --release --features fuzzing --example encx && cp target/release/examples/encx /usr/local/bin/av1-encx
+RUN mkdir -p /report && { sh tests/parity/enc-oracle.sh /usr/local/bin/av1-encx /report; echo $? > /report/status; } && rm -rf /work-enc
+
+FROM scratch AS enc-oracle-report
+COPY --from=enc-oracle /report /
 
 # libheif v1.23.7 (LGPL-3.0, commit 12a259a5882d), the oracle of the transform gate (CI only, never
 # linked into the crate): built from git, static, with dav1d from bookworm as its AV1 decoder and
