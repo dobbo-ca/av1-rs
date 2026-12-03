@@ -63,8 +63,10 @@ pub fn encode(img: &Image, opts: &EncodeOptions, limits: &Limits, cancel: &Atomi
   bytes as in `obus`; with `av1c` it is what an AVIF `av1C` box needs (`configOBUs`).
 - Colour: the CICP is written as given, with these rules from `color_config` (spec 5.5.2):
   BT.709 primaries + sRGB transfer + identity matrix (1, 13, 0) and any identity matrix need
-  `Yuv444`, else `InvalidInput`; `chroma_sample_position` is coded only for 4:2:0 and is written
-  as 0 (unknown) for other layouts; `Mono` writes only `color_range` and the CICP.
+  `Yuv444`, else `InvalidInput`; (1, 13, 0) also needs `color_range = true` (the spec does not
+  code it there and implies full range), else `InvalidInput`; `chroma_sample_position` above 2
+  is `InvalidInput`; it is coded only for 4:2:0 and is written as 0 (unknown) for other layouts;
+  `Mono` writes only `color_range` and the CICP.
 - `still_picture: true` (default) writes `still_picture = 1` and `reduced_still_picture_header
   = 1`. `false` writes a full sequence header and a KEY_FRAME for a video key frame.
 - The input is samples, not RGB. Colour conversion is the caller's (the colour stays as the
@@ -103,11 +105,11 @@ Modules (`src/enc/`):
 | Module | Content |
 |---|---|
 | `mod.rs` | `encode`, `Image`, `EncodeOptions`, `Encoded`, input checks |
-| `bitwriter.rs` | f(n), uvlc, leb128, su, ns, trailing bits; OBU framing |
+| `bitwriter.rs` | f(n), uvlc, leb128, su, trailing bits; OBU framing |
 | `headers.rs` | sequence header, frame header (KEY_FRAME, reduced still header) |
 | `symbol.rs` | range encoder (spec 8.2 inverse, libaom `od_ec_enc` shape), CDF adaptation shared with `crate::symbol::adapt_cdf` |
 | `cost.rs` | symbol costs in 1/512 bit from the current CDFs |
-| `fdct.rs` | forward transforms for the intra sets: DCT 4..64, ADST 4..16, identity 4..32 |
+| `fdct.rs` | forward transforms for the intra sets: DCT 4..64, ADST 4..16, identity 4..16 |
 | `quantize.rs` | quantization with rounding offsets; later trellis (RDOQ) |
 | `rdo.rs` | lambda from qindex, RD cost `D + lambda * R` in integers |
 | `partition.rs`, `mode.rs`, `txfm.rs` | the searches |
@@ -132,7 +134,7 @@ catch it.
   V, H, the 6 directional modes with angle deltas, SMOOTH (3), PAETH; CFL; transform sizes from
   the block size down by RD (depth up to 2); the transform types of the intra set that
   `get_tx_set` (spec 5.11.48) gives for each size (TX_SET_INTRA_1, TX_SET_INTRA_2, or DCT only
-  at 32 and above; flipADST is never an intra type; reduced_tx_set off); one base qindex, delta-q for chroma from a table; deblocking and CDEF with
+  when the size squared up is 32 or more; flipADST is never an intra type; reduced_tx_set off); one base qindex, delta-q for chroma from a table; deblocking and CDEF with
   searched strengths. Loop restoration, palette, filter intra, quantizer matrices and RDOQ come
   after the quality and speed gates show where they pay.
 - **Quality knob.** `quality` maps to `base_q_idx` by a table per bit depth. The default value

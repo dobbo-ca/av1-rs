@@ -32,8 +32,9 @@ CI oracles: dav1d, aomdec, aomenc, libjxl `ssimulacra2`, in `.github/ci/Dockerfi
 - Public text names no internal project, host or decision doc.
 - Branch `enc-<topic>-<4 hex>`, squash-merge, `git branch --show-current` before every commit.
 - CI runs `cargo clippy --all-targets -- -D warnings`: a module whose items only tests use until a
-  later task carries `#![allow(dead_code)]` (as `src/seq.rs` does); Task 4 removes those once
-  `encode` calls them.
+  later task carries `#![allow(dead_code)]` (as `src/seq.rs` does). The task that gives the
+  module's last item a non-test caller removes its allow (for example `cost.rs` in Task 7).
+  Task 12 checks that no `src/enc` module keeps one.
 - Encoder integration tests need the reconstruction, which only the `fuzzing` feature exposes
   (`av1::fuzzing::encode_debug`, Task 4). `tests/encode.rs` and `examples/encx.rs` are declared
   in `Cargo.toml` with `required-features = ["fuzzing"]`, and Task 4 adds
@@ -46,7 +47,8 @@ CI oracles: dav1d, aomdec, aomenc, libjxl `ssimulacra2`, in `.github/ci/Dockerfi
    exactly. Test: `round_trip_odd_sizes` in Task 4, extended in Task 5.
 2. Samples above `(1 << bit_depth) - 1`, a plane shorter than `stride * (height - 1) + width`,
    stride below width, U/V non-empty for `Mono`, width or height 0 or above 65536 (with
-   `max_width` raised), CICP (1, 13, 0) or matrix 0 with a layout other than `Yuv444`:
+   `max_width` raised), CICP (1, 13, 0) or matrix 0 with a layout other than `Yuv444`,
+   (1, 13, 0) with `color_range = false`, `chroma_sample_position` above 2:
    `Err(InvalidInput)`, no panic. Test: `invalid_input_is_an_error` in Task 4.
 3. An image over `max_width`, `max_height` or `max_pixels`: the limit error before any
    allocation. Test: `limits_checked_before_alloc` in Task 4.
@@ -74,7 +76,7 @@ CI oracles: dav1d, aomdec, aomenc, libjxl `ssimulacra2`, in `.github/ci/Dockerfi
 **Interfaces:**
 - Produces:
   - `pub(crate) struct BitWriter` with `new() -> Self`, `f(&mut self, n: u32, v: u64)`,
-    `uvlc(&mut self, v: u32)`, `su(&mut self, n: u32, v: i32)`, `ns(&mut self, n: u32, v: u32)`,
+    `uvlc(&mut self, v: u32)`, `su(&mut self, n: u32, v: i32)`,
     `leb128(&mut self, v: u64)`, `trailing_bits(&mut self)` (spec 5.3.4),
     `bit_len(&self) -> usize`, `into_bytes(self) -> Vec<u8>`.
   - `pub(crate) fn write_obu(out: &mut Vec<u8>, obu_type: u8, payload: &[u8]) -> Result<(), Error>`
@@ -101,7 +103,7 @@ CI oracles: dav1d, aomdec, aomenc, libjxl `ssimulacra2`, in `.github/ci/Dockerfi
   - `pub enum Layout { Yuv420, Yuv444, Mono }` (public, `src/enc/mod.rs`, re-exported).
 
 - [ ] **Step 1: Tests.** `bitwriter_round_trip`: 1000 xorshift records of (kind, n, value) written
-  by `BitWriter` then read by `crate::bits::BitReader` give the same values (f, uvlc, su, ns,
+  by `BitWriter` then read by `crate::bits::BitReader` give the same values (f, uvlc, su,
   leb128). `sequence_header_parses`: for each of {8, 10} x {Yuv420, Yuv444, Mono} x
   {still, not still} x sizes {1x1, 4000x3000, 8192x4352}, `crate::seq` parses the payload and
   its fields equal `SeqParams` (width-1, bit depth, mono, subsampling, CICP, range, level;
@@ -146,7 +148,8 @@ image is the DC prediction only, but every header, partition and mode symbol pat
 
 **Files:**
 - Create: `src/enc/tile.rs`, `src/enc/api.rs`
-- Modify: `src/enc/mod.rs`, `src/lib.rs` (re-exports), `src/error.rs` (`InvalidInput`)
+- Create: `src/ctx.rs` (context derivations moved out of `TileDecoder`)
+- Modify: `src/enc/mod.rs`, `src/lib.rs` (re-exports), `src/error.rs` (`InvalidInput`), `src/ledger.rs` (`peak` cfg), `src/tile.rs` (calls `src/ctx.rs`), `Cargo.toml` (`[[test]] encode`, `required-features`), `.github/ci/Dockerfile` (feature test step)
 - Test: `tests/encode.rs`
 
 **Interfaces:**
@@ -175,10 +178,17 @@ image is the DC prediction only, but every header, partition and mode symbol pat
   The `Vec<Vec<u16>>` is the reconstruction planes, cropped to the image, rows packed.
   `encode` calls the same internal function with default hooks. `max_live_threads` is counted
   by an `AtomicUsize` the encoder's tile scheduler increments on worker entry.
-- Consumes from the decoder (made `pub(crate)` where they are private today): the coefficient
-  context helpers of `src/coef.rs` (`get_tx_set`, the `get_*_ctx` functions), `FrameState`
-  (`src/frame.rs`) to store decisions, `crate::seq` / `crate::header` parsers to turn the written
-  headers into the `SequenceHeader` / `FrameHeader` the decoder processes take.
+  `ledger_peak` reads `Ledger::peak`, whose `#[cfg(test)]` (`src/ledger.rs`) this task widens
+  to `#[cfg(any(test, feature = "fuzzing"))]`.
+- Consumes from the decoder: `FrameState` (`src/frame.rs`) to store decisions, and the
+  `crate::seq` / `crate::header` parsers to turn the written headers into the `SequenceHeader` /
+  `FrameHeader` the decoder processes take. The context derivations the encoder needs (Task 4:
+  partition and mode contexts; Task 5: `get_tx_set`, `all_zero_ctx`, `dc_sign_ctx` and the
+  coefficient base / range contexts) are methods on `TileDecoder` today (`src/tile.rs`,
+  `src/coef.rs`) and read its fields. Each task first moves the ones it needs into free
+  `pub(crate)` functions in `src/ctx.rs` that take the frame header values and the context
+  arrays as arguments; the decoder methods call them. That move is its own commit with no
+  behaviour change (decoder tests and `parity` green) before any encoder code uses it.
 - `TileEncoder` keeps the decoder's above/left context arrays (names as in `crate::tile`) so each
   symbol uses the context the decoder derives.
 
@@ -194,14 +204,14 @@ image is the DC prediction only, but every header, partition and mode symbol pat
 
 ### Task 5: Forward transforms, quantization, coefficient writer
 
-**Files:** Create `src/enc/fdct.rs`, `src/enc/quantize.rs`, `src/enc/coefw.rs`; modify
+**Files:** Create `src/enc/fdct.rs`, `src/enc/quantize.rs`, `src/enc/coefw.rs`; modify `src/ctx.rs` and `src/coef.rs` (coefficient contexts moved out, first commit),
 `src/enc/tile.rs` (residual on, transform size = largest allowed for the block, DCT_DCT).
 
 **Interfaces:**
 - Produces:
   - `pub(crate) fn forward(tx_type: usize, tx_sz: usize, bit_depth: u8, src: &[i32], out: &mut [i32])`
     for every `TX_*` size and each type `get_tx_set` allows for an intra block of that size
-    (no flipADST; ADST up to 16; identity up to 32; DCT only at 64). For 64-point sizes only
+    (no flipADST; ADST and identity up to 16; DCT only when the size squared up is 32 or more). For 64-point sizes only
     the top-left 32x32 outputs are kept, as the bitstream codes. Scaling matches the decoder's
     inverse so that `inverse(forward(x))` is x within the rounding of spec 7.13.3.
   - `pub(crate) fn quantize(coefs: &[i32], out: &mut [i32], dc_q: i32, ac_q: i32, tx_sz: usize,
@@ -283,9 +293,11 @@ from the existing dav1d/aomdec stages), `.github/workflows/ci.yml` (job `enc-ora
 - Cancel checked per superblock row per tile and before each filter stage.
 - [ ] **Step 1: Tests.** `threads_same_bytes` (Review Focus 5) on a 2048x1536 image.
   `cancel_returns_cancelled`: flag set before the call, and `DebugHooks { cancel_after_sb_rows:
-  Some(1), .. }`: `Err(Cancelled)`. `encode_alloc_peak`: `need` = `EncodeStats::ledger_peak` of
-  an encode with default limits; with `max_alloc = need` it passes, with `need - 1` it fails
-  with `AllocLimit`; `max_live_threads <= max_threads` for 1, 2, 4. `tile_layout_rules`:
+  Some(1), .. }`: `Err(Cancelled)`. `encode_alloc_peak` (as the decoder's alloc tests: the
+  ledger pool can let a smaller budget pass, so no exact threshold): for `max_alloc` in
+  {8, 32, 128} MiB and `max_threads` in {1, 2, 4}, every call either succeeds with
+  `ledger_peak <= max_alloc` or fails with `AllocLimit`; 8 MiB on 2048x1536 fails; 128 MiB
+  succeeds; `max_live_threads <= max_threads` in every case. `tile_layout_rules`:
   8192x64 gives 2 columns, 4000x3000 tiles at most 1 MP, every layout within level limits.
   `same_bytes_every_cpu`: 6 fixed encodes (each layout, 8 and 10 bit, 300x200) whose FNV-1a 64
   hashes of `obus` are stored in the test; it runs in `test` and `arm64`, both SIMD tiers.
