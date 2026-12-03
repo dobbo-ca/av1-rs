@@ -3,7 +3,8 @@
 //! The structure is ported from libaom's `aom_dsp/entenc.c` (`od_ec_enc`; Copyright (c) 2016,
 //! Alliance for Open Media; BSD-2-Clause, see NOTICE and docs/dependencies.md): `low` holds the
 //! bottom of the coded interval, renormalisation emits whole bytes into a 16-bit pre-carry
-//! buffer, `finish` flushes the fewest bits that decode the same symbols whatever follows, then
+//! buffer, `finish` flushes the fewest bits that decode the same symbols when zero padding
+//! follows (spec 8.2.4), then
 //! propagates the carries. The partition points are the decoder's own `crate::symbol::cur`, so
 //! both sides split every interval the same way.
 
@@ -20,7 +21,7 @@ pub(crate) struct SymbolEncoder {
     /// libaom's `cnt`: in -9..=-1 between calls.
     cnt: i32,
     /// Output bytes before carry propagation; each entry may carry into the byte before it.
-    // ponytail: unbounded Vec; Task 4 charges the tile buffer to the ledger.
+    // Unbounded here; Task 4 charges the tile buffer to the ledger.
     pre: Vec<u16>,
     disable_cdf_update: bool,
 }
@@ -106,8 +107,8 @@ impl SymbolEncoder {
         self.cnt = s;
     }
 
-    /// libaom's `od_ec_enc_done`: flushes the fewest bits after which every continuation decodes
-    /// the same symbols, ending in the trailing one bit and zero padding of spec 8.2.4, then
+    /// libaom's `od_ec_enc_done`: flushes the fewest bits that decode the same symbols when zero
+    /// padding follows, ending in the trailing one bit and zero padding of spec 8.2.4, then
     /// propagates the carries. At least one byte.
     pub(crate) fn finish(self) -> Vec<u8> {
         let mut pre = self.pre;
@@ -260,7 +261,7 @@ mod tests {
         round_trip(true);
     }
 
-    /// The adaptation runs: a long run of one symbol moves the CDF the decoder way.
+    /// The adaptation runs: one coded symbol adapts the CDF as the decoder does.
     #[test]
     fn symbol_adapts_cdf() {
         let mut cdf = DEFAULT_MV_JOINT_CDF;

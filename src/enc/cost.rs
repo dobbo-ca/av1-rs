@@ -18,7 +18,8 @@ const LOG2_FRAC: [u16; 256] = {
 
 /// log2(x / 65536) in 1/512 units for `x` in 65536..131072 (Q16 in [1, 2)), by repeated
 /// squaring: each squaring doubles the logarithm, and a result of 2 or more gives the next bit.
-/// Monotone in `x`, as truncation only lowers each square.
+/// Monotone in `x`: each step keeps the order of two inputs, and the first bit where they
+/// differ decides.
 const fn log2_q9_mantissa(mut x: u64) -> u16 {
     let mut r = 0u16;
     let mut bit = 256u16;
@@ -79,10 +80,9 @@ mod tests {
     #[test]
     fn log2_table_points() {
         assert_eq!(LOG2_FRAC[0], 0);
-        // log2(1.5) = 0.58496..., log2(1.25) = 0.32193..., times 512, rounded down; a
-        // truncated square can only lower a bit, so allow 1 below.
-        assert!((298..=299).contains(&LOG2_FRAC[128]), "{}", LOG2_FRAC[128]);
-        assert!((163..=164).contains(&LOG2_FRAC[64]), "{}", LOG2_FRAC[64]);
+        // log2(1.5) * 512 = 299.50, log2(1.25) * 512 = 164.83, rounded down.
+        assert_eq!(LOG2_FRAC[128], 299);
+        assert_eq!(LOG2_FRAC[64], 164);
         assert!(LOG2_FRAC[255] < 512);
         assert!(LOG2_FRAC.windows(2).all(|w| w[0] <= w[1]));
     }
