@@ -106,6 +106,7 @@ use std::sync::atomic::AtomicBool;
 
 pub use avif::{AvifImage, decode_avif, decode_avif_item};
 pub use decoder::Decoder;
+pub use enc::{EncodeOptions, Encoded, Image, Layout, Speed, encode};
 pub use error::Error;
 pub use isobmff;
 pub use limits::Limits;

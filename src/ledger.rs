@@ -90,7 +90,7 @@ impl Ledger {
     }
 
     /// The most bytes booked at once.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "fuzzing"))]
     pub(crate) fn peak(&self) -> u64 {
         self.peak.load(Ordering::Relaxed)
     }

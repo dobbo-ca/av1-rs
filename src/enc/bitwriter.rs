@@ -1,6 +1,5 @@
 //! The bit writer of the syntax tables (the inverse of `crate::bits::BitReader`) and OBU framing
 //! (spec 5.3).
-#![allow(dead_code)]
 
 use crate::error::Error;
 

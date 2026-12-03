@@ -22,3 +22,8 @@ codegen-units = 1
 [features]
 # Exposes `av1::fuzzing` (cross-tier SIMD checks) to the fuzz crate in tests/fuzz. Not for users.
 fuzzing = []
+
+# The encoder round trips need the reconstruction, which only `av1::fuzzing::encode_debug` gives.
+[[test]]
+name = "encode"
+required-features = ["fuzzing"]

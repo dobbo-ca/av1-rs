@@ -8,11 +8,11 @@ RUN rustup component add rustfmt clippy
 WORKDIR /src
 COPY tests/fuzz/Cargo.toml tests/fuzz/Cargo.lock tests/fuzz/
 COPY Cargo.toml Cargo.lock ./
-RUN mkdir -p src tests/fuzz/fuzz_targets && touch src/lib.rs \
+RUN mkdir -p src tests/fuzz/fuzz_targets && touch src/lib.rs tests/encode.rs \
     && for t in probe decode frames_threads avif simd_lf simd_grain simd_lr simd_cdef simd_ipred simd_itx simd_threads simd_entropy simd_alloc; do touch tests/fuzz/fuzz_targets/$t.rs; done
 RUN CARGO_NET_GIT_FETCH_WITH_CLI=true cargo fetch --locked \
     && CARGO_NET_GIT_FETCH_WITH_CLI=true cargo fetch --locked --manifest-path tests/fuzz/Cargo.toml \
-    && rm -rf src tests/fuzz/fuzz_targets
+    && rm -rf src tests/encode.rs tests/fuzz/fuzz_targets
 
 FROM toolchain AS src
 ENV CARGO_NET_OFFLINE=true
@@ -26,20 +26,22 @@ RUN --mount=type=cache,id=av1-rs-target-ci,sharing=locked,target=/src/target \
     find src examples tests -name '*.rs' -exec touch {} + && cargo fmt --check
 RUN --mount=type=cache,id=av1-rs-target-ci,sharing=locked,target=/src/target \
     find src examples tests -name '*.rs' -exec touch {} + && cargo clippy --locked --all-targets -- -D warnings \
-    && cargo clippy --locked --lib --features fuzzing -- -D warnings
+    && cargo clippy --locked --lib --test encode --features fuzzing -- -D warnings
 # The fuzz targets (their own workspace, built for fuzzing only by fuzz.yml) must still compile.
 RUN --mount=type=cache,id=av1-rs-target-ci,sharing=locked,target=/src/target \
     find src examples tests -name '*.rs' -exec touch {} + \
     && cargo check --locked --manifest-path tests/fuzz/Cargo.toml --target-dir target/fuzz-check
 RUN --mount=type=cache,id=av1-rs-target-ci,sharing=locked,target=/src/target \
     find src examples tests -name '*.rs' -exec touch {} + && cargo test --locked --no-fail-fast \
+    && cargo test --locked --features fuzzing --test encode \
     && cargo test --locked --lib -- --nocapture simd_is_detected
 # The whole suite again with each lower SIMD tier forced (src/simd; the default run above uses
 # the best tier: AVX-512 when the runner's CPU has it, else AVX2). The cross-tier kernel tests
 # compare every available tier anyway.
 RUN --mount=type=cache,id=av1-rs-target-ci,sharing=locked,target=/src/target \
     find src examples tests -name '*.rs' -exec touch {} + \
-    && AV1_SIMD=scalar cargo test --locked --no-fail-fast && AV1_SIMD=avx2 cargo test --locked --no-fail-fast
+    && AV1_SIMD=scalar cargo test --locked --no-fail-fast && AV1_SIMD=avx2 cargo test --locked --no-fail-fast \
+    && AV1_SIMD=scalar cargo test --locked --features fuzzing --test encode
 
 # aarch64 (job arm64, built natively on an arm64 runner): clippy and the whole suite, with the
 # NEON tier and with the scalar tier forced.
@@ -47,7 +49,9 @@ FROM src AS arm64
 RUN --mount=type=cache,id=av1-rs-target-arm64,sharing=locked,target=/src/target \
     find src examples tests -name '*.rs' -exec touch {} + && cargo clippy --locked --all-targets -- -D warnings \
     && cargo test --locked --no-fail-fast && cargo test --locked --lib -- --nocapture simd_is_detected \
-    && AV1_SIMD=scalar cargo test --locked --no-fail-fast
+    && cargo test --locked --features fuzzing --test encode \
+    && AV1_SIMD=scalar cargo test --locked --no-fail-fast \
+    && AV1_SIMD=scalar cargo test --locked --features fuzzing --test encode
 
 # avifdec-new: libavif v1.4.2 (commit c5240fc79fe5) built from source, a second AVIF oracle that
 # follows the dimg order (libavif >= 1.1.1). Its only codec is bookworm's libdav1d-dev (dav1d

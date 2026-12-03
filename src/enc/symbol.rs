@@ -8,8 +8,10 @@
 //! propagates the carries. The partition points are the decoder's own `crate::symbol::cur`, so
 //! both sides split every interval the same way.
 
-#![allow(dead_code)] // used from Task 4 (first frame)
+#![allow(dead_code)] // `bool` and `literal` have callers from the coefficient syntax (Task 5)
 
+use crate::error::Error;
+use crate::ledger::Ledger;
 use crate::symbol::{adapt_cdf, cur};
 
 /// Arithmetic encoder for the bytes of one tile.
@@ -21,7 +23,8 @@ pub(crate) struct SymbolEncoder {
     /// libaom's `cnt`: in -9..=-1 between calls.
     cnt: i32,
     /// Output bytes before carry propagation; each entry may carry into the byte before it.
-    // Unbounded here; Task 4 charges the tile buffer to the ledger.
+    /// It grows on its own; the tile encoder makes room ahead with [`SymbolEncoder::reserve`],
+    /// which charges the ledger.
     pre: Vec<u16>,
     disable_cdf_update: bool,
 }
@@ -51,6 +54,36 @@ impl SymbolEncoder {
         if !self.disable_cdf_update {
             adapt_cdf(cdf, s);
         }
+    }
+
+    /// Makes room for `n` more output entries without a later allocation, growing the buffer to
+    /// at least twice its capacity when it grows, and charges the growth to `ledger` first.
+    /// Returns the bytes charged, which the caller releases when the encoder is gone. Each
+    /// symbol, bool or literal bit adds at most 2 entries, [`SymbolEncoder::finish`] at most 2.
+    ///
+    /// # Errors
+    /// `AllocLimit` from the ledger, `OutOfMemory` when the allocation fails.
+    pub(crate) fn reserve(&mut self, n: usize, ledger: &Ledger) -> Result<usize, Error> {
+        let (len, cap) = (self.pre.len(), self.pre.capacity());
+        let need = len.checked_add(n).ok_or(Error::AllocLimit)?;
+        if need <= cap {
+            return Ok(0);
+        }
+        let new_cap = need.max(cap.saturating_mul(2));
+        let bytes = (new_cap - cap)
+            .checked_mul(size_of::<u16>())
+            .ok_or(Error::AllocLimit)?;
+        ledger.reserve(bytes)?;
+        if self.pre.try_reserve_exact(new_cap - len).is_err() {
+            ledger.release(bytes);
+            return Err(Error::OutOfMemory);
+        }
+        Ok(bytes)
+    }
+
+    /// The output bytes so far, before the flush of [`SymbolEncoder::finish`].
+    pub(crate) fn pending(&self) -> usize {
+        self.pre.len()
     }
 
     /// The inverse of `SymbolDecoder::read_bool`: symbol `b` of the fixed CDF {16384, 32768}.
