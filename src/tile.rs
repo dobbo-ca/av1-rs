@@ -30,9 +30,10 @@
 #![allow(dead_code)]
 
 use crate::cdf::CdfContext;
-use crate::coef::{LEVELS_LEN, QUANT_LEN};
+use crate::coef::QUANT_LEN;
 use crate::consts::*;
 use crate::ctx;
+use crate::ctx::LEVELS_LEN;
 use crate::error::Error;
 use crate::frame::{Charged, FrameState};
 use crate::header::FrameHeader;
@@ -179,7 +180,7 @@ pub(crate) struct TileDecoder<'a> {
     /// [`TileScratch`].
     pub quant: Box<[i32; QUANT_LEN]>,
     /// The levels of the current transform block, padded so that the context reads need no
-    /// bounds checks; see `coef::TX_PAD`.
+    /// bounds checks; see `ctx::TX_PAD`.
     pub levels: Box<[u8; LEVELS_LEN]>,
 
     _charged: Charged,
