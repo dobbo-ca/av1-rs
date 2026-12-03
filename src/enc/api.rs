@@ -247,7 +247,7 @@ pub(crate) fn encode_frame(
     // Tiles run one after the other on the calling thread.
     for t in 0..num_tiles {
         let (row, col) = (t / ti.tile_cols, t % ti.tile_cols);
-        let te = TileEncoder::new(row, col, &frame_cdf, &mut fs, &fh, &seq)?;
+        let te = TileEncoder::new(row, col, &frame_cdf, &mut fs, &fh, &seq, img)?;
         tiles.push(te.encode_tile(cancel, hooks.cancel_after_sb_rows, &mut sb_rows)?);
     }
     if cancel.load(Ordering::Relaxed) {
@@ -304,4 +304,88 @@ pub(crate) fn encode_frame(
         av1c: av1c(&sp)?,
     };
     Ok((encoded, fs))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tile::PADDING_CHECKS;
+
+    /// Every tile of the odd-size encodes passes the padding check of the decoder's exit
+    /// process (spec 8.2.4): a symbol the encoder writes and the decoder does not read, or the
+    /// reverse, at the end of a tile fails it even where the decoded samples agree. Decoded on
+    /// one thread, which records the checks.
+    #[test]
+    fn tile_exit_padding() {
+        let mut x = 0x2545_f491_4f6c_dd1du64;
+        let limits = Limits {
+            max_threads: 1,
+            ..Limits::default()
+        };
+        let cancel = AtomicBool::new(false);
+        for (w, h) in [(1u32, 1u32), (1, 65), (65, 1), (63, 63), (130, 67)] {
+            for layout in [Layout::Yuv420, Layout::Yuv444, Layout::Mono] {
+                for bit_depth in [8u8, 10] {
+                    let sub = usize::from(layout == Layout::Yuv420);
+                    let np = if layout == Layout::Mono { 1 } else { 3 };
+                    let max = (1u64 << bit_depth) - 1;
+                    let mut planes: Vec<Vec<u16>> = Vec::new();
+                    let mut strides = [0usize; 3];
+                    for (p, stride) in strides.iter_mut().enumerate().take(np) {
+                        let s = if p == 0 { 0 } else { sub };
+                        let (pw, ph) = ((w as usize + s) >> s, (h as usize + s) >> s);
+                        *stride = pw;
+                        let plane = (0..pw * ph).map(|_| {
+                            x ^= x << 13;
+                            x ^= x >> 7;
+                            x ^= x << 17;
+                            (x % (max + 1)) as u16
+                        });
+                        planes.push(plane.collect());
+                    }
+                    let mut pl: [&[u16]; 3] = [&[]; 3];
+                    for (d, p) in pl.iter_mut().zip(&planes) {
+                        *d = p;
+                    }
+                    let img = Image {
+                        width: w,
+                        height: h,
+                        bit_depth,
+                        layout,
+                        planes: pl,
+                        strides,
+                        color: ColorInfo {
+                            color_primaries: 2,
+                            transfer_characteristics: 2,
+                            matrix_coefficients: 2,
+                            color_range: false,
+                            chroma_sample_position: 0,
+                        },
+                    };
+                    for quality in [75, 100] {
+                        let opts = EncodeOptions {
+                            quality,
+                            still_picture: bit_depth == 8,
+                            ..EncodeOptions::default()
+                        };
+                        let enc = encode(&img, &opts, &limits, &cancel).unwrap();
+                        PADDING_CHECKS.with(|v| v.borrow_mut().clear());
+                        let frames = crate::decode(
+                            &enc.obus,
+                            crate::Format::Section5,
+                            &crate::Options::default(),
+                            &limits,
+                            &cancel,
+                        )
+                        .unwrap();
+                        assert_eq!(frames.len(), 1);
+                        let checks = PADDING_CHECKS.with(|v| v.take());
+                        let what = format!("{w}x{h} {layout:?} {bit_depth}-bit q {quality}");
+                        assert!(!checks.is_empty(), "{what}: no tile decoded");
+                        assert!(checks.iter().all(|&ok| ok), "{what}: {checks:?}");
+                    }
+                }
+            }
+        }
+    }
 }

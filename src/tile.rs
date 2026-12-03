@@ -30,9 +30,10 @@
 #![allow(dead_code)]
 
 use crate::cdf::CdfContext;
-use crate::coef::{LEVELS_LEN, QUANT_LEN};
+use crate::coef::QUANT_LEN;
 use crate::consts::*;
 use crate::ctx;
+use crate::ctx::LEVELS_LEN;
 use crate::error::Error;
 use crate::frame::{Charged, FrameState};
 use crate::header::FrameHeader;
@@ -46,6 +47,15 @@ use crate::tables::{
     TX_WIDTH,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
+
+#[cfg(test)]
+thread_local! {
+    /// The result of the padding check of the exit process (spec 8.2.4) of every tile this
+    /// thread decoded, which the decoder otherwise ignores: the encoder tests decode on one
+    /// thread and check that their tiles pass.
+    pub(crate) static PADDING_CHECKS: std::cell::RefCell<Vec<bool>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
 
 /// `Wiener_Taps_Mid` (spec 5.11.2).
 const WIENER_TAPS_MID: [i32; 3] = [3, -7, 15];
@@ -179,7 +189,7 @@ pub(crate) struct TileDecoder<'a> {
     /// [`TileScratch`].
     pub quant: Box<[i32; QUANT_LEN]>,
     /// The levels of the current transform block, padded so that the context reads need no
-    /// bounds checks; see `coef::TX_PAD`.
+    /// bounds checks; see `ctx::TX_PAD`.
     pub levels: Box<[u8; LEVELS_LEN]>,
 
     _charged: Charged,
@@ -621,6 +631,8 @@ impl<'a> TileDecoder<'a> {
         // The padding check of the exit process is a conformance requirement on the encoder;
         // dav1d and libaom do not enforce it, so a stream they decode is not refused here.
         let _padding_ok = sd.exit();
+        #[cfg(test)]
+        PADDING_CHECKS.with(|v| v.borrow_mut().push(_padding_ok));
         let dims = (
             above_seg_pred_context.len(),
             left_seg_pred_context.len(),

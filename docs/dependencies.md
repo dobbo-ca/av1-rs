@@ -15,8 +15,9 @@ The crate depends on `isobmff` (our container parser, pinned by rev) and otherwi
   - `src/symbol.rs`: the symbol reader's window, refill, renormalisation, sequential symbol
     search (`msac_decode_symbol_adapt`) and `read_bool` fast
     path, after dav1d's `src/msac.c`.
-  - `src/coef.rs`: the padded levels array behind the `coeff_base` and `coeff_br` contexts and the linked list of nonzero positions of the sign pass,
-    after dav1d's `src/recon_tmpl.c` (`decode_coefs`).
+  - `src/ctx.rs` and `src/coef.rs`: the padded levels array behind the `coeff_base` and
+    `coeff_br` contexts (`ctx.rs`) and the linked list of nonzero positions of the sign pass
+    (`coef.rs`), after dav1d's `src/recon_tmpl.c` (`decode_coefs`).
 - libaom (BSD-2-Clause, Copyright (c) 2016, Alliance for Open Media; also the AOMedia Patent
   License 1.0). Ported part, listed in NOTICE and named in the file:
   - `src/enc/symbol.rs`: the range encoder (interval update, renormalisation into a pre-carry

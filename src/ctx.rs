@@ -1,15 +1,22 @@
 //! The CDF selection of spec 9.3 for the block syntax elements that both the decoder
-//! (`crate::tile`) and the encoder (`crate::enc`) code: one implementation, so the encoder
-//! writes each symbol with the context the decoder derives. Each function takes the frame state
-//! arrays it reads and the block position. Also `get_tx_size`, which both sides need to walk
-//! the transform blocks of a block.
+//! (`crate::tile`, `crate::coef`) and the encoder (`crate::enc`) code: one implementation, so
+//! the encoder writes each symbol with the context the decoder derives. Each function takes the
+//! frame state or context arrays it reads and the block position. Also `get_tx_size`, which
+//! both sides need to walk the transform blocks of a block, `get_tx_set` and the intra
+//! transform type symbol maps.
+//!
+//! The padded levels array behind the `coeff_base` and `coeff_br` contexts ([`LevelCtx`]) is
+//! ported from dav1d's `src/recon_tmpl.c` (`decode_coefs`; Copyright 2018-2019, VideoLAN and
+//! dav1d authors, Copyright 2018-2019, Two Orioles, LLC; BSD-2-Clause, see NOTICE and
+//! docs/dependencies.md).
 
 use crate::cdf::CdfContext;
 use crate::consts::*;
 use crate::frame::FrameState;
 use crate::tables::{
-    BLOCK_HEIGHT, BLOCK_WIDTH, MAX_TX_SIZE_RECT, MI_HEIGHT_LOG2, MI_WIDTH_LOG2, SUBSAMPLED_SIZE,
-    TX_HEIGHT, TX_WIDTH,
+    ADJUSTED_TX_SIZE, BLOCK_HEIGHT, BLOCK_WIDTH, MAX_TX_SIZE_RECT, MI_HEIGHT_LOG2, MI_WIDTH_LOG2,
+    SIG_REF_DIFF_OFFSET, SUBSAMPLED_SIZE, TX_HEIGHT, TX_SIZE_SQR, TX_SIZE_SQR_UP, TX_WIDTH,
+    TX_WIDTH_LOG2,
 };
 
 /// `Intra_Mode_Context` (spec 9.3, `intra_frame_y_mode`).
@@ -191,5 +198,658 @@ pub(crate) fn tx_depth_cdf(cdf: &mut CdfContext, max_tx_depth: usize, ctx: usize
         3 => &mut cdf.tx_32x32_cdf[ctx][..],
         2 => &mut cdf.tx_16x16_cdf[ctx][..],
         _ => &mut cdf.tx_8x8_cdf[ctx][..],
+    }
+}
+
+/// `Tx_Type_Intra_Inv_Set1` (spec 5.11.47).
+pub(crate) const TX_TYPE_INTRA_INV_SET1: [usize; 7] =
+    [IDTX, DCT_DCT, V_DCT, H_DCT, ADST_ADST, ADST_DCT, DCT_ADST];
+
+/// `Tx_Type_Intra_Inv_Set2` (spec 5.11.47).
+pub(crate) const TX_TYPE_INTRA_INV_SET2: [usize; 5] =
+    [IDTX, DCT_DCT, ADST_ADST, ADST_DCT, DCT_ADST];
+
+/// `Coeff_Base_Pos_Ctx_Offset` (spec 9.3, `coeff_base`).
+const COEFF_BASE_POS_CTX_OFFSET: [usize; 3] = [
+    SIG_COEF_CONTEXTS_2D,
+    SIG_COEF_CONTEXTS_2D + 5,
+    SIG_COEF_CONTEXTS_2D + 10,
+];
+
+/// `Mag_Ref_Offset_With_Tx_Class` (spec 9.3, `coeff_br`): `[ row, col ]` offsets. The decoder
+/// reads the first three `Sig_Ref_Diff_Offset` entries instead, which are the same (tested).
+#[cfg(test)]
+const MAG_REF_OFFSET_WITH_TX_CLASS: [[[usize; 2]; 3]; 3] = [
+    [[0, 1], [1, 0], [1, 1]],
+    [[0, 1], [1, 0], [0, 2]],
+    [[0, 1], [1, 0], [2, 0]],
+];
+
+/// `Coeff_Base_Ctx_Offset[ TX_SIZES_ALL ][ 5 ][ 5 ]` (spec 9.3, `coeff_base`).
+const COEFF_BASE_CTX_OFFSET: [[[u8; 5]; 5]; TX_SIZES_ALL] = [
+    [
+        [0, 1, 6, 6, 0],
+        [1, 6, 6, 21, 0],
+        [6, 6, 21, 21, 0],
+        [6, 21, 21, 21, 0],
+        [0, 0, 0, 0, 0],
+    ],
+    [
+        [0, 1, 6, 6, 21],
+        [1, 6, 6, 21, 21],
+        [6, 6, 21, 21, 21],
+        [6, 21, 21, 21, 21],
+        [21, 21, 21, 21, 21],
+    ],
+    [
+        [0, 1, 6, 6, 21],
+        [1, 6, 6, 21, 21],
+        [6, 6, 21, 21, 21],
+        [6, 21, 21, 21, 21],
+        [21, 21, 21, 21, 21],
+    ],
+    [
+        [0, 1, 6, 6, 21],
+        [1, 6, 6, 21, 21],
+        [6, 6, 21, 21, 21],
+        [6, 21, 21, 21, 21],
+        [21, 21, 21, 21, 21],
+    ],
+    [
+        [0, 1, 6, 6, 21],
+        [1, 6, 6, 21, 21],
+        [6, 6, 21, 21, 21],
+        [6, 21, 21, 21, 21],
+        [21, 21, 21, 21, 21],
+    ],
+    [
+        [0, 11, 11, 11, 0],
+        [11, 11, 11, 11, 0],
+        [6, 6, 21, 21, 0],
+        [6, 21, 21, 21, 0],
+        [21, 21, 21, 21, 0],
+    ],
+    [
+        [0, 16, 6, 6, 21],
+        [16, 16, 6, 21, 21],
+        [16, 16, 21, 21, 21],
+        [16, 16, 21, 21, 21],
+        [0, 0, 0, 0, 0],
+    ],
+    [
+        [0, 11, 11, 11, 11],
+        [11, 11, 11, 11, 11],
+        [6, 6, 21, 21, 21],
+        [6, 21, 21, 21, 21],
+        [21, 21, 21, 21, 21],
+    ],
+    [
+        [0, 16, 6, 6, 21],
+        [16, 16, 6, 21, 21],
+        [16, 16, 21, 21, 21],
+        [16, 16, 21, 21, 21],
+        [16, 16, 21, 21, 21],
+    ],
+    [
+        [0, 11, 11, 11, 11],
+        [11, 11, 11, 11, 11],
+        [6, 6, 21, 21, 21],
+        [6, 21, 21, 21, 21],
+        [21, 21, 21, 21, 21],
+    ],
+    [
+        [0, 16, 6, 6, 21],
+        [16, 16, 6, 21, 21],
+        [16, 16, 21, 21, 21],
+        [16, 16, 21, 21, 21],
+        [16, 16, 21, 21, 21],
+    ],
+    [
+        [0, 11, 11, 11, 11],
+        [11, 11, 11, 11, 11],
+        [6, 6, 21, 21, 21],
+        [6, 21, 21, 21, 21],
+        [21, 21, 21, 21, 21],
+    ],
+    [
+        [0, 16, 6, 6, 21],
+        [16, 16, 6, 21, 21],
+        [16, 16, 21, 21, 21],
+        [16, 16, 21, 21, 21],
+        [16, 16, 21, 21, 21],
+    ],
+    [
+        [0, 11, 11, 11, 0],
+        [11, 11, 11, 11, 0],
+        [6, 6, 21, 21, 0],
+        [6, 21, 21, 21, 0],
+        [21, 21, 21, 21, 0],
+    ],
+    [
+        [0, 16, 6, 6, 21],
+        [16, 16, 6, 21, 21],
+        [16, 16, 21, 21, 21],
+        [16, 16, 21, 21, 21],
+        [0, 0, 0, 0, 0],
+    ],
+    [
+        [0, 11, 11, 11, 11],
+        [11, 11, 11, 11, 11],
+        [6, 6, 21, 21, 21],
+        [6, 21, 21, 21, 21],
+        [21, 21, 21, 21, 21],
+    ],
+    [
+        [0, 16, 6, 6, 21],
+        [16, 16, 6, 21, 21],
+        [16, 16, 21, 21, 21],
+        [16, 16, 21, 21, 21],
+        [16, 16, 21, 21, 21],
+    ],
+    [
+        [0, 11, 11, 11, 11],
+        [11, 11, 11, 11, 11],
+        [6, 6, 21, 21, 21],
+        [6, 21, 21, 21, 21],
+        [21, 21, 21, 21, 21],
+    ],
+    [
+        [0, 16, 6, 6, 21],
+        [16, 16, 6, 21, 21],
+        [16, 16, 21, 21, 21],
+        [16, 16, 21, 21, 21],
+        [16, 16, 21, 21, 21],
+    ],
+];
+
+/// Zero columns right of, and zero rows below, the levels of a transform block in
+/// `TileDecoder::levels` (dav1d's approach): the largest offset of `Sig_Ref_Diff_Offset`
+/// (spec 9.3), so the context reads of `LevelCtx::base_ctx` and `LevelCtx::br_ctx` stay inside
+/// the padded block and read zero where the spec skips a position outside the block.
+pub(crate) const TX_PAD: usize = 4;
+
+/// The padded levels of the largest coded area (32x32).
+pub(crate) const LEVELS_LEN: usize = (32 + TX_PAD) * (32 + TX_PAD);
+
+/// `get_tx_class( txType )` (spec 9.3, `coeff_base`).
+pub(crate) fn get_tx_class(tx_type: usize) -> usize {
+    match tx_type {
+        V_DCT | V_ADST | V_FLIPADST => TX_CLASS_VERT,
+        H_DCT | H_ADST | H_FLIPADST => TX_CLASS_HORIZ,
+        _ => TX_CLASS_2D,
+    }
+}
+
+/// The `ctx` of `coeff_base_eob`: `get_coeff_base_ctx( ..., isEob = 1 ) - SIG_COEF_CONTEXTS +
+/// SIG_COEF_CONTEXTS_EOB` (spec 9.3), for the scan index `c`.
+pub(crate) fn coeff_base_eob_ctx(tx_sz: usize, c: usize) -> usize {
+    let adj = ADJUSTED_TX_SIZE[tx_sz];
+    let area = TX_HEIGHT[adj] << TX_WIDTH_LOG2[adj];
+    if c == 0 {
+        0
+    } else if c <= area / 8 {
+        1
+    } else if c <= area / 4 {
+        2
+    } else {
+        3
+    }
+}
+
+/// The per-block setup of the `coeff_base` and `coeff_br` contexts (spec 9.3): the layout of
+/// the padded levels (see [`TX_PAD`]) and the neighbour offsets of the transform class as flat
+/// indices, so the coefficient loop does no table lookups for them.
+pub(crate) struct LevelCtx {
+    /// `bwl`: log2 of the coded width.
+    pub bwl: usize,
+    /// The row stride of the padded levels.
+    pub stride: usize,
+    /// `Sig_Ref_Diff_Offset[ txClass ]` as offsets into the levels.
+    base_offs: [usize; 5],
+    /// `Coeff_Base_Ctx_Offset[ txSz ]`.
+    base_ctx_offset: [[u8; 5]; 5],
+}
+
+impl LevelCtx {
+    pub(crate) fn new(tx_sz: usize, tx_class: usize) -> LevelCtx {
+        let bwl = TX_WIDTH_LOG2[ADJUSTED_TX_SIZE[tx_sz]];
+        let stride = (1 << bwl) + TX_PAD;
+        LevelCtx {
+            bwl,
+            stride,
+            base_offs: SIG_REF_DIFF_OFFSET[tx_class].map(|o| o[0] * stride + o[1]),
+            base_ctx_offset: COEFF_BASE_CTX_OFFSET[tx_sz],
+        }
+    }
+
+    /// The sums of the packed levels (see [`pack_level`]) of the five `Sig_Ref_Diff_Offset`
+    /// neighbours of (`row`, `col`) and of the first three of them. The three
+    /// `Mag_Ref_Offset_With_Tx_Class` neighbours of `coeff_br` are those first three for every
+    /// class (spec 9.3), so one set of loads serves [`LevelCtx::base_ctx`] and
+    /// [`LevelCtx::br_ctx`].
+    #[inline(always)]
+    pub(crate) fn neighbours(&self, levels: &[u8], row: usize, col: usize) -> (usize, usize) {
+        let i = row * self.stride + col;
+        let at = |k: usize| usize::from(levels[i + self.base_offs[k]]);
+        let s3 = at(0) + at(1) + at(2);
+        (s3 + at(3) + at(4), s3)
+    }
+
+    /// `get_coeff_base_ctx( txSz, plane, x4, y4, pos, c, 0 )` (spec 9.3, `coeff_base`) at
+    /// (`row`, `col`) for the transform class `CLASS`, except that the DC position of a 2D
+    /// class (context 0, no neighbours) is the caller's. `s5` is the first sum of
+    /// [`LevelCtx::neighbours`].
+    ///
+    /// The spec's `Min( 3, level )` sum S and the plain sum L of the five neighbours give
+    /// `s5 = 64 S + L`. When S <= 7, at most two neighbours are 3 or more, so L <= 36 < 64 and
+    /// `( s5 + 64 ) >> 7 == ( S + 1 ) >> 1`; when S >= 8, `s5 > 512` and the result is 4.
+    #[inline(always)]
+    pub(crate) fn base_ctx<const CLASS: usize>(&self, s5: usize, row: usize, col: usize) -> usize {
+        let ctx = if s5 > 512 { 4 } else { (s5 + 64) >> 7 };
+        if CLASS == TX_CLASS_2D {
+            return ctx + usize::from(self.base_ctx_offset[row.min(4)][col.min(4)]);
+        }
+        let idx = if CLASS == TX_CLASS_VERT { row } else { col };
+        ctx + COEFF_BASE_POS_CTX_OFFSET[idx.min(2)]
+    }
+
+    /// The `ctx` of `coeff_br` (spec 9.3) at (`row`, `col`). `s3` is the second sum of
+    /// [`LevelCtx::neighbours`]: the levels (at most 15, so the spec's `Min( 15, level )` is
+    /// the identity) are the low 6 bits of the packed values, and their sum is at most 45, so
+    /// it does not carry into the `Min( 3, level )` bits.
+    #[inline(always)]
+    pub(crate) fn br_ctx<const CLASS: usize>(&self, s3: usize, row: usize, col: usize) -> usize {
+        let mag = (((s3 & 63) + 1) >> 1).min(6);
+        if row == 0 && col == 0 {
+            mag
+        } else if CLASS == TX_CLASS_2D {
+            if row < 2 && col < 2 {
+                mag + 7
+            } else {
+                mag + 14
+            }
+        } else if CLASS == TX_CLASS_HORIZ {
+            if col == 0 { mag + 7 } else { mag + 14 }
+        } else if row == 0 {
+            mag + 7
+        } else {
+            mag + 14
+        }
+    }
+}
+
+/// A level (at most 15) as stored in the padded levels: `level | Min( 3, level ) << 6` (dav1d's
+/// way to get the sum of the `Min( 3, level )` of the base context with the same loads as the
+/// plain sum of the br context).
+#[inline(always)]
+pub(crate) fn pack_level(level: usize) -> u8 {
+    (level | (level.min(3) << 6)) as u8
+}
+
+/// The entries `start..start + n` of an above or left context array that lie inside the plane
+/// (index below `max`): the positions the spec's context loops visit.
+pub(crate) fn ctx_run(v: &[u8], start: usize, n: usize, max: usize) -> &[u8] {
+    v.get(start..start + n.min(max.saturating_sub(start)))
+        .unwrap_or_default()
+}
+
+/// The `ctx` of `dc_sign` (spec 9.3) from the in-plane runs of `AboveDcContext` and
+/// `LeftDcContext`.
+pub(crate) fn dc_sign_ctx(above: &[u8], left: &[u8]) -> usize {
+    let dc_sign: i32 = above
+        .iter()
+        .chain(left)
+        .map(|&s| i32::from(s == 2) - i32::from(s == 1))
+        .sum();
+    match dc_sign {
+        ..0 => 1,
+        0 => 0,
+        _ => 2,
+    }
+}
+
+/// The `( TxSizeSqr + TxSizeSqrUp + 1 ) >> 1` index of the coefficient CDFs (spec 9.3,
+/// `all_zero` and the others of `coeffs( )`).
+pub(crate) fn tx_sz_ctx(tx_sz: usize) -> usize {
+    (TX_SIZE_SQR[tx_sz] + TX_SIZE_SQR_UP[tx_sz] + 1) >> 1
+}
+
+/// Spec 5.11.48 `get_tx_set( txSz )`.
+pub(crate) fn get_tx_set(tx_sz: usize, is_inter: bool, reduced_tx_set: bool) -> usize {
+    let tx_sz_sqr = TX_SIZE_SQR[tx_sz];
+    let tx_sz_sqr_up = TX_SIZE_SQR_UP[tx_sz];
+    if tx_sz_sqr_up > TX_32X32 {
+        return TX_SET_DCTONLY;
+    }
+    if is_inter {
+        return if reduced_tx_set || tx_sz_sqr_up == TX_32X32 {
+            TX_SET_INTER_3
+        } else if tx_sz_sqr == TX_16X16 {
+            TX_SET_INTER_2
+        } else {
+            TX_SET_INTER_1
+        };
+    }
+    if tx_sz_sqr_up >= TX_32X32 {
+        TX_SET_DCTONLY
+    } else if reduced_tx_set || tx_sz_sqr == TX_16X16 {
+        TX_SET_INTRA_2
+    } else {
+        TX_SET_INTRA_1
+    }
+}
+
+/// The `ctx` of `all_zero` (spec 9.3) for a transform block of size `tx_sz` in `plane`, whose
+/// block has the residual size `plane_bsize` (`get_plane_residual_size( MiSize, plane )`). The
+/// slices are the in-plane runs ([`ctx_run`]) of `AboveLevelContext`, `LeftLevelContext`,
+/// `AboveDcContext` and `LeftDcContext` over the transform block.
+pub(crate) fn all_zero_ctx(
+    plane: usize,
+    tx_sz: usize,
+    plane_bsize: usize,
+    above_level: &[u8],
+    left_level: &[u8],
+    above_dc: &[u8],
+    left_dc: &[u8],
+) -> usize {
+    let w = TX_WIDTH[tx_sz];
+    let h = TX_HEIGHT[tx_sz];
+    let bw = BLOCK_WIDTH[plane_bsize];
+    let bh = BLOCK_HEIGHT[plane_bsize];
+    if plane == 0 {
+        let top = above_level.iter().copied().max().unwrap_or(0);
+        let left = left_level.iter().copied().max().unwrap_or(0);
+        if bw == w && bh == h {
+            0
+        } else if top == 0 && left == 0 {
+            1
+        } else if top == 0 || left == 0 {
+            2 + usize::from(top.max(left) > 3)
+        } else if top.max(left) <= 3 {
+            4
+        } else if top.min(left) <= 3 {
+            5
+        } else {
+            6
+        }
+    } else {
+        let or = |a: &[u8], b: &[u8]| a.iter().chain(b).fold(0u8, |acc, &v| acc | v);
+        let above = or(above_level, above_dc);
+        let left = or(left_level, left_dc);
+        let mut ctx = usize::from(above != 0) + usize::from(left != 0) + 7;
+        if bw * bh > w * h {
+            ctx += 3;
+        }
+        ctx
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::coef::QUANT_LEN;
+
+    // The bounds-checked contexts that the padded-levels ones replaced: the oracle.
+    /// `get_coeff_base_ctx( txSz, plane, x4, y4, pos, c, 0 )` (spec 9.3, `coeff_base`) for a
+    /// transform class `tx_class`. `quant` holds the levels decoded so far.
+    fn coeff_base_ctx_oracle(quant: &[i32], tx_sz: usize, tx_class: usize, pos: usize) -> usize {
+        let adj = ADJUSTED_TX_SIZE[tx_sz];
+        let bwl = TX_WIDTH_LOG2[adj];
+        let width = 1usize << bwl;
+        let height = TX_HEIGHT[adj];
+        let row = pos >> bwl;
+        let col = pos - (row << bwl);
+        let mut mag = 0usize;
+        for off in &SIG_REF_DIFF_OFFSET[tx_class] {
+            let ref_row = row + off[0];
+            let ref_col = col + off[1];
+            if ref_row < height && ref_col < width {
+                mag += quant[(ref_row << bwl) + ref_col].unsigned_abs().min(3) as usize;
+            }
+        }
+        let ctx = ((mag + 1) >> 1).min(4);
+        if tx_class == TX_CLASS_2D {
+            if row == 0 && col == 0 {
+                return 0;
+            }
+            return ctx + usize::from(COEFF_BASE_CTX_OFFSET[tx_sz][row.min(4)][col.min(4)]);
+        }
+        let idx = if tx_class == TX_CLASS_VERT { row } else { col };
+        ctx + COEFF_BASE_POS_CTX_OFFSET[idx.min(2)]
+    }
+
+    /// The `ctx` of `coeff_br` (spec 9.3).
+    fn coeff_br_ctx_oracle(quant: &[i32], tx_sz: usize, tx_class: usize, pos: usize) -> usize {
+        let adj = ADJUSTED_TX_SIZE[tx_sz];
+        let bwl = TX_WIDTH_LOG2[adj];
+        let txw = TX_WIDTH[adj];
+        let txh = TX_HEIGHT[adj];
+        let row = pos >> bwl;
+        let col = pos - (row << bwl);
+        let mut mag = 0usize;
+        for off in &MAG_REF_OFFSET_WITH_TX_CLASS[tx_class] {
+            let ref_row = row + off[0];
+            let ref_col = col + off[1];
+            if ref_row < txh && ref_col < (1 << bwl) {
+                mag += quant[ref_row * txw + ref_col]
+                    .min((COEFF_BASE_RANGE + NUM_BASE_LEVELS + 1) as i32)
+                    as usize;
+            }
+        }
+        let mag = ((mag + 1) >> 1).min(6);
+        if pos == 0 {
+            mag
+        } else if tx_class == TX_CLASS_2D {
+            if row < 2 && col < 2 {
+                mag + 7
+            } else {
+                mag + 14
+            }
+        } else if tx_class == TX_CLASS_HORIZ {
+            if col == 0 { mag + 7 } else { mag + 14 }
+        } else if row == 0 {
+            mag + 7
+        } else {
+            mag + 14
+        }
+    }
+
+    /// `LevelCtx::base_ctx` for a runtime class, with the DC context of a 2D class (0) that
+    /// `read_levels` applies itself.
+    fn base_ctx_of(tx_sz: usize, tx_class: usize, levels: &[u8], row: usize, col: usize) -> usize {
+        let lc = LevelCtx::new(tx_sz, tx_class);
+        let s5 = lc.neighbours(levels, row, col).0;
+        match tx_class {
+            TX_CLASS_2D if row == 0 && col == 0 => 0,
+            TX_CLASS_2D => lc.base_ctx::<TX_CLASS_2D>(s5, row, col),
+            TX_CLASS_HORIZ => lc.base_ctx::<TX_CLASS_HORIZ>(s5, row, col),
+            _ => lc.base_ctx::<TX_CLASS_VERT>(s5, row, col),
+        }
+    }
+
+    /// `LevelCtx::br_ctx` for a runtime class.
+    fn br_ctx_of(tx_sz: usize, tx_class: usize, levels: &[u8], row: usize, col: usize) -> usize {
+        let lc = LevelCtx::new(tx_sz, tx_class);
+        let s3 = lc.neighbours(levels, row, col).1;
+        match tx_class {
+            TX_CLASS_2D => lc.br_ctx::<TX_CLASS_2D>(s3, row, col),
+            TX_CLASS_HORIZ => lc.br_ctx::<TX_CLASS_HORIZ>(s3, row, col),
+            _ => lc.br_ctx::<TX_CLASS_VERT>(s3, row, col),
+        }
+    }
+
+    /// The packed sums equal the spec's sums for every set of neighbour levels 0..=15: the five
+    /// of the base context and the first three of the br context.
+    #[test]
+    fn packed_sums_are_exact() {
+        for a in 0..16 {
+            for b in 0..16 {
+                for c in 0..16 {
+                    let s3: usize = [a, b, c].iter().map(|&l| usize::from(pack_level(l))).sum();
+                    assert_eq!(s3 & 63, a + b + c);
+                    for d in 0..16 {
+                        for e in 0..16 {
+                            let ls = [a, b, c, d, e];
+                            let s5: usize = ls.iter().map(|&l| usize::from(pack_level(l))).sum();
+                            let mag: usize = ls.iter().map(|&l| l.min(3)).sum();
+                            let want = ((mag + 1) >> 1).min(4);
+                            assert_eq!(if s5 > 512 { 4 } else { (s5 + 64) >> 7 }, want);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The br neighbours are the first three base neighbours for every class.
+    #[test]
+    fn br_offsets_are_the_first_base_offsets() {
+        for class in 0..3 {
+            assert_eq!(
+                MAG_REF_OFFSET_WITH_TX_CLASS[class][..],
+                SIG_REF_DIFF_OFFSET[class][..3]
+            );
+        }
+    }
+
+    /// The padded-levels contexts equal these bounds-checked ones on random levels (0..=15),
+    /// for every transform size and class and every position.
+    #[test]
+    fn padded_contexts_match_the_oracle() {
+        let mut rng = crate::symbol::XorShift(11);
+        for tx_sz in 0..TX_SIZES_ALL {
+            let adj = ADJUSTED_TX_SIZE[tx_sz];
+            let bwl = TX_WIDTH_LOG2[adj];
+            let (w, h) = (1usize << bwl, TX_HEIGHT[adj]);
+            let stride = w + TX_PAD;
+            for tx_class in [TX_CLASS_2D, TX_CLASS_HORIZ, TX_CLASS_VERT] {
+                for _ in 0..4 {
+                    let mut q = [0i32; QUANT_LEN];
+                    let mut levels = [0u8; LEVELS_LEN];
+                    for pos in 0..w * h {
+                        let v = match rng.next_u32() % 4 {
+                            0 => 0,
+                            1 => 15,
+                            _ => rng.next_u32() % 16,
+                        };
+                        q[pos] = v as i32;
+                        levels[(pos >> bwl) * stride + (pos & (w - 1))] = pack_level(v as usize);
+                    }
+                    for pos in 0..w * h {
+                        let (row, col) = (pos >> bwl, pos & (w - 1));
+                        assert_eq!(
+                            base_ctx_of(tx_sz, tx_class, &levels, row, col),
+                            coeff_base_ctx_oracle(&q, tx_sz, tx_class, pos),
+                            "tx_sz {tx_sz} class {tx_class} pos {pos}"
+                        );
+                        assert_eq!(
+                            br_ctx_of(tx_sz, tx_class, &levels, row, col),
+                            coeff_br_ctx_oracle(&q, tx_sz, tx_class, pos),
+                            "tx_sz {tx_sz} class {tx_class} pos {pos}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn tx_class_of_the_1d_types() {
+        assert_eq!(get_tx_class(DCT_DCT), TX_CLASS_2D);
+        assert_eq!(get_tx_class(IDTX), TX_CLASS_2D);
+        assert_eq!(get_tx_class(V_DCT), TX_CLASS_VERT);
+        assert_eq!(get_tx_class(V_FLIPADST), TX_CLASS_VERT);
+        assert_eq!(get_tx_class(H_ADST), TX_CLASS_HORIZ);
+    }
+
+    #[test]
+    fn coeff_base_ctx_4x4() {
+        let mut q = [0i32; QUANT_LEN];
+        // DC position is always context 0.
+        q[1] = 3;
+        assert_eq!(coeff_base_ctx_oracle(&q, TX_4X4, TX_CLASS_2D, 0), 0);
+        // pos 1 (row 0, col 1): neighbours (0,2) (1,1)... all zero, offset 1.
+        assert_eq!(coeff_base_ctx_oracle(&q, TX_4X4, TX_CLASS_2D, 1), 1);
+        // pos 5 (row 1, col 1): neighbours 6 and 9 hold 3 and 1: mag 4, ctx 2, offset 6.
+        q[6] = 3;
+        q[9] = 1;
+        assert_eq!(coeff_base_ctx_oracle(&q, TX_4X4, TX_CLASS_2D, 5), 8);
+        // Horizontal class, pos 1 (col 1): offset SIG_COEF_CONTEXTS_2D + 5 plus the (0,2) etc.
+        // neighbours: (0,2) = q[2] = 0, (1,1) = q[5] = 0, (0,3) .. all zero.
+        assert_eq!(
+            coeff_base_ctx_oracle(&q, TX_4X4, TX_CLASS_HORIZ, 1),
+            SIG_COEF_CONTEXTS_2D + 5
+        );
+    }
+
+    #[test]
+    fn coeff_br_ctx_4x4() {
+        let mut q = [0i32; QUANT_LEN];
+        q[1] = 40;
+        q[4] = 2;
+        // DC: mag = min(40, 15) + 2 = 17, (17 + 1) >> 1 = 9, capped at 6.
+        assert_eq!(coeff_br_ctx_oracle(&q, TX_4X4, TX_CLASS_2D, 0), 6);
+        // pos 1 is in the 2x2 corner: mag from (1,1), (2,0)... all zero except none: 0 + 7.
+        assert_eq!(coeff_br_ctx_oracle(&q, TX_4X4, TX_CLASS_2D, 1), 7);
+        // pos 10 (row 2, col 2) outside the corner: 14.
+        assert_eq!(coeff_br_ctx_oracle(&q, TX_4X4, TX_CLASS_2D, 10), 14);
+    }
+
+    #[test]
+    fn coeff_base_eob_ctx_4x4() {
+        assert_eq!(coeff_base_eob_ctx(TX_4X4, 0), 0);
+        assert_eq!(coeff_base_eob_ctx(TX_4X4, 2), 1);
+        assert_eq!(coeff_base_eob_ctx(TX_4X4, 3), 2);
+        assert_eq!(coeff_base_eob_ctx(TX_4X4, 4), 2);
+        assert_eq!(coeff_base_eob_ctx(TX_4X4, 5), 3);
+        // 64x64 uses the 32x32 coded area: 1024 / 8 = 128.
+        assert_eq!(coeff_base_eob_ctx(TX_64X64, 128), 1);
+        assert_eq!(coeff_base_eob_ctx(TX_64X64, 129), 2);
+    }
+
+    /// The in-plane runs and the `dc_sign` context built on them equal the spec's loops (visit
+    /// `k < n` with `start + k < max`) on random context arrays, starts and plane ends,
+    /// including runs that start at or past the plane end.
+    #[test]
+    fn context_runs_match_the_spec_loops() {
+        let mut rng = crate::symbol::XorShift(5);
+        for _ in 0..2000 {
+            let len = 32 * (1 + rng.next_u32() as usize % 3);
+            let v: Vec<u8> = (0..len).map(|_| (rng.next_u32() % 4) as u8).collect();
+            let u: Vec<u8> = (0..len).map(|_| (rng.next_u32() % 4) as u8).collect();
+            let max = rng.next_u32() as usize % (len + 1);
+            let start = rng.next_u32() as usize % (len + 1);
+            let n = [1, 2, 4, 8, 16][rng.next_u32() as usize % 5].min(len - start.min(len));
+            let spec: Vec<u8> = (0..n)
+                .filter(|&k| start + k < max)
+                .map(|k| v[start + k])
+                .collect();
+            assert_eq!(ctx_run(&v, start, n, max), &spec[..]);
+            let mut dc_sign = 0i32;
+            for k in 0..n {
+                if start + k < max {
+                    match v[start + k] {
+                        1 => dc_sign -= 1,
+                        2 => dc_sign += 1,
+                        _ => {}
+                    }
+                }
+            }
+            for k in 0..n {
+                if start + k < max {
+                    match u[start + k] {
+                        1 => dc_sign -= 1,
+                        2 => dc_sign += 1,
+                        _ => {}
+                    }
+                }
+            }
+            // Spec: 1 when negative, 2 when positive, else 0.
+            let want = [1, 0, 2][(dc_sign.signum() + 1) as usize];
+            assert_eq!(
+                dc_sign_ctx(ctx_run(&v, start, n, max), ctx_run(&u, start, n, max)),
+                want
+            );
+        }
     }
 }
