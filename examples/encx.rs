@@ -187,13 +187,11 @@ fn main() {
                 40 + p as u16 * 20
             }
         }),
-        ("vstripes", |_, x, _| if x / 6 % 2 == 0 { 60 } else { 190 }),
+        ("vstripes", |_, x, _| {
+            60 + 20 * (x % 12).min(12 - x % 12) as u16
+        }),
         ("hstripes", |p, _, y| {
-            if y / 5 % 2 == 0 {
-                60 + p as u16 * 10
-            } else {
-                190
-            }
+            60 + p as u16 * 10 + 25 * (y % 10).min(10 - y % 10) as u16
         }),
         ("box", |p, x, y| {
             if (24..88).contains(&x) && (40..100).contains(&y) {

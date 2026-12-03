@@ -122,7 +122,8 @@ fn round_trip_with(
 }
 
 /// The structured synthetic images of the RD tests (smooth gradients, edges, stripes; no
-/// noise), as `f(plane, x, y)` at 8 bit.
+/// noise), as `f(plane, x, y)` at 8 bit. The stripes are triangle waves: hard-edged stripes
+/// leave error the 64x64 transform cannot code in any mode, which would swamp the sum.
 type Gen = fn(usize, usize, usize) -> u16;
 const STRUCTURED: [(&str, Gen); 5] = [
     ("gradient", |p, x, y| (20 + x + y / 2 + p * 10) as u16),
@@ -133,13 +134,11 @@ const STRUCTURED: [(&str, Gen); 5] = [
             40 + p as u16 * 20
         }
     }),
-    ("vstripes", |_, x, _| if x / 6 % 2 == 0 { 60 } else { 190 }),
+    ("vstripes", |_, x, _| {
+        60 + 20 * (x % 12).min(12 - x % 12) as u16
+    }),
     ("hstripes", |p, _, y| {
-        if y / 5 % 2 == 0 {
-            60 + p as u16 * 10
-        } else {
-            190
-        }
+        60 + p as u16 * 10 + 25 * (y % 10).min(10 - y % 10) as u16
     }),
     ("box", |p, x, y| {
         if (24..88).contains(&x) && (40..100).contains(&y) {
