@@ -182,6 +182,7 @@ pub fn encode(
 }
 
 /// What [`encode_frame`] leaves besides the bytes, for the test hooks.
+#[cfg_attr(not(feature = "fuzzing"), allow(dead_code))]
 pub(crate) struct FrameOut {
     /// The frame state, whose `CurrFrame` is the reconstruction after the in-loop filters.
     pub fs: FrameState,
@@ -232,7 +233,7 @@ fn sub_image<'a>(img: &Image<'a>, x0: usize, y0: usize) -> Result<Image<'a>, Err
         .ok_or(outside)?;
     let sub = usize::from(img.layout == Layout::Yuv420);
     for (p, (plane, &stride)) in s.planes.iter_mut().zip(&img.strides).enumerate() {
-        let full: &'a [u16] = *plane;
+        let full: &'a [u16] = plane;
         if full.is_empty() {
             continue;
         }

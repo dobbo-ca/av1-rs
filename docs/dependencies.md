@@ -22,3 +22,6 @@ The crate depends on `isobmff` (our container parser, pinned by rev) and otherwi
   License 1.0). Ported part, listed in NOTICE and named in the file:
   - `src/enc/symbol.rs`: the range encoder (interval update, renormalisation into a pre-carry
     buffer, final flush, carry propagation), after `aom_dsp/entenc.c` (`od_ec_enc`).
+  - `src/enc/filters.rs` (design only, no code copied): the CDEF strength search after
+    `av1/encoder/pickcdef.c` (`av1_cdef_search`): per-64x64 error for each candidate, a
+    greedy pick of the signalled strengths, damping `3 + (base_q_idx >> 6)`.
