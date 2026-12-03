@@ -56,7 +56,7 @@ CI oracles: dav1d, aomdec, aomenc, libjxl `ssimulacra2`, in `.github/ci/Dockerfi
 2. Samples above `(1 << bit_depth) - 1`, a plane shorter than `stride * (height - 1) + width`,
    stride below width, U/V non-empty for `Mono`, width or height 0 or above 65536 (with
    `max_width` raised), CICP (1, 13, 0) or matrix 0 with a layout other than `Yuv444`,
-   (1, 13, 0) with `color_range = false`, `chroma_sample_position` above 2:
+   (1, 13, 0) with `color_range = false`, `chroma_sample_position` above 2, `quality` above 100:
    `Err(InvalidInput)`, no panic. Test: `invalid_input_is_an_error` in Task 4.
 3. An image over `max_width`, `max_height` or `max_pixels`: the limit error before any
    allocation. Test: `limits_checked_before_alloc` in Task 4.
@@ -220,7 +220,7 @@ image is the DC prediction only, but every header, partition and mode symbol pat
 
 **Files:** Create `src/enc/fdct.rs`, `src/enc/quantize.rs`, `src/enc/coefw.rs`; modify `src/ctx.rs` and `src/coef.rs` (coefficient contexts moved out, first commit),
 `src/enc/tile.rs` (residual on, transform size = largest allowed for the block, DCT_DCT); test
-`tests/encode.rs`; `docs/encoder.md` (measured forward/inverse maximum per size).
+`tests/encode.rs`.
 
 **Interfaces:**
 - Produces:
@@ -242,8 +242,8 @@ image is the DC prediction only, but every header, partition and mode symbol pat
   per sample of the input for every size (the forward and the spec's integer inverse round at
   different stages; libaom's own round-trip tests allow errors of this order). For 64-point
   sizes the inputs are smooth (rounded sums of the 32 lowest DCT basis functions), so that the
-  dropped coefficients stay small. The test prints the measured maximum per size, and
-  `docs/encoder.md` records it. `round_trip_photo_like`: synthetic gradients plus
+  dropped coefficients stay small.
+  `round_trip_photo_like`: synthetic gradients plus
   noise, 8 and 10 bit, three `quality` values, each layout: decode equals reconstruction, and
   PSNR against the source rises with `quality`. Extend `round_trip_odd_sizes` with residual on.
 - [ ] **Step 2:** Push; fails. **Step 3:** Implement. **Step 4:** Push; green.
@@ -311,7 +311,7 @@ the search needs, moved first in a no-behaviour-change commit as in Task 7; test
 
 **Files:** Create `src/enc/filters.rs`, `src/enc/blocks.rs` (the per-tile block records of the
 design: partition, modes, angle deltas, CFL alphas, tx sizes and types, quantized coefficients up
-to eob; grown with `try_reserve` after a ledger charge); modify `src/enc/api.rs`,
+to eob; grown with `try_reserve_exact` after a ledger charge, so the capacity is the booking); modify `src/enc/api.rs`,
 `src/enc/tile.rs`; test `tests/encode.rs`.
 
 - Two passes (design "Encoder structure"): pass 1 decides and reconstructs into `FrameState`;
@@ -340,7 +340,7 @@ to eob; grown with `try_reserve` after a ledger charge); modify `src/enc/api.rs`
 ### Task 10: Quality job and default tuning
 
 **Files:** Create `tests/parity/enc-corpus.txt` (URL, SHA-256, licence per photo: public domain
-or CC0, at least 30 photographs 8-bit and 10 16-bit, all PNG; at least 5 of them 12 MP or more, for the speed bench of Task 11), `tests/parity/enc-quality.sh`,
+or CC0, at least 30 photographs 8-bit and 10 16-bit, all PNG; at least 5 of them 8-bit with 11 to 13 MP, for the speed bench of Task 11), `tests/parity/enc-quality.sh`,
 `examples/encq.rs` with these subcommands (raw planes are row-packed, 1 byte per sample at 8 bit,
 2 bytes little-endian above):
 - `encq encode <png> <quality> <layout> <out.obu>`: PNG read with the `png` dev-dependency ->
@@ -363,7 +363,7 @@ fetcher for `enc-corpus.txt`), so the corpus lands in a CI cache mount; modify `
 `.github/ci/Dockerfile` (a `ssimulacra2` stage built from a pinned libjxl tag; a `quality` stage
 from `oracles`, which already has dav1d and aomenc, that runs `enc-quality.sh`; a
 `quality-report` stage exporting `summary.md` and `status`, as `parity-report` does; the
-`toolchain` stub for `encq`), `src/enc/api.rs` (qindex table and default `quality`),
+`toolchain` stub for `encq`), `src/enc/api.rs` (qindex tables per bit depth and layout, default `quality`), `tests/encode.rs` (stored hashes),
 `docs/parity.md`.
 
 - [ ] **Step 1:** The job decodes with dav1d, converts back to RGB with the signalled matrix,
@@ -371,7 +371,8 @@ from `oracles`, which already has dav1d and aomenc, that runs `enc-quality.sh`; 
   --cpu-used=6` over a `--cq-level` sweep, and writes per bit depth and layout: min, 5th
   percentile, median score and bytes per pixel, plus our bytes / aomenc bytes at matched score.
 - [ ] **Step 2:** Set the default `quality` to the lowest value with p5 >= 80 for 8-bit and
-  10-bit, 4:2:0 and 4:4:4; alpha PSNR >= 45 dB check for Mono. Gate fails below.
+  10-bit, 4:2:0 and 4:4:4; set the `Mono` table so that this default gives alpha PSNR >= 45 dB at
+  the 5th percentile. Gate fails below either bar.
 - [ ] **Step 3:** Dispatch on the branch; green; numbers in the PR description; commit
   `enc: quality gate and default quality`. The new default changes the bytes: update the stored
   hashes of `same_bytes_every_cpu` in `tests/encode.rs` in the same PR (any later task that
@@ -379,8 +380,8 @@ from `oracles`, which already has dav1d and aomenc, that runs `enc-quality.sh`; 
 
 ### Task 11: Speed bench and SIMD
 
-**Files:** Create `examples/encbench.rs` (`std::time::Instant`, 12 MP inputs from the corpus
-cache and a synthetic one, 1 and 4 threads, each `Speed`); modify `Cargo.toml` (`[[example]]`),
+**Files:** Create `examples/encbench.rs` (`std::time::Instant`, std only; reads Y4M files that `encq toyuv` makes in the bench stage from the 11-13 MP 8-bit corpus photos,
+plus a synthetic 12 MP one, 1 and 4 threads, each `Speed`); modify `Cargo.toml` (`[[example]]`),
 the `bench` stage of `.github/ci/Dockerfile` (adds `aomenc`, `ssimulacra2` and the corpus cache
 mount, and the `toolchain` stub), `tests/parity/bench.sh` (encoder column, aomenc at matched
 SSIMULACRA2), `tests/parity/profile.sh` and the `profile` stage (an encoder profile of

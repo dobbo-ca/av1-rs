@@ -78,7 +78,7 @@ pub fn encode(img: &Image, opts: &EncodeOptions, limits: &Limits, cancel: &Atomi
   `max_pixels`. The input size is checked first, then every working buffer is charged to the
   ledger. Cancel is checked per superblock row in each tile.
 - `quality` 100 maps to the lowest lossy qindex (1), never to lossless. New error variant: `InvalidInput(&'static str)` (width or height 0 or above 65536, plane
-  too short, stride below width, a sample above `(1 << bit_depth) - 1`, bad bit depth, U/V not
+  too short, stride below width, `quality` above 100, a sample above `(1 << bit_depth) - 1`, bad bit depth, U/V not
   empty for `Mono`, the colour rules above). The limit errors are the decoder's.
 
 ## Encoder structure
@@ -150,9 +150,10 @@ catch it.
   when the size squared up is 32 or more; flipADST is never an intra type; reduced_tx_set off); one base qindex, delta-q for chroma from a table; deblocking and CDEF with
   searched strengths. Loop restoration, RDOQ, palette, filter intra and quantizer matrices come
   after the quality and speed gates show where they pay.
-- **Quality knob.** `quality` maps to `base_q_idx` by a table per bit depth. The default value
+- **Quality knob.** `quality` maps to `base_q_idx` by a table per bit depth and layout. The default value
   is the lowest-rate setting whose SSIMULACRA2 on the corpus is >= 80 at the 5th percentile
-  (not the mean), so most images pass with margin.
+  (not the mean), so most images pass with margin. The `Mono` table is set so that the same
+  default `quality` gives alpha PSNR >= 45 dB at the 5th percentile.
 - **Speed presets:** `Speed::Slow`, `Default`, `Fast`. They change search depth only (partition
   depth, modes tried, tx types tried), never the bitstream format.
 
