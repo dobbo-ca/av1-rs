@@ -886,6 +886,10 @@ mod tests {
         assert!(!tile_layout_valid(480, 640, t(3, 0)));
         // Level 6.0: exactly 16 x 8 = 128 tiles.
         assert!(tile_layout_valid(8192, 4352, t(4, 3)));
+        // 576x576 is 9x9 superblocks: (3, 2) gives 5 columns x 3 rows = 15 tiles <= 16.
+        assert!(tile_layout_valid(576, 576, t(3, 2)));
+        // 4096x128 is level 3.0 (6 tile columns); 128x4096 would be level 5.0 (8).
+        assert!(!tile_layout_valid(4096, 128, t(3, 0)));
         // 4096x128 is 64x2 superblocks.
         let (p, f) = frame_cases()[0];
         let wide = SeqParams {
