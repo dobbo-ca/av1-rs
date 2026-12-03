@@ -373,8 +373,9 @@ pub struct EncodeStats {
     /// The most threads that encoded at once (the tiles run on the calling thread for now).
     pub max_live_threads: usize,
     /// The sum over the coded blocks of `D + lambda * R` (scaled by 2^17): `D` the squared
-    /// error of the reconstruction against the source, `R` the cost of the block's mode and
-    /// coefficient symbols in 1/512 bit, `lambda` that of the frame's `base_q_idx`.
+    /// error of the reconstruction against the source, `R` the cost of the block's symbols
+    /// (`skip`, modes, `tx_depth`, coefficients) in 1/512 bit, `lambda` that of the frame's
+    /// `base_q_idx`; plus `lambda * R` of the partition symbols.
     pub rd_cost: u64,
 }
 

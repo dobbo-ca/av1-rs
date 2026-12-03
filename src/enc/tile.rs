@@ -4,22 +4,24 @@
 //! of each block is the decoder's own prediction (`crate::predict`), dequantization and inverse
 //! transform (`crate::recon`) into `CurrFrame`.
 //!
-//! The partition is fixed: every 64x64 superblock is `PARTITION_NONE`, split only where the
-//! block crosses the frame edge (spec 5.11.4). Every block is not `skip`, with the largest
-//! transform size (`tx_depth` 0) and `DCT_DCT` for luma. The luma and chroma modes are chosen
-//! by the RD search of `crate::enc::mode`, which runs the transform blocks of each candidate
-//! through [`TileEncoder::plane_pass`] without writing; the winner is then written and
-//! reconstructed by the same path. The residual of each transform block is coded (an all-zero
+//! Each 64x64 superblock is searched by `crate::enc::partition`, which codes each candidate
+//! block with [`TileEncoder::code_block`] without writing; the block's luma and chroma modes
+//! are chosen by the RD search of `crate::enc::mode` (each candidate run through
+//! [`TileEncoder::plane_pass`] without writing) and its luma transform size and types by
+//! `crate::enc::txfm`. The winning decisions are then written and reconstructed by the same
+//! path. Every block is not `skip`; the residual of each transform block is coded (an all-zero
 //! block codes `all_zero`).
 
-use super::Image;
 use super::coefw::{CoefCtx, coeff_cost, write_coeffs};
 use super::cost::symbol_cost;
 use super::fdct::forward;
 use super::mode::{self, PlaneMode};
+use super::partition::{self, BlockDec, MAX_STEPS, Step};
 use super::quantize::quantize;
 use super::rdo::{lambda, rd_cost};
 use super::symbol::SymbolEncoder;
+use super::txfm::{self, MAX_TX_BLOCKS};
+use super::{Image, Speed};
 use crate::cdf::CdfContext;
 use crate::coef::{QUANT_LEN, recon_params, set_ctx};
 use crate::consts::*;
@@ -33,8 +35,8 @@ use crate::recon::{ItxScratch, reconstruct};
 use crate::scan::get_scan;
 use crate::seq::SequenceHeader;
 use crate::tables::{
-    MAX_TX_DEPTH, MAX_TX_SIZE_RECT, NUM_4X4_BLOCKS_HIGH, NUM_4X4_BLOCKS_WIDE, PARTITION_SUBSIZE,
-    SUBSAMPLED_SIZE, TX_HEIGHT, TX_HEIGHT_LOG2, TX_WIDTH, TX_WIDTH_LOG2,
+    MAX_TX_DEPTH, MAX_TX_SIZE_RECT, NUM_4X4_BLOCKS_HIGH, NUM_4X4_BLOCKS_WIDE, SUBSAMPLED_SIZE,
+    TX_HEIGHT, TX_HEIGHT_LOG2, TX_WIDTH, TX_WIDTH_LOG2,
 };
 use crate::tile::fill_rows;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -49,9 +51,9 @@ const MAX_SB4: usize = 32;
 
 /// Most symbols one 64x64 superblock codes: a partition symbol at each of the 85 nodes of its
 /// quad tree down to 8x8, and `skip`, `y_mode`, `angle_delta_y`, `uv_mode`, `cfl_alpha_signs`,
-/// `cfl_alpha_u`, `cfl_alpha_v`, `angle_delta_uv` and `tx_depth` for each of its at most 64
+/// `cfl_alpha_u`, `cfl_alpha_v`, `angle_delta_uv` and `tx_depth` for each of its at most 256
 /// blocks.
-const SB_SYMBOLS: usize = 85 + 64 * 9;
+const SB_SYMBOLS: usize = 85 + 256 * 9;
 
 /// The state of the encode of one tile.
 pub(crate) struct TileEncoder<'a> {
@@ -82,6 +84,11 @@ pub(crate) struct TileEncoder<'a> {
     pub avail_l_chroma: bool,
     /// `TxSize`.
     pub tx_size: usize,
+    /// The luma transform type of each transform block of the current block, in coding order.
+    pub tx_types: [u8; MAX_TX_BLOCKS],
+    /// The luma transform blocks search their type (`crate::enc::txfm::search_type`) and store
+    /// it in `tx_types`, instead of reading it from there.
+    pub search_tx_types: bool,
 
     /// `AboveLevelContext[ plane ][ x4 ]`, as in `crate::tile::TileDecoder`.
     pub above_level_context: [Vec<u8>; 3],
@@ -92,17 +99,27 @@ pub(crate) struct TileEncoder<'a> {
     /// `LeftDcContext[ plane ][ y4 ]`.
     pub left_dc_context: [Vec<u8>; 3],
     /// `BlockDecoded` of the current superblock (`crate::ctx`).
-    block_decoded: ctx::BlockDecoded,
+    pub block_decoded: ctx::BlockDecoded,
     /// `MaxLumaW` and `MaxLumaH` (spec 5.11.35) of the current block, for CFL.
     max_luma_w: usize,
     max_luma_h: usize,
 
     /// The multiplier of the RD search (`crate::enc::rdo::lambda`).
     pub lambda: u64,
-    /// `DebugHooks::fixed_modes`: the search tries `DC_PRED` only.
+    /// `DebugHooks::fixed_modes`: the search tries `DC_PRED` only, with the largest transform
+    /// size and `DCT_DCT`.
     pub fixed_modes: bool,
-    /// The sum of the RD cost of the coded blocks (`EncodeStats::rd_cost`).
-    rd_cost: u64,
+    /// `DebugHooks::fixed_partition`: `PARTITION_NONE`, split only at the frame edge.
+    pub fixed_partition: bool,
+    /// How hard the searches try (`crate::enc::partition`, `crate::enc::txfm`).
+    pub speed: Speed,
+    /// The sum of the RD cost of the coded blocks and partition symbols
+    /// (`EncodeStats::rd_cost`).
+    pub rd_cost: u64,
+    /// The decision list of the partition search of the current superblock
+    /// (`crate::enc::partition`), `n_steps` entries used.
+    pub steps: Vec<Step>,
+    pub n_steps: usize,
 
     /// Ledger bytes of the symbol encoder's buffer.
     out_charged: usize,
@@ -158,6 +175,7 @@ impl<'a> TileEncoder<'a> {
         let above_dc_context = arrays(cols)?;
         let left_level_context = arrays(rows)?;
         let left_dc_context = arrays(rows)?;
+        let steps = charged.vec(MAX_STEPS)?;
         Ok(TileEncoder {
             enc: SymbolEncoder::new(fh.disable_cdf_update),
             cdf: frame_cdf.init_symbol_cdfs(),
@@ -180,6 +198,8 @@ impl<'a> TileEncoder<'a> {
             avail_u_chroma: false,
             avail_l_chroma: false,
             tx_size: TX_4X4,
+            tx_types: [DCT_DCT as u8; MAX_TX_BLOCKS],
+            search_tx_types: false,
             above_level_context,
             above_dc_context,
             left_level_context,
@@ -189,7 +209,11 @@ impl<'a> TileEncoder<'a> {
             max_luma_h: 0,
             lambda: lambda(fh.base_q_idx, seq.bit_depth),
             fixed_modes: false,
+            fixed_partition: false,
+            speed: Speed::Default,
             rd_cost: 0,
+            steps,
+            n_steps: 0,
             out_charged: 0,
             _charged: charged,
         })
@@ -237,7 +261,7 @@ impl<'a> TileEncoder<'a> {
                     self.mi_row_end,
                     self.mi_col_end,
                 );
-                self.encode_partition(r, c, BLOCK_64X64)?;
+                partition::encode_superblock(&mut self, r, c)?;
             }
             *sb_rows = sb_rows.saturating_add(1);
             if cancel_after_sb_rows.is_some_and(|n| *sb_rows >= n) {
@@ -253,7 +277,7 @@ impl<'a> TileEncoder<'a> {
     }
 
     /// `is_inside( candidateR, candidateC )` (spec 5.11.51).
-    fn is_inside(&self, candidate_r: isize, candidate_c: isize) -> bool {
+    pub(crate) fn is_inside(&self, candidate_r: isize, candidate_c: isize) -> bool {
         candidate_c >= self.mi_col_start as isize
             && candidate_c < self.mi_col_end as isize
             && candidate_r >= self.mi_row_start as isize
@@ -268,50 +292,23 @@ impl<'a> TileEncoder<'a> {
         }
     }
 
-    /// Spec 5.11.4 `decode_partition( r, c, bSize )` written for the fixed decision:
-    /// `PARTITION_NONE` where the block has rows and columns inside the frame, else
-    /// `PARTITION_SPLIT` (coded with `split_or_horz` / `split_or_vert`, or implied). Frame sizes
-    /// are whole 8x8 units of mode info, so an 8x8 block is always inside and the recursion
-    /// ends there.
+    /// Spec 5.11.5 `decode_block( r, c, subSize )` for the decisions `dec`, with the block's
+    /// reconstruction; without `dec` the modes and transforms are searched first. With `write`
+    /// the symbols are written and the block's RD cost is added to `rd_cost`; without (a trial
+    /// of the partition search) they are only costed, from the CDFs as they are. Either way the
+    /// frame state and the contexts are updated as the decoder updates them. Returns the RD cost
+    /// of the block (`D + lambda * R` of all its symbols) and its decisions.
     ///
     /// # Errors
-    /// `AllocLimit` / `OutOfMemory` from the output buffer.
-    fn encode_partition(&mut self, r: usize, c: usize, b_size: usize) -> Result<(), Error> {
-        if r >= self.fs.mi_rows || c >= self.fs.mi_cols {
-            return Ok(());
-        }
-        let avail_u = self.is_inside(r as isize - 1, c as isize);
-        let avail_l = self.is_inside(r as isize, c as isize - 1);
-        let half_block4x4 = NUM_4X4_BLOCKS_WIDE[b_size] >> 1;
-        let has_rows = (r + half_block4x4) < self.fs.mi_rows;
-        let has_cols = (c + half_block4x4) < self.fs.mi_cols;
-        if has_rows || has_cols {
-            let ctx = ctx::partition_ctx(self.fs, r, c, b_size, avail_u, avail_l);
-            let row = ctx::partition_cdf(&mut self.cdf, b_size, ctx);
-            if has_rows && has_cols {
-                self.enc.symbol(PARTITION_NONE, row);
-            } else {
-                // split_or_horz (has_cols) or split_or_vert: 1 is PARTITION_SPLIT.
-                let mut tmp = ctx::split_or_cdf(row, b_size, has_cols);
-                self.enc.symbol(1, &mut tmp);
-            }
-        }
-        if has_rows && has_cols {
-            return self.encode_block(r, c, b_size);
-        }
-        let sub_size = PARTITION_SUBSIZE[PARTITION_SPLIT][b_size];
-        let h = half_block4x4;
-        self.encode_partition(r, c, sub_size)?;
-        self.encode_partition(r, c + h, sub_size)?;
-        self.encode_partition(r + h, c, sub_size)?;
-        self.encode_partition(r + h, c + h, sub_size)
-    }
-
-    /// Spec 5.11.5 `decode_block( r, c, subSize )` written, with the block's reconstruction.
-    ///
-    /// # Errors
-    /// `AllocLimit` / `OutOfMemory` from the output buffer.
-    fn encode_block(&mut self, r: usize, c: usize, sub_size: usize) -> Result<(), Error> {
+    /// `AllocLimit` / `OutOfMemory` from the output buffer, `Invalid` from `write_coeffs`.
+    pub(crate) fn code_block(
+        &mut self,
+        r: usize,
+        c: usize,
+        sub_size: usize,
+        dec: Option<BlockDec>,
+        write: bool,
+    ) -> Result<(u64, BlockDec), Error> {
         self.mi_row = r;
         self.mi_col = c;
         self.mi_size = sub_size;
@@ -337,58 +334,81 @@ impl<'a> TileEncoder<'a> {
             self.avail_l_chroma = false;
         }
 
-        // The decisions: the transform size (the largest), then the modes.
-        let max_rect_tx_size = MAX_TX_SIZE_RECT[sub_size];
-        self.tx_size = max_rect_tx_size;
-        let y = mode::search_luma(self)?;
-        let uv = if self.has_chroma {
-            mode::search_chroma(self, y.mode)?
-        } else {
-            [mode::DC; 2]
+        // The decisions: the luma mode at the largest transform size with DCT_DCT, then the
+        // luma transform size and types for it, then the chroma modes.
+        let dec = match dec {
+            Some(d) => d,
+            None => {
+                self.tx_size = MAX_TX_SIZE_RECT[sub_size];
+                self.tx_types = [DCT_DCT as u8; MAX_TX_BLOCKS];
+                let y = mode::search_luma(self)?;
+                let (tx_depth, tx_types) = txfm::search_tx(self, y)?;
+                let uv = if self.has_chroma {
+                    mode::search_chroma(self, y.mode)?
+                } else {
+                    [mode::DC; 2]
+                };
+                BlockDec {
+                    y,
+                    uv,
+                    tx_depth,
+                    tx_types,
+                }
+            }
         };
+        let (y, uv) = (dec.y, dec.uv);
+        self.tx_size = txfm::tx_size_at(sub_size, dec.tx_depth);
+        self.tx_types = dec.tx_types;
 
         // intra_frame_mode_info( ) (spec 5.11.7). This frame has no segmentation, delta q / lf,
         // intra block copy, palette or filter intra, and cdef_idx is a literal of cdef_bits = 0
-        // bits. `rate` sums the costs of the mode symbols (EncodeStats::rd_cost).
+        // bits. `rate` sums the costs of the symbols (EncodeStats::rd_cost).
         let ctx = ctx::skip_ctx(self.fs, r, c, self.avail_u, self.avail_l);
-        self.enc.symbol(0, &mut self.cdf.skip_cdf[ctx]);
+        let mut rate = put(&mut self.enc, write, 0, &mut self.cdf.skip_cdf[ctx]);
         let (above_ctx, left_ctx) =
             ctx::intra_y_mode_ctx(self.fs, r, c, self.avail_u, self.avail_l);
         let enc = &mut self.enc;
         let cdf = &mut *self.cdf;
-        let mut rate = put(
+        rate += put(
             enc,
+            write,
             y.mode,
             &mut cdf.intra_frame_y_mode_cdf[above_ctx][left_ctx],
         );
         if let Some((row, s)) = mode::angle_symbol(sub_size, y) {
-            rate += put(enc, s, &mut cdf.angle_delta_cdf[row]);
+            rate += put(enc, write, s, &mut cdf.angle_delta_cdf[row]);
         }
         if self.has_chroma {
             let u = uv[0];
             rate += if ctx::cfl_allowed(false, sub_size, ssx, ssy) {
-                put(enc, u.mode, &mut cdf.uv_mode_cfl_allowed_cdf[y.mode])
+                put(enc, write, u.mode, &mut cdf.uv_mode_cfl_allowed_cdf[y.mode])
             } else {
-                put(enc, u.mode, &mut cdf.uv_mode_cfl_not_allowed_cdf[y.mode])
+                put(
+                    enc,
+                    write,
+                    u.mode,
+                    &mut cdf.uv_mode_cfl_not_allowed_cdf[y.mode],
+                )
             };
             if u.mode == UV_CFL_PRED {
                 let (signs, alphas) = mode::cfl_symbols(u.cfl_alpha, uv[1].cfl_alpha);
-                rate += put(enc, signs, &mut cdf.cfl_sign_cdf);
+                rate += put(enc, write, signs, &mut cdf.cfl_sign_cdf);
                 for (row, s) in alphas.into_iter().flatten() {
-                    rate += put(enc, s, &mut cdf.cfl_alpha_cdf[row]);
+                    rate += put(enc, write, s, &mut cdf.cfl_alpha_cdf[row]);
                 }
             }
             if let Some((row, s)) = mode::angle_symbol(sub_size, u) {
-                rate += put(enc, s, &mut cdf.angle_delta_cdf[row]);
+                rate += put(enc, write, s, &mut cdf.angle_delta_cdf[row]);
             }
         }
 
-        // read_block_tx_size( ) of an intra block: read_tx_size( 1 ), tx_depth 0.
+        // read_block_tx_size( ) of an intra block: read_tx_size( 1 ).
         if sub_size > BLOCK_4X4 && self.fh.tx_mode == TX_MODE_SELECT {
+            let max_rect_tx_size = MAX_TX_SIZE_RECT[sub_size];
             let ctx =
                 ctx::tx_depth_ctx(self.fs, r, c, self.avail_u, self.avail_l, max_rect_tx_size);
             let row = ctx::tx_depth_cdf(&mut self.cdf, MAX_TX_DEPTH[sub_size], ctx);
-            self.enc.symbol(0, row);
+            rate += put(&mut self.enc, write, dec.tx_depth, row);
         }
 
         let mi_cols = self.fs.mi_cols;
@@ -414,11 +434,14 @@ impl<'a> TileEncoder<'a> {
             .enumerate()
             .take(if self.has_chroma { 3 } else { 1 })
         {
-            let (s, bits) = self.plane_pass(plane, m, true)?;
+            let (s, bits) = self.plane_pass(plane, m, write, false)?;
             sse = sse.saturating_add(s);
             rate = rate.saturating_add(bits);
         }
-        self.rd_cost = self.rd_cost.saturating_add(rd_cost(sse, rate, self.lambda));
+        let cost = rd_cost(sse, rate, self.lambda);
+        if write {
+            self.rd_cost = self.rd_cost.saturating_add(cost);
+        }
         let fs = &mut *self.fs;
         fill_rows(&mut fs.skips, mi_cols, r, c, rows, cols, false);
         fill_rows(
@@ -431,7 +454,7 @@ impl<'a> TileEncoder<'a> {
             self.tx_size as u8,
         );
         fill_rows(&mut fs.mi_sizes, mi_cols, r, c, rows, cols, sub_size as u8);
-        Ok(())
+        Ok((cost, dec))
     }
 
     /// `(subX, subY)` of `plane`.
@@ -446,10 +469,11 @@ impl<'a> TileEncoder<'a> {
     /// The transform blocks of `plane` of the current block in the decoder's order (spec 5.11.34
     /// `residual( )`, one 64x64 chunk), with the prediction `m`: each is predicted, transformed,
     /// quantized and reconstructed into `CurrFrame` ([`TileEncoder::transform_block`]). With
-    /// `write` the levels are coded; without (a trial of the mode search) they are only costed,
-    /// and the above / left contexts and `BlockDecoded` the trial changes are put back after
-    /// it, so the trial sees what the coded block will. Returns the sum of squared errors
-    /// against the source inside the image and the rate of the coefficients in 1/512 bit.
+    /// `write` the levels are coded, else only costed. With `trial` (a candidate of the mode or
+    /// transform search) the above / left contexts and `BlockDecoded` the pass changes are put
+    /// back after it, so each candidate sees what the coded block will. Returns the sum of
+    /// squared errors against the source inside the image and the rate of the coefficients in
+    /// 1/512 bit.
     ///
     /// # Errors
     /// `AllocLimit` / `OutOfMemory` from the output buffer, `Invalid` from `write_coeffs`.
@@ -458,6 +482,7 @@ impl<'a> TileEncoder<'a> {
         plane: usize,
         m: PlaneMode,
         write: bool,
+        trial: bool,
     ) -> Result<(u64, u32), Error> {
         let (sub_x, sub_y) = self.plane_subsampling(plane);
         let tx_sz = ctx::get_tx_size(self.mi_size, plane, self.tx_size, sub_x, sub_y);
@@ -476,7 +501,7 @@ impl<'a> TileEncoder<'a> {
             (base_y >> 2, num4x4_h.min(16)),
         ];
         let mut saved = [[0u8; 16]; 4];
-        if !write {
+        if trial {
             let arrays = [
                 &self.above_level_context[plane],
                 &self.above_dc_context[plane],
@@ -489,15 +514,17 @@ impl<'a> TileEncoder<'a> {
             }
         }
         let (mut sse, mut rate) = (0u64, 0u32);
+        let mut k = 0;
         for y in (0..num4x4_h).step_by(step_y) {
             for x in (0..num4x4_w).step_by(step_x) {
                 let (s, bits) =
-                    self.transform_block(plane, base_x, base_y, tx_sz, x, y, m, write)?;
+                    self.transform_block(plane, base_x, base_y, tx_sz, (x, y, k), m, write)?;
                 sse = sse.saturating_add(s);
                 rate = rate.saturating_add(bits);
+                k += 1;
             }
         }
-        if !write {
+        if trial {
             let arrays = [
                 &mut self.above_level_context[plane],
                 &mut self.above_dc_context[plane],
@@ -529,8 +556,10 @@ impl<'a> TileEncoder<'a> {
 
     /// Spec 5.11.35 `transform_block( plane, baseX, baseY, txSz, x, y )`: the prediction `m`
     /// ([`TileEncoder::predict`]), then the residual ([`TileEncoder::code_residual`]), coded
-    /// when `write`. Returns the squared error and the coefficient rate (0 for a transform block
-    /// outside the frame).
+    /// when `write`. `k` counts the transform blocks of the plane in coding order: a luma one
+    /// takes its type from `tx_types[ k ]`, or searches it into there with `search_tx_types`.
+    /// Returns the squared error and the coefficient rate (0 for a transform block outside the
+    /// frame).
     ///
     /// # Errors
     /// `AllocLimit` / `OutOfMemory` from the output buffer, `Invalid` from `write_coeffs`.
@@ -540,8 +569,7 @@ impl<'a> TileEncoder<'a> {
         base_x: usize,
         base_y: usize,
         tx_sz: usize,
-        x: usize,
-        y: usize,
+        (x, y, k): (usize, usize, usize),
         m: PlaneMode,
         write: bool,
     ) -> Result<(u64, u32), Error> {
@@ -558,13 +586,24 @@ impl<'a> TileEncoder<'a> {
             self.max_luma_w = start_x + TX_WIDTH[tx_sz];
             self.max_luma_h = start_y + TX_HEIGHT[tx_sz];
         }
+        let luma_tx_type = if plane > 0 {
+            DCT_DCT
+        } else if self.search_tx_types {
+            let t = txfm::search_type(self, start_x, start_y, tx_sz, m.mode)?;
+            if let Some(v) = self.tx_types.get_mut(k) {
+                *v = t as u8;
+            }
+            t
+        } else {
+            self.tx_types.get(k).map_or(DCT_DCT, |&t| usize::from(t))
+        };
         let tx_type = ctx::compute_tx_type(
             self.fs,
             plane,
             tx_sz,
             start_x >> 2,
             start_y >> 2,
-            DCT_DCT,
+            luma_tx_type,
             self.mi_row,
             self.mi_col,
             m.mode,
@@ -686,7 +725,7 @@ impl<'a> TileEncoder<'a> {
     ///
     /// # Errors
     /// `AllocLimit` / `OutOfMemory` from the output buffer, `Invalid` from `write_coeffs`.
-    fn code_residual(
+    pub(crate) fn code_residual(
         &mut self,
         plane: usize,
         start_x: usize,
@@ -815,9 +854,28 @@ impl<'a> TileEncoder<'a> {
     }
 }
 
-/// Codes symbol `s` of `cdf` and returns its cost before the adaptation.
-fn put(enc: &mut SymbolEncoder, s: usize, cdf: &mut [u16]) -> u32 {
+/// Returns the cost of symbol `s` of `cdf` before the adaptation, and codes it when `write`.
+pub(crate) fn put(enc: &mut SymbolEncoder, write: bool, s: usize, cdf: &mut [u16]) -> u32 {
     let cost = symbol_cost(cdf, s);
-    enc.symbol(s, cdf);
+    if write {
+        enc.symbol(s, cdf);
+    }
     cost
+}
+
+/// Copies `h` rows of `w` values from `src` (the first at offset `s0`, rows `ss` apart) to
+/// `dst` (from `d0`, rows `ds` apart). A row that does not fit in either slice is skipped.
+pub(crate) fn copy_rect<T: Copy>(
+    dst: &mut [T],
+    (d0, ds): (usize, usize),
+    src: &[T],
+    (s0, ss): (usize, usize),
+    (w, h): (usize, usize),
+) {
+    for i in 0..h {
+        let (d, s) = (d0 + i * ds, s0 + i * ss);
+        if let (Some(d), Some(s)) = (dst.get_mut(d..d + w), src.get(s..s + w)) {
+            d.copy_from_slice(s);
+        }
+    }
 }

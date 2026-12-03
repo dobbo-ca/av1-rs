@@ -7,7 +7,7 @@
 set -u
 ENCX=$1
 REP=$2
-MIN=120
+MIN=360
 W=/work-enc
 rm -rf "$W"; mkdir -p "$W" "$REP"
 : > "$W/diff"
