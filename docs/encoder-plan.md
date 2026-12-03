@@ -173,6 +173,7 @@ image is the DC prediction only, but every header, partition and mode symbol pat
   pub enum Speed { Slow, Default, Fast }            // Default = Default
   pub struct EncodeOptions { pub quality: u8, pub speed: Speed, pub still_picture: bool }
                                                      // Default: quality from Task 10 (75 until then), Default, true
+  // Until Task 10: base_q_idx = 255 - quality * 254 / 100 (100 -> 1, 0 -> 255), monotone.
   pub struct Encoded { pub obus: Vec<u8>, pub sequence_header: Vec<u8>, pub av1c: [u8; 4] }
   impl Encoded { pub fn sample(&self) -> &[u8] }  // obus without the 2-byte temporal delimiter
   pub fn encode(img: &Image, opts: &EncodeOptions, limits: &Limits, cancel: &AtomicBool)
@@ -218,7 +219,8 @@ image is the DC prediction only, but every header, partition and mode symbol pat
 ### Task 5: Forward transforms, quantization, coefficient writer
 
 **Files:** Create `src/enc/fdct.rs`, `src/enc/quantize.rs`, `src/enc/coefw.rs`; modify `src/ctx.rs` and `src/coef.rs` (coefficient contexts moved out, first commit),
-`src/enc/tile.rs` (residual on, transform size = largest allowed for the block, DCT_DCT).
+`src/enc/tile.rs` (residual on, transform size = largest allowed for the block, DCT_DCT); test
+`tests/encode.rs`; `docs/encoder.md` (measured forward/inverse maximum per size).
 
 **Interfaces:**
 - Produces:
@@ -292,7 +294,7 @@ mode). The encoder calls these; it never re-derives them.
 
 **Files:** Create `src/enc/partition.rs`, `src/enc/txfm.rs`; modify `src/enc/tile.rs`, and
 `src/ctx.rs` / `src/tile.rs` for any further `TileDecoder` context
-the search needs, moved first in a no-behaviour-change commit as in Task 7.
+the search needs, moved first in a no-behaviour-change commit as in Task 7; test `tests/encode.rs`.
 
 - Partition search: recursive RD over NONE, HORZ, VERT, SPLIT at every size from 64 down to 8
   (`Speed::Slow` adds 4x4 and HORZ_A/B, VERT_A/B, HORZ_4, VERT_4); `Speed::Fast` stops at 16.
@@ -338,7 +340,7 @@ to eob; grown with `try_reserve` after a ledger charge); modify `src/enc/api.rs`
 ### Task 10: Quality job and default tuning
 
 **Files:** Create `tests/parity/enc-corpus.txt` (URL, SHA-256, licence per photo: public domain
-or CC0, at least 30 photographs 8-bit and 10 16-bit, all PNG), `tests/parity/enc-quality.sh`,
+or CC0, at least 30 photographs 8-bit and 10 16-bit, all PNG; at least 5 of them 12 MP or more, for the speed bench of Task 11), `tests/parity/enc-quality.sh`,
 `examples/encq.rs` with these subcommands (raw planes are row-packed, 1 byte per sample at 8 bit,
 2 bytes little-endian above):
 - `encq encode <png> <quality> <layout> <out.obu>`: PNG read with the `png` dev-dependency ->
@@ -350,6 +352,8 @@ or CC0, at least 30 photographs 8-bit and 10 16-bit, all PNG), `tests/parity/enc
   upsampled by repetition, 8-bit or 16-bit binary PPM, which `ssimulacra2` reads;
   `encq refppm <png> <out.ppm>`: the reference as PPM.
 - `encq psnr <a.yuv> <b.yuv> <w> <h> <bit_depth>`: PSNR with peak `(1 << bit_depth) - 1`.
+- `encq toyuv <png> <layout> <out.y4m>`: the same Y'CbCr as `encode`, as Y4M (`C420`, `C444`,
+  `C420p10`, `C444p10`), for `aomenc`.
 
 Also: a SHA-256 hash kind and a fifth (licence) field in `tests/parity/fetch.sh` (or a separate
 fetcher for `enc-corpus.txt`), so the corpus lands in a CI cache mount; modify `Cargo.toml`
@@ -383,7 +387,9 @@ SSIMULACRA2), `tests/parity/profile.sh` and the `profile` stage (an encoder prof
 `encbench`, as the decoder has), `docs/benchmarks.md`.
 Then SIMD for the hot kernels the encoder profile names (expected: forward DCT/ADST, SSE, SAD), each in
 `src/simd/<kernel>/{avx2,neon}.rs` with the cross-tier parity test and a fuzz target, one PR per
-kernel, kept only at about 1% or more gain.
+kernel, kept only at about 1% or more gain. Each kernel PR also adds its differential target to
+`src/fuzzing.rs`, `tests/fuzz/Cargo.toml` (`[[bin]]`), the `toolchain` stub loop and the target
+list of `fuzz.yml`.
 
 - [ ] **Step 1:** Bench PR; record the first number; send it with the target revision (Priorities
   rule 3 of the design).
