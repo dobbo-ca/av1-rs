@@ -1,13 +1,15 @@
 //! The CDF selection of spec 9.3 for the block syntax elements that both the decoder
 //! (`crate::tile`) and the encoder (`crate::enc`) code: one implementation, so the encoder
 //! writes each symbol with the context the decoder derives. Each function takes the frame state
-//! arrays it reads and the block position.
+//! arrays it reads and the block position. Also `get_tx_size`, which both sides need to walk
+//! the transform blocks of a block.
 
 use crate::cdf::CdfContext;
 use crate::consts::*;
 use crate::frame::FrameState;
 use crate::tables::{
-    BLOCK_HEIGHT, BLOCK_WIDTH, MI_HEIGHT_LOG2, MI_WIDTH_LOG2, SUBSAMPLED_SIZE, TX_HEIGHT, TX_WIDTH,
+    BLOCK_HEIGHT, BLOCK_WIDTH, MAX_TX_SIZE_RECT, MI_HEIGHT_LOG2, MI_WIDTH_LOG2, SUBSAMPLED_SIZE,
+    TX_HEIGHT, TX_WIDTH,
 };
 
 /// `Intra_Mode_Context` (spec 9.3, `intra_frame_y_mode`).
@@ -155,6 +157,31 @@ pub(crate) fn tx_depth_ctx(
         0
     };
     usize::from(above_w >= max_tx_width) + usize::from(left_h >= max_tx_height)
+}
+
+/// Spec 5.11.37 `get_tx_size( plane, txSz )` for a block of size `mi_size`; (`ssx`, `ssy`)
+/// is the subsampling of `plane`.
+pub(crate) fn get_tx_size(
+    mi_size: usize,
+    plane: usize,
+    tx_sz: usize,
+    ssx: usize,
+    ssy: usize,
+) -> usize {
+    if plane == 0 {
+        return tx_sz;
+    }
+    let uv_tx = MAX_TX_SIZE_RECT[SUBSAMPLED_SIZE[mi_size][ssx][ssy]];
+    if TX_WIDTH[uv_tx] == 64 || TX_HEIGHT[uv_tx] == 64 {
+        if TX_WIDTH[uv_tx] == 16 {
+            return TX_16X32;
+        }
+        if TX_HEIGHT[uv_tx] == 16 {
+            return TX_32X16;
+        }
+        return TX_32X32;
+    }
+    uv_tx
 }
 
 /// The `tx_depth` CDF of a block with `MaxTxDepth` `max_tx_depth` for context `ctx`.
