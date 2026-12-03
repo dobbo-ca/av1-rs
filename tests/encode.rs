@@ -117,6 +117,26 @@ fn round_trip_flat() {
     );
 }
 
+/// `cancel_after_sb_rows`: 0 cancels before any row, 1 after the first of two rows, 2 after the
+/// last row (the flag is still set when the tiles end), and 3 never.
+#[test]
+fn cancel_hook() {
+    let planes = make_planes(64, 128, Layout::Yuv420, |_, _, _| 100);
+    let img = image(64, 128, 8, Layout::Yuv420, &planes);
+    let opts = EncodeOptions::default();
+    let limits = Limits::default();
+    for (n, cancelled) in [(0, true), (1, true), (2, true), (3, false)] {
+        let cancel = AtomicBool::new(false);
+        let hooks = DebugHooks {
+            cancel_after_sb_rows: Some(n),
+            ..DebugHooks::default()
+        };
+        let r = encode_debug(&img, &opts, &limits, &cancel, &hooks);
+        assert_eq!(matches!(r, Err(Error::Cancelled)), cancelled, "n = {n}");
+        assert_eq!(r.is_ok(), !cancelled, "n = {n}");
+    }
+}
+
 #[test]
 fn round_trip_odd_sizes() {
     let mut x = 0x9e37_79b9_7f4a_7c15u64;

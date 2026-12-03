@@ -234,7 +234,10 @@ pub(crate) fn encode_frame(
     frame_cdf.init_coeff_cdfs(fh.base_q_idx);
 
     let ti = &fh.tile_info;
-    let num_tiles = ti.tile_cols * ti.tile_rows;
+    let num_tiles = ti
+        .tile_cols
+        .checked_mul(ti.tile_rows)
+        .ok_or(Error::AllocLimit)?;
     ledger.reserve(num_tiles.saturating_mul(size_of::<Vec<u8>>()))?;
     let mut tiles: Vec<Vec<u8>> = Vec::new();
     tiles
@@ -257,7 +260,7 @@ pub(crate) fn encode_frame(
     // last.
     let tile_bytes: usize = tiles.iter().map(|t| t.len().saturating_add(4)).sum();
     let payload_len = header.len().saturating_add(1).saturating_add(tile_bytes);
-    let seq_obu_len = seq_payload.len() + 2;
+    let seq_obu_len = seq_payload.len().saturating_add(2);
     // The frame payload, then `obus` (the payload with up to 2 + 5 header bytes, the sequence
     // header OBU and the temporal delimiter).
     let total = payload_len
@@ -284,8 +287,13 @@ pub(crate) fn encode_frame(
     let mut sequence_header = Vec::new();
     write_obu(&mut sequence_header, OBU_SEQUENCE_HEADER, &seq_payload)?;
     let mut obus = Vec::new();
-    obus.try_reserve_exact(2 + sequence_header.len() + payload.len() + 8)
-        .map_err(|_| Error::OutOfMemory)?;
+    obus.try_reserve_exact(
+        sequence_header
+            .len()
+            .saturating_add(payload.len())
+            .saturating_add(10),
+    )
+    .map_err(|_| Error::OutOfMemory)?;
     // The temporal delimiter OBU: obu_type 2, obu_has_size_field, size 0.
     obus.extend_from_slice(&[0x12, 0x00]);
     obus.extend_from_slice(&sequence_header);

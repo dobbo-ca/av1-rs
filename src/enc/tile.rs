@@ -174,13 +174,19 @@ impl<'a> TileEncoder<'a> {
         // Superblocks are 64x64 (`use_128x128_superblock` is 0).
         let sb_size4 = NUM_4X4_BLOCKS_WIDE[BLOCK_64X64];
         for r in (self.mi_row_start..self.mi_row_end).step_by(sb_size4) {
+            // Checked before the row too, so `Some(0)` cancels before any row.
+            if cancel_after_sb_rows.is_some_and(|n| *sb_rows >= n) {
+                cancel.store(true, Ordering::Relaxed);
+            }
             if cancel.load(Ordering::Relaxed) {
                 return Err(Error::Cancelled);
             }
             self.clear_left_context();
             for c in (self.mi_col_start..self.mi_col_end).step_by(sb_size4) {
                 // At most 2 output entries per symbol, and 2 for the flush.
-                self.out_charged += self.enc.reserve(2 * SB_SYMBOLS + 2, &ledger)?;
+                self.out_charged = self
+                    .out_charged
+                    .saturating_add(self.enc.reserve(2 * SB_SYMBOLS + 2, &ledger)?);
                 self.encode_partition(r, c, BLOCK_64X64);
             }
             *sb_rows = sb_rows.saturating_add(1);
@@ -189,9 +195,9 @@ impl<'a> TileEncoder<'a> {
             }
         }
         // The flush adds at most 2 bytes to what is pending.
-        ledger.reserve(self.enc.pending() + 2)?;
+        ledger.reserve(self.enc.pending().saturating_add(2))?;
         let out_charged = self.out_charged;
-        let bytes = self.enc.finish();
+        let bytes = self.enc.finish()?;
         ledger.release(out_charged);
         Ok(bytes)
     }

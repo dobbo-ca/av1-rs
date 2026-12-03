@@ -142,8 +142,9 @@ impl SymbolEncoder {
 
     /// libaom's `od_ec_enc_done`: flushes the fewest bits that decode the same symbols when zero
     /// padding follows, ending in the trailing one bit and zero padding of spec 8.2.4, then
-    /// propagates the carries. At least one byte.
-    pub(crate) fn finish(self) -> Vec<u8> {
+    /// propagates the carries. At least one byte. Fails with `OutOfMemory` when the output buffer
+    /// cannot be allocated.
+    pub(crate) fn finish(self) -> Result<Vec<u8>, Error> {
         let mut pre = self.pre;
         let mut c = self.cnt;
         let m = 0x3fffu64;
@@ -161,14 +162,17 @@ impl SymbolEncoder {
                 n >>= 8;
             }
         }
-        let mut out = vec![0u8; pre.len()];
+        let mut out = Vec::new();
+        out.try_reserve_exact(pre.len())
+            .map_err(|_| Error::OutOfMemory)?;
+        out.resize(pre.len(), 0u8);
         let mut carry = 0u32;
         for (o, &p) in out.iter_mut().zip(&pre).rev() {
             carry += u32::from(p);
             *o = carry as u8;
             carry >>= 8;
         }
-        out
+        Ok(out)
     }
 }
 
@@ -264,7 +268,7 @@ mod tests {
                     Op::Literal(n, v) => enc.literal(n, v),
                 }
             }
-            let bytes = enc.finish();
+            let bytes = enc.finish().unwrap();
 
             let mut dec = SymbolDecoder::new(&bytes, disable_cdf_update).unwrap();
             let mut dec_cdfs = start.clone();
@@ -314,6 +318,9 @@ mod tests {
         enc.symbol(4, &mut cdf);
         enc.symbol(0, &mut [32768, 0]);
         assert_eq!(cdf, DEFAULT_MV_JOINT_CDF);
-        assert_eq!(enc.finish(), SymbolEncoder::new(false).finish());
+        assert_eq!(
+            enc.finish().unwrap(),
+            SymbolEncoder::new(false).finish().unwrap()
+        );
     }
 }

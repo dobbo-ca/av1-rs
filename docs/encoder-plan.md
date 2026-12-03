@@ -159,7 +159,7 @@ CI oracles: dav1d, aomdec, aomenc, libjxl `ssimulacra2`, in `.github/ci/Dockerfi
 ### Task 4: First valid frame (fixed decisions) and the public API
 
 Every 64x64 superblock: PARTITION_NONE down to the frame edge rules of spec 5.11.4 (forced
-splits at the edges), DC_PRED luma and chroma, `skip = 1` (no residual), CDEF and LF off, the
+splits at the edges), DC_PRED luma and chroma, `skip = 1` (no residual), CDEF and LF with zero strengths, the
 fewest tiles spec 5.9.15 allows (`minLog2TileCols`, `minLog2Tiles`; Task 9 sets the real
 layout). The image is the DC prediction only, but every header, partition and mode symbol path
 is exercised.
@@ -168,7 +168,7 @@ is exercised.
 - Create: `src/enc/tile.rs`, `src/enc/api.rs`
 - Create: `src/ctx.rs` (context derivations moved out of `TileDecoder`)
 - Modify: `src/enc/mod.rs`, `src/lib.rs` (re-exports), `src/fuzzing.rs` (`encode_debug`,
-  `DebugHooks`, `EncodeStats`), `src/error.rs` (`InvalidInput`), `src/ledger.rs` (`peak` cfg),
+  `DebugHooks`, `EncodeStats`), `src/ledger.rs` (`peak` cfg),
   `src/tile.rs` (calls `src/ctx.rs`), `Cargo.toml` (`[[test]] encode`, `required-features`),
   `.github/ci/Dockerfile` (feature test step; stub `tests/encode.rs` in `toolchain`)
 - Test: `tests/encode.rs`
@@ -260,6 +260,11 @@ is exercised.
   `round_trip_photo_like`: synthetic gradients plus
   noise, 8 and 10 bit, three `quality` values, each layout: decode equals reconstruction, and
   PSNR against the source rises with `quality`. Extend `round_trip_odd_sizes` with residual on.
+  `tile_exit_padding`: under `#[cfg(test)]`, the decoder records the result of the spec 8.2.4
+  padding check (`SymbolDecoder::exit`) that it otherwise ignores; a crate test encodes the
+  odd sizes, decodes them on one thread and asserts that every tile passed. (A symbol the
+  encoder writes but the decoder does not read, or the reverse, at the end of a tile does not
+  change a flat Task 4 image; the padding check catches it.)
 - [ ] **Step 2:** Push; fails. **Step 3:** Implement. **Step 4:** Push; green.
 - [ ] **Step 5:** Commit `enc: forward transforms, quantization, coefficient syntax`.
 
