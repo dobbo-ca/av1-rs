@@ -1,7 +1,8 @@
 //! The CDF selection of spec 9.3 for the block syntax elements that both the decoder
 //! (`crate::tile`, `crate::coef`) and the encoder (`crate::enc`) code: one implementation, so
 //! the encoder writes each symbol with the context the decoder derives. Each function takes the
-//! frame state or context arrays it reads and the block position. Also `get_tx_size`, which
+//! frame state or context arrays it reads and the block position. Also `partition_blocks`,
+//! the blocks a partition codes in coding order, and `get_tx_size`, which
 //! both sides need to walk the transform blocks of a block, `get_tx_set` and the intra
 //! transform type symbol maps, and the prediction inputs of a transform block that both sides
 //! derive: `BlockDecoded` with `haveAboveRt` / `haveBelowLft`, `get_filter_type` and
@@ -17,8 +18,8 @@ use crate::consts::*;
 use crate::frame::FrameState;
 use crate::tables::{
     ADJUSTED_TX_SIZE, BLOCK_HEIGHT, BLOCK_WIDTH, MAX_TX_SIZE_RECT, MI_HEIGHT_LOG2, MI_WIDTH_LOG2,
-    MODE_TO_TXFM, SIG_REF_DIFF_OFFSET, SUBSAMPLED_SIZE, TX_HEIGHT, TX_SIZE_SQR, TX_SIZE_SQR_UP,
-    TX_WIDTH, TX_WIDTH_LOG2,
+    MODE_TO_TXFM, NUM_4X4_BLOCKS_WIDE, PARTITION_SUBSIZE, SIG_REF_DIFF_OFFSET, SUBSAMPLED_SIZE,
+    TX_HEIGHT, TX_SIZE_SQR, TX_SIZE_SQR_UP, TX_WIDTH, TX_WIDTH_LOG2,
 };
 use crate::tile::fill_cols;
 
@@ -86,6 +87,74 @@ pub(crate) fn split_or_cdf(row: &[u16], b_size: usize, horz: bool) -> [u16; 3] {
         };
     }
     [((1 << 15) - psum) as u16, 1 << 15, 0]
+}
+
+/// What spec 5.11.4 `decode_partition( r, c, bSize )` visits for `partition`, in coding order,
+/// as (row, column, size): the four `decode_partition( )` calls of `PARTITION_SPLIT`, else the
+/// `decode_block( )` calls. The second value is how many of the entries are used: a block the
+/// spec skips past the last row or column of mode info (`mi_rows`, `mi_cols`) is left out. The
+/// caller has checked that the partition is allowed for `b_size`.
+pub(crate) fn partition_blocks(
+    partition: usize,
+    r: usize,
+    c: usize,
+    b_size: usize,
+    mi_rows: usize,
+    mi_cols: usize,
+) -> ([(usize, usize, usize); 4], usize) {
+    let h = NUM_4X4_BLOCKS_WIDE[b_size] >> 1;
+    let q = h >> 1;
+    let sub = PARTITION_SUBSIZE[partition][b_size];
+    let split = PARTITION_SUBSIZE[PARTITION_SPLIT][b_size];
+    let z = (0, 0, 0);
+    match partition {
+        PARTITION_NONE => ([(r, c, sub), z, z, z], 1),
+        PARTITION_HORZ => (
+            [(r, c, sub), (r + h, c, sub), z, z],
+            1 + usize::from(r + h < mi_rows),
+        ),
+        PARTITION_VERT => (
+            [(r, c, sub), (r, c + h, sub), z, z],
+            1 + usize::from(c + h < mi_cols),
+        ),
+        PARTITION_SPLIT => (
+            [
+                (r, c, sub),
+                (r, c + h, sub),
+                (r + h, c, sub),
+                (r + h, c + h, sub),
+            ],
+            4,
+        ),
+        PARTITION_HORZ_A => ([(r, c, split), (r, c + h, split), (r + h, c, sub), z], 3),
+        PARTITION_HORZ_B => (
+            [(r, c, sub), (r + h, c, split), (r + h, c + h, split), z],
+            3,
+        ),
+        PARTITION_VERT_A => ([(r, c, split), (r + h, c, split), (r, c + h, sub), z], 3),
+        PARTITION_VERT_B => (
+            [(r, c, sub), (r, c + h, split), (r + h, c + h, split), z],
+            3,
+        ),
+        PARTITION_HORZ_4 => (
+            [
+                (r, c, sub),
+                (r + q, c, sub),
+                (r + q * 2, c, sub),
+                (r + q * 3, c, sub),
+            ],
+            3 + usize::from(r + q * 3 < mi_rows),
+        ),
+        _ => (
+            [
+                (r, c, sub),
+                (r, c + q, sub),
+                (r, c + q * 2, sub),
+                (r, c + q * 3, sub),
+            ],
+            3 + usize::from(c + q * 3 < mi_cols),
+        ),
+    }
 }
 
 /// The `ctx` of the `skip` CDF selection: the skip flags of the block above and to the left.

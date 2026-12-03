@@ -719,9 +719,7 @@ impl<'a> TileDecoder<'a> {
         }
         let avail_u = self.is_inside(r as isize - 1, c as isize);
         let avail_l = self.is_inside(r as isize, c as isize - 1);
-        let num4x4 = NUM_4X4_BLOCKS_WIDE[b_size];
-        let half_block4x4 = num4x4 >> 1;
-        let quarter_block4x4 = half_block4x4 >> 1;
+        let half_block4x4 = NUM_4X4_BLOCKS_WIDE[b_size] >> 1;
         let has_rows = (r + half_block4x4) < self.fs.mi_rows;
         let has_cols = (c + half_block4x4) < self.fs.mi_cols;
         let partition = if b_size < BLOCK_8X8 {
@@ -750,62 +748,13 @@ impl<'a> TileDecoder<'a> {
         if sub_size >= BLOCK_SIZES || (partition != PARTITION_NONE && split_size >= BLOCK_SIZES) {
             return Err(Error::Invalid("partition not allowed for this block size"));
         }
-        let (h, q) = (half_block4x4, quarter_block4x4);
-        match partition {
-            PARTITION_NONE => self.decode_block(r, c, sub_size)?,
-            PARTITION_HORZ => {
-                self.decode_block(r, c, sub_size)?;
-                if has_rows {
-                    self.decode_block(r + h, c, sub_size)?;
-                }
-            }
-            PARTITION_VERT => {
-                self.decode_block(r, c, sub_size)?;
-                if has_cols {
-                    self.decode_block(r, c + h, sub_size)?;
-                }
-            }
-            PARTITION_SPLIT => {
-                self.decode_partition(r, c, sub_size)?;
-                self.decode_partition(r, c + h, sub_size)?;
-                self.decode_partition(r + h, c, sub_size)?;
-                self.decode_partition(r + h, c + h, sub_size)?;
-            }
-            PARTITION_HORZ_A => {
-                self.decode_block(r, c, split_size)?;
-                self.decode_block(r, c + h, split_size)?;
-                self.decode_block(r + h, c, sub_size)?;
-            }
-            PARTITION_HORZ_B => {
-                self.decode_block(r, c, sub_size)?;
-                self.decode_block(r + h, c, split_size)?;
-                self.decode_block(r + h, c + h, split_size)?;
-            }
-            PARTITION_VERT_A => {
-                self.decode_block(r, c, split_size)?;
-                self.decode_block(r + h, c, split_size)?;
-                self.decode_block(r, c + h, sub_size)?;
-            }
-            PARTITION_VERT_B => {
-                self.decode_block(r, c, sub_size)?;
-                self.decode_block(r, c + h, split_size)?;
-                self.decode_block(r + h, c + h, split_size)?;
-            }
-            PARTITION_HORZ_4 => {
-                self.decode_block(r, c, sub_size)?;
-                self.decode_block(r + q, c, sub_size)?;
-                self.decode_block(r + q * 2, c, sub_size)?;
-                if r + q * 3 < self.fs.mi_rows {
-                    self.decode_block(r + q * 3, c, sub_size)?;
-                }
-            }
-            _ => {
-                self.decode_block(r, c, sub_size)?;
-                self.decode_block(r, c + q, sub_size)?;
-                self.decode_block(r, c + q * 2, sub_size)?;
-                if c + q * 3 < self.fs.mi_cols {
-                    self.decode_block(r, c + q * 3, sub_size)?;
-                }
+        let (blocks, n) =
+            ctx::partition_blocks(partition, r, c, b_size, self.fs.mi_rows, self.fs.mi_cols);
+        for &(br, bc, bs) in blocks.iter().take(n) {
+            if partition == PARTITION_SPLIT {
+                self.decode_partition(br, bc, bs)?;
+            } else {
+                self.decode_block(br, bc, bs)?;
             }
         }
         Ok(())
