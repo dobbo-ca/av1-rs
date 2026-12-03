@@ -10,7 +10,7 @@ jobs:
   # docker-container driver) on GitHub-hosted runners: ubuntu-24.04 for x86_64, ubuntu-24.04-arm
   # for aarch64. The layers are saved to the Actions cache, one scope per job. isobmff-rs is
   # public, so the build needs no token.
-  # A PR runs `test` (the required check) and `arm64`; parity and parity-arm64 run on main and on
+  # A PR runs `test` (the required check) and `arm64`; parity, parity-arm64 and enc-oracle run on main and on
   # workflow_dispatch. avx512-sde (no Docker) runs on every event.
   test:
     runs-on: ubuntu-24.04

@@ -1,5 +1,6 @@
 //! Encoder round trips: `av1::decode` of every encoded temporal unit equals the encoder's own
 //! reconstruction, sample for sample; and the input and limit checks. Images are synthetic.
+//! `examples/encx.rs` repeats these images for the oracle job; keep the two sets the same.
 
 use av1::fuzzing::{DebugHooks, encode_debug};
 use av1::{
