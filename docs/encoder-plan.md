@@ -159,8 +159,10 @@ CI oracles: dav1d, aomdec, aomenc, libjxl `ssimulacra2`, in `.github/ci/Dockerfi
 ### Task 4: First valid frame (fixed decisions) and the public API
 
 Every 64x64 superblock: PARTITION_NONE down to the frame edge rules of spec 5.11.4 (forced
-splits at the edges), DC_PRED luma and chroma, `skip = 1` (no residual), CDEF and LF off. The
-image is the DC prediction only, but every header, partition and mode symbol path is exercised.
+splits at the edges), DC_PRED luma and chroma, `skip = 1` (no residual), CDEF and LF off, the
+fewest tiles spec 5.9.15 allows (`minLog2TileCols`, `minLog2Tiles`; Task 9 sets the real
+layout). The image is the DC prediction only, but every header, partition and mode symbol path
+is exercised.
 
 **Files:**
 - Create: `src/enc/tile.rs`, `src/enc/api.rs`
@@ -198,14 +200,18 @@ image is the DC prediction only, but every header, partition and mode symbol pat
   ```
   The `Vec<Vec<u16>>` is the reconstruction planes, cropped to the image, rows packed.
   `encode` calls the same internal function with default hooks. `max_live_threads` is counted
-  by an `AtomicUsize` the encoder's tile scheduler increments on worker entry.
+  by an `AtomicUsize` the encoder's tile scheduler increments on worker entry (Task 9; until
+  then the tiles run on the calling thread and it is 1). `DebugHooks` is defined in
+  `src/enc/api.rs`, which reads it, and re-exported by `av1::fuzzing`.
   `ledger_peak` reads `Ledger::peak`, whose `#[cfg(test)]` (`src/ledger.rs`) this task widens
   to `#[cfg(any(test, feature = "fuzzing"))]`.
 - Consumes from the decoder: `FrameState` (`src/frame.rs`) to store decisions, and the
   `crate::seq` / `crate::header` parsers to turn the written headers into the `SequenceHeader` /
   `FrameHeader` the decoder processes take. The context derivations the encoder needs (Task 4:
   partition, skip, intra mode and `tx_depth_ctx` contexts, because `tx_mode_select = 1` codes
-  `tx_depth` for every intra block above 4x4 even when `skip` is set; Task 5: `get_tx_set`, `all_zero_ctx`, `dc_sign_ctx` and the
+  `tx_depth` for every intra block above 4x4 even when `skip` is set, with the partition and
+  `tx_depth` CDF choice, the `split_or_horz` / `split_or_vert` CDF and `get_tx_size`; Task 5:
+  `get_tx_set`, `all_zero_ctx`, `dc_sign_ctx` and the
   coefficient base / range contexts) are methods on `TileDecoder` today (`src/tile.rs`,
   `src/coef.rs`) and read its fields. Each task first moves the ones it needs into free
   `pub(crate)` functions in `src/ctx.rs` that take the frame header values and the context
