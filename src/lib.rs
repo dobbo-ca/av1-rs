@@ -71,6 +71,7 @@ mod cdf_tables;
 mod coef;
 mod consts;
 mod decoder;
+mod enc;
 mod error;
 mod frame;
 mod grain;
