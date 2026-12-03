@@ -266,7 +266,7 @@ fn exit_ok(data: &[u8], pos: i64, symbol_max_bits: i64) -> bool {
 /// `r = SymbolRange >> 8`. A value above 32768 (not of the spec's form) counts as 32768, as in
 /// the SIMD tiers. At most 65340, so it fits 16 bits.
 #[inline]
-fn cur(r: u32, x: u16, n: usize, i: usize) -> u32 {
+pub(crate) fn cur(r: u32, x: u16, n: usize, i: usize) -> u32 {
     let f = 32768u32.saturating_sub(u32::from(x));
     ((r * (f >> EC_PROB_SHIFT)) >> (7 - EC_PROB_SHIFT)) + EC_MIN_PROB * (n - 1 - i) as u32
 }
