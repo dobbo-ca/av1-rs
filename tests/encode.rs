@@ -510,3 +510,364 @@ fn limits_checked_before_alloc() {
         Err(Error::PixelLimit)
     );
 }
+
+/// Gradients plus noise, as a photograph has (`round_trip_photo_like`), of any size.
+fn photo(w: u32, h: u32, layout: Layout, bit_depth: u8, seed: u64) -> Vec<Vec<u16>> {
+    let mut x = seed | 1;
+    let max = (1i64 << bit_depth) - 1;
+    let scale = 1i64 << (bit_depth - 8);
+    make_planes(w, h, layout, |p, px, py| {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        let noise = (x % 17) as i64 - 8;
+        let v = 40 + ((px + py / 2) % 160) as i64 * (p as i64 + 1) / 2 + noise;
+        (v * scale).clamp(0, max) as u16
+    })
+}
+
+/// Images whose regions want different filters: a smooth gradient beside noisy stripes with
+/// hard edges, at 256x256 (16 superblocks), `f(plane, x, y)` at 8 bit.
+const MIXED: [(&str, Gen); 2] = [
+    ("halves", |p, x, y| {
+        if x < 128 {
+            (30 + x / 2 + y / 4 + p * 10) as u16
+        } else {
+            let n = (x * 7 + y * 13 + p * 5) % 11;
+            (if (x / 6) % 2 == 0 { 70 } else { 170 }) + n as u16
+        }
+    }),
+    ("quads", |p, x, y| {
+        let n = ((x * 31 + y * 17 + p * 3) % 23) as u16;
+        match (x < 128, y < 128) {
+            (true, true) => (40 + x / 3 + y / 3) as u16,
+            (false, true) => 60 + n * 6,
+            (true, false) => {
+                if (x + y) % 16 < 8 {
+                    50
+                } else {
+                    200
+                }
+            }
+            (false, false) => (100 + (x % 9) * 10 + y % 5) as u16,
+        }
+    }),
+];
+
+/// The filter search on: every encode round trips (the decoders output the deblocked and CDEF
+/// filtered frame, which the reconstruction must equal). Over these images and qualities the
+/// search picks a nonzero luma loop filter level at least once, and `cdef_bits > 0` at least
+/// once, so the `cdef_idx` literals of pass 2 are exercised. `Speed::Fast`, to keep the test
+/// time down (the filter search does not depend on the speed, but for the 8 CDEF candidates of
+/// `Fast` instead of 16).
+#[test]
+fn round_trip_filters() {
+    let mut seen = Vec::new();
+    for (name, f) in MIXED {
+        for (layout, bit_depth) in [
+            (Layout::Yuv420, 8u8),
+            (Layout::Yuv444, 10),
+            (Layout::Mono, 8),
+        ] {
+            let scale = 1u16 << (bit_depth - 8);
+            let planes = make_planes(256, 256, layout, |p, x, y| f(p, x, y) * scale);
+            let img = image(256, 256, bit_depth, layout, &planes);
+            for quality in [10, 40, 70] {
+                let opts = EncodeOptions {
+                    quality,
+                    speed: Speed::Fast,
+                    ..EncodeOptions::default()
+                };
+                let (_, s) = round_trip_with(&img, &opts, &DebugHooks::default());
+                seen.push((name, layout, quality, s.loop_filter_level, s.cdef_bits));
+            }
+        }
+    }
+    assert_eq!(seen.len(), 18);
+    assert!(seen.iter().any(|s| s.3[0] > 0), "{seen:?}");
+    assert!(seen.iter().any(|s| s.4 > 0), "{seen:?}");
+}
+
+/// The squared error against the source after the filters is at most that with the filters
+/// off (`DebugHooks::no_filters`) on every image (level 0 and strength 0 are candidates, and
+/// pass 1 is the same), and below it on the sum, so the filters run and the search keeps what
+/// helps. Both round trip. `Speed::Default` (16 CDEF candidates), quality 30.
+#[test]
+fn filters_lower_sse() {
+    let (mut on, mut off) = (0u64, 0u64);
+    let mut ratios = Vec::new();
+    let mut check = |name: &str, (w, h): (u32, u32), bit_depth: u8, layout, planes: &[Vec<u16>]| {
+        let img = image(w, h, bit_depth, layout, planes);
+        let opts = EncodeOptions {
+            quality: 30,
+            ..EncodeOptions::default()
+        };
+        let off_hooks = DebugHooks {
+            no_filters: true,
+            ..DebugHooks::default()
+        };
+        let (r_on, s_on) = round_trip_with(&img, &opts, &DebugHooks::default());
+        let (r_off, s_off) = round_trip_with(&img, &opts, &off_hooks);
+        assert_eq!((s_off.loop_filter_level, s_off.cdef_bits), ([0; 4], 0));
+        assert_eq!(s_on.rd_cost, s_off.rd_cost, "{name}: pass 1 differs");
+        let sse = |recon: &[Vec<u16>]| -> u64 {
+            recon
+                .iter()
+                .zip(planes)
+                .flat_map(|(r, s)| r.iter().zip(s))
+                .map(|(&a, &b)| (i64::from(a) - i64::from(b)).pow(2) as u64)
+                .sum()
+        };
+        let (a, b) = (sse(&r_on), sse(&r_off));
+        let what = format!("{name} {layout:?} {bit_depth}-bit");
+        ratios.push(format!(
+            "{what}: {:.3} lf {:?} cdef_bits {}",
+            a as f64 / b as f64,
+            s_on.loop_filter_level,
+            s_on.cdef_bits
+        ));
+        assert!(
+            a <= b,
+            "{what}: SSE {a} with filters, {b} without; {ratios:?}"
+        );
+        on += a;
+        off += b;
+    };
+    for (name, f) in MIXED {
+        let planes = make_planes(256, 256, Layout::Yuv420, f);
+        check(name, (256, 256), 8, Layout::Yuv420, &planes);
+    }
+    for (name, f) in STRUCTURED {
+        let planes = make_planes(128, 128, Layout::Yuv420, f);
+        check(name, (128, 128), 8, Layout::Yuv420, &planes);
+    }
+    for (layout, bit_depth) in [(Layout::Yuv444, 10u8), (Layout::Mono, 8)] {
+        let planes = photo(160, 96, layout, bit_depth, 7);
+        check("photo", (160, 96), bit_depth, layout, &planes);
+    }
+    assert_eq!(ratios.len(), 9);
+    eprintln!("SSE with / without filters: {ratios:?}");
+    assert!(
+        on < off,
+        "sum: {on} with filters, {off} without; {ratios:?}"
+    );
+    // A one-off print of the measurement for the plan notes (removed once read).
+    panic!("MEASURE sum {:.4}; {ratios:?}", on as f64 / off as f64);
+}
+
+/// Multi-tile layouts (set by `DebugHooks::tile_layout_log2`): columns, rows and both round
+/// trip in each layout, with the tile counts asked for, and give the same bytes on one thread
+/// as on four.
+#[test]
+fn round_trip_tile_layouts() {
+    let mut n = 0;
+    for (w, h, cols_log2, rows_log2, want) in [
+        (256u32, 192u32, 1u8, 0u8, (2, 1)),
+        (256, 192, 0, 1, (1, 2)),
+        (256, 192, 1, 1, (2, 2)),
+        (320, 200, 2, 1, (3, 2)),
+    ] {
+        for layout in LAYOUTS {
+            let planes = photo(w, h, layout, 8, u64::from(w * 7 + h));
+            let img = image(w, h, 8, layout, &planes);
+            let hooks = DebugHooks {
+                tile_layout_log2: Some((cols_log2, rows_log2)),
+                ..DebugHooks::default()
+            };
+            let opts = EncodeOptions {
+                speed: Speed::Fast,
+                ..EncodeOptions::default()
+            };
+            let (_, s) = round_trip_with(&img, &opts, &hooks);
+            assert_eq!(s.tiles, want, "{w}x{h} {layout:?}");
+            let cancel = AtomicBool::new(false);
+            let one = Limits {
+                max_threads: 1,
+                ..Limits::default()
+            };
+            let four = Limits {
+                max_threads: 4,
+                ..Limits::default()
+            };
+            let a = encode_debug(&img, &opts, &one, &cancel, &hooks).unwrap();
+            let b = encode_debug(&img, &opts, &four, &cancel, &hooks).unwrap();
+            assert_eq!(a.0, b.0, "{w}x{h} {layout:?}");
+            assert_eq!(a.2.max_live_threads, 1);
+            n += 1;
+        }
+    }
+    assert_eq!(n, 12);
+    // A layout the spec does not allow is an input error.
+    let planes = photo(64, 64, Layout::Yuv420, 8, 1);
+    let hooks = DebugHooks {
+        tile_layout_log2: Some((1, 0)),
+        ..DebugHooks::default()
+    };
+    let r = encode_debug(
+        &image(64, 64, 8, Layout::Yuv420, &planes),
+        &EncodeOptions::default(),
+        &Limits::default(),
+        &AtomicBool::new(false),
+        &hooks,
+    );
+    assert!(
+        matches!(r, Err(Error::InvalidInput(_))),
+        "{:?}",
+        r.map(|_| ())
+    );
+}
+
+/// Review Focus 5: `max_threads` 0, 1, 2 and the default give the same bytes on a 2048x1536
+/// image (4 tile rows, so the tiles run in parallel), which round trips. `Speed::Fast`, to keep
+/// the test time down. Two threads were live at once with `max_threads` 2.
+#[test]
+fn threads_same_bytes() {
+    let (w, h) = (2048, 1536);
+    let planes = photo(w, h, Layout::Yuv420, 8, 11);
+    let img = image(w, h, 8, Layout::Yuv420, &planes);
+    let opts = EncodeOptions {
+        speed: Speed::Fast,
+        ..EncodeOptions::default()
+    };
+    let (_, s) = round_trip_with(&img, &opts, &DebugHooks::default());
+    assert_eq!(s.tiles, (1, 4));
+    let want = encode(&img, &opts, &Limits::default(), &AtomicBool::new(false)).unwrap();
+    for threads in [0, 1, 2] {
+        let limits = Limits {
+            max_threads: threads,
+            ..Limits::default()
+        };
+        let (got, _, s) = encode_debug(
+            &img,
+            &opts,
+            &limits,
+            &AtomicBool::new(false),
+            &DebugHooks::default(),
+        )
+        .unwrap();
+        assert!(got == want, "max_threads {threads}: different bytes");
+        let live = if threads == 2 { 2 } else { 1 };
+        assert_eq!(s.max_live_threads, live, "max_threads {threads}");
+    }
+}
+
+/// Review Focus 4: a cancel flag set before the call, and one set by the encoder after the
+/// first superblock row of a 1024x1024 image (one tile of 16 superblock rows), give
+/// `Cancelled` (`cancel_hook` covers the flag set after the last row, which the check before
+/// the filter search catches). `Speed::Fast`, to keep the test time down.
+#[test]
+fn cancel_returns_cancelled() {
+    let planes = photo(1024, 1024, Layout::Yuv420, 8, 5);
+    let img = image(1024, 1024, 8, Layout::Yuv420, &planes);
+    let opts = EncodeOptions {
+        speed: Speed::Fast,
+        ..EncodeOptions::default()
+    };
+    let limits = Limits::default();
+    let set = AtomicBool::new(true);
+    assert_eq!(encode(&img, &opts, &limits, &set), Err(Error::Cancelled));
+    let hooks = DebugHooks {
+        cancel_after_sb_rows: Some(1),
+        ..DebugHooks::default()
+    };
+    let cancel = AtomicBool::new(false);
+    let r = encode_debug(&img, &opts, &limits, &cancel, &hooks);
+    assert!(matches!(r, Err(Error::Cancelled)), "{:?}", r.map(|_| ()));
+    assert!(cancel.load(std::sync::atomic::Ordering::Relaxed));
+}
+
+/// The ledger holds for every `max_alloc` and `max_threads`: each encode of a 2048x1536 image
+/// either succeeds with `ledger_peak <= max_alloc` or fails with `AllocLimit`; 8 MiB fails
+/// (one frame of samples is 9 MiB), 128 MiB succeeds, and no more threads run than allowed.
+/// `Speed::Fast`, to keep the test time down.
+#[test]
+fn encode_alloc_peak() {
+    let (w, h) = (2048, 1536);
+    let planes = photo(w, h, Layout::Yuv420, 8, 3);
+    let img = image(w, h, 8, Layout::Yuv420, &planes);
+    let opts = EncodeOptions {
+        speed: Speed::Fast,
+        ..EncodeOptions::default()
+    };
+    let mut results = Vec::new();
+    for mib in [8usize, 32, 128] {
+        for threads in [1, 2, 4] {
+            let limits = Limits {
+                max_alloc: mib << 20,
+                max_threads: threads,
+                ..Limits::default()
+            };
+            let r = encode_debug(
+                &img,
+                &opts,
+                &limits,
+                &AtomicBool::new(false),
+                &DebugHooks::default(),
+            );
+            let what = format!("{mib} MiB, {threads} threads");
+            match &r {
+                Ok((_, _, s)) => {
+                    assert!(s.ledger_peak <= mib << 20, "{what}: {}", s.ledger_peak);
+                    assert!(s.ledger_peak > 9 << 20, "{what}: {}", s.ledger_peak);
+                    assert!(
+                        (1..=threads).contains(&s.max_live_threads),
+                        "{what}: {}",
+                        s.max_live_threads
+                    );
+                }
+                Err(e) => assert_eq!(*e, Error::AllocLimit, "{what}"),
+            }
+            results.push((mib, threads, r.map(|(e, _, s)| (e.obus, s.ledger_peak))));
+        }
+    }
+    assert_eq!(results.len(), 9);
+    for (mib, threads, r) in &results {
+        match mib {
+            8 => assert!(r.is_err(), "8 MiB, {threads} threads"),
+            128 => assert!(r.is_ok(), "128 MiB, {threads} threads"),
+            _ => {}
+        }
+    }
+    let ok: Vec<_> = results.iter().filter_map(|r| r.2.as_ref().ok()).collect();
+    assert!(ok.windows(2).all(|p| p[0].0 == p[1].0), "bytes differ");
+    eprintln!(
+        "ledger peaks: {:?}",
+        results
+            .iter()
+            .map(|r| (r.0, r.1, r.2.as_ref().map(|o| o.1)))
+            .collect::<Vec<_>>()
+    );
+}
+
+/// FNV-1a 64 of `b`.
+fn fnv1a(b: &[u8]) -> u64 {
+    b.iter().fold(0xcbf2_9ce4_8422_2325, |h, &x| {
+        (h ^ u64::from(x)).wrapping_mul(0x100_0000_01b3)
+    })
+}
+
+/// Six fixed encodes (each layout, 8 and 10 bit, 300x200) give the stored hashes of `obus` on
+/// every CPU and SIMD tier: this test runs in the x86_64 `test` job and the native `arm64` job,
+/// each with the best tier and with the scalar tier forced. Any change to the encoder's
+/// decisions changes them; the PR that makes it updates the hashes (from the failure message).
+#[test]
+fn same_bytes_every_cpu() {
+    const WANT: [u64; 6] = [0; 6];
+    let mut got = Vec::new();
+    for layout in LAYOUTS {
+        for bit_depth in [8u8, 10] {
+            let planes = photo(300, 200, layout, bit_depth, 0x5eed);
+            let img = image(300, 200, bit_depth, layout, &planes);
+            let enc = encode(
+                &img,
+                &EncodeOptions::default(),
+                &Limits::default(),
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+            got.push(fnv1a(&enc.obus));
+        }
+    }
+    let hex: Vec<String> = got.iter().map(|h| format!("{h:#018x}")).collect();
+    assert_eq!(got, WANT, "hashes: [{}]", hex.join(", "));
+}

@@ -5,9 +5,11 @@
 
 mod api;
 mod bitwriter;
+mod blocks;
 mod coefw;
 mod cost;
 mod fdct;
+mod filters;
 mod headers;
 mod mode;
 mod partition;

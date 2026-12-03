@@ -12,6 +12,7 @@
 //! path. Every block is not `skip`; the residual of each transform block is coded (an all-zero
 //! block codes `all_zero`).
 
+use super::blocks::Records;
 use super::coefw::{CoefCtx, coeff_cost, write_coeffs};
 use super::cost::symbol_cost;
 use super::fdct::forward;
@@ -39,7 +40,7 @@ use crate::tables::{
     TX_HEIGHT, TX_HEIGHT_LOG2, TX_WIDTH, TX_WIDTH_LOG2,
 };
 use crate::tile::fill_rows;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 /// The most symbols one coded level adds: a `coeff_base` (or `coeff_base_eob`), 4 `coeff_br`,
 /// the sign and a Golomb code of at most 39 bits (`golomb_length_bit` stops at 20).
@@ -117,11 +118,18 @@ pub(crate) struct TileEncoder<'a> {
     /// (`EncodeStats::rd_cost`).
     pub rd_cost: u64,
     /// The decision list of the partition search of the current superblock
-    /// (`crate::enc::partition`), `n_steps` entries used.
+    /// (`crate::enc::partition`), `n_steps` entries used. In pass 2, the tile's records.
     pub steps: Vec<Step>,
     pub n_steps: usize,
+    /// The decisions of the coded superblocks, in coding order (pass 1).
+    pub records: Records,
+    /// Pass 2: the superblocks are coded from `steps`, from this entry on, without a search.
+    pub replay: Option<usize>,
+    /// The `cdef_idx` of the current superblock is still to be written (spec 5.11.56: at its
+    /// first non-skip block, and every block is non-skip).
+    cdef_pending: bool,
 
-    /// Ledger bytes of the symbol encoder's buffer.
+    /// Ledger bytes of the symbol encoder's buffer and of the reconstruction scratch.
     out_charged: usize,
     _charged: Charged,
 }
@@ -176,6 +184,10 @@ impl<'a> TileEncoder<'a> {
         let left_level_context = arrays(rows)?;
         let left_dc_context = arrays(rows)?;
         let steps = charged.vec(MAX_STEPS)?;
+        // The reconstruction scratch, released with the output buffer at the end of the tile.
+        let itx_bytes = size_of::<ItxScratch>();
+        fs.ledger.reserve(itx_bytes)?;
+        let records = Records::new(&fs.ledger);
         Ok(TileEncoder {
             enc: SymbolEncoder::new(fh.disable_cdf_update),
             cdf: frame_cdf.init_symbol_cdfs(),
@@ -183,7 +195,6 @@ impl<'a> TileEncoder<'a> {
             fh,
             fs,
             img,
-            // Not charged, as the decoder's own (`crate::tile::TileScratch`): one per tile.
             itx: ItxScratch::new(),
             mi_row_start,
             mi_row_end,
@@ -214,14 +225,18 @@ impl<'a> TileEncoder<'a> {
             rd_cost: 0,
             steps,
             n_steps: 0,
-            out_charged: 0,
+            records,
+            replay: None,
+            cdef_pending: false,
+            out_charged: itx_bytes,
             _charged: charged,
         })
     }
 
     /// Spec 5.11.2 `decode_tile( )` written: the superblocks in raster order, then the symbol
     /// encoder's flush. Returns the tile's bytes (`tileSize` bytes of `tile_group_obu`), which
-    /// stay charged to the ledger, and the sum of the RD cost of its blocks.
+    /// stay charged to the ledger, with the bytes charged for them, the sum of the RD cost of
+    /// its blocks and its block records (empty in pass 2).
     ///
     /// `cancel` is checked once per superblock row. `sb_rows` counts the superblock rows done
     /// in all tiles of the frame; when it reaches `cancel_after_sb_rows` the encoder sets
@@ -233,16 +248,19 @@ impl<'a> TileEncoder<'a> {
         mut self,
         cancel: &AtomicBool,
         cancel_after_sb_rows: Option<u32>,
-        sb_rows: &mut u32,
-    ) -> Result<(Vec<u8>, u64), Error> {
+        sb_rows: &AtomicU32,
+    ) -> Result<(Vec<u8>, usize, u64, Records), Error> {
         let ledger = std::sync::Arc::clone(&self.fs.ledger);
+        let hook = |done: u32| {
+            if cancel_after_sb_rows.is_some_and(|n| done >= n) {
+                cancel.store(true, Ordering::Relaxed);
+            }
+        };
         // Superblocks are 64x64 (`use_128x128_superblock` is 0).
         let sb_size4 = NUM_4X4_BLOCKS_WIDE[BLOCK_64X64];
         for r in (self.mi_row_start..self.mi_row_end).step_by(sb_size4) {
             // Checked before the row too, so `Some(0)` cancels before any row.
-            if cancel_after_sb_rows.is_some_and(|n| *sb_rows >= n) {
-                cancel.store(true, Ordering::Relaxed);
-            }
+            hook(sb_rows.load(Ordering::Relaxed));
             if cancel.load(Ordering::Relaxed) {
                 return Err(Error::Cancelled);
             }
@@ -261,19 +279,19 @@ impl<'a> TileEncoder<'a> {
                     self.mi_row_end,
                     self.mi_col_end,
                 );
+                self.cdef_pending = true;
                 partition::encode_superblock(&mut self, r, c)?;
             }
-            *sb_rows = sb_rows.saturating_add(1);
-            if cancel_after_sb_rows.is_some_and(|n| *sb_rows >= n) {
-                cancel.store(true, Ordering::Relaxed);
-            }
+            hook(sb_rows.fetch_add(1, Ordering::Relaxed).saturating_add(1));
         }
         // The flush adds at most 2 bytes to what is pending.
-        ledger.reserve(self.enc.pending().saturating_add(2))?;
+        let out_bytes = self.enc.pending().saturating_add(2);
+        ledger.reserve(out_bytes)?;
         let (out_charged, rd) = (self.out_charged, self.rd_cost);
+        let records = std::mem::replace(&mut self.records, Records::new(&ledger));
         let bytes = self.enc.finish()?;
         ledger.release(out_charged);
-        Ok((bytes, rd))
+        Ok((bytes, out_bytes, rd, records))
     }
 
     /// `is_inside( candidateR, candidateC )` (spec 5.11.51).
@@ -365,6 +383,17 @@ impl<'a> TileEncoder<'a> {
         // bits. `rate` sums the costs of the symbols (EncodeStats::rd_cost).
         let ctx = ctx::skip_ctx(self.fs, r, c, self.avail_u, self.avail_l);
         let mut rate = put(&mut self.enc, write, 0, &mut self.cdf.skip_cdf[ctx]);
+        // read_cdef( ) (spec 5.11.56): the superblock's `cdef_idx` (set by the filter search;
+        // 0 if unset, which is then stored as the decoder stores it) at its first block, as an
+        // L(cdef_bits) literal, so the CDFs do not depend on it.
+        if write && self.cdef_pending {
+            self.cdef_pending = false;
+            let at = (r & !15) * self.fs.mi_cols + (c & !15);
+            if let Some(v) = self.fs.cdef_idx.get_mut(at) {
+                *v = (*v).max(0);
+                self.enc.literal(u32::from(self.fh.cdef_bits), *v as u32);
+            }
+        }
         let (above_ctx, left_ctx) =
             ctx::intra_y_mode_ctx(self.fs, r, c, self.avail_u, self.avail_l);
         let enc = &mut self.enc;
@@ -612,6 +641,21 @@ impl<'a> TileEncoder<'a> {
             self.fh.reduced_tx_set,
         );
         let r = self.code_residual(plane, start_x, start_y, tx_sz, tx_type, m.mode, write)?;
+        // `LoopfilterTxSizes`, as the decoder's `transform_block` stores it (a trial writes it
+        // too; the coded blocks write the superblock's area again).
+        let mi_cols = self.fs.mi_cols;
+        let (r0, c0) = (start_y >> 2, start_x >> 2);
+        let rows = (TX_HEIGHT[tx_sz] >> 2).min(self.fs.mi_rows.saturating_sub(r0));
+        let cols = (TX_WIDTH[tx_sz] >> 2).min(mi_cols.saturating_sub(c0));
+        fill_rows(
+            &mut self.fs.loopfilter_tx_sizes[plane],
+            mi_cols,
+            r0,
+            c0,
+            rows,
+            cols,
+            tx_sz as u8,
+        );
         // Set in a trial too, for the next transform blocks of the block; plane_pass clears
         // them after it.
         ctx::set_tx_block_decoded(&mut self.block_decoded, plane, sb, tx_sz, true);

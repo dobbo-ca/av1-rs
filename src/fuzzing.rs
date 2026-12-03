@@ -370,18 +370,25 @@ pub use crate::enc::DebugHooks;
 pub struct EncodeStats {
     /// The most bytes booked in the call's ledger at once.
     pub ledger_peak: usize,
-    /// The most threads that encoded at once (the tiles run on the calling thread for now).
+    /// The most tile encodes that ran at once (1 for a frame of one tile).
     pub max_live_threads: usize,
     /// The sum over the coded blocks of `D + lambda * R` (scaled by 2^17): `D` the squared
     /// error of the reconstruction against the source, `R` the cost of the block's symbols
     /// (`skip`, modes, `tx_depth`, coefficients) in 1/512 bit, `lambda` that of the frame's
-    /// `base_q_idx`; plus `lambda * R` of the partition symbols.
+    /// `base_q_idx`; plus `lambda * R` of the partition symbols. Measured before the in-loop
+    /// filters.
     pub rd_cost: u64,
+    /// `loop_filter_level[ 0..4 ]` of the frame header (the deblocking search).
+    pub loop_filter_level: [u8; 4],
+    /// `cdef_bits` of the frame header (the CDEF search).
+    pub cdef_bits: u8,
+    /// Tile columns and rows of the frame.
+    pub tiles: (usize, usize),
 }
 
 /// [`crate::encode`] with test `hooks`, for tests, examples and fuzz targets. Also returns the
-/// encoder's reconstruction, one `Vec` per plane cropped to the image (rows packed), which a
-/// decode of the output must equal, and what the call measured.
+/// encoder's reconstruction after the in-loop filters, one `Vec` per plane cropped to the image
+/// (rows packed), which a decode of the output must equal, and what the call measured.
 pub fn encode_debug(
     img: &crate::Image<'_>,
     opts: &crate::EncodeOptions,
@@ -389,7 +396,8 @@ pub fn encode_debug(
     cancel: &std::sync::atomic::AtomicBool,
     hooks: &DebugHooks,
 ) -> Result<(crate::Encoded, Vec<Vec<u16>>, EncodeStats), crate::Error> {
-    let (encoded, fs, rd_cost) = crate::enc::encode_frame(img, opts, limits, cancel, hooks)?;
+    let (encoded, out) = crate::enc::encode_frame(img, opts, limits, cancel, hooks)?;
+    let fs = &out.fs;
     let mut recon = Vec::new();
     for (plane, p) in fs.curr_frame.iter().enumerate() {
         let (sx, sy) = if plane == 0 {
@@ -407,8 +415,14 @@ pub fn encode_debug(
     }
     let stats = EncodeStats {
         ledger_peak: usize::try_from(fs.ledger.peak()).unwrap_or(usize::MAX),
-        max_live_threads: 1,
-        rd_cost,
+        max_live_threads: out.max_live_threads,
+        rd_cost: out.rd_cost,
+        loop_filter_level: out.fp.loop_filter_level,
+        cdef_bits: out.fp.cdef_bits,
+        tiles: (
+            fs.mi_col_starts.len().saturating_sub(1),
+            fs.mi_row_starts.len().saturating_sub(1),
+        ),
     };
     Ok((encoded, recon, stats))
 }

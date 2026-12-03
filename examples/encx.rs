@@ -7,14 +7,19 @@
 //!
 //! For each image `<name>` the output directory gets `<name>.obu` (the whole temporal unit, a
 //! low-overhead OBU stream that starts with the temporal delimiter) and `<name>.recon.yuv`, the
-//! encoder's reconstruction as dav1d and aomdec write a decode: planes Y, U, V one after the
-//! other, visible size only; 8-bit samples as bytes, 10-bit samples as little-endian `u16`;
-//! monochrome writes Y only (`dav1d -o x.yuv` and `aomdec --rawvideo` both do).
+//! encoder's reconstruction after the in-loop filters (deblocking and CDEF) as dav1d and aomdec
+//! write a decode: planes Y, U, V one after the other, visible size only; 8-bit samples as
+//! bytes, 10-bit samples as little-endian `u16`; monochrome writes Y only (`dav1d -o x.yuv` and
+//! `aomdec --rawvideo` both do).
 //!
 //! The images are those of `tests/encode.rs`: noise at odd sizes, photo-like gradients, a flat
-//! image, the structured images of the RD test and one wider than 4096 (two tile columns).
+//! image, the structured images of the RD test, the mixed images of the filter tests, small
+//! images in multi-tile layouts (columns, rows and both, set by
+//! `DebugHooks::tile_layout_log2`) and one wider than 4096 (two tile columns).
 //! Each is encoded at every `Speed`: `Default` under its own name, `Slow` and `Fast` with the
-//! suffix `_slow` and `_fast`. Prints the number of images written.
+//! suffix `_slow` and `_fast`; a 1280x1024 photo-like image (two tile rows from its size) at
+//! `Fast` only. Prints the number of images written, then how many have a nonzero loop filter
+//! level, `cdef_bits` above 0 and more than one tile.
 
 use av1::fuzzing::{DebugHooks, encode_debug};
 use av1::{ColorInfo, EncodeOptions, Image, Layout, Limits, Speed};
@@ -54,9 +59,17 @@ fn make_planes(
         .collect()
 }
 
-/// The output directory, the number of images written, and the speed of the encodes with the
-/// suffix of their names.
-struct Out(std::path::PathBuf, usize, Speed, &'static str);
+/// The output directory, the number of images written, the speed of the encodes with the
+/// suffix of their names, the hooks of the encodes, and the number of images with a nonzero
+/// loop filter level, with `cdef_bits` above 0 and with more than one tile.
+struct Out(
+    std::path::PathBuf,
+    usize,
+    Speed,
+    &'static str,
+    DebugHooks,
+    [usize; 3],
+);
 
 impl Out {
     /// Encodes the planes at the speed of `self` and writes `<name><suffix>.obu` and
@@ -96,14 +109,16 @@ impl Out {
             },
         };
         let cancel = AtomicBool::new(false);
-        let (enc, recon, _) = encode_debug(
-            &img,
-            opts,
-            &Limits::default(),
-            &cancel,
-            &DebugHooks::default(),
-        )
-        .unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        let (enc, recon, stats) = encode_debug(&img, opts, &Limits::default(), &cancel, &self.4)
+            .unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        let counts = [
+            stats.loop_filter_level.iter().any(|&l| l > 0),
+            stats.cdef_bits > 0,
+            stats.tiles != (1, 1),
+        ];
+        for (n, c) in self.5.iter_mut().zip(counts) {
+            *n += usize::from(c);
+        }
         let yuv: Vec<u8> = recon
             .iter()
             .flatten()
@@ -125,7 +140,14 @@ impl Out {
 fn main() {
     let dir = std::env::args().nth(1).expect("usage: encx <out-dir>");
     std::fs::create_dir_all(&dir).expect("create out-dir");
-    let mut out = Out(dir.into(), 0, Speed::Default, "");
+    let mut out = Out(
+        dir.into(),
+        0,
+        Speed::Default,
+        "",
+        DebugHooks::default(),
+        [0; 3],
+    );
     for (speed, suffix) in [
         (Speed::Default, ""),
         (Speed::Slow, "_slow"),
@@ -135,7 +157,20 @@ fn main() {
         out.3 = suffix;
         images(&mut out);
     }
+    // Two tile rows from the size alone (over 1 MP).
+    let (w, h) = (1280, 1024);
+    let planes = make_planes(w, h, Layout::Yuv420, |p, x, y| {
+        (40 + (x + y / 2) % 160 * (p + 1) / 2 + (x * 7 + y * 13) % 17) as u16
+    });
+    out.write(
+        "photo_1280x1024_420_8b",
+        (w, h, 8, Layout::Yuv420),
+        &planes,
+        &EncodeOptions::default(),
+    );
     println!("{}", out.1);
+    let [lf, cdef, tiles] = out.5;
+    println!("loop filter on: {lf}, cdef_bits above 0: {cdef}, more than one tile: {tiles}");
 }
 
 /// Writes every image once, at the speed of `out`.
@@ -229,6 +264,69 @@ fn images(out: &mut Out) {
             let planes = make_planes(128, 128, layout, |p, x, y| f(p, x, y) * scale);
             let name = format!("{name}_128x128_{l}_{bit_depth}b");
             out.write(&name, (128, 128, bit_depth, layout), &planes, &opts);
+        }
+    }
+
+    // The mixed images of `round_trip_filters`.
+    let mixed: [(&str, Gen); 2] = [
+        ("halves", |p, x, y| {
+            if x < 128 {
+                (30 + x / 2 + y / 4 + p * 10) as u16
+            } else {
+                let n = (x * 7 + y * 13 + p * 5) % 11;
+                (if (x / 6) % 2 == 0 { 70 } else { 170 }) + n as u16
+            }
+        }),
+        ("quads", |p, x, y| {
+            let n = ((x * 31 + y * 17 + p * 3) % 23) as u16;
+            match (x < 128, y < 128) {
+                (true, true) => (40 + x / 3 + y / 3) as u16,
+                (false, true) => 60 + n * 6,
+                (true, false) => {
+                    if (x + y) % 16 < 8 {
+                        50
+                    } else {
+                        200
+                    }
+                }
+                (false, false) => (100 + (x % 9) * 10 + y % 5) as u16,
+            }
+        }),
+    ];
+    for (name, f) in mixed {
+        for (layout, l, bit_depth) in [
+            (Layout::Yuv420, "420", 8u8),
+            (Layout::Yuv444, "444", 10),
+            (Layout::Mono, "400", 8),
+        ] {
+            let scale = 1u16 << (bit_depth - 8);
+            let planes = make_planes(256, 256, layout, |p, x, y| f(p, x, y) * scale);
+            for quality in [10, 40] {
+                let opts = EncodeOptions {
+                    quality,
+                    ..EncodeOptions::default()
+                };
+                let name = format!("{name}_256x256_{l}_{bit_depth}b_q{quality}");
+                out.write(&name, (256, 256, bit_depth, layout), &planes, &opts);
+            }
+        }
+    }
+
+    // The multi-tile layouts of `round_trip_tile_layouts`.
+    for (w, h, cols_log2, rows_log2) in [
+        (256u32, 192u32, 1u8, 0u8),
+        (256, 192, 0, 1),
+        (256, 192, 1, 1),
+        (320, 200, 2, 1),
+    ] {
+        for (layout, l) in LAYOUTS {
+            let planes = make_planes(w, h, layout, |p, x, y| {
+                (40 + (x + y / 2) % 160 * (p + 1) / 2 + (x * 7 + y * 13) % 17) as u16
+            });
+            out.4.tile_layout_log2 = Some((cols_log2, rows_log2));
+            let name = format!("tiles{cols_log2}{rows_log2}_{w}x{h}_{l}_8b");
+            out.write(&name, (w, h, 8, layout), &planes, &opts);
+            out.4.tile_layout_log2 = None;
         }
     }
 
