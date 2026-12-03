@@ -218,48 +218,55 @@ fn delta_q(w: &mut BitWriter, d: i8) {
     }
 }
 
-/// `increment_tile_*_log2` bits (spec 5.9.15): from `min` towards `want`, stopping at `max`.
-/// Returns the log2 the decoder ends at.
-fn tile_increments(w: &mut BitWriter, min: u32, max: u32, want: u32) -> u32 {
-    let mut k = min;
-    while k < max {
-        if k < want {
-            w.f(1, 1);
-            k += 1;
-        } else {
-            w.f(1, 0);
-            break;
-        }
-    }
-    k
-}
-
-/// `tile_info()` (spec 5.9.15) with `uniform_tile_spacing_flag = 1` and 64x64 superblocks.
-fn tile_info(w: &mut BitWriter, width: u32, height: u32, t: TileLayout) {
+/// The `tile_info()` (spec 5.9.15) bounds for 64x64 superblocks: `(minLog2TileCols,
+/// maxLog2TileCols, maxLog2TileRows, minLog2Tiles)`.
+fn tile_bounds(width: u32, height: u32) -> (u32, u32, u32, u32) {
     let mi_cols = 2 * (width.saturating_add(7) >> 3) as usize;
     let mi_rows = 2 * (height.saturating_add(7) >> 3) as usize;
     let sb_cols = (mi_cols + 15) >> 4;
     let sb_rows = (mi_rows + 15) >> 4;
-    let max_tile_width_sb = MAX_TILE_WIDTH >> 6;
-    let max_tile_area_sb = MAX_TILE_AREA >> 12;
-    let min_log2_tile_cols = tile_log2(max_tile_width_sb, sb_cols);
+    let min_log2_tile_cols = tile_log2(MAX_TILE_WIDTH >> 6, sb_cols);
     let max_log2_tile_cols = tile_log2(1, sb_cols.min(MAX_TILE_COLS));
     let max_log2_tile_rows = tile_log2(1, sb_rows.min(MAX_TILE_ROWS));
-    let min_log2_tiles = min_log2_tile_cols.max(tile_log2(max_tile_area_sb, sb_rows * sb_cols));
-    w.f(1, 1); // uniform_tile_spacing_flag
-    let cols = tile_increments(
-        w,
+    let min_log2_tiles = min_log2_tile_cols.max(tile_log2(
+        MAX_TILE_AREA >> 12,
+        sb_rows.saturating_mul(sb_cols),
+    ));
+    (
         min_log2_tile_cols,
         max_log2_tile_cols,
-        u32::from(t.cols_log2),
-    );
-    let min_log2_tile_rows = min_log2_tiles.saturating_sub(cols);
-    let rows = tile_increments(
-        w,
-        min_log2_tile_rows,
         max_log2_tile_rows,
-        u32::from(t.rows_log2),
-    );
+        min_log2_tiles,
+    )
+}
+
+/// Whether the decoder ends at exactly `t` for a frame of `width` x `height` (spec 5.9.15).
+pub(crate) fn tile_layout_valid(width: u32, height: u32, t: TileLayout) -> bool {
+    let (min_cols, max_cols, max_rows, min_tiles) = tile_bounds(width, height);
+    let (cols, rows) = (u32::from(t.cols_log2), u32::from(t.rows_log2));
+    (min_cols..=max_cols).contains(&cols)
+        && (min_tiles.saturating_sub(cols)..=max_rows).contains(&rows)
+}
+
+/// `increment_tile_*_log2` bits (spec 5.9.15): from `min` up to `want`, then a 0 unless `want`
+/// is `max`. The caller has checked `min <= want <= max`.
+fn tile_increments(w: &mut BitWriter, min: u32, max: u32, want: u32) {
+    for _ in min..want {
+        w.f(1, 1);
+    }
+    if want < max {
+        w.f(1, 0);
+    }
+}
+
+/// `tile_info()` (spec 5.9.15) with `uniform_tile_spacing_flag = 1`; `t` passed
+/// [`tile_layout_valid`].
+fn tile_info(w: &mut BitWriter, width: u32, height: u32, t: TileLayout) {
+    let (min_cols, max_cols, max_rows, min_tiles) = tile_bounds(width, height);
+    let (cols, rows) = (u32::from(t.cols_log2), u32::from(t.rows_log2));
+    w.f(1, 1); // uniform_tile_spacing_flag
+    tile_increments(w, min_cols, max_cols, cols);
+    tile_increments(w, min_tiles.saturating_sub(cols), max_rows, rows);
     if cols > 0 || rows > 0 {
         w.f(rows + cols, 0); // context_update_tile_id
         w.f(2, 3); // tile_size_bytes_minus_1
@@ -267,7 +274,26 @@ fn tile_info(w: &mut BitWriter, width: u32, height: u32, t: TileLayout) {
 }
 
 /// `uncompressed_header()` (spec 5.9.2) of a shown KEY_FRAME, without trailing bits.
-pub(crate) fn frame_header(w: &mut BitWriter, s: &SeqParams, f: &FrameParams) {
+///
+/// Fails with `InvalidInput` when a field is out of its coded range or `f.tiles` is not a
+/// layout the decoder can end at for this frame size.
+pub(crate) fn frame_header(w: &mut BitWriter, s: &SeqParams, f: &FrameParams) -> Result<(), Error> {
+    let in_range = |d: i8| (-64..=63).contains(&d);
+    if !in_range(f.delta_q_u_dc) || !in_range(f.delta_q_u_ac) {
+        return Err(Error::InvalidInput("delta_q out of range"));
+    }
+    if f.loop_filter_level.iter().any(|&l| l > 63) || f.loop_filter_sharpness > 7 {
+        return Err(Error::InvalidInput("loop filter parameter out of range"));
+    }
+    if f.cdef_damping_minus_3 > 3 || f.cdef_bits > 3 {
+        return Err(Error::InvalidInput("CDEF parameter out of range"));
+    }
+    if f.cdef_y.iter().chain(&f.cdef_uv).any(|&c| c > 63) {
+        return Err(Error::InvalidInput("CDEF strength out of range"));
+    }
+    if !tile_layout_valid(s.width, s.height, f.tiles) {
+        return Err(Error::InvalidInput("tile layout out of range"));
+    }
     let reduced = s.still_picture;
     let planes_gt1 = s.layout != Layout::Mono;
     if !reduced {
@@ -299,7 +325,9 @@ pub(crate) fn frame_header(w: &mut BitWriter, s: &SeqParams, f: &FrameParams) {
     if f.base_q_idx > 0 {
         w.f(1, 0); // delta_q_present
     }
-    let coded_lossless = f.base_q_idx == 0 && f.delta_q_u_dc == 0 && f.delta_q_u_ac == 0;
+    // Spec 5.9.12: a one-plane frame codes no U/V deltas, so the decoder takes them as 0.
+    let coded_lossless =
+        f.base_q_idx == 0 && (!planes_gt1 || (f.delta_q_u_dc == 0 && f.delta_q_u_ac == 0));
     if !coded_lossless {
         // loop_filter_params() (spec 5.9.11)
         let l = &f.loop_filter_level;
@@ -312,7 +340,7 @@ pub(crate) fn frame_header(w: &mut BitWriter, s: &SeqParams, f: &FrameParams) {
         w.f(3, u64::from(f.loop_filter_sharpness));
         w.f(1, 0); // loop_filter_delta_enabled
         // cdef_params() (spec 5.9.19)
-        let bits = f.cdef_bits.min(3);
+        let bits = f.cdef_bits;
         w.f(2, u64::from(f.cdef_damping_minus_3));
         w.f(2, u64::from(bits));
         for (y, uv) in f.cdef_y.iter().zip(&f.cdef_uv).take(1 << bits) {
@@ -326,6 +354,7 @@ pub(crate) fn frame_header(w: &mut BitWriter, s: &SeqParams, f: &FrameParams) {
         w.f(1, 1); // tx_mode_select
     }
     w.f(1, 0); // reduced_tx_set
+    Ok(())
 }
 
 #[cfg(test)]
@@ -471,7 +500,7 @@ mod tests {
         for (p, f) in frame_cases() {
             let seq = SequenceHeader::parse(&sequence_header(&p), 0).unwrap();
             let mut w = BitWriter::new();
-            frame_header(&mut w, &p, &f);
+            frame_header(&mut w, &p, &f).unwrap();
             let bits = w.bit_len();
             let bytes = w.into_bytes();
             let mut r = BitReader::new(&bytes);
@@ -539,5 +568,193 @@ mod tests {
             assert_eq!(b[2] & 3, s.chroma_sample_position);
             assert_eq!(b[3], 0);
         }
+    }
+
+    /// Parses a frame header written for `p`, `f` and checks that every bit was read.
+    fn parse_back(p: &SeqParams, f: &FrameParams) -> FrameHeader {
+        let seq = SequenceHeader::parse(&sequence_header(p), 0).unwrap();
+        let mut w = BitWriter::new();
+        frame_header(&mut w, p, f).unwrap();
+        let bits = w.bit_len();
+        let bytes = w.into_bytes();
+        let mut r = BitReader::new(&bytes);
+        let h = FrameHeader::parse(&mut r, &seq, &mut RefState::default(), 0, 0).unwrap();
+        assert_eq!(r.get_position(), bits);
+        h
+    }
+
+    #[test]
+    fn lossless_headers_parse() {
+        // A one-plane frame at q 0 is lossless whatever U deltas the caller passes; a
+        // three-plane frame only with zero deltas.
+        for (layout, dc, ac, lossless) in [
+            (Layout::Mono, -3, 5, true),
+            (Layout::Yuv420, 0, 0, true),
+            (Layout::Yuv420, -3, 5, false),
+            (Layout::Yuv444, 0, 2, false),
+        ] {
+            for (mut p, mut f) in frame_cases() {
+                p.layout = layout;
+                p.color = colors(layout)[0];
+                f.base_q_idx = 0;
+                f.delta_q_u_dc = dc;
+                f.delta_q_u_ac = ac;
+                let h = parse_back(&p, &f);
+                assert_eq!(h.coded_lossless, lossless, "{layout:?} {dc} {ac}");
+                let tx_mode = if lossless { ONLY_4X4 } else { TX_MODE_SELECT };
+                assert_eq!(h.tx_mode, tx_mode);
+            }
+        }
+    }
+
+    #[test]
+    fn frame_header_rejects_bad_fields() {
+        let (p, f) = frame_cases()[0];
+        let bad = |g: FrameParams, s: &SeqParams| {
+            let mut w = BitWriter::new();
+            assert!(matches!(
+                frame_header(&mut w, s, &g),
+                Err(Error::InvalidInput(_))
+            ));
+        };
+        bad(
+            FrameParams {
+                delta_q_u_dc: 64,
+                ..f
+            },
+            &p,
+        );
+        bad(
+            FrameParams {
+                delta_q_u_ac: -65,
+                ..f
+            },
+            &p,
+        );
+        let mut l = f;
+        l.loop_filter_level[3] = 64;
+        bad(l, &p);
+        bad(
+            FrameParams {
+                loop_filter_sharpness: 8,
+                ..f
+            },
+            &p,
+        );
+        bad(
+            FrameParams {
+                cdef_damping_minus_3: 4,
+                ..f
+            },
+            &p,
+        );
+        bad(FrameParams { cdef_bits: 4, ..f }, &p);
+        let mut c = f;
+        c.cdef_uv[7] = 64;
+        bad(c, &p);
+        // 64x64 is one superblock: one tile only.
+        let one_sb = SeqParams {
+            width: 64,
+            height: 64,
+            ..p
+        };
+        bad(
+            FrameParams {
+                tiles: TileLayout {
+                    cols_log2: 1,
+                    rows_log2: 0,
+                },
+                ..f
+            },
+            &one_sb,
+        );
+        bad(
+            FrameParams {
+                tiles: TileLayout {
+                    cols_log2: 0,
+                    rows_log2: 1,
+                },
+                ..f
+            },
+            &one_sb,
+        );
+        // 8192x4352 is 128x68 superblocks: at least 2 tile columns and 4 tiles.
+        let big = SeqParams {
+            width: 8192,
+            height: 4352,
+            ..p
+        };
+        bad(
+            FrameParams {
+                tiles: TileLayout {
+                    cols_log2: 0,
+                    rows_log2: 0,
+                },
+                ..f
+            },
+            &big,
+        );
+        bad(
+            FrameParams {
+                tiles: TileLayout {
+                    cols_log2: 1,
+                    rows_log2: 0,
+                },
+                ..f
+            },
+            &big,
+        );
+        assert!(!tile_layout_valid(
+            8192,
+            4352,
+            TileLayout {
+                cols_log2: 1,
+                rows_log2: 0
+            }
+        ));
+        assert!(tile_layout_valid(
+            8192,
+            4352,
+            TileLayout {
+                cols_log2: 1,
+                rows_log2: 1
+            }
+        ));
+        assert!(tile_layout_valid(
+            8192,
+            4352,
+            TileLayout {
+                cols_log2: 2,
+                rows_log2: 0
+            }
+        ));
+        let h = parse_back(
+            &big,
+            &FrameParams {
+                tiles: TileLayout {
+                    cols_log2: 1,
+                    rows_log2: 1,
+                },
+                ..f
+            },
+        );
+        assert_eq!(
+            (h.tile_info.tile_cols_log2, h.tile_info.tile_rows_log2),
+            (1, 1)
+        );
+        let h = parse_back(
+            &big,
+            &FrameParams {
+                tiles: TileLayout {
+                    cols_log2: 6,
+                    rows_log2: 6,
+                },
+                ..f
+            },
+        );
+        assert_eq!(
+            (h.tile_info.tile_cols_log2, h.tile_info.tile_rows_log2),
+            (6, 6)
+        );
     }
 }

@@ -1,10 +1,10 @@
 //! The intra encoder: bit writing, OBU framing and headers, the mirror of the decoder's parsers.
-#![allow(dead_code)]
 
 mod bitwriter;
 mod headers;
 
 /// The sample layout of an image.
+#[allow(dead_code)] // only the header tests use it until the encoder entry point lands
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Layout {
     /// Three planes, chroma halved in both directions.
