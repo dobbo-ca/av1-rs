@@ -19,7 +19,8 @@ CI oracles: dav1d, aomdec, aomenc, libjxl `ssimulacra2`, in `.github/ci/Dockerfi
 
 - No local builds: every "run" step means push the branch and read CI (`gh run watch`,
   `gh run view --log-failed`). Locally only edit, `cargo fmt`, git and gh. No interpreters.
-- No C, no FFI, no `-sys` crate, no new dependency.
+- No C, no FFI, no `-sys` crate, no new `[dependencies]` entry. One `[dev-dependencies]` entry
+  is allowed, for the quality example only: our own `png` (`dobbo-ca/png-rs`, pinned by rev).
 - Non-test code: no `unwrap`, `expect`, `panic!`, indexing that input can push out of bounds;
   `checked_*` on size arithmetic; `try_reserve_exact` after a ledger charge for every buffer that
   scales with the image.
@@ -40,6 +41,10 @@ CI oracles: dav1d, aomdec, aomenc, libjxl `ssimulacra2`, in `.github/ci/Dockerfi
   in `Cargo.toml` with `required-features = ["fuzzing"]`, and Task 4 adds
   `cargo test --locked --features fuzzing --test encode` (both SIMD tiers) to the `test` and
   `arm64` steps of `.github/ci/Dockerfile`.
+- Every target declared in `Cargo.toml` (`[[test]]`, `[[example]]`) must exist when the
+  Dockerfile `toolchain` stage runs `cargo fetch` on the manifest alone: the task that declares
+  one adds a `touch` for it to the stub line of that stage (as the fuzz targets have) and removes
+  it in the same `rm -rf`.
 
 ## Review Focus
 
@@ -149,7 +154,10 @@ image is the DC prediction only, but every header, partition and mode symbol pat
 **Files:**
 - Create: `src/enc/tile.rs`, `src/enc/api.rs`
 - Create: `src/ctx.rs` (context derivations moved out of `TileDecoder`)
-- Modify: `src/enc/mod.rs`, `src/lib.rs` (re-exports), `src/error.rs` (`InvalidInput`), `src/ledger.rs` (`peak` cfg), `src/tile.rs` (calls `src/ctx.rs`), `Cargo.toml` (`[[test]] encode`, `required-features`), `.github/ci/Dockerfile` (feature test step)
+- Modify: `src/enc/mod.rs`, `src/lib.rs` (re-exports), `src/fuzzing.rs` (`encode_debug`,
+  `DebugHooks`, `EncodeStats`), `src/error.rs` (`InvalidInput`), `src/ledger.rs` (`peak` cfg),
+  `src/tile.rs` (calls `src/ctx.rs`), `Cargo.toml` (`[[test]] encode`, `required-features`),
+  `.github/ci/Dockerfile` (feature test step; stub `tests/encode.rs` in `toolchain`)
 - Test: `tests/encode.rs`
 
 **Interfaces:**
@@ -184,7 +192,8 @@ image is the DC prediction only, but every header, partition and mode symbol pat
 - Consumes from the decoder: `FrameState` (`src/frame.rs`) to store decisions, and the
   `crate::seq` / `crate::header` parsers to turn the written headers into the `SequenceHeader` /
   `FrameHeader` the decoder processes take. The context derivations the encoder needs (Task 4:
-  partition and mode contexts; Task 5: `get_tx_set`, `all_zero_ctx`, `dc_sign_ctx` and the
+  partition, skip, intra mode and `tx_depth_ctx` contexts, because `tx_mode_select = 1` codes
+  `tx_depth` for every intra block above 4x4 even when `skip` is set; Task 5: `get_tx_set`, `all_zero_ctx`, `dc_sign_ctx` and the
   coefficient base / range contexts) are methods on `TileDecoder` today (`src/tile.rs`,
   `src/coef.rs`) and read its fields. Each task first moves the ones it needs into free
   `pub(crate)` functions in `src/ctx.rs` that take the frame header values and the context
@@ -226,7 +235,8 @@ image is the DC prediction only, but every header, partition and mode symbol pat
 - [ ] **Step 1: Tests.** `forward_inverse_round_trip`: every valid (size, intra type) pair,
   100 xorshift blocks, `crate::transform` inverse of the dequantized-at-q=1 output is within 1
   per sample of the input (bound per size in the test table). For 64-point sizes the inputs are
-  smooth (sums of the 32 lowest DCT basis functions), so the dropped coefficients are zero. `round_trip_photo_like`: synthetic gradients plus
+  smooth (rounded sums of the 32 lowest DCT basis functions); the rounding leaves a little energy
+  in the dropped coefficients, so the bound for 64-point sizes is 2 per sample. `round_trip_photo_like`: synthetic gradients plus
   noise, 8 and 10 bit, three `quality` values, each layout: decode equals reconstruction, and
   PSNR against the source rises with `quality`. Extend `round_trip_odd_sizes` with residual on.
 - [ ] **Step 2:** Push; fails. **Step 3:** Implement. **Step 4:** Push; green.
@@ -266,14 +276,17 @@ mode). The encoder calls these; it never re-derives them.
   Each candidate is predicted by `crate::predict`, transformed, quantized, costed; the winner is
   re-run into the reconstruction.
 - [ ] **Step 1: Tests.** `rd_picks_vertical`: an image of vertical stripes chooses V_PRED in
-  most blocks; `rd_size_drops`: on the synthetic set, bytes at equal `quality` with RD are
-  below 0.85x the bytes with `DebugHooks { fixed_modes: true, .. }`; round trip still exact.
+  most blocks; `rd_cost_drops`: on the structured synthetic images (gradients, edges, stripes;
+  not noise), `EncodeStats::rd_cost` (sum of `D + lambda * R` over the chosen blocks, same
+  lambda) with RD is at most 1.01x that with `DebugHooks { fixed_modes: true, .. }` on every
+  image and below 0.9x on the sum (the fixed choice is one of the RD candidates; 1% allows for
+  CDF path effects); round trip still exact. This task adds `rd_cost: u64` to `EncodeStats`.
 - [ ] **Steps 2-5:** Push fails; implement; green; commit `enc: RD intra mode decision`.
 
 ### Task 8: Partition, transform size and type search
 
 **Files:** Create `src/enc/partition.rs`, `src/enc/txfm.rs`; modify `src/enc/tile.rs`, and
-`src/ctx.rs` / `src/tile.rs` for any further `TileDecoder` context (for example `tx_depth_ctx`)
+`src/ctx.rs` / `src/tile.rs` for any further `TileDecoder` context
 the search needs, moved first in a no-behaviour-change commit as in Task 7.
 
 - Partition search: recursive RD over NONE, HORZ, VERT, SPLIT at every size from 64 down to 8
@@ -282,8 +295,8 @@ the search needs, moved first in a no-behaviour-change commit as in Task 7.
   (5.11.48) gives for that size (the whole set at `Slow`, the DCT/ADST combinations of it at
   `Default`, DCT only at `Fast`).
 - [ ] **Step 1: Tests.** `partition_splits_on_detail`: a 64x64 block with one textured 8x8
-  corner splits; flat stays NONE. Bytes at equal quality below 0.9x the bytes with
-  `DebugHooks { fixed_partition: true, .. }`.
+  corner splits; flat stays NONE. On the structured synthetic images, `rd_cost` at most 1.01x
+  that with `DebugHooks { fixed_partition: true, .. }` per image and below 0.95x on the sum.
   Round trip exact for each `Speed`.
 - [ ] **Steps 2-5:** as above; commit `enc: partition and transform search`.
 
@@ -320,9 +333,14 @@ to eob; grown with `try_reserve` after a ledger charge); modify `src/enc/api.rs`
 ### Task 10: Quality job and default tuning
 
 **Files:** Create `tests/parity/enc-corpus.txt` (URL, SHA-256, licence per photo: public domain
-or CC0, at least 30 photographs 8-bit and 10 16-bit), `tests/parity/enc-quality.sh`,
-`examples/encq.rs` (RGB PNG/PPM -> Y'CbCr BT.601 full range -> encode -> `.obu`; alpha:
-synthetic masks and the photos' luma as `Mono`); modify `.github/workflows/ci.yml` (job
+or CC0, at least 30 photographs 8-bit and 10 16-bit, all PNG), `tests/parity/enc-quality.sh`,
+`examples/encq.rs` with four subcommands:
+`encq encode <png> <quality> <layout> <out.obu>` (PNG read with the `png` dev-dependency ->
+Y'CbCr BT.601 full range -> encode; `--alpha` encodes the synthetic masks and the photos' luma
+as `Mono`), `encq torgb <dav1d.yuv> <w> <h> <bit_depth> <layout> <out.ppm>` (inverse matrix,
+chroma upsampled by repetition, 8-bit or 16-bit binary PPM, which `ssimulacra2` reads),
+`encq refppm <png> <out.ppm>` (the reference as PPM), and `encq psnr <a.yuv> <b.yuv>` (alpha
+PSNR); modify `Cargo.toml` (`[dev-dependencies] png`, `[[example]] encq`), modify `.github/workflows/ci.yml` (job
 `quality` with `if: github.event_name != 'pull_request'`, like `parity`, so
 `gh workflow run ci.yml --ref <branch>` runs it before merge; fails on status 1), modify `.github/ci/Dockerfile` (stages: libjxl `ssimulacra2` built from a pinned tag,
 aomenc), `src/enc/api.rs` (qindex table and default `quality`), `docs/parity.md`.
@@ -340,8 +358,11 @@ aomenc), `src/enc/api.rs` (qindex table and default `quality`), `docs/parity.md`
 
 ### Task 11: Speed bench and SIMD
 
-**Files:** Modify `examples/bench.rs` or create `examples/encbench.rs`, `bench.yml` (encoder
-column: 12 MP synthetic-plus-photo input, 1 and 4 threads, each `Speed`), `docs/benchmarks.md`.
+**Files:** Create `examples/encbench.rs` (`std::time::Instant`, 12 MP inputs from the corpus
+cache and a synthetic one, 1 and 4 threads, each `Speed`); modify `Cargo.toml` (`[[example]]`),
+the `bench` stage of `.github/ci/Dockerfile` (adds `aomenc`, `ssimulacra2` and the corpus cache
+mount, and the `toolchain` stub), `tests/parity/bench.sh` (encoder column, aomenc at matched
+SSIMULACRA2), `docs/benchmarks.md`.
 Then SIMD for the hot kernels the profile names (expected: forward DCT/ADST, SSE, SAD), each in
 `src/simd/<kernel>/{avx2,neon}.rs` with the cross-tier parity test and a fuzz target, one PR per
 kernel, kept only at about 1% or more gain.

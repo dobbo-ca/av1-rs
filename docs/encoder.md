@@ -110,7 +110,10 @@ Modules (`src/enc/`):
 
 | Module | Content |
 |---|---|
-| `mod.rs` | `encode`, `Image`, `EncodeOptions`, `Encoded`, input checks |
+| `mod.rs` | module root, `Layout` |
+| `api.rs` | `encode`, `Image`, `EncodeOptions`, `Encoded`, input checks, qindex table |
+| `tile.rs` | `TileEncoder`: per-tile contexts, superblock loop |
+| `blocks.rs` | per-tile block records for pass 2 |
 | `bitwriter.rs` | f(n), leb128, su, trailing bits; OBU framing |
 | `headers.rs` | sequence header, frame header (KEY_FRAME, reduced still header) |
 | `symbol.rs` | range encoder (spec 8.2 inverse, libaom `od_ec_enc` shape), CDF adaptation shared with `crate::symbol::adapt_cdf` |
@@ -121,6 +124,10 @@ Modules (`src/enc/`):
 | `partition.rs`, `mode.rs`, `txfm.rs` | the searches |
 | `coefw.rs` | coefficient syntax writer (inverse of `crate::coef`) |
 | `filters.rs` | deblock level and CDEF strength searches |
+
+Outside `src/enc/`: `src/ctx.rs` holds the context derivations moved out of the decoder's
+`TileDecoder` so that both sides call one implementation; `src/fuzzing.rs` exposes the test entry
+point `encode_debug`.
 
 The tile state mirrors the decoder's `TileDecoder` fields the syntax needs (above and left
 contexts, mode info), so the encoder writes each syntax element with the same context the
@@ -180,7 +187,7 @@ catch it.
   which is what a viewer sees. The conversion lives only in the test harness, not in the API.
 - **Images that count:** the photographs only. The synthetic images (noise, text-like patterns)
   are round-trip and fuzz material; their scores are reported, not gated.
-- **10-bit set:** real 16-bit sources (openly licensed 16-bit PNG/TIFF) reduced to 10 bit, never
+- **10-bit set:** real 16-bit sources (openly licensed 16-bit PNG) reduced to 10 bit, never
   8-bit images scaled up.
 - **Layouts gated:** 4:2:0 and 4:4:4. A monochrome alpha plane has no SSIMULACRA2; it is gated by
   PSNR >= 45 dB against the source alpha. Alpha sources: synthetic masks (hard edges, soft
