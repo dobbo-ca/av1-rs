@@ -27,3 +27,8 @@ fuzzing = []
 [[test]]
 name = "encode"
 required-features = ["fuzzing"]
+
+# The input of the encoder oracle job (CI only): it needs `av1::fuzzing::encode_debug`.
+[[example]]
+name = "encx"
+required-features = ["fuzzing"]

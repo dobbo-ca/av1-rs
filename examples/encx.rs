@@ -1,0 +1,188 @@
+//! Writes the encoder's output for synthetic images, for comparing with other decoders (CI
+//! only, never part of the library; needs `--features fuzzing`).
+//!
+//! ```text
+//! encx <out-dir>
+//! ```
+//!
+//! For each image `<name>` the output directory gets `<name>.obu` (the whole temporal unit, a
+//! low-overhead OBU stream that starts with the temporal delimiter) and `<name>.recon.yuv`, the
+//! encoder's reconstruction as dav1d and aomdec write a decode: planes Y, U, V one after the
+//! other, visible size only; 8-bit samples as bytes, 10-bit samples as little-endian `u16`;
+//! monochrome writes Y only (`dav1d -o x.yuv` and `aomdec --rawvideo` both do).
+//!
+//! The images are those of `tests/encode.rs`: noise at odd sizes, photo-like gradients, a flat
+//! image and one wider than 4096 (two tile columns). Prints the number of images written.
+
+use av1::fuzzing::{DebugHooks, encode_debug};
+use av1::{ColorInfo, EncodeOptions, Image, Layout, Limits};
+use std::sync::atomic::AtomicBool;
+
+const LAYOUTS: [(Layout, &str); 3] = [
+    (Layout::Yuv420, "420"),
+    (Layout::Yuv444, "444"),
+    (Layout::Mono, "400"),
+];
+
+/// The plane sizes of a `w` x `h` image.
+fn plane_dims(w: u32, h: u32, layout: Layout) -> Vec<(usize, usize)> {
+    let (w, h) = (w as usize, h as usize);
+    match layout {
+        Layout::Yuv420 => vec![
+            (w, h),
+            (w.div_ceil(2), h.div_ceil(2)),
+            (w.div_ceil(2), h.div_ceil(2)),
+        ],
+        Layout::Yuv444 => vec![(w, h); 3],
+        Layout::Mono => vec![(w, h)],
+    }
+}
+
+/// Packed planes (stride = width) of samples from `f(plane, x, y)`.
+fn make_planes(
+    w: u32,
+    h: u32,
+    layout: Layout,
+    mut f: impl FnMut(usize, usize, usize) -> u16,
+) -> Vec<Vec<u16>> {
+    plane_dims(w, h, layout)
+        .iter()
+        .enumerate()
+        .map(|(p, &(pw, ph))| (0..pw * ph).map(|i| f(p, i % pw, i / pw)).collect())
+        .collect()
+}
+
+struct Out(std::path::PathBuf, usize);
+
+impl Out {
+    /// Encodes the planes and writes `<name>.obu` and `<name>.recon.yuv`.
+    fn write(
+        &mut self,
+        name: &str,
+        (w, h, bit_depth, layout): (u32, u32, u8, Layout),
+        planes: &[Vec<u16>],
+        opts: &EncodeOptions,
+    ) {
+        let dims = plane_dims(w, h, layout);
+        let mut p: [&[u16]; 3] = [&[]; 3];
+        let mut strides = [0; 3];
+        for (i, v) in planes.iter().enumerate() {
+            p[i] = v;
+            strides[i] = dims[i].0;
+        }
+        let img = Image {
+            width: w,
+            height: h,
+            bit_depth,
+            layout,
+            planes: p,
+            strides,
+            color: ColorInfo {
+                color_primaries: 2,
+                transfer_characteristics: 2,
+                matrix_coefficients: 2,
+                color_range: false,
+                chroma_sample_position: 0,
+            },
+        };
+        let cancel = AtomicBool::new(false);
+        let (enc, recon, _) = encode_debug(
+            &img,
+            opts,
+            &Limits::default(),
+            &cancel,
+            &DebugHooks::default(),
+        )
+        .unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        let yuv: Vec<u8> = recon
+            .iter()
+            .flatten()
+            .flat_map(|&s| {
+                let b = s.to_le_bytes();
+                if bit_depth == 8 {
+                    vec![b[0]]
+                } else {
+                    b.to_vec()
+                }
+            })
+            .collect();
+        std::fs::write(self.0.join(format!("{name}.obu")), &enc.obus).expect("write .obu");
+        std::fs::write(self.0.join(format!("{name}.recon.yuv")), yuv).expect("write .recon.yuv");
+        self.1 += 1;
+    }
+}
+
+fn main() {
+    let dir = std::env::args().nth(1).expect("usage: encx <out-dir>");
+    std::fs::create_dir_all(&dir).expect("create out-dir");
+    let mut out = Out(dir.into(), 0);
+
+    let planes = make_planes(64, 64, Layout::Yuv420, |_, _, _| 100);
+    let opts = EncodeOptions::default();
+    out.write(
+        "flat_64x64_420_8b",
+        (64, 64, 8, Layout::Yuv420),
+        &planes,
+        &opts,
+    );
+
+    let mut x = 0x9e37_79b9_7f4a_7c15u64;
+    for (w, h) in [(1, 1), (1, 65), (65, 1), (63, 63), (130, 67)] {
+        for (layout, l) in LAYOUTS {
+            for bit_depth in [8u8, 10] {
+                let max = (1u64 << bit_depth) - 1;
+                let planes = make_planes(w, h, layout, |_, _, _| {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    (x % (max + 1)) as u16
+                });
+                for quality in [0, 75, 100] {
+                    let opts = EncodeOptions {
+                        quality,
+                        still_picture: bit_depth == 8,
+                        ..EncodeOptions::default()
+                    };
+                    let name = format!("noise_{w}x{h}_{l}_{bit_depth}b_q{quality}");
+                    out.write(&name, (w, h, bit_depth, layout), &planes, &opts);
+                }
+            }
+        }
+    }
+
+    let (w, h) = (96, 72);
+    for (layout, l) in LAYOUTS {
+        for bit_depth in [8u8, 10] {
+            let mut x = 0x1234_5678_9abc_def1u64;
+            let max = (1i64 << bit_depth) - 1;
+            let scale = 1i64 << (bit_depth - 8);
+            let planes = make_planes(w, h, layout, |p, px, py| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                let noise = (x % 17) as i64 - 8;
+                let v = 40 + (px as i64 * 2 + py as i64) * (p as i64 + 1) / 2 + noise;
+                (v * scale).clamp(0, max) as u16
+            });
+            for quality in [20, 50, 90] {
+                let opts = EncodeOptions {
+                    quality,
+                    ..EncodeOptions::default()
+                };
+                let name = format!("photo_{w}x{h}_{l}_{bit_depth}b_q{quality}");
+                out.write(&name, (w, h, bit_depth, layout), &planes, &opts);
+            }
+        }
+    }
+
+    let planes = make_planes(4100, 8, Layout::Yuv420, |p, x, y| {
+        ((p * 50 + x + y) % 256) as u16
+    });
+    out.write(
+        "tiles_4100x8_420_8b",
+        (4100, 8, 8, Layout::Yuv420),
+        &planes,
+        &opts,
+    );
+    println!("{}", out.1);
+}
