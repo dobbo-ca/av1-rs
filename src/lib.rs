@@ -70,6 +70,7 @@ mod cdf;
 mod cdf_tables;
 mod coef;
 mod consts;
+mod ctx;
 mod decoder;
 mod enc;
 mod error;
