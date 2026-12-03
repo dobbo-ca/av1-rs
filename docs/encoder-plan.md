@@ -319,7 +319,9 @@ The same commit moves the `BlockDecoded` array with its accessors and
   limit) is checked and a breach returns an error instead of a silently wrong stream:
   `write_coeffs` returns `Result<u8, Error>`, and `coeff_cost` also returns the context word.
 - [ ] **Step 1: Tests.** `rd_picks_vertical` (a crate test in `src/enc/mode.rs`, which records
-  the predictions): an image of vertical stripes: in most blocks the chosen
+  the predictions): an image of vertical triangle-wave stripes (hard-edged stripes leave
+  error a 64x64 transform cannot code, which swamps the mode differences), and in most blocks
+  that have a row above, the chosen
   luma prediction equals the V_PRED prediction (V_PRED and PAETH both give it there, and PAETH
   can cost fewer bits, so the test compares predictions, not modes);
   `rd_cost_drops`: on the structured synthetic images (gradients, edges, stripes;

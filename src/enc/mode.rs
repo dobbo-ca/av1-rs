@@ -272,30 +272,25 @@ mod tests {
             .max()
             .unwrap_or(0);
         SAME_AS_V.with(|r| r.borrow_mut().push((te.avail_u, best, diff)));
-        // TEMP diagnostic.
-        let pv = te.plane_pass(0, v, false).unwrap();
-        let pd = te.plane_pass(0, DC, false).unwrap();
-        DIAG.with(|d| {
-            d.borrow_mut()
-                .push(format!("V {pv:?} DC {pd:?} lambda {}", te.lambda))
-        });
-    }
-
-    thread_local! {
-        static DIAG: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
     }
 
     /// Vertical stripes: `V_PRED` (or `PAETH_PRED`, which predicts the same there) continues
     /// the row above, so in most blocks with a row above the chosen luma prediction is that of
     /// `V_PRED`. The first row of 64x64 blocks has no row above, where the modes predict flat
-    /// blocks from the left column or the mid value, so it is not counted.
+    /// blocks from the left column or the mid value, so it is not counted. The stripes are a
+    /// triangle wave: a 64x64 transform keeps only the lowest 32x32 coefficients, which cannot
+    /// code sharp stripe edges, and the error left over would swamp the differences between
+    /// modes.
     #[test]
     fn rd_picks_vertical() {
         use crate::enc::{EncodeOptions, Image, Layout};
         use crate::{ColorInfo, Limits};
         let (w, h) = (256u32, 256u32);
         let y: Vec<u16> = (0..w * h)
-            .map(|i| if (i % w) / 8 % 2 == 0 { 50 } else { 200 })
+            .map(|i| {
+                let t = (i % w) % 16;
+                50 + 25 * t.min(16 - t) as u16
+            })
             .collect();
         let c = vec![128u16; (w as usize / 2) * (h as usize / 2)];
         let img = Image {
@@ -322,9 +317,8 @@ mod tests {
         let hits = below.iter().filter(|r| r.2 == 0).count();
         assert!(
             hits * 4 >= below.len() * 3,
-            "{hits} of {} blocks: {all:?} {:?}",
-            below.len(),
-            DIAG.with(|d| d.take())
+            "{hits} of {} blocks: {all:?}",
+            below.len()
         );
     }
 }
