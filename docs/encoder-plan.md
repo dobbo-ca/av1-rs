@@ -1,6 +1,6 @@
 # AV1 Intra Encoder Implementation Plan
 
-> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+> Each task is one PR. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** An AV1 intra encoder in this crate (`av1::encode`) whose output decodes bit-exactly in
 av1-rs, dav1d and aomdec, meets SSIMULACRA2 >= 80 by default, and runs under `Limits` and cancel.
@@ -41,10 +41,13 @@ CI oracles: dav1d, aomdec, aomenc, libjxl `ssimulacra2`, in `.github/ci/Dockerfi
   in `Cargo.toml` with `required-features = ["fuzzing"]`, and Task 4 adds
   `cargo test --locked --features fuzzing --test encode` (both SIMD tiers) to the `test` and
   `arm64` steps of `.github/ci/Dockerfile`.
-- Every target declared in `Cargo.toml` (`[[test]]`, `[[example]]`) must exist when the
-  Dockerfile `toolchain` stage runs `cargo fetch` on the manifest alone: the task that declares
-  one adds a `touch` for it to the stub line of that stage (as the fuzz targets have) and removes
-  it in the same `rm -rf`.
+- Every target declared in `Cargo.toml` (`[[test]]`, `[[example]]`) or `tests/fuzz/Cargo.toml`
+  (`[[bin]]`) must exist when the Dockerfile `toolchain` stage runs `cargo fetch` on the
+  manifests alone: the task that declares one adds it to the stub line of that stage
+  (`mkdir -p` its directory, `touch` the file, as the fuzz-target loop does) and to the same
+  `rm -rf`. This includes Task 11's SIMD fuzz targets and Task 12's `encode` target.
+- A new dependency (Task 10's `png` dev-dependency) updates `Cargo.lock` with
+  `cargo generate-lockfile` (allowed locally) and `docs/dependencies.md` in the same PR.
 
 ## Review Focus
 
@@ -233,10 +236,12 @@ image is the DC prediction only, but every header, partition and mode symbol pat
   - `pub(crate) fn coeff_cost(...) -> u32` with the same arguments minus the encoder (used by
     Task 7).
 - [ ] **Step 1: Tests.** `forward_inverse_round_trip`: every valid (size, intra type) pair,
-  100 xorshift blocks, `crate::transform` inverse of the dequantized-at-q=1 output is within 1
-  per sample of the input (bound per size in the test table). For 64-point sizes the inputs are
-  smooth (rounded sums of the 32 lowest DCT basis functions); the rounding leaves a little energy
-  in the dropped coefficients, so the bound for 64-point sizes is 2 per sample. `round_trip_photo_like`: synthetic gradients plus
+  100 xorshift blocks, `crate::transform` inverse of the dequantized-at-q=1 output is within 4
+  per sample of the input for every size (the forward and the spec's integer inverse round at
+  different stages; libaom's own round-trip tests allow errors of this order). For 64-point
+  sizes the inputs are smooth (rounded sums of the 32 lowest DCT basis functions), so that the
+  dropped coefficients stay small. The test prints the measured maximum per size, and
+  `docs/encoder.md` records it. `round_trip_photo_like`: synthetic gradients plus
   noise, 8 and 10 bit, three `quality` values, each layout: decode equals reconstruction, and
   PSNR against the source rises with `quality`. Extend `round_trip_odd_sizes` with residual on.
 - [ ] **Step 2:** Push; fails. **Step 3:** Implement. **Step 4:** Push; green.
@@ -259,7 +264,7 @@ from the existing dav1d/aomdec stages), `.github/workflows/ci.yml` (job `enc-ora
 ### Task 7: RD mode decision
 
 **Files:** Create `src/enc/rdo.rs`, `src/enc/mode.rs`; modify `src/enc/tile.rs`, `src/ctx.rs`,
-`src/coef.rs`, `src/tile.rs`.
+`src/coef.rs`, `src/tile.rs`, `src/fuzzing.rs` (`EncodeStats::rd_cost`); test `tests/encode.rs`.
 
 First commit, no behaviour change (decoder tests and `parity` green): move into `src/ctx.rs` the
 prediction inputs that `TileDecoder::transform_block` derives today: `have_above_right` /
@@ -334,16 +339,28 @@ to eob; grown with `try_reserve` after a ledger charge); modify `src/enc/api.rs`
 
 **Files:** Create `tests/parity/enc-corpus.txt` (URL, SHA-256, licence per photo: public domain
 or CC0, at least 30 photographs 8-bit and 10 16-bit, all PNG), `tests/parity/enc-quality.sh`,
-`examples/encq.rs` with four subcommands:
-`encq encode <png> <quality> <layout> <out.obu>` (PNG read with the `png` dev-dependency ->
-Y'CbCr BT.601 full range -> encode; `--alpha` encodes the synthetic masks and the photos' luma
-as `Mono`), `encq torgb <dav1d.yuv> <w> <h> <bit_depth> <layout> <out.ppm>` (inverse matrix,
-chroma upsampled by repetition, 8-bit or 16-bit binary PPM, which `ssimulacra2` reads),
-`encq refppm <png> <out.ppm>` (the reference as PPM), and `encq psnr <a.yuv> <b.yuv>` (alpha
-PSNR); modify `Cargo.toml` (`[dev-dependencies] png`, `[[example]] encq`), modify `.github/workflows/ci.yml` (job
-`quality` with `if: github.event_name != 'pull_request'`, like `parity`, so
-`gh workflow run ci.yml --ref <branch>` runs it before merge; fails on status 1), modify `.github/ci/Dockerfile` (stages: libjxl `ssimulacra2` built from a pinned tag,
-aomenc), `src/enc/api.rs` (qindex table and default `quality`), `docs/parity.md`.
+`examples/encq.rs` with these subcommands (raw planes are row-packed, 1 byte per sample at 8 bit,
+2 bytes little-endian above):
+- `encq encode <png> <quality> <layout> <out.obu>`: PNG read with the `png` dev-dependency ->
+  Y'CbCr BT.601 full range (10 bit from 16-bit PNGs) -> encode.
+- `encq encode-mono <plane.yuv> <w> <h> <bit_depth> <quality> <out.obu>`: alpha as `Mono`.
+- `encq mask <kind> <w> <h> <bit_depth> <out.yuv>`: synthetic alpha masks (`edges`,
+  `gradient`, `text`); `encq luma <png> <bit_depth> <out.yuv>`: a photo's luma as alpha source.
+- `encq torgb <dav1d.yuv> <w> <h> <bit_depth> <layout> <out.ppm>`: inverse matrix, chroma
+  upsampled by repetition, 8-bit or 16-bit binary PPM, which `ssimulacra2` reads;
+  `encq refppm <png> <out.ppm>`: the reference as PPM.
+- `encq psnr <a.yuv> <b.yuv> <w> <h> <bit_depth>`: PSNR with peak `(1 << bit_depth) - 1`.
+
+Also: a SHA-256 hash kind and a fifth (licence) field in `tests/parity/fetch.sh` (or a separate
+fetcher for `enc-corpus.txt`), so the corpus lands in a CI cache mount; modify `Cargo.toml`
+(`[dev-dependencies] png`, `[[example]] encq`), `Cargo.lock`, `docs/dependencies.md`,
+`.github/workflows/ci.yml` (job `quality` with `if: github.event_name != 'pull_request'`, like
+`parity`, so `gh workflow run ci.yml --ref <branch>` runs it before merge; fails on status 1),
+`.github/ci/Dockerfile` (a `ssimulacra2` stage built from a pinned libjxl tag; a `quality` stage
+from `oracles`, which already has dav1d and aomenc, that runs `enc-quality.sh`; a
+`quality-report` stage exporting `summary.md` and `status`, as `parity-report` does; the
+`toolchain` stub for `encq`), `src/enc/api.rs` (qindex table and default `quality`),
+`docs/parity.md`.
 
 - [ ] **Step 1:** The job decodes with dav1d, converts back to RGB with the signalled matrix,
   scores with `ssimulacra2`, sweeps `quality` in steps of 5, runs `aomenc --allintra
@@ -362,8 +379,9 @@ aomenc), `src/enc/api.rs` (qindex table and default `quality`), `docs/parity.md`
 cache and a synthetic one, 1 and 4 threads, each `Speed`); modify `Cargo.toml` (`[[example]]`),
 the `bench` stage of `.github/ci/Dockerfile` (adds `aomenc`, `ssimulacra2` and the corpus cache
 mount, and the `toolchain` stub), `tests/parity/bench.sh` (encoder column, aomenc at matched
-SSIMULACRA2), `docs/benchmarks.md`.
-Then SIMD for the hot kernels the profile names (expected: forward DCT/ADST, SSE, SAD), each in
+SSIMULACRA2), `tests/parity/profile.sh` and the `profile` stage (an encoder profile of
+`encbench`, as the decoder has), `docs/benchmarks.md`.
+Then SIMD for the hot kernels the encoder profile names (expected: forward DCT/ADST, SSE, SAD), each in
 `src/simd/<kernel>/{avx2,neon}.rs` with the cross-tier parity test and a fuzz target, one PR per
 kernel, kept only at about 1% or more gain.
 
@@ -376,7 +394,8 @@ kernel, kept only at about 1% or more gain.
 
 **Files:** Create `tests/fuzz/fuzz_targets/encode.rs` (image from fuzz bytes, up to 256x256,
 every layout and depth; encode; decode; equal to reconstruction), modify `tests/fuzz/Cargo.toml`
-(`[[bin]] encode`, `features = ["fuzzing"]` on the `av1` dependency), `fuzz.yml` matrix,
+(`[[bin]] encode`; the `av1` dependency already has `features = ["fuzzing"]`),
+`.github/ci/Dockerfile` (the `toolchain` fuzz-target loop), `fuzz.yml` matrix,
 `README.md` (encoder quick start with explicit `Limits`, still within about 60 lines),
 `docs/limits.md`, `docs/threading.md`, `docs/fuzzing.md`, `NOTICE` (ported libaom pieces).
 
