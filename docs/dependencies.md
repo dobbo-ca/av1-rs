@@ -17,3 +17,7 @@ The crate depends on `isobmff` (our container parser, pinned by rev) and otherwi
     path, after dav1d's `src/msac.c`.
   - `src/coef.rs`: the padded levels array behind the `coeff_base` and `coeff_br` contexts and the linked list of nonzero positions of the sign pass,
     after dav1d's `src/recon_tmpl.c` (`decode_coefs`).
+- libaom (BSD-2-Clause, Copyright (c) 2016, Alliance for Open Media; also the AOMedia Patent
+  License 1.0). Ported part, listed in NOTICE and named in the file:
+  - `src/enc/symbol.rs`: the range encoder (interval update, renormalisation into a pre-carry
+    buffer, final flush, carry propagation), after `aom_dsp/entenc.c` (`od_ec_enc`).

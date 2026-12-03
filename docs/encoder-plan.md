@@ -133,7 +133,8 @@ CI oracles: dav1d, aomdec, aomenc, libjxl `ssimulacra2`, in `.github/ci/Dockerfi
 
 ### Task 3: Range encoder and symbol costs
 
-**Files:** Create `src/enc/symbol.rs`, `src/enc/cost.rs`.
+**Files:** Create `src/enc/symbol.rs`, `src/enc/cost.rs`. Modify `NOTICE`,
+`docs/dependencies.md` (the libaom port), `src/symbol.rs` (`cur` becomes `pub(crate)`).
 
 **Interfaces:**
 - Consumes: `crate::symbol::{SymbolDecoder, adapt_cdf}`.
