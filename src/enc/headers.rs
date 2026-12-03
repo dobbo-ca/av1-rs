@@ -418,7 +418,7 @@ mod tests {
         match layout {
             Layout::Yuv420 => vec![ci(9, 16, 9, false, 1), ci(2, 2, 2, true, 2)],
             Layout::Yuv444 => vec![ci(1, 13, 0, true, 0), ci(1, 1, 1, false, 0)],
-            Layout::Mono => vec![ci(6, 6, 6, true, 0)],
+            Layout::Mono => vec![ci(6, 6, 6, true, 0), ci(6, 6, 6, false, 0)],
         }
     }
 
@@ -869,5 +869,41 @@ mod tests {
         // 2048 x 72 = 147456: exactly MaxPicSize and MaxHSize of level 2.0.
         assert_eq!(level_for(2048, 72), 0);
         assert_eq!(level_for(2048, 73), 1);
+        // MaxVSize of level 2.0 is 1152, inclusive.
+        assert_eq!(level_for(1, 1152), 0);
+    }
+
+    /// Non-square sizes, so a width/height swap or a `1 << log2` tile count fails.
+    #[test]
+    fn tile_layout_not_square() {
+        let t = |cols_log2, rows_log2| TileLayout {
+            cols_log2,
+            rows_log2,
+        };
+        // Level 3.0 allows 6 tile columns. 640 wide is 10 superblocks: (3, 0) gives tiles of 2
+        // superblocks, thus 5 columns. 480 wide is 8 superblocks: 8 columns.
+        assert!(tile_layout_valid(640, 480, t(3, 0)));
+        assert!(!tile_layout_valid(480, 640, t(3, 0)));
+        // Level 6.0: exactly 16 x 8 = 128 tiles.
+        assert!(tile_layout_valid(8192, 4352, t(4, 3)));
+        // 4096x128 is 64x2 superblocks.
+        let (p, f) = frame_cases()[0];
+        let wide = SeqParams {
+            width: 4096,
+            height: 128,
+            ..p
+        };
+        let h = parse_back(
+            &wide,
+            &FrameParams {
+                tiles: t(2, 1),
+                ..f
+            },
+        );
+        assert_eq!(
+            (h.tile_info.tile_cols_log2, h.tile_info.tile_rows_log2),
+            (2, 1)
+        );
+        assert_eq!((h.tile_info.tile_cols, h.tile_info.tile_rows), (4, 2));
     }
 }
