@@ -296,23 +296,35 @@ prediction inputs that `TileDecoder::transform_block` derives today: `have_above
 (`get_filter_type` / `is_smooth`) and `compute_tx_type` (chroma transform type from the chroma
 mode). The encoder calls these; it never re-derives them.
 
+The same commit moves the `BlockDecoded` array with its accessors and
+`clear_block_decoded_flags`, which the encoder keeps per superblock as the decoder does.
+
 **Interfaces:**
-- Produces: `pub(crate) fn lambda(base_q_idx: u8, bit_depth: u8) -> u64` (fixed point, 1/512 bit
-  units, `lambda ~ 0.6 * ac_q^2` scaled per bit depth, table generated as `const`);
-  `pub(crate) fn rd_cost(sse: u64, rate: u32, lambda: u64) -> u64`;
+- Produces: `pub(crate) fn lambda(base_q_idx: u8, bit_depth: u8) -> u64` (fixed point: the SSE
+  one bit is worth, in 1/256; `(3.3 + 0.0015 * qindex) * ac_q^2 / 2048`, libaom's key frame
+  multiplier over its distortion scale, computed in integers from the decoder's `ac_q` table of
+  the bit depth, which is a `static`, so not a `const` table);
+  `pub(crate) fn rd_cost(sse: u64, rate: u32, lambda: u64) -> u64` (`(sse << 17) + lambda *
+  rate`, rate in 1/512 bit);
   `mode::search_luma(...)` over DC, the 8 directional modes (V, H, D45, D135, D113, D157, D203, D67) with angle delta -3..3, SMOOTH, SMOOTH_V,
-  SMOOTH_H, PAETH; `mode::search_chroma(...)` adds UV_CFL_PRED with alpha search.
+  SMOOTH_H, PAETH; `mode::search_chroma(...)` adds UV_CFL_PRED, whose alphas are the
+  least-squares fit of the source chroma by the luma reconstruction (one candidate, not a search
+  over all alphas).
   Each candidate is predicted by `crate::predict`, transformed, quantized, costed; the winner is
-  re-run into the reconstruction.
-- Before the search feeds candidate levels to `write_coeffs`, its contract (eob within the scan,
+  re-run into the reconstruction. A trial updates the above / left coefficient contexts and
+  `BlockDecoded` as the coded block will (so a block of several transform blocks is costed
+  exactly) and puts them back after.
+- Before `write_coeffs` writes anything, its contract (eob within the scan,
   luma `tx_type` in the set, a nonzero level at `scan[eob - 1]`, levels below the 20-bit Golomb
-  limit) is checked and a breach returns an error instead of a silently wrong stream.
-- [ ] **Step 1: Tests.** `rd_picks_vertical`: an image of vertical stripes: in most blocks the chosen
+  limit) is checked and a breach returns an error instead of a silently wrong stream:
+  `write_coeffs` returns `Result<u8, Error>`, and `coeff_cost` also returns the context word.
+- [ ] **Step 1: Tests.** `rd_picks_vertical` (a crate test in `src/enc/mode.rs`, which records
+  the predictions): an image of vertical stripes: in most blocks the chosen
   luma prediction equals the V_PRED prediction (V_PRED and PAETH both give it there, and PAETH
   can cost fewer bits, so the test compares predictions, not modes);
   `rd_cost_drops`: on the structured synthetic images (gradients, edges, stripes;
   not noise), `EncodeStats::rd_cost` (sum of `D + lambda * R` over the chosen blocks, same
-  lambda) with RD is at most 1.01x that with `DebugHooks { fixed_modes: true, .. }` on every
+  lambda; `R` the mode and coefficient symbols, `D` the SSE of all planes) with RD is at most 1.01x that with `DebugHooks { fixed_modes: true, .. }` on every
   image and below 0.9x on the sum (the fixed choice is one of the RD candidates; 1% allows for
   CDF path effects); round trip still exact. This task adds `rd_cost: u64` to `EncodeStats`.
 - [ ] **Steps 2-5:** Push fails; implement; green; commit `enc: RD intra mode decision`.

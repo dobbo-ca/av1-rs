@@ -95,7 +95,6 @@ pub struct DebugHooks {
     /// Sets the cancel flag after this many superblock rows (counted over all tiles).
     pub cancel_after_sb_rows: Option<u32>,
     /// `DC_PRED`, the largest transform size and `DCT_DCT` for every block.
-    #[allow(dead_code)] // every decision is fixed until the mode search (Task 7)
     pub fixed_modes: bool,
     /// `PARTITION_NONE` at 64x64 plus the forced splits at the frame edges.
     #[allow(dead_code)] // every decision is fixed until the partition search (Task 8)
@@ -166,18 +165,18 @@ pub fn encode(
     limits: &Limits,
     cancel: &AtomicBool,
 ) -> Result<Encoded, Error> {
-    encode_frame(img, opts, limits, cancel, &DebugHooks::default()).map(|(e, _)| e)
+    encode_frame(img, opts, limits, cancel, &DebugHooks::default()).map(|(e, _, _)| e)
 }
 
 /// [`encode`] with test hooks; also returns the frame state, whose `CurrFrame` is the
-/// reconstruction.
+/// reconstruction, and the sum of the RD cost of the coded blocks.
 pub(crate) fn encode_frame(
     img: &Image<'_>,
     opts: &EncodeOptions,
     limits: &Limits,
     cancel: &AtomicBool,
     hooks: &DebugHooks,
-) -> Result<(Encoded, FrameState), Error> {
+) -> Result<(Encoded, FrameState, u64), Error> {
     // Nothing is read or allocated for an image over the limits.
     if img.width > limits.max_width {
         return Err(Error::WidthLimit);
@@ -244,11 +243,15 @@ pub(crate) fn encode_frame(
         .try_reserve_exact(num_tiles)
         .map_err(|_| Error::OutOfMemory)?;
     let mut sb_rows = 0;
+    let mut rd_cost = 0u64;
     // Tiles run one after the other on the calling thread.
     for t in 0..num_tiles {
         let (row, col) = (t / ti.tile_cols, t % ti.tile_cols);
-        let te = TileEncoder::new(row, col, &frame_cdf, &mut fs, &fh, &seq, img)?;
-        tiles.push(te.encode_tile(cancel, hooks.cancel_after_sb_rows, &mut sb_rows)?);
+        let mut te = TileEncoder::new(row, col, &frame_cdf, &mut fs, &fh, &seq, img)?;
+        te.fixed_modes = hooks.fixed_modes;
+        let (bytes, rd) = te.encode_tile(cancel, hooks.cancel_after_sb_rows, &mut sb_rows)?;
+        tiles.push(bytes);
+        rd_cost = rd_cost.saturating_add(rd);
     }
     if cancel.load(Ordering::Relaxed) {
         return Err(Error::Cancelled);
@@ -303,7 +306,7 @@ pub(crate) fn encode_frame(
         sequence_header,
         av1c: av1c(&sp)?,
     };
-    Ok((encoded, fs))
+    Ok((encoded, fs, rd_cost))
 }
 
 #[cfg(test)]

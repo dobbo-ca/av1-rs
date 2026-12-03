@@ -525,7 +525,7 @@ impl TileDecoder<'_> {
             cols,
             tx_sz as u8,
         );
-        crate::ctx::set_tx_block_decoded(&mut self.block_decoded, plane, sb, tx_sz);
+        crate::ctx::set_tx_block_decoded(&mut self.block_decoded, plane, sb, tx_sz, true);
         Ok(())
     }
 

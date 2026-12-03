@@ -2,7 +2,7 @@
 //! reconstruction, sample for sample; and the input and limit checks. Images are synthetic.
 //! `examples/encx.rs` repeats these images for the oracle job; keep the two sets the same.
 
-use av1::fuzzing::{DebugHooks, encode_debug};
+use av1::fuzzing::{DebugHooks, EncodeStats, encode_debug};
 use av1::{
     ColorInfo, EncodeOptions, Error, Format, Image, Layout, Limits, Options, PlaneData, encode,
 };
@@ -70,10 +70,18 @@ fn image<'a>(w: u32, h: u32, bit_depth: u8, layout: Layout, planes: &'a [Vec<u16
 /// Encodes `img`, decodes the output and checks that the decode equals the reconstruction,
 /// which it returns.
 fn round_trip(img: &Image<'_>, opts: &EncodeOptions) -> Vec<Vec<u16>> {
+    round_trip_with(img, opts, &DebugHooks::default()).0
+}
+
+/// [`round_trip`] with test `hooks`; also returns what the encode measured.
+fn round_trip_with(
+    img: &Image<'_>,
+    opts: &EncodeOptions,
+    hooks: &DebugHooks,
+) -> (Vec<Vec<u16>>, EncodeStats) {
     let cancel = AtomicBool::new(false);
     let limits = Limits::default();
-    let (enc, recon, _) =
-        encode_debug(img, opts, &limits, &cancel, &DebugHooks::default()).unwrap();
+    let (enc, recon, stats) = encode_debug(img, opts, &limits, &cancel, hooks).unwrap();
     assert_eq!(&enc.obus[..2], &[0x12, 0x00], "temporal delimiter first");
     assert_eq!(enc.sample(), &enc.obus[2..]);
     assert_eq!(
@@ -81,7 +89,9 @@ fn round_trip(img: &Image<'_>, opts: &EncodeOptions) -> Vec<Vec<u16>> {
         &enc.sequence_header[..]
     );
     // The same bytes come out of `encode`.
-    assert_eq!(encode(img, opts, &limits, &cancel).unwrap(), enc);
+    if *hooks == DebugHooks::default() {
+        assert_eq!(encode(img, opts, &limits, &cancel).unwrap(), enc);
+    }
     let frames = av1::decode(
         &enc.obus,
         Format::Section5,
@@ -108,7 +118,77 @@ fn round_trip(img: &Image<'_>, opts: &EncodeOptions) -> Vec<Vec<u16>> {
         };
         assert_eq!(&got, r, "{what} plane {i}");
     }
-    recon
+    (recon, stats)
+}
+
+/// The structured synthetic images of the RD tests (smooth gradients, edges, stripes; no
+/// noise), as `f(plane, x, y)` at 8 bit.
+type Gen = fn(usize, usize, usize) -> u16;
+const STRUCTURED: [(&str, Gen); 5] = [
+    ("gradient", |p, x, y| (20 + x + y / 2 + p * 10) as u16),
+    ("edge", |p, x, y| {
+        if x > y {
+            200 - p as u16 * 20
+        } else {
+            40 + p as u16 * 20
+        }
+    }),
+    ("vstripes", |_, x, _| if x / 6 % 2 == 0 { 60 } else { 190 }),
+    ("hstripes", |p, _, y| {
+        if y / 5 % 2 == 0 {
+            60 + p as u16 * 10
+        } else {
+            190
+        }
+    }),
+    ("box", |p, x, y| {
+        if (24..88).contains(&x) && (40..100).contains(&y) {
+            180 - p as u16 * 30
+        } else {
+            50 + p as u16 * 30
+        }
+    }),
+];
+
+/// On the structured images, the RD cost (`EncodeStats::rd_cost`, the same lambda) of the mode
+/// search is at most 1.01 times that of the fixed `DC_PRED` decisions on every image (the
+/// fixed choice is one of the candidates; the 1% allows for the CDFs adapting along a
+/// different path) and below 0.9 times on the sum. Both round trip exactly.
+#[test]
+fn rd_cost_drops() {
+    let (w, h) = (128u32, 128u32);
+    let (mut sum_rd, mut sum_fixed) = (0u64, 0u64);
+    let mut ratios = Vec::new();
+    for (name, f) in STRUCTURED {
+        for (layout, bit_depth) in [(Layout::Yuv420, 8u8), (Layout::Yuv444, 10)] {
+            let scale = 1u16 << (bit_depth - 8);
+            let planes = make_planes(w, h, layout, |p, x, y| f(p, x, y) * scale);
+            let img = image(w, h, bit_depth, layout, &planes);
+            let opts = EncodeOptions::default();
+            let (_, rd) = round_trip_with(&img, &opts, &DebugHooks::default());
+            let fixed_hooks = DebugHooks {
+                fixed_modes: true,
+                ..DebugHooks::default()
+            };
+            let (_, fixed) = round_trip_with(&img, &opts, &fixed_hooks);
+            let what = format!("{name} {layout:?} {bit_depth}-bit");
+            let ratio = rd.rd_cost as f64 / fixed.rd_cost as f64;
+            ratios.push(format!("{what}: {ratio:.3}"));
+            assert!(
+                u128::from(rd.rd_cost) * 100 <= u128::from(fixed.rd_cost) * 101,
+                "{what}: RD {} fixed {} ({ratio:.3}); {ratios:?}",
+                rd.rd_cost,
+                fixed.rd_cost
+            );
+            sum_rd += rd.rd_cost;
+            sum_fixed += fixed.rd_cost;
+        }
+    }
+    eprintln!("rd_cost ratios: {ratios:?}");
+    assert!(
+        u128::from(sum_rd) * 10 < u128::from(sum_fixed) * 9,
+        "sum: RD {sum_rd} fixed {sum_fixed}; {ratios:?}"
+    );
 }
 
 #[test]

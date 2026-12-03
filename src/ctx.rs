@@ -833,13 +833,14 @@ pub(crate) fn have_below_left(
     block_decoded_at(bd, plane, sb.0 + step_y, sb.1 - 1)
 }
 
-/// The end of spec 5.11.35: `BlockDecoded` set for the transform block of size `tx_sz` at
-/// `sub_block_mi` (`sb`, not negative).
+/// The end of spec 5.11.35: `BlockDecoded` set to `value` (true there) for the transform
+/// block of size `tx_sz` at `sub_block_mi` (`sb`, not negative).
 pub(crate) fn set_tx_block_decoded(
     bd: &mut BlockDecoded,
     plane: usize,
     sb: (i32, i32),
     tx_sz: usize,
+    value: bool,
 ) {
     let step_x = TX_WIDTH[tx_sz] >> MI_SIZE_LOG2;
     let step_y = TX_HEIGHT[tx_sz] >> MI_SIZE_LOG2;
@@ -849,7 +850,7 @@ pub(crate) fn set_tx_block_decoded(
     };
     for r in p.iter_mut().skip(bd_row).take(step_y) {
         let end = (bd_col + step_x).min(r.len());
-        fill_cols(&mut r[bd_col.min(end)..end], true);
+        fill_cols(&mut r[bd_col.min(end)..end], value);
     }
 }
 
