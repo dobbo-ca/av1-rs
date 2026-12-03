@@ -19,7 +19,7 @@ for o in "$W"/*.obu; do
   n=$((n + 1))
   dav1d -q --threads 1 --demuxer section5 -i "$o" -o "$W/$s.dav1d.yuv" 2>"$W/err" \
     || echo "$s: dav1d failed: $(head -c 160 "$W/err" | tr '\n' ' ')" >> "$W/diff"
-  aomdec --rawvideo --obu -o "$W/$s.aomdec.yuv" "$o" 2>"$W/err" \
+  aomdec --rawvideo -o "$W/$s.aomdec.yuv" "$o" 2>"$W/err" \
     || echo "$s: aomdec failed: $(head -c 160 "$W/err" | tr '\n' ' ')" >> "$W/diff"
   for t in dav1d aomdec; do
     r=$(cmp "$W/$s.$t.yuv" "$W/$s.recon.yuv" 2>&1) || echo "$s: $t differs from the reconstruction: $r" >> "$W/diff"
