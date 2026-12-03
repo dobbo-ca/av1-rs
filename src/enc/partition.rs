@@ -511,6 +511,16 @@ mod tests {
                 BLOCK_32X32,
                 "corner, {speed:?}: {s:?}"
             );
+            // The encoder's speed reaches the search: no block under the speed's smallest
+            // side (the 64x64 image has no frame edge to force one), and `Default` isolates
+            // the 8x8 texture in a block under 16.
+            let side = |b: &u8| BLOCK_WIDTH[usize::from(*b)].min(BLOCK_HEIGHT[usize::from(*b)]);
+            let min = s.iter().map(side).min().unwrap_or(0);
+            match speed {
+                Speed::Fast => assert!(min >= 16, "corner, Fast: {s:?}"),
+                Speed::Default => assert_eq!(min, 8, "corner, Default: {s:?}"),
+                Speed::Slow => {}
+            }
         }
         let s = mi_sizes(corner, Speed::Default, true);
         let n = s.iter().filter(|&&b| usize::from(b) == BLOCK_64X64).count();
@@ -559,6 +569,22 @@ mod tests {
                             _ => 4,
                         };
                         assert_eq!(n, want, "{speed:?} {b}: {parts:?}");
+                        // Every single candidate inside the frame is NONE, forced or not.
+                        if n == 1 {
+                            assert_eq!(parts, &[PARTITION_NONE], "{speed:?} {b}");
+                        }
+                    } else {
+                        let edge = if has_rows {
+                            PARTITION_VERT
+                        } else {
+                            PARTITION_HORZ
+                        };
+                        let want: &[usize] = if side(PARTITION_SUBSIZE[PARTITION_SPLIT][b]) >= min {
+                            &[edge, PARTITION_SPLIT]
+                        } else {
+                            &[PARTITION_SPLIT]
+                        };
+                        assert_eq!(parts, want, "{speed:?} {b} edge");
                     }
                 }
             }
