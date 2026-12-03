@@ -119,7 +119,10 @@ CI oracles: dav1d, aomdec, aomenc, libjxl `ssimulacra2`, in `.github/ci/Dockerfi
   `level_for_table`: `level_for(1920, 1080) == 8` (level 4.0), `level_for(4000, 3000) == 16`
   (6.0), `level_for(65536, 65536) == 31`. `frame_header_parses`: a header written for a 64x64
   still parses with `crate::header` and gives back `base_q_idx`, deltas, LF and CDEF fields.
-- [ ] **Step 2:** Push; expect the four tests to fail to compile.
+  `av1c_matches`: for each `SeqParams` case above, `isobmff`'s `Av1c` parse of `av1c(p)` gives
+  the profile, level, high bit depth, monochrome, subsampling and chroma sample position of
+  the sequence header.
+- [ ] **Step 2:** Push; expect the five tests to fail to compile.
 - [ ] **Step 3:** Implement the interfaces above. Field order follows spec 5.5 and 5.9 exactly.
 - [ ] **Step 4:** Push; CI `test` green.
 - [ ] **Step 5:** Commit `enc: bit writer, OBU framing, sequence and frame headers`.
@@ -135,7 +138,7 @@ CI oracles: dav1d, aomdec, aomenc, libjxl `ssimulacra2`, in `.github/ci/Dockerfi
     `symbol(&mut self, s: usize, cdf: &mut [u16])` (encodes, then `adapt_cdf` unless disabled),
     `bool(&mut self, b: bool)`, `literal(&mut self, n: u32, v: u32)`,
     `finish(self) -> Vec<u8>` (spec 8.2.4 exit padding so `SymbolDecoder::exit` returns true).
-    Structure of libaom `od_ec_enc` (BSD-2, ported pieces named in NOTICE).
+    Structure of libaom `od_ec_enc` (BSD-2); NOTICE names the ported pieces in this same PR.
   - `pub(crate) fn symbol_cost(cdf: &[u16], s: usize) -> u32`: cost in 1/512 bit from the
     probability the CDF gives `s` (table of `-log2(p) * 512` over 15-bit probabilities in
     `const` integers; no float at run time).
@@ -143,7 +146,7 @@ CI oracles: dav1d, aomdec, aomenc, libjxl `ssimulacra2`, in `.github/ci/Dockerfi
 - [ ] **Step 1: Tests.** `range_round_trip`: 200 xorshift streams of up to 5000 mixed operations
   (symbols on CDFs of size 2..16 taken from the default tables, bools, literals); decode with
   `SymbolDecoder`; same values, same final CDFs, `exit()` true. Also with
-  `disable_cdf_update = true`. `cost_monotone`: cost decreases as probability grows, cost of
+  `disable_cdf_update = true`. `cost_monotone`: cost does not increase as probability grows, cost of
   p = 1/2 is 512.
 - [ ] **Step 2:** Push; fails. **Step 3:** Implement. **Step 4:** Push; green.
 - [ ] **Step 5:** Commit `enc: range encoder and symbol costs`.
@@ -278,12 +281,14 @@ mode). The encoder calls these; it never re-derives them.
 - Produces: `pub(crate) fn lambda(base_q_idx: u8, bit_depth: u8) -> u64` (fixed point, 1/512 bit
   units, `lambda ~ 0.6 * ac_q^2` scaled per bit depth, table generated as `const`);
   `pub(crate) fn rd_cost(sse: u64, rate: u32, lambda: u64) -> u64`;
-  `mode::search_luma(...)` over DC, V, H, D45..D203 with angle delta -3..3, SMOOTH, SMOOTH_V,
+  `mode::search_luma(...)` over DC, the 8 directional modes (V, H, D45, D135, D113, D157, D203, D67) with angle delta -3..3, SMOOTH, SMOOTH_V,
   SMOOTH_H, PAETH; `mode::search_chroma(...)` adds UV_CFL_PRED with alpha search.
   Each candidate is predicted by `crate::predict`, transformed, quantized, costed; the winner is
   re-run into the reconstruction.
-- [ ] **Step 1: Tests.** `rd_picks_vertical`: an image of vertical stripes chooses V_PRED in
-  most blocks; `rd_cost_drops`: on the structured synthetic images (gradients, edges, stripes;
+- [ ] **Step 1: Tests.** `rd_picks_vertical`: an image of vertical stripes: in most blocks the chosen
+  luma prediction equals the V_PRED prediction (V_PRED and PAETH both give it there, and PAETH
+  can cost fewer bits, so the test compares predictions, not modes);
+  `rd_cost_drops`: on the structured synthetic images (gradients, edges, stripes;
   not noise), `EncodeStats::rd_cost` (sum of `D + lambda * R` over the chosen blocks, same
   lambda) with RD is at most 1.01x that with `DebugHooks { fixed_modes: true, .. }` on every
   image and below 0.9x on the sum (the fixed choice is one of the RD candidates; 1% allows for
@@ -317,7 +322,7 @@ to eob; grown with `try_reserve_exact` after a ledger charge, so the capacity is
 - Two passes (design "Encoder structure"): pass 1 decides and reconstructs into `FrameState`;
   then the filter search; pass 2 writes the symbols, `cdef_idx` included. Tasks 4 to 8 write in
   one pass with LF and CDEF off; this task splits them.
-- Deblock: search `loop_filter_level[0..2]` by SSE after `crate::lf` on the reconstruction.
+- Deblock: search `loop_filter_level[0..3]` (luma vertical, luma horizontal, U, V) by SSE after `crate::lf` on the reconstruction.
   CDEF: `cdef_bits` 0..3, strengths by SSE per 64x64 after `crate::cdef`.
 - Tiles (`pub(crate) fn tile_layout(width: u32, height: u32, level: u8) -> TileLayout`): start at
   `minLog2TileCols` and `minLog2Tiles` of spec 5.9.15 (as `src/header.rs` computes them), add
@@ -326,7 +331,7 @@ to eob; grown with `try_reserve_exact` after a ledger charge, so the capacity is
 - Cancel checked per superblock row per tile and before each filter stage.
 - [ ] **Step 1: Tests.** `threads_same_bytes` (Review Focus 5) on a 2048x1536 image.
   `cancel_returns_cancelled`: flag set before the call, and `DebugHooks { cancel_after_sb_rows:
-  Some(1), .. }`: `Err(Cancelled)`. `encode_alloc_peak` (as the decoder's alloc tests: the
+  Some(1), .. }` on a 1024x1024 image (several superblock rows per tile): `Err(Cancelled)`. `encode_alloc_peak` (as the decoder's alloc tests: the
   ledger pool can let a smaller budget pass, so no exact threshold): for `max_alloc` in
   {8, 32, 128} MiB and `max_threads` in {1, 2, 4}, every call either succeeds with
   `ledger_peak <= max_alloc` or fails with `AllocLimit`; 8 MiB on 2048x1536 fails; 128 MiB
