@@ -48,6 +48,7 @@ back raw in `AvifImage::transforms`; `Options { apply_transforms: true, .. }` ap
 ## Docs
 
 - [docs/design.md](docs/design.md): method (spec-literal), modules, pipeline
+- [docs/encoder.md](docs/encoder.md), [docs/encoder-plan.md](docs/encoder-plan.md): intra encoder design and plan (in progress)
 - [docs/parity.md](docs/parity.md): oracles (dav1d, aomdec), corpus, gates, results
 - [docs/fuzzing.md](docs/fuzzing.md), [docs/dependencies.md](docs/dependencies.md)
 - [docs/threading.md](docs/threading.md), [docs/limits.md](docs/limits.md)

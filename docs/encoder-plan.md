@@ -1,0 +1,422 @@
+# AV1 Intra Encoder Implementation Plan
+
+> Each task is one PR. Steps use checkbox (`- [ ]`) syntax for tracking.
+
+**Goal:** An AV1 intra encoder in this crate (`av1::encode`) whose output decodes bit-exactly in
+av1-rs, dav1d and aomdec, meets SSIMULACRA2 >= 80 by default, and runs under `Limits` and cancel.
+
+**Architecture:** `src/enc/` beside the decoder. The encoder decides modes, transforms and filter
+strengths; its reconstruction calls the decoder's own prediction, dequantization, inverse
+transform, deblocking and CDEF code, so reconstruction equals decoder output by construction.
+Each task below is one PR.
+
+**Tech Stack:** Rust 1.99.1, edition 2024, std only (plus the existing `isobmff` dependency).
+CI oracles: dav1d, aomdec, aomenc, libjxl `ssimulacra2`, in `.github/ci/Dockerfile` stages.
+
+**Spec:** `docs/encoder.md` (design), the AV1 specification (`docs/design.md` names the version).
+
+## Global Constraints
+
+- No local builds: every "run" step means push the branch and read CI (`gh run watch`,
+  `gh run view --log-failed`). Locally only edit, `cargo fmt`, git and gh. No interpreters.
+- No C, no FFI, no `-sys` crate, no new `[dependencies]` entry. One `[dev-dependencies]` entry
+  is allowed, for the quality example only: our own `png` (`dobbo-ca/png-rs`, pinned by rev).
+- Non-test code: no `unwrap`, `expect`, `panic!`, indexing that input can push out of bounds;
+  `checked_*` on size arithmetic; `try_reserve_exact` after a ledger charge for every buffer that
+  scales with the image.
+- `unsafe` only in `src/simd` load/store helpers and dispatch, as today (`docs/safety.md`).
+- Every decision is integer arithmetic; output bytes are equal for every `max_threads`, SIMD
+  tier and architecture.
+- Spec names: spec syntax elements and constants keep their spec names (`docs/design.md`).
+- The reconstruction never re-implements a decoder process: it calls `crate::predict`,
+  `crate::recon`, `crate::transform`, `crate::lf`, `crate::cdef`.
+- Public text names no internal project, host or decision doc.
+- Branch `enc-<topic>-<4 hex>`, squash-merge, `git branch --show-current` before every commit.
+- CI runs `cargo clippy --all-targets -- -D warnings`: a module whose items only tests use until a
+  later task carries `#![allow(dead_code)]` (as `src/seq.rs` does). The task that gives the
+  module's last item a non-test caller removes its allow (for example `cost.rs` in Task 7).
+  Task 12 checks that no `src/enc` module keeps one.
+- Encoder integration tests need the reconstruction, which only the `fuzzing` feature exposes
+  (`av1::fuzzing::encode_debug`, Task 4). `tests/encode.rs` and `examples/encx.rs` are declared
+  in `Cargo.toml` with `required-features = ["fuzzing"]`, and Task 4 adds
+  `cargo test --locked --features fuzzing --test encode` (both SIMD tiers) to the `test` and
+  `arm64` steps of `.github/ci/Dockerfile`.
+- Every target declared in `Cargo.toml` (`[[test]]`, `[[example]]`) or `tests/fuzz/Cargo.toml`
+  (`[[bin]]`) must exist when the Dockerfile `toolchain` stage runs `cargo fetch` on the
+  manifests alone: the task that declares one adds it to the stub line of that stage
+  (`mkdir -p` its directory, `touch` the file, as the fuzz-target loop does) and to the same
+  `rm -rf`. This includes Task 11's SIMD fuzz targets and Task 12's `encode` target.
+- A new dependency (Task 10's `png` dev-dependency) updates `Cargo.lock` with
+  `cargo generate-lockfile` (allowed locally) and `docs/dependencies.md` in the same PR.
+
+## Review Focus
+
+1. Odd sizes (1x1, 1x65, 65x1, 4:2:0 with odd width or height): must encode and round-trip
+   exactly. Test: `round_trip_odd_sizes` in Task 4, extended in Task 5.
+2. Samples above `(1 << bit_depth) - 1`, a plane shorter than `stride * (height - 1) + width`,
+   stride below width, U/V non-empty for `Mono`, width or height 0 or above 65536 (with
+   `max_width` raised), CICP (1, 13, 0) or matrix 0 with a layout other than `Yuv444`,
+   (1, 13, 0) with `color_range = false`, `chroma_sample_position` above 2, `quality` above 100:
+   `Err(InvalidInput)`, no panic. Test: `invalid_input_is_an_error` in Task 4.
+3. An image over `max_width`, `max_height` or `max_pixels`: the limit error before any
+   allocation. Test: `limits_checked_before_alloc` in Task 4.
+4. Cancel set before or during the call: `Err(Cancelled)`, no partial output. Test:
+   `cancel_returns_cancelled` in Task 9.
+5. `max_threads` 0, 1, 2 and default: byte-identical output. Test: `threads_same_bytes` in Task 9.
+
+---
+
+### Task 1: Design note and plan (this PR)
+
+**Files:** Create `docs/encoder.md`, `docs/encoder-plan.md`; modify `README.md` (one line in
+"Docs" linking `docs/encoder.md`).
+
+- [ ] Push; CI `test` is green (docs only). Squash-merge after verify review.
+
+### Task 2: Bit writer, OBUs, headers
+
+**Files:**
+- Create: `src/enc/mod.rs` (module root only, `pub(crate)`), `src/enc/bitwriter.rs`,
+  `src/enc/headers.rs`
+- Modify: `src/lib.rs` (`mod enc;`)
+- Test: unit tests in each file
+
+**Interfaces:**
+- Produces:
+  - `pub(crate) struct BitWriter` with `new() -> Self`, `f(&mut self, n: u32, v: u64)`,
+    `su(&mut self, n: u32, v: i32)`,
+    `leb128(&mut self, v: u64)`, `trailing_bits(&mut self)` (spec 5.3.4),
+    `bit_len(&self) -> usize`, `into_bytes(self) -> Vec<u8>`.
+  - `pub(crate) fn write_obu(out: &mut Vec<u8>, obu_type: u8, payload: &[u8]) -> Result<(), Error>`
+    (`obu_has_size_field = 1`, no extension).
+  - `pub(crate) struct SeqParams { width: u32, height: u32, bit_depth: u8, layout: Layout,
+    color: ColorInfo, still_picture: bool }` and
+    `pub(crate) fn sequence_header(p: &SeqParams) -> Vec<u8>` (payload, no OBU header;
+    `Encoded::sequence_header` is this payload wrapped by `write_obu`).
+    `chroma_sample_position` is written only for 4:2:0 (else 0 is implied).
+    `reduced_still_picture_header = still_picture`; `use_128x128_superblock = 0`;
+    `enable_filter_intra = 0`, `enable_intra_edge_filter = 1`, `enable_cdef = 1`,
+    `enable_restoration = 0`, `film_grain_params_present = 0`; `seq_profile` 0 for 4:2:0 and
+    mono, 1 for 4:4:4; `seq_level_idx` from `level_for(width, height)`.
+  - `pub(crate) fn level_for(width: u32, height: u32) -> u8`: the lowest level of spec Annex A
+    table A.1 whose MaxPicSize, MaxHSize and MaxVSize hold; 31 above level 6.3.
+  - `pub(crate) fn av1c(p: &SeqParams) -> [u8; 4]` (AV1-ISOBMFF 2.3.3 first 4 bytes).
+  - `pub(crate) struct FrameParams { base_q_idx: u8, delta_q_u_dc: i8, delta_q_u_ac: i8,
+    loop_filter_level: [u8; 4], loop_filter_sharpness: u8, cdef_damping_minus_3: u8,
+    cdef_bits: u8, cdef_y: [u8; 8], cdef_uv: [u8; 8], tiles: TileLayout }` and
+    `pub(crate) fn frame_header(w: &mut BitWriter, s: &SeqParams, f: &FrameParams)`
+    (KEY_FRAME, show_frame 1, `disable_cdf_update = 0`, `allow_screen_content_tools = 0`,
+    `tx_mode_select = 1`, `reduced_tx_set = 0`, V delta = U delta).
+  - `pub(crate) struct TileLayout { cols_log2: u8, rows_log2: u8 }` (uniform spacing).
+  - `pub enum Layout { Yuv420, Yuv444, Mono }` (public, `src/enc/mod.rs`, re-exported).
+
+- [ ] **Step 1: Tests.** `bitwriter_round_trip`: 1000 xorshift records of (kind, n, value) written
+  by `BitWriter` then read by `crate::bits::BitReader` give the same values (f, su,
+  leb128). `sequence_header_parses`: for each of {8, 10} x {Yuv420, Yuv444, Mono} x
+  {still, not still} x sizes {1x1, 4000x3000, 8192x4352}, `crate::seq` parses the payload and
+  its fields equal `SeqParams` (width-1, bit depth, mono, subsampling, CICP, range, level;
+  `chroma_sample_position` compared for 4:2:0 only).
+  `level_for_table`: `level_for(1920, 1080) == 8` (level 4.0), `level_for(4000, 3000) == 16`
+  (6.0), `level_for(65536, 65536) == 31`. `frame_header_parses`: a header written for a 64x64
+  still parses with `crate::header` and gives back `base_q_idx`, deltas, LF and CDEF fields.
+  `av1c_matches`: for each `SeqParams` case above, `isobmff`'s `Av1c` parse of `av1c(p)` gives
+  the profile, level, high bit depth, monochrome, subsampling and chroma sample position of
+  the sequence header.
+- [ ] **Step 2:** Push; expect the five tests to fail to compile.
+- [ ] **Step 3:** Implement the interfaces above. Field order follows spec 5.5 and 5.9 exactly.
+- [ ] **Step 4:** Push; CI `test` green.
+- [ ] **Step 5:** Commit `enc: bit writer, OBU framing, sequence and frame headers`.
+
+### Task 3: Range encoder and symbol costs
+
+**Files:** Create `src/enc/symbol.rs`, `src/enc/cost.rs`.
+
+**Interfaces:**
+- Consumes: `crate::symbol::{SymbolDecoder, adapt_cdf}`.
+- Produces:
+  - `pub(crate) struct SymbolEncoder` with `new(disable_cdf_update: bool) -> Self`,
+    `symbol(&mut self, s: usize, cdf: &mut [u16])` (encodes, then `adapt_cdf` unless disabled),
+    `bool(&mut self, b: bool)`, `literal(&mut self, n: u32, v: u32)`,
+    `finish(self) -> Vec<u8>` (spec 8.2.4 exit padding so `SymbolDecoder::exit` returns true).
+    Structure of libaom `od_ec_enc` (BSD-2); NOTICE names the ported pieces in this same PR.
+  - `pub(crate) fn symbol_cost(cdf: &[u16], s: usize) -> u32`: cost in 1/512 bit from the
+    probability the CDF gives `s` (table of `-log2(p) * 512` over 15-bit probabilities in
+    `const` integers; no float at run time).
+
+- [ ] **Step 1: Tests.** `range_round_trip`: 200 xorshift streams of up to 5000 mixed operations
+  (symbols on CDFs of size 2..16 taken from the default tables, bools, literals); decode with
+  `SymbolDecoder`; same values, same final CDFs, `exit()` true. Also with
+  `disable_cdf_update = true`. `cost_monotone`: cost does not increase as probability grows, cost of
+  p = 1/2 is 512.
+- [ ] **Step 2:** Push; fails. **Step 3:** Implement. **Step 4:** Push; green.
+- [ ] **Step 5:** Commit `enc: range encoder and symbol costs`.
+
+### Task 4: First valid frame (fixed decisions) and the public API
+
+Every 64x64 superblock: PARTITION_NONE down to the frame edge rules of spec 5.11.4 (forced
+splits at the edges), DC_PRED luma and chroma, `skip = 1` (no residual), CDEF and LF off. The
+image is the DC prediction only, but every header, partition and mode symbol path is exercised.
+
+**Files:**
+- Create: `src/enc/tile.rs`, `src/enc/api.rs`
+- Create: `src/ctx.rs` (context derivations moved out of `TileDecoder`)
+- Modify: `src/enc/mod.rs`, `src/lib.rs` (re-exports), `src/fuzzing.rs` (`encode_debug`,
+  `DebugHooks`, `EncodeStats`), `src/error.rs` (`InvalidInput`), `src/ledger.rs` (`peak` cfg),
+  `src/tile.rs` (calls `src/ctx.rs`), `Cargo.toml` (`[[test]] encode`, `required-features`),
+  `.github/ci/Dockerfile` (feature test step; stub `tests/encode.rs` in `toolchain`)
+- Test: `tests/encode.rs`
+
+**Interfaces:**
+- Consumes: Tasks 2 and 3; `crate::predict::predict_intra`; `crate::cdf::CdfContext` defaults
+  for `base_q_idx`; `crate::ledger::Ledger`.
+- Produces (public):
+  ```rust
+  pub struct Image<'a> { pub width: u32, pub height: u32, pub bit_depth: u8, pub layout: Layout,
+      pub planes: [&'a [u16]; 3], pub strides: [usize; 3], pub color: ColorInfo }
+  pub enum Speed { Slow, Default, Fast }            // Default = Default
+  pub struct EncodeOptions { pub quality: u8, pub speed: Speed, pub still_picture: bool }
+                                                     // Default: quality from Task 10 (75 until then), Default, true
+  // Until Task 10: base_q_idx = 255 - quality * 254 / 100 (100 -> 1, 0 -> 255), monotone.
+  pub struct Encoded { pub obus: Vec<u8>, pub sequence_header: Vec<u8>, pub av1c: [u8; 4] }
+  impl Encoded { pub fn sample(&self) -> &[u8] }  // obus without the 2-byte temporal delimiter
+  pub fn encode(img: &Image, opts: &EncodeOptions, limits: &Limits, cancel: &AtomicBool)
+      -> Result<Encoded, Error>;
+  ```
+- Produces (feature `fuzzing`, in `av1::fuzzing`, for tests, examples, fuzz):
+  ```rust
+  pub struct DebugHooks { pub cancel_after_sb_rows: Option<u32>, // sets cancel after N sb rows (all tiles)
+      pub fixed_modes: bool,      // DC_PRED, largest tx, DCT_DCT (the Task 4/5 path)
+      pub fixed_partition: bool } // PARTITION_NONE at 64x64 plus the forced edge splits
+  pub struct EncodeStats { pub ledger_peak: usize, pub max_live_threads: usize }
+  pub fn encode_debug(img: &Image, opts: &EncodeOptions, limits: &Limits, cancel: &AtomicBool,
+      hooks: &DebugHooks) -> Result<(Encoded, Vec<Vec<u16>>, EncodeStats), Error>;
+  ```
+  The `Vec<Vec<u16>>` is the reconstruction planes, cropped to the image, rows packed.
+  `encode` calls the same internal function with default hooks. `max_live_threads` is counted
+  by an `AtomicUsize` the encoder's tile scheduler increments on worker entry.
+  `ledger_peak` reads `Ledger::peak`, whose `#[cfg(test)]` (`src/ledger.rs`) this task widens
+  to `#[cfg(any(test, feature = "fuzzing"))]`.
+- Consumes from the decoder: `FrameState` (`src/frame.rs`) to store decisions, and the
+  `crate::seq` / `crate::header` parsers to turn the written headers into the `SequenceHeader` /
+  `FrameHeader` the decoder processes take. The context derivations the encoder needs (Task 4:
+  partition, skip, intra mode and `tx_depth_ctx` contexts, because `tx_mode_select = 1` codes
+  `tx_depth` for every intra block above 4x4 even when `skip` is set; Task 5: `get_tx_set`, `all_zero_ctx`, `dc_sign_ctx` and the
+  coefficient base / range contexts) are methods on `TileDecoder` today (`src/tile.rs`,
+  `src/coef.rs`) and read its fields. Each task first moves the ones it needs into free
+  `pub(crate)` functions in `src/ctx.rs` that take the frame header values and the context
+  arrays as arguments; the decoder methods call them. That move is its own commit with no
+  behaviour change (decoder tests and `parity` green) before any encoder code uses it.
+- `TileEncoder` keeps the decoder's above/left context arrays (names as in `crate::tile`) so each
+  symbol uses the context the decoder derives.
+
+- [ ] **Step 1: Tests (`tests/encode.rs`).** `round_trip_flat`: 64x64, 8-bit 4:2:0, all samples
+  100: `av1::decode` of `obus` gives one frame whose planes equal the reconstruction.
+  `round_trip_odd_sizes`: sizes 1x1, 1x65, 65x1, 63x63, 130x67, each layout, 8 and 10 bit, random
+  samples: decode equals reconstruction. `invalid_input_is_an_error`: the cases of Review Focus
+  2 each give `Err(Error::InvalidInput(_))`. `limits_checked_before_alloc`: width 70000 with
+  default limits gives `WidthLimit`; `max_pixels = 100` with 11x10 gives `PixelLimit`; neither
+  reads the planes (pass empty slices).
+- [ ] **Step 2:** Push; fails. **Step 3:** Implement. **Step 4:** Push; green.
+- [ ] **Step 5:** Commit `enc: first valid key frame (DC prediction, no residual)`.
+
+### Task 5: Forward transforms, quantization, coefficient writer
+
+**Files:** Create `src/enc/fdct.rs`, `src/enc/quantize.rs`, `src/enc/coefw.rs`; modify `src/ctx.rs` and `src/coef.rs` (coefficient contexts moved out, first commit),
+`src/enc/tile.rs` (residual on, transform size = largest allowed for the block, DCT_DCT); test
+`tests/encode.rs`.
+
+**Interfaces:**
+- Produces:
+  - `pub(crate) fn forward(tx_type: usize, tx_sz: usize, bit_depth: u8, src: &[i32], out: &mut [i32])`
+    for every `TX_*` size and each type `get_tx_set` allows for an intra block of that size
+    (no flipADST; ADST and identity up to 16; DCT only when the size squared up is 32 or more). For 64-point sizes only
+    the top-left 32x32 outputs are kept, as the bitstream codes. Scaling matches the decoder's
+    inverse so that `inverse(forward(x))` is x within the rounding of spec 7.13.3.
+  - `pub(crate) fn quantize(coefs: &[i32], out: &mut [i32], dc_q: i32, ac_q: i32, tx_sz: usize,
+    scan: &[u16]) -> usize` (returns eob; dead-zone rounding offset 1/3 intra, a fixed-point
+    constant).
+  - `pub(crate) fn write_coeffs(enc: &mut SymbolEncoder, cdf: &mut CdfContext, ctx: &CoefCtx,
+    coefs: &[i32], eob: usize, tx_sz: usize, tx_type: usize, plane: usize) -> u8` (returns the
+    culLevel/dcCategory context word the decoder stores, spec 5.11.39).
+  - `pub(crate) fn coeff_cost(...) -> u32` with the same arguments minus the encoder (used by
+    Task 7).
+- [ ] **Step 1: Tests.** `forward_inverse_round_trip`: every valid (size, intra type) pair,
+  100 xorshift blocks, `crate::transform` inverse of the dequantized-at-q=1 output is within 4
+  per sample of the input for every size (the forward and the spec's integer inverse round at
+  different stages; libaom's own round-trip tests allow errors of this order). For 64-point
+  sizes the inputs are smooth (rounded sums of the 32 lowest DCT basis functions), so that the
+  dropped coefficients stay small.
+  `round_trip_photo_like`: synthetic gradients plus
+  noise, 8 and 10 bit, three `quality` values, each layout: decode equals reconstruction, and
+  PSNR against the source rises with `quality`. Extend `round_trip_odd_sizes` with residual on.
+- [ ] **Step 2:** Push; fails. **Step 3:** Implement. **Step 4:** Push; green.
+- [ ] **Step 5:** Commit `enc: forward transforms, quantization, coefficient syntax`.
+
+### Task 6: Oracle job (dav1d, aomdec)
+
+**Files:** Create `examples/encx.rs` (`required-features = ["fuzzing"]`, built with
+`--features fuzzing`; encodes every synthetic image the test generator makes, writes
+`<name>.obu` (the whole `obus`, temporal delimiter first) and `<name>.recon.yuv` from
+`encode_debug`); modify `Cargo.toml` (`[[example]] encx`), `.github/ci/Dockerfile` (stage `enc-oracle`
+from the existing dav1d/aomdec stages), `.github/workflows/ci.yml` (job `enc-oracle`, push to
+`main` and dispatch, like `parity`), `docs/parity.md` (encoder section).
+
+- [ ] **Step 1:** Stage runs `encx`, decodes each `.obu` with `dav1d -o x.yuv` and
+  `aomdec --rawvideo -o x.yuv`, `cmp` against `.recon.yuv`; any difference fails.
+- [ ] **Step 2:** `gh workflow run ci.yml --ref <branch>`; `enc-oracle` green, count in summary.
+- [ ] **Step 3:** Commit `ci: encoder oracle job (dav1d, aomdec)`.
+
+### Task 7: RD mode decision
+
+**Files:** Create `src/enc/rdo.rs`, `src/enc/mode.rs`; modify `src/enc/tile.rs`, `src/ctx.rs`,
+`src/coef.rs`, `src/tile.rs`, `src/fuzzing.rs` (`EncodeStats::rd_cost`); test `tests/encode.rs`.
+
+First commit, no behaviour change (decoder tests and `parity` green): move into `src/ctx.rs` the
+prediction inputs that `TileDecoder::transform_block` derives today: `have_above_right` /
+`have_below_left` (from `block_decoded_at`), the smooth-neighbour filter type
+(`get_filter_type` / `is_smooth`) and `compute_tx_type` (chroma transform type from the chroma
+mode). The encoder calls these; it never re-derives them.
+
+**Interfaces:**
+- Produces: `pub(crate) fn lambda(base_q_idx: u8, bit_depth: u8) -> u64` (fixed point, 1/512 bit
+  units, `lambda ~ 0.6 * ac_q^2` scaled per bit depth, table generated as `const`);
+  `pub(crate) fn rd_cost(sse: u64, rate: u32, lambda: u64) -> u64`;
+  `mode::search_luma(...)` over DC, the 8 directional modes (V, H, D45, D135, D113, D157, D203, D67) with angle delta -3..3, SMOOTH, SMOOTH_V,
+  SMOOTH_H, PAETH; `mode::search_chroma(...)` adds UV_CFL_PRED with alpha search.
+  Each candidate is predicted by `crate::predict`, transformed, quantized, costed; the winner is
+  re-run into the reconstruction.
+- [ ] **Step 1: Tests.** `rd_picks_vertical`: an image of vertical stripes: in most blocks the chosen
+  luma prediction equals the V_PRED prediction (V_PRED and PAETH both give it there, and PAETH
+  can cost fewer bits, so the test compares predictions, not modes);
+  `rd_cost_drops`: on the structured synthetic images (gradients, edges, stripes;
+  not noise), `EncodeStats::rd_cost` (sum of `D + lambda * R` over the chosen blocks, same
+  lambda) with RD is at most 1.01x that with `DebugHooks { fixed_modes: true, .. }` on every
+  image and below 0.9x on the sum (the fixed choice is one of the RD candidates; 1% allows for
+  CDF path effects); round trip still exact. This task adds `rd_cost: u64` to `EncodeStats`.
+- [ ] **Steps 2-5:** Push fails; implement; green; commit `enc: RD intra mode decision`.
+
+### Task 8: Partition, transform size and type search
+
+**Files:** Create `src/enc/partition.rs`, `src/enc/txfm.rs`; modify `src/enc/tile.rs`, and
+`src/ctx.rs` / `src/tile.rs` for any further `TileDecoder` context
+the search needs, moved first in a no-behaviour-change commit as in Task 7; test `tests/encode.rs`.
+
+- Partition search: recursive RD over NONE, HORZ, VERT, SPLIT at every size from 64 down to 8
+  (`Speed::Slow` adds 4x4 and HORZ_A/B, VERT_A/B, HORZ_4, VERT_4); `Speed::Fast` stops at 16.
+- Transform: size depth 0..2 from the block size; types from the intra set `get_tx_set`
+  (5.11.48) gives for that size (the whole set at `Slow`, the DCT/ADST combinations of it at
+  `Default`, DCT only at `Fast`).
+- [ ] **Step 1: Tests.** `partition_splits_on_detail`: a 64x64 block with one textured 8x8
+  corner splits; flat stays NONE. On the structured synthetic images, `rd_cost` at most 1.01x
+  that with `DebugHooks { fixed_partition: true, .. }` per image and below 0.95x on the sum.
+  Round trip exact for each `Speed`.
+- [ ] **Steps 2-5:** as above; commit `enc: partition and transform search`.
+
+### Task 9: Loop filter and CDEF search, tiles, threads, cancel, limits
+
+**Files:** Create `src/enc/filters.rs`, `src/enc/blocks.rs` (the per-tile block records of the
+design: partition, modes, angle deltas, CFL alphas, tx sizes and types, quantized coefficients up
+to eob; grown with `try_reserve_exact` after a ledger charge, so the capacity is the booking); modify `src/enc/api.rs`,
+`src/enc/tile.rs`; test `tests/encode.rs`.
+
+- Two passes (design "Encoder structure"): pass 1 decides and reconstructs into `FrameState`;
+  then the filter search; pass 2 writes the symbols, `cdef_idx` included. Tasks 4 to 8 write in
+  one pass with LF and CDEF off; this task splits them.
+- Deblock: search `loop_filter_level[0..3]` (luma vertical, luma horizontal, U, V) by SSE after `crate::lf` on the reconstruction.
+  CDEF: `cdef_bits` 0..3, strengths by SSE per 64x64 after `crate::cdef`.
+- Tiles (`pub(crate) fn tile_layout(width: u32, height: u32, level: u8) -> TileLayout`): start at
+  `minLog2TileCols` and `minLog2Tiles` of spec 5.9.15 (as `src/header.rs` computes them), add
+  rows, then columns, until a tile is at most 1 MP of luma, never above the level's MaxTiles and
+  MaxTileCols. Tiles run on `crate::parallel::run_parallel` with `max_threads`.
+- Cancel checked per superblock row per tile and before each filter stage.
+- [ ] **Step 1: Tests.** `threads_same_bytes` (Review Focus 5) on a 2048x1536 image.
+  `cancel_returns_cancelled`: flag set before the call, and `DebugHooks { cancel_after_sb_rows:
+  Some(1), .. }` on a 1024x1024 image (several superblock rows per tile): `Err(Cancelled)`. `encode_alloc_peak` (as the decoder's alloc tests: the
+  ledger pool can let a smaller budget pass, so no exact threshold): for `max_alloc` in
+  {8, 32, 128} MiB and `max_threads` in {1, 2, 4}, every call either succeeds with
+  `ledger_peak <= max_alloc` or fails with `AllocLimit`; 8 MiB on 2048x1536 fails; 128 MiB
+  succeeds; `max_live_threads <= max_threads` in every case. `tile_layout_rules`:
+  8192x64 gives 2 columns, 4000x3000 tiles at most 1 MP, every layout within level limits.
+  `same_bytes_every_cpu`: 6 fixed encodes (each layout, 8 and 10 bit, 300x200) whose FNV-1a 64
+  hashes of `obus` are stored in the test; it runs in `test` and `arm64`, both SIMD tiers.
+  Round trip exact with filters on.
+- [ ] **Steps 2-5:** as above; commit `enc: filter search, tiles and threads`.
+
+### Task 10: Quality job and default tuning
+
+**Files:** Create `tests/parity/enc-corpus.txt` (URL, SHA-256, licence per photo: public domain
+or CC0, at least 30 photographs 8-bit and 10 16-bit, all PNG; at least 5 of them 8-bit with 11 to 13 MP, for the speed bench of Task 11), `tests/parity/enc-quality.sh`,
+`examples/encq.rs` with these subcommands (raw planes are row-packed, 1 byte per sample at 8 bit,
+2 bytes little-endian above):
+- `encq encode <png> <quality> <layout> <out.obu>`: PNG read with the `png` dev-dependency ->
+  Y'CbCr BT.601 full range (10 bit from 16-bit PNGs) -> encode.
+- `encq encode-mono <plane.yuv> <w> <h> <bit_depth> <quality> <out.obu>`: alpha as `Mono`.
+- `encq mask <kind> <w> <h> <bit_depth> <out.yuv>`: synthetic alpha masks (`edges`,
+  `gradient`, `text`); `encq luma <png> <bit_depth> <out.yuv>`: a photo's luma as alpha source.
+- `encq torgb <dav1d.yuv> <w> <h> <bit_depth> <layout> <out.ppm>`: inverse matrix, chroma
+  upsampled by repetition, 8-bit or 16-bit binary PPM, which `ssimulacra2` reads;
+  `encq refppm <png> <out.ppm>`: the reference as PPM.
+- `encq psnr <a.yuv> <b.yuv> <w> <h> <bit_depth>`: PSNR with peak `(1 << bit_depth) - 1`.
+- `encq toyuv <png> <layout> <out.y4m>`: the same Y'CbCr as `encode`, as Y4M (`C420`, `C444`,
+  `C420p10`, `C444p10`), for `aomenc`.
+
+Also: a SHA-256 hash kind and a fifth (licence) field in `tests/parity/fetch.sh` (or a separate
+fetcher for `enc-corpus.txt`), so the corpus lands in a CI cache mount; modify `Cargo.toml`
+(`[dev-dependencies] png`, `[[example]] encq`), `Cargo.lock`, `docs/dependencies.md`,
+`.github/workflows/ci.yml` (job `quality` with `if: github.event_name != 'pull_request'`, like
+`parity`, so `gh workflow run ci.yml --ref <branch>` runs it before merge; fails on status 1),
+`.github/ci/Dockerfile` (a `ssimulacra2` stage built from a pinned libjxl tag; a `quality` stage
+from `oracles`, which already has dav1d and aomenc, that runs `enc-quality.sh`; a
+`quality-report` stage exporting `summary.md` and `status`, as `parity-report` does; the
+`toolchain` stub for `encq`), `src/enc/api.rs` (qindex tables per bit depth and layout, default `quality`), `tests/encode.rs` (stored hashes),
+`docs/parity.md`.
+
+- [ ] **Step 1:** The job decodes with dav1d, converts back to RGB with the signalled matrix,
+  scores with `ssimulacra2`, sweeps `quality` in steps of 5, runs `aomenc --allintra
+  --cpu-used=6` over a `--cq-level` sweep, and writes per bit depth and layout: min, 5th
+  percentile, median score and bytes per pixel, plus our bytes / aomenc bytes at matched score.
+- [ ] **Step 2:** Set the default `quality` to the lowest value with p5 >= 80 for 8-bit and
+  10-bit, 4:2:0 and 4:4:4; set the `Mono` table so that this default gives alpha PSNR >= 45 dB at
+  the 5th percentile. Gate fails below either bar.
+- [ ] **Step 3:** Dispatch on the branch; green; numbers in the PR description; commit
+  `enc: quality gate and default quality`. The new default changes the bytes: update the stored
+  hashes of `same_bytes_every_cpu` in `tests/encode.rs` in the same PR (any later task that
+  changes the bytes, Task 11 and the tuning PRs included, does the same and says so).
+
+### Task 11: Speed bench and SIMD
+
+**Files:** Create `examples/encbench.rs` (`std::time::Instant`, std only; reads Y4M files that `encq toyuv` makes in the bench stage from the 11-13 MP 8-bit corpus photos,
+plus a synthetic 12 MP one, 1 and 4 threads, each `Speed`); modify `Cargo.toml` (`[[example]]`),
+the `bench` stage of `.github/ci/Dockerfile` (adds `aomenc`, `ssimulacra2` and the corpus cache
+mount, and the `toolchain` stub), `tests/parity/bench.sh` (encoder column, aomenc at matched
+SSIMULACRA2), `tests/parity/profile.sh` and the `profile` stage (an encoder profile of
+`encbench`, as the decoder has), `docs/benchmarks.md`.
+Then SIMD for the hot kernels the encoder profile names (expected: forward DCT/ADST, SSE, SAD), each in
+`src/simd/<kernel>/{avx2,neon}.rs` with the cross-tier parity test and a fuzz target, one PR per
+kernel, kept only at about 1% or more gain. Each kernel PR also adds its differential target to
+`src/fuzzing.rs`, `tests/fuzz/Cargo.toml` (`[[bin]]`), the `toolchain` stub loop and the target
+list of `fuzz.yml`.
+
+- [ ] **Step 1:** Bench PR; record the first number; send it with the target revision (Priorities
+  rule 3 of the design).
+- [ ] **Step 2:** One PR per kernel; each keeps `threads_same_bytes` and the oracle job green and
+  gives the same bytes on every tier.
+
+### Task 12: Fuzz target and docs
+
+**Files:** Create `tests/fuzz/fuzz_targets/encode.rs` (image from fuzz bytes, up to 256x256,
+every layout and depth; encode; decode; equal to reconstruction), modify `tests/fuzz/Cargo.toml`
+(`[[bin]] encode`; the `av1` dependency already has `features = ["fuzzing"]`),
+`.github/ci/Dockerfile` (the `toolchain` fuzz-target loop), `fuzz.yml` matrix,
+`README.md` (encoder quick start with explicit `Limits`, still within about 60 lines),
+`docs/limits.md`, `docs/threading.md`, `docs/fuzzing.md`, `NOTICE` (ported libaom pieces).
+
+- [ ] `grep -rn "allow(dead_code)" src/enc` prints nothing.
+- [ ] Fuzz dispatch 900 s, 0 crashes; docs PR merged. Commit `enc: fuzz target and docs`.
+
+### After v1 (each its own PR, only while the compression target of the design is not met)
+
+In order of expected gain, each with the quality job before and after: loop restoration search
+(`enable_restoration = 1`), RDOQ (trellis), palette (screen content), filter intra, quantizer
+matrices. A tool that does not move bytes at matched score by about 1% is dropped and recorded in
+`docs/encoder.md`.

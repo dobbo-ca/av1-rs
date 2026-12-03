@@ -1,0 +1,234 @@
+# Encoder design (intra)
+
+Status: design, before code. Scope of this note: an AV1 encoder for still images and key frames
+(AVIF). Inter frames (video) are a later note in this file.
+
+## Why and what
+
+A pure-Rust AV1 intra encoder in this crate, so that a caller can make AVIF images without C code
+or an external program. It writes bitstreams that this crate's decoder, dav1d and libaom decode
+to the same samples, under the same `Limits` and cancel rules as the decoder.
+
+Goals:
+
+- 8- and 10-bit, 4:2:0, 4:4:4 and monochrome (the alpha plane of an AVIF). 4:2:2 and 12-bit are
+  accepted only if they fall out at no cost; they are not tested goals.
+- A quality knob whose default gives SSIMULACRA2 >= 80 against the source on the test corpus,
+  at 8 and 10 bit.
+- A speed target measured in CI (see Speed).
+- Output byte-identical for every `max_threads`, every SIMD tier and x86_64 / aarch64.
+- Bitstreams that decode bit-exactly: the encoder's own reconstruction equals the output of
+  av1-rs, dav1d and aomdec.
+
+Non-goals (this note): inter frames, rate control to a byte budget, lossless, film grain
+synthesis, scalability layers, 128x128 superblocks, intra block copy, HDR tone mapping.
+
+Anti-goals: no C, no FFI, no `-sys` crates, no third-party codec crate (rav1e, libaom bindings);
+external encoders and metrics only in CI. No panic on any input; no allocation before the size
+passes `Limits`.
+
+## Approaches considered
+
+1. **Module of this crate (chosen).** `src/enc/` beside the decoder. It calls the decoder's
+   intra prediction, dequantization, inverse transforms, deblocking and CDEF for its
+   reconstruction, so the reconstruction is the decoder's by construction, and it shares the
+   spec tables, scan orders and default CDFs. One crate, one `Limits`, one `Error`.
+2. **Separate crate in a workspace in this repo.** A clean public boundary, but every decoder
+   internal the encoder needs (around 40 `pub(crate)` items) must become public API or move to a
+   third shared crate. More API to keep stable, no gain for a caller.
+3. **A port of an existing encoder (rav1e, BSD-2; libaom, BSD-2).** Fastest path to a tuned
+   encoder, but it brings a second set of tables, transforms and state shapes that disagree with
+   the decoder here, and a large port to keep. Used as a design reference only; where a small
+   piece is ported (for example a forward transform), NOTICE names the source and the file.
+
+## Public API
+
+```rust
+pub struct Image<'a> {
+    pub width: u32, pub height: u32,
+    pub bit_depth: u8,                 // 8 or 10 (12 if it works)
+    pub layout: Layout,                // Yuv420, Yuv444, Mono (Yuv422 if it works)
+    pub planes: [&'a [u16]; 3],        // Y, U, V; U and V empty for Mono
+    pub strides: [usize; 3],           // in samples
+    pub color: ColorInfo,              // the decoder's struct: CICP, range, chroma position, written as is
+}
+pub struct EncodeOptions { pub quality: u8 /* 0..=100 */, pub speed: Speed, pub still_picture: bool }
+pub struct Encoded { pub obus: Vec<u8>, pub sequence_header: Vec<u8>, pub av1c: [u8; 4] }
+pub fn encode(img: &Image, opts: &EncodeOptions, limits: &Limits, cancel: &AtomicBool)
+    -> Result<Encoded, Error>;
+```
+
+- `obus` is one Section 5 temporal unit: a temporal delimiter OBU (`0x12 0x00`), the sequence
+  header OBU, the frame OBU. dav1d and aomdec read it as is. An ISOBMFF sample or AVIF item
+  holds no temporal delimiter: `Encoded::sample(&self) -> &[u8]` is `obus` without its first
+  2 bytes.
+  `sequence_header` is the whole sequence header OBU (OBU header, size and payload), the same
+  bytes as in `obus`; with `av1c` it is what an AVIF `av1C` box needs (`configOBUs`).
+- Colour: the CICP is written as given, with these rules from `color_config` (spec 5.5.2):
+  BT.709 primaries + sRGB transfer + identity matrix (1, 13, 0) and any identity matrix need
+  `Yuv444`, else `InvalidInput`; (1, 13, 0) also needs `color_range = true` (the spec does not
+  code it there and implies full range), else `InvalidInput`; `chroma_sample_position` above 2
+  is `InvalidInput`; it is coded only for 4:2:0 and is written as 0 (unknown) for other layouts;
+  `Mono` writes only `color_range` and the CICP.
+- `still_picture: true` (default) writes `still_picture = 1` and `reduced_still_picture_header
+  = 1`. `false` writes a full sequence header and a KEY_FRAME for a video key frame.
+- The input is samples, not RGB. Colour conversion is the caller's (the colour stays as the
+  source signalled it; the encoder writes the CICP it gets and never converts).
+- `Limits` is the decoder's struct: `max_alloc`, `max_threads`, `max_width`, `max_height`,
+  `max_pixels`. The input size is checked first, then every working buffer is charged to the
+  ledger. Cancel is checked per superblock row in each tile.
+- `quality` 100 maps to the lowest lossy qindex (1), never to lossless. New error variant: `InvalidInput(&'static str)` (width or height 0 or above 65536, plane
+  too short, stride below width, `quality` above 100, a sample above `(1 << bit_depth) - 1`, bad bit depth, U/V not
+  empty for `Mono`, the colour rules above). The limit errors are the decoder's.
+
+## Encoder structure
+
+```
+encode()
+  check input vs Limits --> choose tiles (from size only)
+  pass 1, per tile in parallel, per 64x64 superblock (raster):
+        partition search (RD, recursive) --> per block:
+          luma mode search  --> tx size + tx type search --> quantize --> recon (decoder code)
+          chroma mode search (incl. CFL)  --> same
+        decisions stored (FrameState + per-tile block list); CDFs adapted as the decoder does
+  frame filters: deblock level search, CDEF strength search (on the recon, decoder code)
+  pass 2, per tile in parallel: write the stored decisions as symbols, cdef_idx included
+  write sequence header, frame header (filter params), tile group(s)
+```
+
+Two passes because `cdef_idx` is coded inside the tile data (spec 5.11.56, an `L(cdef_bits)`
+literal) and `cdef_bits` and the strengths are only known after the filter search. Pass 2 makes
+no decision; `cdef_idx` is a literal, so the CDFs follow the same path in both passes.
+The decisions the decoder's filters read live in its `FrameState` (`src/frame.rs`). What only
+the syntax needs (partition, angle deltas, CFL alphas, transform types, the quantized
+coefficients up to each eob) is a per-tile list of block records in coding order, charged to
+the ledger; pass 2 walks that list. The filter search calls
+`crate::lf::loop_filter_frame` and `crate::cdef` with that state and with the
+`SequenceHeader` / `FrameHeader` parsed back from the headers the encoder wrote.
+
+Modules (`src/enc/`):
+
+| Module | Content |
+|---|---|
+| `mod.rs` | module root, `Layout` |
+| `api.rs` | `encode`, `Image`, `EncodeOptions`, `Encoded`, input checks, qindex table |
+| `tile.rs` | `TileEncoder`: per-tile contexts, superblock loop |
+| `blocks.rs` | per-tile block records for pass 2 |
+| `bitwriter.rs` | f(n), leb128, su, trailing bits; OBU framing |
+| `headers.rs` | sequence header, frame header (KEY_FRAME, reduced still header) |
+| `symbol.rs` | range encoder (spec 8.2 inverse, libaom `od_ec_enc` shape), CDF adaptation shared with `crate::symbol::adapt_cdf` |
+| `cost.rs` | symbol costs in 1/512 bit from the current CDFs |
+| `fdct.rs` | forward transforms for the intra sets: DCT 4..64, ADST 4..16, identity 4..16 |
+| `quantize.rs` | quantization with rounding offsets; later trellis (RDOQ) |
+| `rdo.rs` | lambda from qindex, RD cost `D + lambda * R` in integers |
+| `partition.rs`, `mode.rs`, `txfm.rs` | the searches |
+| `coefw.rs` | coefficient syntax writer (inverse of `crate::coef`) |
+| `filters.rs` | deblock level and CDEF strength searches |
+
+Outside `src/enc/`: `src/ctx.rs` holds the context derivations moved out of the decoder's
+`TileDecoder` so that both sides call one implementation; `src/fuzzing.rs` exposes the test entry
+point `encode_debug`.
+
+The tile state mirrors the decoder's `TileDecoder` fields the syntax needs (above and left
+contexts, mode info), so the encoder writes each syntax element with the same context the
+decoder derives. A context that differs desyncs the decode, so the bit-exact round trip tests
+catch it.
+
+## Decisions
+
+- **Integer decisions.** Distortion (SSE, later a weighted SSE) and rate are integers; lambda is
+  a fixed-point integer from a table by qindex. No floats in any decision, so every thread count,
+  SIMD tier and CPU gives the same bytes.
+- **Tiles from size only.** The tile layout depends on the frame size, never on `max_threads`.
+  Uniform spacing; start at the spec minimums `minLog2TileCols` (MAX_TILE_WIDTH 4096) and
+  `minLog2Tiles` (MAX_TILE_AREA); then add rows before columns until a tile is at most about
+  1 MP; never above the level's MaxTiles and MaxTileCols (Annex A). Threads take whole tiles.
+- **Tools in v1:** 64x64 superblocks; all partitions down to 8x8 (4x4 at the slowest speed); DC,
+  V, H, the 6 directional modes with angle deltas, SMOOTH (3), PAETH; CFL; transform sizes from
+  the block size down by RD (depth up to 2); the transform types of the intra set that
+  `get_tx_set` (spec 5.11.48) gives for each size (TX_SET_INTRA_1, TX_SET_INTRA_2, or DCT only
+  when the size squared up is 32 or more; flipADST is never an intra type; reduced_tx_set off); one base qindex, delta-q for chroma from a table; deblocking and CDEF with
+  searched strengths. Loop restoration, RDOQ, palette, filter intra and quantizer matrices come
+  after the quality and speed gates show where they pay.
+- **Quality knob.** `quality` maps to `base_q_idx` by a table per bit depth and layout. The default value
+  is the lowest-rate setting whose SSIMULACRA2 on the corpus is >= 80 at the 5th percentile
+  (not the mean), so most images pass with margin. The `Mono` table is set so that the same
+  default `quality` gives alpha PSNR >= 45 dB at the 5th percentile.
+- **Speed presets:** `Speed::Slow`, `Default`, `Fast`. They change search depth only (partition
+  depth, modes tried, tx types tried), never the bitstream format.
+
+## Verification
+
+- Unit tests per module (bit writer against the decoder's bit reader, range encoder against the
+  symbol decoder on random symbol streams, forward vs inverse transform round trip within the
+  spec's precision).
+- Round trip in `cargo test`: encode synthetic images (gradients, noise, edges, text-like
+  patterns, every size from 1x1 to non-multiple-of-8), decode with av1-rs, compare with the
+  encoder's reconstruction: bit-exact.
+- CI oracle job: the same outputs decoded by dav1d and aomdec, bit-exact against the
+  reconstruction. AVIF wrapping is tested once the isobmff-rs writer exists (libavif reads it).
+- Quality job (push to `main` and dispatch): the corpus encoded at the default and at a sweep of
+  `quality` values; SSIMULACRA2 from libjxl's `ssimulacra2` tool; the job summary lists min,
+  5th percentile and median per bit depth, and bytes per pixel against libaom at the same score.
+- Corpus: synthetic images made by a test example, plus openly licensed photographs (public
+  domain or CC0) pinned by URL and SHA-256 and kept in a CI cache mount, never in the repository.
+- Fuzz: a target that encodes arbitrary small images from fuzz bytes and decodes the result
+  (no panic, round trip exact). Limits tests: the ledger peak stays under `max_alloc`, the thread
+  count under `max_threads`, for several values including 1.
+- Same bytes on every CPU: a test with fixed encodes and their stored 64-bit hashes runs in the
+  x86_64 `test` job and the native `arm64` job, both SIMD tiers.
+
+
+## Quality gate: what is measured
+
+- **Reference:** the source as an RGB image (8-bit, or 16-bit for the 10-bit set). The test
+  harness converts it to Y'CbCr (BT.601 matrix, full range, chroma by 2x2 box average for 4:2:0),
+  encodes, decodes the AV1 with dav1d, converts back with the signalled matrix, and scores the
+  result against the RGB reference. So the score counts the codec and the chroma subsampling,
+  which is what a viewer sees. The conversion lives only in the test harness, not in the API.
+- **Images that count:** the photographs only. The synthetic images (noise, text-like patterns)
+  are round-trip and fuzz material; their scores are reported, not gated.
+- **10-bit set:** real 16-bit sources (openly licensed 16-bit PNG) reduced to 10 bit, never
+  8-bit images scaled up.
+- **Layouts gated:** 4:2:0 and 4:4:4. A monochrome alpha plane has no SSIMULACRA2; it is gated by
+  PSNR >= 45 dB against the source alpha. Alpha sources: synthetic masks (hard edges, soft
+  gradients, text shapes) and the luma of the photographs.
+- **Failing checks:** the quality job is a failing check (exit status 1 under the bar), a job of `ci.yml` like `parity`. It runs on
+  push to `main` and on dispatch; a PR that changes any encoder decision runs it by dispatch on
+  its branch before merge, and its numbers go in the PR description. `bench.yml` reports only.
+
+## Priorities when goals conflict
+
+1. Bit-exact decode (never traded).
+2. The quality floor (SSIMULACRA2 >= 80 at the 5th percentile).
+3. Speed: if `Speed::Default` misses the target, first SIMD and search shortcuts that keep the
+   floor; if it still misses, the target moves to the measured number and the gap is reported.
+   SIMD may come before quality tuning when the profile shows it is needed.
+4. Compression: at the default, the median file size is within 1.25x of `aomenc --allintra
+   --cpu-used=6` at the same SSIMULACRA2. This target ends the tuning work (loop restoration,
+   RDOQ, palette, filter intra, quantizer matrices are added in that order of expected gain until
+   it holds), but it does not block first use: a correct encoder that meets the floor ships first.
+
+## Levels and profiles
+
+- `seq_profile` 0 (Main) for 4:2:0 and monochrome, 1 (High) for 4:4:4, 2 only if 4:2:2 or 12-bit
+  is ever enabled.
+- `seq_level_idx` is the lowest level whose limits (picture size, width, height) hold for the
+  frame; above level 6.3 it is 31 (no level). A 12 MP image is level 6.0, outside the AVIF
+  Baseline profile (level 5.1); the encoder writes one frame with tiles, not an AVIF grid. A grid
+  writer is a later option if a target decoder refuses large levels.
+- The AVIF file (av1C, ispe, pixi, colr, alpha auxiliary item) is written by isobmff-rs, which
+  gets its own design note; this crate returns `sequence_header` and `av1c` for it.
+
+## Speed
+
+Target for `Speed::Default` on a GitHub-hosted `ubuntu-24.04` x86_64 runner: a 12 MP 8-bit 4:2:0
+photograph in at most 10 s with 1 thread and at most 3 s with 4 threads. `bench.yml` measures it
+on push to `main` and reports libaom (`aomenc --allintra`) at a matched SSIMULACRA2 as
+information. The target is revised once after the first measurement. SIMD (forward transforms,
+SSE/SAD, intra prediction is already in the decoder) comes after the quality gate holds.
+
+## Left to the plan
+
+PR order and size, the exact tile size rule, the qindex table values (found by the quality job),
+the lambda table, and which RD shortcuts each speed preset takes.
