@@ -272,6 +272,17 @@ mod tests {
             .max()
             .unwrap_or(0);
         SAME_AS_V.with(|r| r.borrow_mut().push((te.avail_u, best, diff)));
+        // TEMP diagnostic.
+        let pv = te.plane_pass(0, v, false).unwrap();
+        let pd = te.plane_pass(0, DC, false).unwrap();
+        DIAG.with(|d| {
+            d.borrow_mut()
+                .push(format!("V {pv:?} DC {pd:?} lambda {}", te.lambda))
+        });
+    }
+
+    thread_local! {
+        static DIAG: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
     }
 
     /// Vertical stripes: `V_PRED` (or `PAETH_PRED`, which predicts the same there) continues
@@ -311,8 +322,9 @@ mod tests {
         let hits = below.iter().filter(|r| r.2 == 0).count();
         assert!(
             hits * 4 >= below.len() * 3,
-            "{hits} of {} blocks: {all:?}",
-            below.len()
+            "{hits} of {} blocks: {all:?} {:?}",
+            below.len(),
+            DIAG.with(|d| d.take())
         );
     }
 }
