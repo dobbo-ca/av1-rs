@@ -349,6 +349,8 @@ mod tests {
         let scan = get_scan(TX_4X4, DCT_DCT);
         let mut coefs = [0i32; 16];
         coefs[usize::from(scan[2])] = 3;
+        // Position 0 is first in every scan, so eob = 1 isolates the set check.
+        coefs[0] = 1;
         let mut try_write = |ctx: &CoefCtx, coefs: &[i32], eob: usize, tx_type: usize| {
             let mut enc = SymbolEncoder::new(false);
             let before = cdf.txb_skip_cdf;
@@ -363,9 +365,10 @@ mod tests {
         assert!(!try_write(&ctx, &coefs, 17, DCT_DCT), "eob past the scan");
         assert!(!try_write(&ctx, &coefs, 2, DCT_DCT), "zero at eob - 1");
         assert!(!try_write(&ctx, &coefs, 4, DCT_DCT), "zero at eob - 1");
-        assert!(!try_write(&ctx, &coefs, 3, V_ADST), "type outside the set");
+        assert!(!try_write(&ctx, &coefs, 1, V_ADST), "type outside the set");
+        assert!(try_write(&ctx, &coefs, 1, H_DCT), "type in the set");
         ctx.tx_set = TX_SET_INTRA_2;
-        assert!(!try_write(&ctx, &coefs, 3, H_DCT), "type outside the set");
+        assert!(!try_write(&ctx, &coefs, 1, H_DCT), "type outside the set");
         let mut big = coefs;
         big[usize::from(scan[0])] = -(1 << 20);
         assert!(!try_write(&ctx, &big, 3, DCT_DCT), "level above 2^20 - 1");

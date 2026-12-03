@@ -314,6 +314,7 @@ mod tests {
         let all = SAME_AS_V.with(|r| r.take());
         assert_eq!(all.len(), 16, "one 64x64 block each");
         let below: Vec<_> = all.iter().filter(|r| r.0).collect();
+        assert_eq!(below.len(), 12, "blocks with a row above");
         let hits = below.iter().filter(|r| r.2 == 0).count();
         assert!(
             hits * 4 >= below.len() * 3,
