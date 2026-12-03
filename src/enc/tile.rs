@@ -1,20 +1,30 @@
 //! The tile and block syntax of spec 5.11 written for the encoder's decisions: the mirror of
 //! `crate::tile::TileDecoder`, with the CDF selection of `crate::ctx` and the frame state arrays
 //! of `crate::frame`, so every symbol has the context the decoder derives. The reconstruction
-//! of each block is the decoder's own prediction (`crate::predict`) into `CurrFrame`.
+//! of each block is the decoder's own prediction (`crate::predict`), dequantization and inverse
+//! transform (`crate::recon`) into `CurrFrame`.
 //!
 //! The decisions are fixed: every 64x64 superblock is `PARTITION_NONE`, split only where the
 //! block crosses the frame edge (spec 5.11.4); every block is `DC_PRED` for luma and chroma,
-//! `skip`, with the largest transform size (`tx_depth` 0). So the frame is its DC prediction.
+//! not `skip`, with the largest transform size (`tx_depth` 0) and `DCT_DCT`. The residual of
+//! each transform block is coded (an all-zero block codes `all_zero`).
 
+use super::Image;
+use super::coefw::{CoefCtx, write_coeffs};
+use super::fdct::forward;
+use super::quantize::quantize;
 use super::symbol::SymbolEncoder;
 use crate::cdf::CdfContext;
+use crate::coef::{QUANT_LEN, recon_params, set_ctx};
 use crate::consts::*;
 use crate::ctx;
+use crate::ctx::ctx_run;
 use crate::error::Error;
 use crate::frame::{Charged, FrameState};
 use crate::header::FrameHeader;
 use crate::predict::{IntraEdges, IntraParams, predict_intra};
+use crate::recon::{ItxScratch, reconstruct};
+use crate::scan::get_scan;
 use crate::seq::SequenceHeader;
 use crate::tables::{
     MAX_TX_DEPTH, MAX_TX_SIZE_RECT, NUM_4X4_BLOCKS_HIGH, NUM_4X4_BLOCKS_WIDE, PARTITION_SUBSIZE,
@@ -22,6 +32,10 @@ use crate::tables::{
 };
 use crate::tile::fill_rows;
 use std::sync::atomic::{AtomicBool, Ordering};
+
+/// The most symbols one coded level adds: a `coeff_base` (or `coeff_base_eob`), 4 `coeff_br`,
+/// the sign and a Golomb code of at most 39 bits (`golomb_length_bit` stops at 20).
+const LEVEL_SYMBOLS: usize = 45;
 
 /// Largest superblock in units of 4 samples, as in `crate::tile`: the context arrays are a
 /// multiple of it long.
@@ -41,6 +55,10 @@ pub(crate) struct TileEncoder<'a> {
     pub fh: &'a FrameHeader,
     /// The frame-level arrays and planes, which the decisions and the reconstruction go to.
     pub fs: &'a mut FrameState,
+    /// The source samples.
+    pub img: &'a Image<'a>,
+    /// The scratch of the decoder's reconstruction.
+    itx: Box<ItxScratch>,
 
     pub mi_row_start: usize,
     pub mi_row_end: usize,
@@ -72,16 +90,10 @@ pub(crate) struct TileEncoder<'a> {
     _charged: Charged,
 }
 
-/// Clears `v[ start..end ]`, clamped to the length of `v`.
-fn clear_range(v: &mut [u8], start: usize, end: usize) {
-    let end = end.min(v.len());
-    let start = start.min(end);
-    v[start..end].fill(0);
-}
-
 impl<'a> TileEncoder<'a> {
-    /// Sets up the encode of tile (`tile_row`, `tile_col`) of the frame state `fs`: the tile
-    /// bounds, the tile's copy of `frame_cdf` (spec 8.2.2) and zeroed context arrays.
+    /// Sets up the encode of tile (`tile_row`, `tile_col`) of the frame state `fs` for the image
+    /// `img`: the tile bounds, the tile's copy of `frame_cdf` (spec 8.2.2) and zeroed context
+    /// arrays.
     ///
     /// # Errors
     /// `Invalid` for a tile outside the frame, `AllocLimit` / `OutOfMemory` from the context
@@ -93,6 +105,7 @@ impl<'a> TileEncoder<'a> {
         fs: &'a mut FrameState,
         fh: &'a FrameHeader,
         seq: &'a SequenceHeader,
+        img: &'a Image<'a>,
     ) -> Result<TileEncoder<'a>, Error> {
         fn bound(v: &[usize], i: usize) -> Result<usize, Error> {
             v.get(i)
@@ -132,6 +145,9 @@ impl<'a> TileEncoder<'a> {
             seq,
             fh,
             fs,
+            img,
+            // Not charged, as the decoder's own (`crate::tile::TileScratch`): one per tile.
+            itx: ItxScratch::new(),
             mi_row_start,
             mi_row_end,
             mi_col_start,
@@ -187,7 +203,7 @@ impl<'a> TileEncoder<'a> {
                 self.out_charged = self
                     .out_charged
                     .saturating_add(self.enc.reserve(2 * SB_SYMBOLS + 2, &ledger)?);
-                self.encode_partition(r, c, BLOCK_64X64);
+                self.encode_partition(r, c, BLOCK_64X64)?;
             }
             *sb_rows = sb_rows.saturating_add(1);
             if cancel_after_sb_rows.is_some_and(|n| *sb_rows >= n) {
@@ -223,9 +239,12 @@ impl<'a> TileEncoder<'a> {
     /// `PARTITION_SPLIT` (coded with `split_or_horz` / `split_or_vert`, or implied). Frame sizes
     /// are whole 8x8 units of mode info, so an 8x8 block is always inside and the recursion
     /// ends there.
-    fn encode_partition(&mut self, r: usize, c: usize, b_size: usize) {
+    ///
+    /// # Errors
+    /// `AllocLimit` / `OutOfMemory` from the output buffer.
+    fn encode_partition(&mut self, r: usize, c: usize, b_size: usize) -> Result<(), Error> {
         if r >= self.fs.mi_rows || c >= self.fs.mi_cols {
-            return;
+            return Ok(());
         }
         let avail_u = self.is_inside(r as isize - 1, c as isize);
         let avail_l = self.is_inside(r as isize, c as isize - 1);
@@ -244,19 +263,21 @@ impl<'a> TileEncoder<'a> {
             }
         }
         if has_rows && has_cols {
-            self.encode_block(r, c, b_size);
-            return;
+            return self.encode_block(r, c, b_size);
         }
         let sub_size = PARTITION_SUBSIZE[PARTITION_SPLIT][b_size];
         let h = half_block4x4;
-        self.encode_partition(r, c, sub_size);
-        self.encode_partition(r, c + h, sub_size);
-        self.encode_partition(r + h, c, sub_size);
-        self.encode_partition(r + h, c + h, sub_size);
+        self.encode_partition(r, c, sub_size)?;
+        self.encode_partition(r, c + h, sub_size)?;
+        self.encode_partition(r + h, c, sub_size)?;
+        self.encode_partition(r + h, c + h, sub_size)
     }
 
-    /// Spec 5.11.5 `decode_block( r, c, subSize )` written, then the block's reconstruction.
-    fn encode_block(&mut self, r: usize, c: usize, sub_size: usize) {
+    /// Spec 5.11.5 `decode_block( r, c, subSize )` written, with the block's reconstruction.
+    ///
+    /// # Errors
+    /// `AllocLimit` / `OutOfMemory` from the output buffer.
+    fn encode_block(&mut self, r: usize, c: usize, sub_size: usize) -> Result<(), Error> {
         self.mi_row = r;
         self.mi_col = c;
         self.mi_size = sub_size;
@@ -283,9 +304,10 @@ impl<'a> TileEncoder<'a> {
         }
 
         // intra_frame_mode_info( ) (spec 5.11.7). This frame has no segmentation, delta q / lf,
-        // intra block copy, palette or filter intra, and a skipped block codes no cdef_idx.
+        // intra block copy, palette or filter intra, and cdef_idx is a literal of cdef_bits = 0
+        // bits.
         let ctx = ctx::skip_ctx(self.fs, r, c, self.avail_u, self.avail_l);
-        self.enc.symbol(1, &mut self.cdf.skip_cdf[ctx]);
+        self.enc.symbol(0, &mut self.cdf.skip_cdf[ctx]);
         let (above_ctx, left_ctx) =
             ctx::intra_y_mode_ctx(self.fs, r, c, self.avail_u, self.avail_l);
         self.enc.symbol(
@@ -312,7 +334,6 @@ impl<'a> TileEncoder<'a> {
             self.enc.symbol(0, row);
         }
         self.tx_size = max_rect_tx_size;
-        self.reset_block_context(bw4, bh4);
 
         let mi_cols = self.fs.mi_cols;
         let rows = bh4.min(self.fs.mi_rows.saturating_sub(r));
@@ -322,9 +343,9 @@ impl<'a> TileEncoder<'a> {
         if self.has_chroma {
             fill_rows(&mut fs.uv_modes, mi_cols, r, c, rows, cols, DC_PRED as u8);
         }
-        self.predict_block();
+        self.residual()?;
         let fs = &mut *self.fs;
-        fill_rows(&mut fs.skips, mi_cols, r, c, rows, cols, true);
+        fill_rows(&mut fs.skips, mi_cols, r, c, rows, cols, false);
         fill_rows(
             &mut fs.tx_sizes,
             mi_cols,
@@ -335,20 +356,7 @@ impl<'a> TileEncoder<'a> {
             self.tx_size as u8,
         );
         fill_rows(&mut fs.mi_sizes, mi_cols, r, c, rows, cols, sub_size as u8);
-    }
-
-    /// `reset_block_context( bw4, bh4 )` (spec 5.11.5), for a skipped block.
-    fn reset_block_context(&mut self, bw4: usize, bh4: usize) {
-        let planes = if self.has_chroma { 3 } else { 1 };
-        for plane in 0..planes {
-            let (sub_x, sub_y) = self.plane_subsampling(plane);
-            let (c0, c1) = (self.mi_col >> sub_x, (self.mi_col + bw4) >> sub_x);
-            let (r0, r1) = (self.mi_row >> sub_y, (self.mi_row + bh4) >> sub_y);
-            clear_range(&mut self.above_level_context[plane], c0, c1);
-            clear_range(&mut self.above_dc_context[plane], c0, c1);
-            clear_range(&mut self.left_level_context[plane], r0, r1);
-            clear_range(&mut self.left_dc_context[plane], r0, r1);
-        }
+        Ok(())
     }
 
     /// `(subX, subY)` of `plane`.
@@ -360,10 +368,12 @@ impl<'a> TileEncoder<'a> {
         }
     }
 
-    /// The prediction half of spec 5.11.34 `residual( )` for a skipped block (no residual): the
-    /// transform blocks of each plane in the decoder's order. Blocks are at most 64x64 here, so
-    /// there is one chunk.
-    fn predict_block(&mut self) {
+    /// Spec 5.11.34 `residual( )` written: the transform blocks of each plane in the decoder's
+    /// order. Blocks are at most 64x64 here, so there is one chunk.
+    ///
+    /// # Errors
+    /// `AllocLimit` / `OutOfMemory` from the output buffer.
+    fn residual(&mut self) -> Result<(), Error> {
         let planes = if self.has_chroma { 3 } else { 1 };
         for plane in 0..planes {
             let (sub_x, sub_y) = self.plane_subsampling(plane);
@@ -377,15 +387,20 @@ impl<'a> TileEncoder<'a> {
             let base_y = (self.mi_row >> sub_y) * MI_SIZE;
             for y in (0..num4x4_h).step_by(step_y) {
                 for x in (0..num4x4_w).step_by(step_x) {
-                    self.predict_tx_block(plane, base_x, base_y, tx_sz, x, y);
+                    self.transform_block(plane, base_x, base_y, tx_sz, x, y)?;
                 }
             }
         }
+        Ok(())
     }
 
-    /// The prediction of spec 5.11.35 `transform_block( plane, baseX, baseY, txSz, x, y )` for
-    /// `DC_PRED`, which reads neither `haveAboveRt`, `haveBelowLft` nor the filter type.
-    fn predict_tx_block(
+    /// Spec 5.11.35 `transform_block( plane, baseX, baseY, txSz, x, y )` written: the
+    /// prediction for `DC_PRED`, which reads neither `haveAboveRt`, `haveBelowLft` nor the
+    /// filter type, then the residual ([`TileEncoder::code_residual`]).
+    ///
+    /// # Errors
+    /// `AllocLimit` / `OutOfMemory` from the output buffer.
+    fn transform_block(
         &mut self,
         plane: usize,
         base_x: usize,
@@ -393,14 +408,14 @@ impl<'a> TileEncoder<'a> {
         tx_sz: usize,
         x: usize,
         y: usize,
-    ) {
+    ) -> Result<(), Error> {
         let start_x = base_x + 4 * x;
         let start_y = base_y + 4 * y;
         let (sub_x, sub_y) = self.plane_subsampling(plane);
         let max_x = (self.fs.mi_cols * MI_SIZE) >> sub_x;
         let max_y = (self.fs.mi_rows * MI_SIZE) >> sub_y;
         if start_x >= max_x || start_y >= max_y {
-            return;
+            return Ok(());
         }
         let (avail_l, avail_u) = if plane == 0 {
             (self.avail_l, self.avail_u)
@@ -428,5 +443,126 @@ impl<'a> TileEncoder<'a> {
         };
         let fp = &mut self.fs.curr_frame[plane];
         predict_intra(&mut fp.px, fp.stride, start_x, start_y, edges, &params);
+        self.code_residual(plane, start_x, start_y, tx_sz)
+    }
+
+    /// The residual of a transform block at (`start_x`, `start_y`) of `plane`, predicted in
+    /// `CurrFrame`: the forward transform of the source minus the prediction (0 outside the
+    /// image), quantization, `coeffs( )` written with the above and left contexts updated as
+    /// the decoder updates them, then the decoder's reconstruction of the levels. The type is
+    /// `DCT_DCT`, which `compute_tx_type` also gives the chroma of `UV_DC_PRED`.
+    ///
+    /// # Errors
+    /// `AllocLimit` / `OutOfMemory` from the output buffer.
+    fn code_residual(
+        &mut self,
+        plane: usize,
+        start_x: usize,
+        start_y: usize,
+        tx_sz: usize,
+    ) -> Result<(), Error> {
+        let (sub_x, sub_y) = self.plane_subsampling(plane);
+        let (w, h) = (TX_WIDTH[tx_sz], TX_HEIGHT[tx_sz]);
+        let pw = (self.img.width as usize + sub_x) >> sub_x;
+        let ph = (self.img.height as usize + sub_y) >> sub_y;
+        let (src, src_stride) = (self.img.planes[plane], self.img.strides[plane]);
+        let fp = &self.fs.curr_frame[plane];
+        let mut resid = [0i32; 64 * 64];
+        for (i, row) in resid
+            .chunks_exact_mut(w)
+            .take(h.min(ph.saturating_sub(start_y)))
+            .enumerate()
+        {
+            let y = start_y + i;
+            for (j, r) in row.iter_mut().take(pw.saturating_sub(start_x)).enumerate() {
+                let x = start_x + j;
+                let pred = fp.px.get(y * fp.stride + x).copied().unwrap_or(0);
+                let s = src.get(y * src_stride + x).copied().unwrap_or(pred);
+                *r = i32::from(s) - i32::from(pred);
+            }
+        }
+
+        let fh = self.fh;
+        let bit_depth = self.seq.bit_depth;
+        let qindex = i32::from(fh.base_q_idx);
+        let p = recon_params(
+            fh,
+            u32::from(bit_depth),
+            plane,
+            0,
+            qindex,
+            false,
+            tx_sz,
+            DCT_DCT,
+        );
+        let mut coefs = [0i32; QUANT_LEN];
+        forward(DCT_DCT, tx_sz, bit_depth, &resid[..w * h], &mut coefs);
+        let mut quant = [0i32; QUANT_LEN];
+        let eob = quantize(
+            &coefs,
+            &mut quant,
+            p.dc_q,
+            p.ac_q,
+            tx_sz,
+            get_scan(tx_sz, DCT_DCT),
+        );
+
+        let (x4, y4, w4, h4) = (start_x >> 2, start_y >> 2, w >> 2, h >> 2);
+        let max_x4 = self.fs.mi_cols >> sub_x;
+        let max_y4 = self.fs.mi_rows >> sub_y;
+        let above_level = ctx_run(&self.above_level_context[plane], x4, w4, max_x4);
+        let left_level = ctx_run(&self.left_level_context[plane], y4, h4, max_y4);
+        let above_dc = ctx_run(&self.above_dc_context[plane], x4, w4, max_x4);
+        let left_dc = ctx_run(&self.left_dc_context[plane], y4, h4, max_y4);
+        let cc = CoefCtx {
+            all_zero: ctx::all_zero_ctx(
+                plane,
+                tx_sz,
+                SUBSAMPLED_SIZE[self.mi_size][sub_x][sub_y],
+                above_level,
+                left_level,
+                above_dc,
+                left_dc,
+            ),
+            dc_sign: ctx::dc_sign_ctx(above_dc, left_dc),
+            tx_set: ctx::get_tx_set(tx_sz, false, fh.reduced_tx_set),
+            qindex: fh.get_qindex(true, 0, qindex),
+            intra_dir: DC_PRED,
+        };
+        let n = eob.saturating_mul(LEVEL_SYMBOLS).saturating_add(16);
+        let ledger = std::sync::Arc::clone(&self.fs.ledger);
+        self.out_charged = self
+            .out_charged
+            .saturating_add(self.enc.reserve(2 * n, &ledger)?);
+        let word = write_coeffs(
+            &mut self.enc,
+            &mut self.cdf,
+            &cc,
+            &quant,
+            eob,
+            tx_sz,
+            DCT_DCT,
+            plane,
+        );
+        let (cul_level, dc_category) = (word & 63, word >> 6);
+        set_ctx(&mut self.above_level_context[plane], x4, w4, cul_level);
+        set_ctx(&mut self.above_dc_context[plane], x4, w4, dc_category);
+        set_ctx(&mut self.left_level_context[plane], y4, h4, cul_level);
+        set_ctx(&mut self.left_dc_context[plane], y4, h4, dc_category);
+        if eob > 0 {
+            let fp = &mut self.fs.curr_frame[plane];
+            let simd = crate::simd::best();
+            reconstruct(
+                &mut fp.px,
+                fp.stride,
+                start_x,
+                start_y,
+                &p,
+                &quant,
+                &mut self.itx,
+                simd,
+            );
+        }
+        Ok(())
     }
 }

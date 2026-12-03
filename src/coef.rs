@@ -206,7 +206,7 @@ fn read_levels<const CLASS: usize>(
 }
 
 /// Sets `v[ start..start + n ]` to `val`, clamped to the length of `v`.
-fn set_ctx(v: &mut [u8], start: usize, n: usize, val: u8) {
+pub(crate) fn set_ctx(v: &mut [u8], start: usize, n: usize, val: u8) {
     let end = (start + n).min(v.len());
     if start < end {
         fill_cols(&mut v[start..end], val);

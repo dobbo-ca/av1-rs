@@ -66,8 +66,9 @@ fn image<'a>(w: u32, h: u32, bit_depth: u8, layout: Layout, planes: &'a [Vec<u16
     }
 }
 
-/// Encodes `img`, decodes the output and checks that the decode equals the reconstruction.
-fn round_trip(img: &Image<'_>, opts: &EncodeOptions) {
+/// Encodes `img`, decodes the output and checks that the decode equals the reconstruction,
+/// which it returns.
+fn round_trip(img: &Image<'_>, opts: &EncodeOptions) -> Vec<Vec<u16>> {
     let cancel = AtomicBool::new(false);
     let limits = Limits::default();
     let (enc, recon, _) =
@@ -106,6 +107,7 @@ fn round_trip(img: &Image<'_>, opts: &EncodeOptions) {
         };
         assert_eq!(&got, r, "{what} plane {i}");
     }
+    recon
 }
 
 #[test]
@@ -151,11 +153,58 @@ fn round_trip_odd_sizes() {
                     (x % (max + 1)) as u16
                 });
                 // The full sequence header and key frame path at 10 bit, the still picture at 8.
+                // The residual is coded at every quality; 100 gives the largest levels.
+                for quality in [0, 75, 100] {
+                    let opts = EncodeOptions {
+                        quality,
+                        still_picture: bit_depth == 8,
+                        ..EncodeOptions::default()
+                    };
+                    round_trip(&image(w, h, bit_depth, layout, &planes), &opts);
+                }
+            }
+        }
+    }
+}
+
+/// Smooth gradients with noise, as a photograph has: the round trip is exact, and the error
+/// against the source (the sum of squares over the planes, so the PSNR) falls as `quality`
+/// rises.
+#[test]
+fn round_trip_photo_like() {
+    let (w, h) = (96, 72);
+    for layout in LAYOUTS {
+        for bit_depth in [8u8, 10] {
+            let mut x = 0x1234_5678_9abc_def1u64;
+            let max = (1i64 << bit_depth) - 1;
+            let scale = 1i64 << (bit_depth - 8);
+            let planes = make_planes(w, h, layout, |p, px, py| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                let noise = (x % 17) as i64 - 8;
+                let v = 40 + (px as i64 * 2 + py as i64) * (p as i64 + 1) / 2 + noise;
+                (v * scale).clamp(0, max) as u16
+            });
+            let img = image(w, h, bit_depth, layout, &planes);
+            let mut last = u64::MAX;
+            for quality in [20, 50, 90] {
                 let opts = EncodeOptions {
-                    still_picture: bit_depth == 8,
+                    quality,
                     ..EncodeOptions::default()
                 };
-                round_trip(&image(w, h, bit_depth, layout, &planes), &opts);
+                let recon = round_trip(&img, &opts);
+                let sse: u64 = recon
+                    .iter()
+                    .zip(&planes)
+                    .flat_map(|(r, s)| r.iter().zip(s))
+                    .map(|(&a, &b)| (i64::from(a) - i64::from(b)).pow(2) as u64)
+                    .sum();
+                assert!(
+                    sse < last,
+                    "{layout:?} {bit_depth}-bit quality {quality}: SSE {sse}, before {last}"
+                );
+                last = sse;
             }
         }
     }

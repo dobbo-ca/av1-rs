@@ -48,6 +48,15 @@ use crate::tables::{
 };
 use std::sync::atomic::{AtomicBool, Ordering};
 
+#[cfg(test)]
+thread_local! {
+    /// The result of the padding check of the exit process (spec 8.2.4) of every tile this
+    /// thread decoded, which the decoder otherwise ignores: the encoder tests decode on one
+    /// thread and check that their tiles pass.
+    pub(crate) static PADDING_CHECKS: std::cell::RefCell<Vec<bool>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
 /// `Wiener_Taps_Mid` (spec 5.11.2).
 const WIENER_TAPS_MID: [i32; 3] = [3, -7, 15];
 /// `Sgrproj_Xqd_Mid` (spec 5.11.2).
@@ -622,6 +631,8 @@ impl<'a> TileDecoder<'a> {
         // The padding check of the exit process is a conformance requirement on the encoder;
         // dav1d and libaom do not enforce it, so a stream they decode is not refused here.
         let _padding_ok = sd.exit();
+        #[cfg(test)]
+        PADDING_CHECKS.with(|v| v.borrow_mut().push(_padding_ok));
         let dims = (
             above_seg_pred_context.len(),
             left_seg_pred_context.len(),

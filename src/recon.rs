@@ -138,6 +138,15 @@ pub(crate) fn reconstruct_region(
     transform_dq(px, stride, x, y, p, (rows, cols), scratch, simd);
 }
 
+/// The `dqDenom` of spec 7.12.3 as a shift: 1 for 512 to 1024 samples, 2 for 2048 and 4096.
+pub(crate) fn dq_shift(tx_sz: usize) -> u32 {
+    match tx_sz {
+        3 | 9 | 10 | 17 | 18 => 1, // TX_32X32, TX_16X32, TX_32X16, TX_16X64, TX_64X16
+        4 | 11 | 12 => 2,          // TX_64X64, TX_32X64, TX_64X32
+        _ => 0,
+    }
+}
+
 /// The dequantization of spec 7.12.3 for one transform block: `Dequant[ i ][ j ]` from
 /// `Quant[ i * tw + j ]`, with `get_dc_quant`, `get_ac_quant`, the quantizer matrix and the
 /// `dqDenom` shift of [`ReconParams`].
@@ -158,11 +167,7 @@ impl Dequant {
         if p.tx_type >= 16 || p.qm_level > 15 || !(8..=12).contains(&p.bit_depth) {
             return None;
         }
-        let dq_shift: u32 = match p.tx_sz {
-            3 | 9 | 10 | 17 | 18 => 1, // TX_32X32, TX_16X32, TX_32X16, TX_16X64, TX_64X16
-            4 | 11 | 12 => 2,          // TX_64X64, TX_32X64, TX_64X32
-            _ => 0,
-        };
+        let dq_shift = dq_shift(p.tx_sz);
         let qm = if p.qm_level < 15 && p.tx_type < IDTX {
             Some(QUANTIZER_MATRIX[p.qm_level.min(14)][usize::from(p.plane > 0)].get(qm_offset..)?)
         } else {
