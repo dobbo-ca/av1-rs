@@ -13,10 +13,11 @@
 //!
 //! The images are those of `tests/encode.rs`: noise at odd sizes, photo-like gradients, a flat
 //! image, the structured images of the RD test and one wider than 4096 (two tile columns).
-//! Prints the number of images written.
+//! Each is encoded at every `Speed`: `Default` under its own name, `Slow` and `Fast` with the
+//! suffix `_slow` and `_fast`. Prints the number of images written.
 
 use av1::fuzzing::{DebugHooks, encode_debug};
-use av1::{ColorInfo, EncodeOptions, Image, Layout, Limits};
+use av1::{ColorInfo, EncodeOptions, Image, Layout, Limits, Speed};
 use std::sync::atomic::AtomicBool;
 
 const LAYOUTS: [(Layout, &str); 3] = [
@@ -53,10 +54,13 @@ fn make_planes(
         .collect()
 }
 
-struct Out(std::path::PathBuf, usize);
+/// The output directory, the number of images written, and the speed of the encodes with the
+/// suffix of their names.
+struct Out(std::path::PathBuf, usize, Speed, &'static str);
 
 impl Out {
-    /// Encodes the planes and writes `<name>.obu` and `<name>.recon.yuv`.
+    /// Encodes the planes at the speed of `self` and writes `<name><suffix>.obu` and
+    /// `<name><suffix>.recon.yuv`.
     fn write(
         &mut self,
         name: &str,
@@ -64,6 +68,11 @@ impl Out {
         planes: &[Vec<u16>],
         opts: &EncodeOptions,
     ) {
+        let name = format!("{name}{}", self.3);
+        let opts = &EncodeOptions {
+            speed: self.2,
+            ..*opts
+        };
         let dims = plane_dims(w, h, layout);
         let mut p: [&[u16]; 3] = [&[]; 3];
         let mut strides = [0; 3];
@@ -116,8 +125,21 @@ impl Out {
 fn main() {
     let dir = std::env::args().nth(1).expect("usage: encx <out-dir>");
     std::fs::create_dir_all(&dir).expect("create out-dir");
-    let mut out = Out(dir.into(), 0);
+    let mut out = Out(dir.into(), 0, Speed::Default, "");
+    for (speed, suffix) in [
+        (Speed::Default, ""),
+        (Speed::Slow, "_slow"),
+        (Speed::Fast, "_fast"),
+    ] {
+        out.2 = speed;
+        out.3 = suffix;
+        images(&mut out);
+    }
+    println!("{}", out.1);
+}
 
+/// Writes every image once, at the speed of `out`.
+fn images(out: &mut Out) {
     let planes = make_planes(64, 64, Layout::Yuv420, |_, _, _| 100);
     let opts = EncodeOptions::default();
     out.write(
@@ -219,5 +241,4 @@ fn main() {
         &planes,
         &opts,
     );
-    println!("{}", out.1);
 }

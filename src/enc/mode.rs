@@ -108,7 +108,7 @@ pub(crate) fn search_luma(te: &mut TileEncoder<'_>) -> Result<PlaneMode, Error> 
     let mut last = None;
     for m in candidates(te.mi_size, te.fixed_modes) {
         let rate = y_cost[m.mode].saturating_add(mode_angle_cost(&angle_cost, te.mi_size, m));
-        let (sse, r) = te.plane_pass(0, m, false)?;
+        let (sse, r) = te.plane_pass(0, m, false, true)?;
         let cost = rd_cost(sse, rate.saturating_add(r), te.lambda);
         if cost < best.0 {
             best = (cost, m);
@@ -118,7 +118,7 @@ pub(crate) fn search_luma(te: &mut TileEncoder<'_>) -> Result<PlaneMode, Error> 
     #[cfg(test)]
     tests::record_luma(te, best.1);
     if cfg!(test) || last != Some(best.1) {
-        te.plane_pass(0, best.1, false)?;
+        te.plane_pass(0, best.1, false, true)?;
     }
     Ok(best.1)
 }
@@ -176,8 +176,8 @@ fn try_chroma(
     rate: u32,
     best: &mut (u64, [PlaneMode; 2]),
 ) -> Result<(), Error> {
-    let (su, ru) = te.plane_pass(1, ms[0], false)?;
-    let (sv, rv) = te.plane_pass(2, ms[1], false)?;
+    let (su, ru) = te.plane_pass(1, ms[0], false, true)?;
+    let (sv, rv) = te.plane_pass(2, ms[1], false, true)?;
     let rate = rate.saturating_add(ru).saturating_add(rv);
     let cost = rd_cost(su.saturating_add(sv), rate, te.lambda);
     if cost < best.0 {
@@ -310,7 +310,13 @@ mod tests {
         };
         SAME_AS_V.with(|r| r.borrow_mut().clear());
         let cancel = std::sync::atomic::AtomicBool::new(false);
-        crate::enc::encode(&img, &EncodeOptions::default(), &Limits::default(), &cancel).unwrap();
+        // One 64x64 block per superblock, so that every search is of a whole 64x64.
+        let hooks = crate::enc::api::DebugHooks {
+            fixed_partition: true,
+            ..Default::default()
+        };
+        let opts = EncodeOptions::default();
+        crate::enc::api::encode_frame(&img, &opts, &Limits::default(), &cancel, &hooks).unwrap();
         let all = SAME_AS_V.with(|r| r.take());
         assert_eq!(all.len(), 16, "one 64x64 block each");
         let below: Vec<_> = all.iter().filter(|r| r.0).collect();

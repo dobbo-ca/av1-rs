@@ -4,7 +4,8 @@
 
 use av1::fuzzing::{DebugHooks, EncodeStats, encode_debug};
 use av1::{
-    ColorInfo, EncodeOptions, Error, Format, Image, Layout, Limits, Options, PlaneData, encode,
+    ColorInfo, EncodeOptions, Error, Format, Image, Layout, Limits, Options, PlaneData, Speed,
+    encode,
 };
 use std::sync::atomic::AtomicBool;
 
@@ -152,9 +153,10 @@ const STRUCTURED: [(&str, Gen); 5] = [
 /// On the structured images, the RD cost (`EncodeStats::rd_cost`, the same lambda) of the mode
 /// search is at most 1.01 times that of the fixed `DC_PRED` decisions on every image (the
 /// fixed choice is one of the candidates; the 1% allows for the CDFs adapting along a
-/// different path) and below 0.95 times on the sum. Both round trip exactly. With only the
-/// 64x64 transform (which keeps the lowest 32x32 coefficients), sharp edges leave error no
-/// mode removes, and that error dominates the sum (measured 0.915 against the fixed modes).
+/// different path) and below 0.9 times on the sum. Both round trip exactly. The fixed
+/// decisions keep the largest transform and `DCT_DCT`; the partition is searched in both
+/// (measured 0.27 on the sum; 0.915 before the partition and transform search, when only the
+/// 64x64 transform existed and sharp edges left error no mode removed).
 #[test]
 fn rd_cost_drops() {
     let (w, h) = (128u32, 128u32);
@@ -187,9 +189,96 @@ fn rd_cost_drops() {
     }
     eprintln!("rd_cost ratios: {ratios:?}");
     assert!(
+        u128::from(sum_rd) * 10 < u128::from(sum_fixed) * 9,
+        "sum: RD {sum_rd} fixed {sum_fixed}; {ratios:?}"
+    );
+}
+
+/// On the structured images, the RD cost of the partition search is at most 1.01 times that
+/// of the fixed partition (`PARTITION_NONE` at 64x64, split only at the frame edge, which is
+/// one of the candidates; the 1% allows for the CDFs adapting along a different path) on every
+/// image and below 0.95 times on the sum. Both round trip exactly.
+#[test]
+fn rd_cost_partition() {
+    let (w, h) = (128u32, 128u32);
+    let (mut sum_rd, mut sum_fixed) = (0u64, 0u64);
+    let mut ratios = Vec::new();
+    for (name, f) in STRUCTURED {
+        for (layout, bit_depth) in [(Layout::Yuv420, 8u8), (Layout::Yuv444, 10)] {
+            let scale = 1u16 << (bit_depth - 8);
+            let planes = make_planes(w, h, layout, |p, x, y| f(p, x, y) * scale);
+            let img = image(w, h, bit_depth, layout, &planes);
+            let opts = EncodeOptions::default();
+            let (_, rd) = round_trip_with(&img, &opts, &DebugHooks::default());
+            let fixed_hooks = DebugHooks {
+                fixed_partition: true,
+                ..DebugHooks::default()
+            };
+            let (_, fixed) = round_trip_with(&img, &opts, &fixed_hooks);
+            let what = format!("{name} {layout:?} {bit_depth}-bit");
+            let ratio = rd.rd_cost as f64 / fixed.rd_cost as f64;
+            ratios.push(format!("{what}: {ratio:.3}"));
+            assert!(
+                u128::from(rd.rd_cost) * 100 <= u128::from(fixed.rd_cost) * 101,
+                "{what}: RD {} fixed {} ({ratio:.3}); {ratios:?}",
+                rd.rd_cost,
+                fixed.rd_cost
+            );
+            sum_rd += rd.rd_cost;
+            sum_fixed += fixed.rd_cost;
+        }
+    }
+    assert_eq!(ratios.len(), 10);
+    eprintln!("rd_cost ratios against the fixed partition: {ratios:?}");
+    assert!(
         u128::from(sum_rd) * 20 < u128::from(sum_fixed) * 19,
         "sum: RD {sum_rd} fixed {sum_fixed}; {ratios:?}"
     );
+}
+
+/// Every `Speed` round trips exactly (odd sizes in each layout, and a photo-like image), and
+/// on the photo-like image each speed writes different bytes, so each runs its own search.
+#[test]
+fn round_trip_speeds() {
+    let mut x = 0x2545_f491_4f6c_dd1du64;
+    for speed in [Speed::Slow, Speed::Default, Speed::Fast] {
+        let opts = EncodeOptions {
+            speed,
+            ..EncodeOptions::default()
+        };
+        for (w, h) in [(65, 33), (33, 65)] {
+            for layout in LAYOUTS {
+                let planes = make_planes(w, h, layout, |p, px, py| {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    (40 + px + py / 2 + p * 20) as u16 + (x % 24) as u16
+                });
+                round_trip(&image(w, h, 8, layout, &planes), &opts);
+            }
+        }
+    }
+    let planes = make_planes(96, 72, Layout::Yuv420, |p, x, y| {
+        let t = (x * 7 + y * 3) % 23;
+        (20 + x / 2 + y / 2 + p * 10 + t * 4) as u16
+    });
+    let img = image(96, 72, 8, Layout::Yuv420, &planes);
+    let bytes: Vec<Vec<u8>> = [Speed::Slow, Speed::Default, Speed::Fast]
+        .into_iter()
+        .map(|speed| {
+            let opts = EncodeOptions {
+                speed,
+                ..EncodeOptions::default()
+            };
+            round_trip(&img, &opts);
+            encode(&img, &opts, &Limits::default(), &AtomicBool::new(false))
+                .unwrap()
+                .obus
+        })
+        .collect();
+    assert_eq!(bytes.len(), 3);
+    assert_ne!(bytes[0], bytes[1], "Slow and Default");
+    assert_ne!(bytes[2], bytes[1], "Fast and Default");
 }
 
 #[test]

@@ -1,0 +1,591 @@
+//! The partition search (rate-distortion): each 64x64 superblock is searched recursively, every
+//! allowed partition of a block tried in turn (its blocks with their own mode and transform
+//! searches, a `PARTITION_SPLIT` by recursion) and the one of least `D + lambda * R` kept. A
+//! trial costs the symbols without writing them, from the CDFs as they are; it updates the
+//! frame state, the contexts and `CurrFrame` as the coded blocks will, so the next block of the
+//! trial sees them, and a [`Snapshot`] puts them back before the next partition is tried. The
+//! decisions go to a list in coding order ([`Step`]); after the search the superblock is put
+//! back and coded from that list. Ties go to the earlier partition (`PARTITION_NONE` first,
+//! `PARTITION_SPLIT` last), so the search is deterministic.
+//!
+//! The partitions tried depend on `Speed`: `Default` keeps every block side at 8 or more (from
+//! 64x64 down to 8x8, with `PARTITION_HORZ` and `PARTITION_VERT` down to 16x8 and 8x16),
+//! `Fast` at 16 or more, and `Slow` adds the 4-sample sides (down to 4x4) and
+//! `PARTITION_HORZ_A` / `_B`, `PARTITION_VERT_A` / `_B`, `PARTITION_HORZ_4` and
+//! `PARTITION_VERT_4`. At the frame edge the syntax allows only the split, or the split and
+//! the one partition whose first half is inside (spec 5.11.4).
+
+use super::Speed;
+use super::mode::PlaneMode;
+use super::rdo::rd_cost;
+use super::tile::{TileEncoder, copy_rect, put};
+use super::txfm::MAX_TX_BLOCKS;
+use crate::consts::*;
+use crate::ctx;
+use crate::error::Error;
+use crate::tables::{BLOCK_HEIGHT, BLOCK_WIDTH, NUM_4X4_BLOCKS_WIDE, PARTITION_SUBSIZE};
+
+/// The decisions of one block: the luma prediction, the U and V predictions (`DC_PRED` without
+/// chroma), `tx_depth` and the luma transform type of each transform block in coding order.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct BlockDec {
+    pub y: PlaneMode,
+    pub uv: [PlaneMode; 2],
+    pub tx_depth: usize,
+    pub tx_types: [u8; MAX_TX_BLOCKS],
+}
+
+/// One entry of the decision list: the partition of a block (`decode_partition( )`), or the
+/// decisions of a coded block (`decode_block( )`).
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) enum Step {
+    #[default]
+    Empty,
+    Partition(usize),
+    Block(BlockDec),
+}
+
+/// The length of the decision list of a tile. While a block is searched the list holds the
+/// best partition found so far and the one being tried; for a 64x64 superblock down to 4x4
+/// that is at most 1389 entries (`P(n) = E(n) + 1 + 3 E(n / 2) + P(n / 2)` with `E(n)`, the
+/// entries of a searched block, `1 + 4 E(n / 2)`, `E(4) = P(4) = 2`).
+pub(crate) const MAX_STEPS: usize = 1400;
+
+/// Searches and codes the superblock at (`r`, `c`): the search leaves the decision list, then
+/// the frame state, contexts and samples of the superblock are put back and the decisions are
+/// coded.
+///
+/// # Errors
+/// `AllocLimit` / `OutOfMemory`, `Invalid` from the block path or a full decision list.
+pub(crate) fn encode_superblock(te: &mut TileEncoder<'_>, r: usize, c: usize) -> Result<(), Error> {
+    let snap = Snapshot::take(te, r, c, BLOCK_64X64);
+    te.n_steps = 0;
+    search(te, r, c, BLOCK_64X64)?;
+    snap.restore(te);
+    let mut at = 0;
+    code(te, r, c, BLOCK_64X64, &mut at, true)?;
+    Ok(())
+}
+
+/// Searches the partition of the block of size `b_size` at (`r`, `c`): appends the decisions of
+/// the best partition to the list, leaves the state as that partition codes it and returns its
+/// RD cost (0 for a block outside the frame, which the syntax skips).
+fn search(te: &mut TileEncoder<'_>, r: usize, c: usize, b_size: usize) -> Result<u64, Error> {
+    if r >= te.fs.mi_rows || c >= te.fs.mi_cols {
+        return Ok(0);
+    }
+    let half = NUM_4X4_BLOCKS_WIDE[b_size] >> 1;
+    let has_rows = r + half < te.fs.mi_rows;
+    let has_cols = c + half < te.fs.mi_cols;
+    let (parts, n) = candidates(te.speed, te.fixed_partition, b_size, has_rows, has_cols);
+    let snap = (n > 1).then(|| Snapshot::take(te, r, c, b_size));
+    let start = te.n_steps;
+    let mut best = (u64::MAX, 0);
+    for (i, &p) in parts.iter().take(n).enumerate() {
+        if let (true, Some(s)) = (i > 0, &snap) {
+            s.restore(te);
+        }
+        let mark = te.n_steps;
+        let cost = try_partition(te, r, c, b_size, p)?;
+        if cost < best.0 || i == 0 {
+            // The new best moves to where the old one began.
+            if let Some(s) = te.steps.get_mut(start..te.n_steps) {
+                s.rotate_left(mark - start);
+            }
+            te.n_steps -= mark - start;
+            best = (cost, i);
+        } else {
+            te.n_steps = mark;
+        }
+    }
+    if let (true, Some(s)) = (best.1 + 1 != n, &snap) {
+        s.restore(te);
+        let mut at = start;
+        code(te, r, c, b_size, &mut at, false)?;
+    }
+    Ok(best.0)
+}
+
+/// Tries partition `p` of the block at (`r`, `c`): its blocks are searched and costed (a split
+/// searches each quarter), the decisions appended. Returns the RD cost with the partition
+/// symbol.
+fn try_partition(
+    te: &mut TileEncoder<'_>,
+    r: usize,
+    c: usize,
+    b_size: usize,
+    p: usize,
+) -> Result<u64, Error> {
+    push(te, Step::Partition(p))?;
+    let mut cost = rd_cost(0, partition_symbol(te, r, c, b_size, p, false), te.lambda);
+    let (blocks, n) = ctx::partition_blocks(p, r, c, b_size, te.fs.mi_rows, te.fs.mi_cols);
+    for &(br, bc, bs) in blocks.iter().take(n) {
+        let b = if p == PARTITION_SPLIT {
+            search(te, br, bc, bs)?
+        } else {
+            let (b, dec) = te.code_block(br, bc, bs, None, false)?;
+            push(te, Step::Block(dec))?;
+            b
+        };
+        cost = cost.saturating_add(b);
+    }
+    Ok(cost)
+}
+
+/// Codes the block of size `b_size` at (`r`, `c`) from the decision list at `at` (spec 5.11.4
+/// `decode_partition( r, c, bSize )`), writing the symbols when `write`, else costing them.
+/// Returns the RD cost.
+///
+/// # Errors
+/// `AllocLimit` / `OutOfMemory`, `Invalid` from the block path or a list that does not match.
+fn code(
+    te: &mut TileEncoder<'_>,
+    r: usize,
+    c: usize,
+    b_size: usize,
+    at: &mut usize,
+    write: bool,
+) -> Result<u64, Error> {
+    if r >= te.fs.mi_rows || c >= te.fs.mi_cols {
+        return Ok(0);
+    }
+    let Some(Step::Partition(p)) = te.steps.get(*at).copied() else {
+        return Err(Error::Invalid("partition decision missing"));
+    };
+    *at += 1;
+    let mut cost = rd_cost(0, partition_symbol(te, r, c, b_size, p, write), te.lambda);
+    if write {
+        te.rd_cost = te.rd_cost.saturating_add(cost);
+    }
+    let (blocks, n) = ctx::partition_blocks(p, r, c, b_size, te.fs.mi_rows, te.fs.mi_cols);
+    for &(br, bc, bs) in blocks.iter().take(n) {
+        let b = if p == PARTITION_SPLIT {
+            code(te, br, bc, bs, at, write)?
+        } else {
+            let Some(Step::Block(dec)) = te.steps.get(*at).copied() else {
+                return Err(Error::Invalid("block decision missing"));
+            };
+            *at += 1;
+            te.code_block(br, bc, bs, Some(dec), write)?.0
+        };
+        cost = cost.saturating_add(b);
+    }
+    Ok(cost)
+}
+
+/// Appends `s` to the decision list.
+fn push(te: &mut TileEncoder<'_>, s: Step) -> Result<(), Error> {
+    let e = te
+        .steps
+        .get_mut(te.n_steps)
+        .ok_or(Error::Invalid("partition decision list full"))?;
+    *e = s;
+    te.n_steps += 1;
+    Ok(())
+}
+
+/// The `partition` symbol of the block at (`r`, `c`) for partition `p` (spec 5.11.4): coded
+/// with the `partition` CDF where the block has its rows and columns in the frame, as
+/// `split_or_horz` / `split_or_vert` where it has only one of them, and implied (no symbol) for
+/// a block under 8x8 or one with neither. Written when `write`. Returns its cost.
+fn partition_symbol(
+    te: &mut TileEncoder<'_>,
+    r: usize,
+    c: usize,
+    b_size: usize,
+    p: usize,
+    write: bool,
+) -> u32 {
+    let half = NUM_4X4_BLOCKS_WIDE[b_size] >> 1;
+    let has_rows = r + half < te.fs.mi_rows;
+    let has_cols = c + half < te.fs.mi_cols;
+    if b_size < BLOCK_8X8 || !(has_rows || has_cols) {
+        return 0;
+    }
+    let avail_u = te.is_inside(r as isize - 1, c as isize);
+    let avail_l = te.is_inside(r as isize, c as isize - 1);
+    let ctx = ctx::partition_ctx(te.fs, r, c, b_size, avail_u, avail_l);
+    let row = ctx::partition_cdf(&mut te.cdf, b_size, ctx);
+    if has_rows && has_cols {
+        put(&mut te.enc, write, p, row)
+    } else {
+        let mut tmp = ctx::split_or_cdf(row, b_size, has_cols);
+        put(
+            &mut te.enc,
+            write,
+            usize::from(p == PARTITION_SPLIT),
+            &mut tmp,
+        )
+    }
+}
+
+/// The partitions tried for a block of size `b_size` (a square) at `speed`, in order, and
+/// their number; `has_rows` and `has_cols` as in spec 5.11.4. Every block they make (and the
+/// quarters of a split) has both sides at least the smallest of the speed; where none is left,
+/// or with `fixed` (`DebugHooks::fixed_partition`), the one partition is `PARTITION_NONE`, or
+/// `PARTITION_SPLIT` at the frame edge.
+fn candidates(
+    speed: Speed,
+    fixed: bool,
+    b_size: usize,
+    has_rows: bool,
+    has_cols: bool,
+) -> ([usize; 10], usize) {
+    let mut out = [PARTITION_NONE; 10];
+    if b_size < BLOCK_8X8 {
+        return (out, 1);
+    }
+    let forced = if has_rows && has_cols {
+        PARTITION_NONE
+    } else {
+        PARTITION_SPLIT
+    };
+    if fixed {
+        out[0] = forced;
+        return (out, 1);
+    }
+    let (min, ext) = match speed {
+        Speed::Slow => (4, b_size >= BLOCK_16X16),
+        Speed::Default => (8, false),
+        Speed::Fast => (16, false),
+    };
+    let all: &[usize] = match (has_rows, has_cols) {
+        (true, true) if ext => &[
+            PARTITION_NONE,
+            PARTITION_HORZ,
+            PARTITION_VERT,
+            PARTITION_HORZ_A,
+            PARTITION_HORZ_B,
+            PARTITION_VERT_A,
+            PARTITION_VERT_B,
+            PARTITION_HORZ_4,
+            PARTITION_VERT_4,
+            PARTITION_SPLIT,
+        ],
+        (true, true) => &[
+            PARTITION_NONE,
+            PARTITION_HORZ,
+            PARTITION_VERT,
+            PARTITION_SPLIT,
+        ],
+        (false, true) => &[PARTITION_HORZ, PARTITION_SPLIT],
+        (true, false) => &[PARTITION_VERT, PARTITION_SPLIT],
+        (false, false) => &[PARTITION_SPLIT],
+    };
+    // 0 for BLOCK_INVALID.
+    let side = |b: usize| {
+        BLOCK_WIDTH
+            .get(b)
+            .zip(BLOCK_HEIGHT.get(b))
+            .map_or(0, |(&w, &h)| w.min(h))
+    };
+    let mut n = 0;
+    for &p in all {
+        // The A and B partitions also code blocks of the split size.
+        let ab = (PARTITION_HORZ_A..=PARTITION_VERT_B).contains(&p);
+        let split = PARTITION_SUBSIZE[PARTITION_SPLIT][b_size];
+        if side(PARTITION_SUBSIZE[p][b_size]) >= min
+            && (!ab || side(split) >= min)
+            && let Some(o) = out.get_mut(n)
+        {
+            *o = p;
+            n += 1;
+        }
+    }
+    if n == 0 {
+        out[0] = forced;
+        n = 1;
+    }
+    (out, n)
+}
+
+/// What a trial changes in the area of a block, saved so that it can be put back: the mode
+/// info arrays of the frame state the context derivations read, the above and left
+/// coefficient contexts, `BlockDecoded` and the samples of `CurrFrame`.
+struct Snapshot {
+    r: usize,
+    c: usize,
+    /// The side of the area in units of 4 luma samples.
+    n4: usize,
+    /// `YModes`, `UVModes`, `TxSizes`, `MiSizes`, rows of `n4`.
+    mi: [[u8; 256]; 4],
+    skips: [bool; 256],
+    /// Per plane: `AboveLevelContext`, `AboveDcContext`, `LeftLevelContext`, `LeftDcContext`.
+    ctx: [[[u8; 16]; 4]; 3],
+    bd: ctx::BlockDecoded,
+    /// Per plane, rows of `n4 * 4` (luma) samples.
+    px: [[u16; 4096]; 3],
+}
+
+impl Snapshot {
+    /// Saves the area of the block of size `b_size` (a square) at (`r`, `c`).
+    fn take(te: &TileEncoder<'_>, r: usize, c: usize, b_size: usize) -> Snapshot {
+        let n4 = NUM_4X4_BLOCKS_WIDE[b_size].min(16);
+        let mut s = Snapshot {
+            r,
+            c,
+            n4,
+            mi: [[0; 256]; 4],
+            skips: [false; 256],
+            ctx: [[[0; 16]; 4]; 3],
+            bd: te.block_decoded,
+            px: [[0; 4096]; 3],
+        };
+        let fs = &*te.fs;
+        let at = (r * fs.mi_cols + c, fs.mi_cols);
+        let dims = s.mi_dims(te);
+        let arrays = [&fs.y_modes, &fs.uv_modes, &fs.tx_sizes, &fs.mi_sizes];
+        for (d, a) in s.mi.iter_mut().zip(arrays) {
+            copy_rect(d, (0, n4), a, at, dims);
+        }
+        copy_rect(&mut s.skips, (0, n4), &fs.skips, at, dims);
+        for plane in 0..fs.num_planes.min(3) {
+            let ((x4, w4), (y4, h4)) = s.ctx_spans(te, plane);
+            let arrays = [
+                &te.above_level_context[plane],
+                &te.above_dc_context[plane],
+                &te.left_level_context[plane],
+                &te.left_dc_context[plane],
+            ];
+            let spans = [(x4, w4), (x4, w4), (y4, h4), (y4, h4)];
+            for ((d, a), (i, n)) in s.ctx[plane].iter_mut().zip(arrays).zip(spans) {
+                copy_rect(d, (0, 16), a, (i, 16), (n, 1));
+            }
+            let (at, w, rows) = s.px_area(te, plane);
+            let p = &fs.curr_frame[plane];
+            copy_rect(&mut s.px[plane], (0, w), &p.px, at, (w, rows));
+        }
+        s
+    }
+
+    /// Puts the saved area back.
+    fn restore(&self, te: &mut TileEncoder<'_>) {
+        let n4 = self.n4;
+        let dims = self.mi_dims(te);
+        let px_areas: [_; 3] = std::array::from_fn(|p| self.px_area(te, p));
+        let spans: [_; 3] = std::array::from_fn(|p| self.ctx_spans(te, p));
+        te.block_decoded = self.bd;
+        let fs = &mut *te.fs;
+        let at = (self.r * fs.mi_cols + self.c, fs.mi_cols);
+        let arrays = [
+            &mut fs.y_modes,
+            &mut fs.uv_modes,
+            &mut fs.tx_sizes,
+            &mut fs.mi_sizes,
+        ];
+        for (a, s) in arrays.into_iter().zip(&self.mi) {
+            copy_rect(a, at, s, (0, n4), dims);
+        }
+        copy_rect(&mut fs.skips, at, &self.skips, (0, n4), dims);
+        for plane in 0..fs.num_planes.min(3) {
+            let ((x4, w4), (y4, h4)) = spans[plane];
+            let arrays = [
+                &mut te.above_level_context[plane],
+                &mut te.above_dc_context[plane],
+                &mut te.left_level_context[plane],
+                &mut te.left_dc_context[plane],
+            ];
+            let s = [(x4, w4), (x4, w4), (y4, h4), (y4, h4)];
+            for ((a, d), (i, n)) in arrays.into_iter().zip(&self.ctx[plane]).zip(s) {
+                copy_rect(a, (i, 16), d, (0, 16), (n, 1));
+            }
+            let (at, w, rows) = px_areas[plane];
+            copy_rect(
+                &mut fs.curr_frame[plane].px,
+                at,
+                &self.px[plane],
+                (0, w),
+                (w, rows),
+            );
+        }
+    }
+
+    /// The columns and rows of mode info of the area inside the frame.
+    fn mi_dims(&self, te: &TileEncoder<'_>) -> (usize, usize) {
+        let fs = &*te.fs;
+        (
+            self.n4.min(fs.mi_cols.saturating_sub(self.c)),
+            self.n4.min(fs.mi_rows.saturating_sub(self.r)),
+        )
+    }
+
+    /// The (start, length) of the above and of the left context entries of `plane` over the
+    /// area.
+    fn ctx_spans(&self, te: &TileEncoder<'_>, plane: usize) -> ((usize, usize), (usize, usize)) {
+        let (sx, sy) = plane_ss(te, plane);
+        (
+            (self.c >> sx, ((self.n4 - 1) >> sx) + 1),
+            (self.r >> sy, ((self.n4 - 1) >> sy) + 1),
+        )
+    }
+
+    /// The (start, stride), width and rows of the samples of `plane` over the area, inside the
+    /// plane's buffer (none for a plane the frame does not have).
+    fn px_area(&self, te: &TileEncoder<'_>, plane: usize) -> ((usize, usize), usize, usize) {
+        let (sx, sy) = plane_ss(te, plane);
+        let Some(p) = te.fs.curr_frame.get(plane) else {
+            return ((0, 0), 0, 0);
+        };
+        let (x0, y0) = ((self.c * MI_SIZE) >> sx, (self.r * MI_SIZE) >> sy);
+        let side = |s: usize| ((self.n4 * MI_SIZE) >> s).max(MI_SIZE);
+        let w = side(sx).min(p.stride.saturating_sub(x0));
+        let rows = side(sy).min((p.px.len() / p.stride.max(1)).saturating_sub(y0));
+        ((y0 * p.stride + x0, p.stride), w, rows)
+    }
+}
+
+/// `(subX, subY)` of `plane` in `te`.
+fn plane_ss(te: &TileEncoder<'_>, plane: usize) -> (usize, usize) {
+    if plane > 0 {
+        (te.fs.subsampling_x, te.fs.subsampling_y)
+    } else {
+        (0, 0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::consts::*;
+    use crate::enc::api::{DebugHooks, encode_frame};
+    use crate::enc::{EncodeOptions, Image, Layout, Speed};
+    use crate::tables::{BLOCK_HEIGHT, BLOCK_WIDTH, PARTITION_SUBSIZE};
+    use crate::{ColorInfo, Limits};
+
+    /// `MiSizes` (16 x 16 entries) of the encode of a 64x64 8-bit 4:2:0 image whose luma is
+    /// `f(x, y)` and whose chroma is flat.
+    fn mi_sizes(f: impl Fn(usize, usize) -> u16, speed: Speed, fixed_partition: bool) -> Vec<u8> {
+        let y: Vec<u16> = (0..64 * 64).map(|i| f(i % 64, i / 64)).collect();
+        let c = vec![128u16; 32 * 32];
+        let img = Image {
+            width: 64,
+            height: 64,
+            bit_depth: 8,
+            layout: Layout::Yuv420,
+            planes: [&y[..], &c[..], &c[..]],
+            strides: [64, 32, 32],
+            color: ColorInfo {
+                color_primaries: 2,
+                transfer_characteristics: 2,
+                matrix_coefficients: 2,
+                color_range: false,
+                chroma_sample_position: 0,
+            },
+        };
+        let opts = EncodeOptions {
+            speed,
+            ..EncodeOptions::default()
+        };
+        let hooks = DebugHooks {
+            fixed_partition,
+            ..DebugHooks::default()
+        };
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let (_, fs, _) = encode_frame(&img, &opts, &Limits::default(), &cancel, &hooks).unwrap();
+        assert_eq!(fs.mi_sizes.len(), 256);
+        fs.mi_sizes.clone()
+    }
+
+    /// A flat 64x64 image stays one 64x64 block. With one textured 8x8 corner (a checkerboard,
+    /// which costs many coefficients in any transform that covers more than it) the 64x64
+    /// splits, and the flat bottom-right quarter away from the texture stays one 32x32 block.
+    /// With `fixed_partition` the textured image is one 64x64 block too, so the split is the
+    /// search's.
+    #[test]
+    fn partition_splits_on_detail() {
+        let flat = |_: usize, _: usize| 100u16;
+        let corner = |x: usize, y: usize| -> u16 {
+            if x < 8 && y < 8 {
+                if (x + y).is_multiple_of(2) { 30 } else { 220 }
+            } else {
+                100
+            }
+        };
+        for speed in [Speed::Slow, Speed::Default, Speed::Fast] {
+            let s = mi_sizes(flat, speed, false);
+            let n = s.iter().filter(|&&b| usize::from(b) == BLOCK_64X64).count();
+            assert_eq!(n, 256, "flat, {speed:?}: {s:?}");
+            let s = mi_sizes(corner, speed, false);
+            assert_ne!(usize::from(s[0]), BLOCK_64X64, "corner, {speed:?}: {s:?}");
+            assert_eq!(
+                usize::from(s[8 * 16 + 8]),
+                BLOCK_32X32,
+                "corner, {speed:?}: {s:?}"
+            );
+            // At `Fast` no block is under 16 (the 64x64 image has no frame edge to force one).
+            let side = |b: &u8| BLOCK_WIDTH[usize::from(*b)].min(BLOCK_HEIGHT[usize::from(*b)]);
+            if speed == Speed::Fast {
+                assert!(s.iter().map(side).min() >= Some(16), "corner, Fast: {s:?}");
+            }
+        }
+        let s = mi_sizes(corner, Speed::Default, true);
+        let n = s.iter().filter(|&&b| usize::from(b) == BLOCK_64X64).count();
+        assert_eq!(n, 256, "fixed partition: {s:?}");
+    }
+
+    /// The candidates of each speed, for every square size and frame edge case: every block a
+    /// candidate makes (and the quarters of a split) has both sides at least 4 (`Slow`), 8
+    /// (`Default`) or 16 (`Fast`), except the one forced partition when nothing else fits; the
+    /// syntax allows each candidate there; `Slow` alone tries the A, B and 4-way partitions.
+    /// The expected counts pin each rule: inside the frame a 64x64 has 10 candidates at
+    /// `Slow`, 4 at `Default` and `Fast`; a 16x16 has 10, 4 and 1; an 8x8 has 4, 1 and 1.
+    #[test]
+    fn candidates_follow_speed() {
+        let side = |b: usize| BLOCK_WIDTH[b].min(BLOCK_HEIGHT[b]);
+        let mut checked = 0;
+        for (speed, min) in [(Speed::Slow, 4), (Speed::Default, 8), (Speed::Fast, 16)] {
+            for b in [BLOCK_8X8, BLOCK_16X16, BLOCK_32X32, BLOCK_64X64] {
+                for (has_rows, has_cols) in [(true, true), (false, true), (true, false)] {
+                    let (parts, n) = super::candidates(speed, false, b, has_rows, has_cols);
+                    let parts = &parts[..n];
+                    let allowed: &[usize] = match (has_rows, has_cols) {
+                        (true, true) if b == BLOCK_8X8 => &[0, 1, 2, 3],
+                        (true, true) => &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9],
+                        (false, true) => &[PARTITION_HORZ, PARTITION_SPLIT],
+                        _ => &[PARTITION_VERT, PARTITION_SPLIT],
+                    };
+                    for &p in parts {
+                        assert!(allowed.contains(&p), "{speed:?} {b} {p}");
+                        let ab = (PARTITION_HORZ_A..=PARTITION_VERT_B).contains(&p);
+                        let fits = side(PARTITION_SUBSIZE[p][b]) >= min
+                            && (!ab || side(PARTITION_SUBSIZE[PARTITION_SPLIT][b]) >= min);
+                        assert!(fits || n == 1, "{speed:?} {b} {p}");
+                        assert!(
+                            p < PARTITION_HORZ_A || speed == Speed::Slow,
+                            "{speed:?} {p}"
+                        );
+                        checked += 1;
+                    }
+                    if (has_rows, has_cols) == (true, true) {
+                        let want = match (speed, b) {
+                            (Speed::Slow, BLOCK_8X8) => 4,
+                            (Speed::Slow, _) => 10,
+                            (Speed::Default, BLOCK_8X8) | (Speed::Fast, BLOCK_8X8) => 1,
+                            (Speed::Fast, BLOCK_16X16) => 1,
+                            _ => 4,
+                        };
+                        assert_eq!(n, want, "{speed:?} {b}: {parts:?}");
+                        // Every single candidate inside the frame is NONE, forced or not.
+                        if n == 1 {
+                            assert_eq!(parts, &[PARTITION_NONE], "{speed:?} {b}");
+                        }
+                    } else {
+                        let edge = if has_rows {
+                            PARTITION_VERT
+                        } else {
+                            PARTITION_HORZ
+                        };
+                        let want: &[usize] = if side(PARTITION_SUBSIZE[PARTITION_SPLIT][b]) >= min {
+                            &[edge, PARTITION_SPLIT]
+                        } else {
+                            &[PARTITION_SPLIT]
+                        };
+                        assert_eq!(parts, want, "{speed:?} {b} edge");
+                    }
+                }
+            }
+        }
+        assert!(checked > 60, "{checked}");
+        let (parts, n) = super::candidates(Speed::Slow, true, BLOCK_64X64, false, true);
+        assert_eq!(&parts[..n], &[PARTITION_SPLIT]);
+    }
+}

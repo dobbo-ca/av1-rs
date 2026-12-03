@@ -97,7 +97,6 @@ pub struct DebugHooks {
     /// `DC_PRED`, the largest transform size and `DCT_DCT` for every block.
     pub fixed_modes: bool,
     /// `PARTITION_NONE` at 64x64 plus the forced splits at the frame edges.
-    #[allow(dead_code)] // every decision is fixed until the partition search (Task 8)
     pub fixed_partition: bool,
 }
 
@@ -249,6 +248,8 @@ pub(crate) fn encode_frame(
         let (row, col) = (t / ti.tile_cols, t % ti.tile_cols);
         let mut te = TileEncoder::new(row, col, &frame_cdf, &mut fs, &fh, &seq, img)?;
         te.fixed_modes = hooks.fixed_modes;
+        te.fixed_partition = hooks.fixed_partition;
+        te.speed = opts.speed;
         let (bytes, rd) = te.encode_tile(cancel, hooks.cancel_after_sb_rows, &mut sb_rows)?;
         tiles.push(bytes);
         rd_cost = rd_cost.saturating_add(rd);
