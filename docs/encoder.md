@@ -59,7 +59,12 @@ pub fn encode(img: &Image, opts: &EncodeOptions, limits: &Limits, cancel: &Atomi
 ```
 
 - `obus` is one Section 5 temporal unit (temporal delimiter omitted for `still_picture`).
-  `sequence_header` and `av1c` are what an AVIF `av1C` box needs.
+  `sequence_header` is the whole sequence header OBU (OBU header, size and payload), the same
+  bytes as in `obus`; with `av1c` it is what an AVIF `av1C` box needs (`configOBUs`).
+- Colour: the CICP is written as given, with these rules from `color_config` (spec 5.5.2):
+  BT.709 primaries + sRGB transfer + identity matrix (1, 13, 0) and any identity matrix need
+  `Yuv444`, else `InvalidInput`; `chroma_sample_position` is coded only for 4:2:0 and is written
+  as 0 (unknown) for other layouts; `Mono` writes only `color_range` and the CICP.
 - `still_picture: true` (default) writes `still_picture = 1` and `reduced_still_picture_header
   = 1`. `false` writes a full sequence header and a KEY_FRAME for a video key frame.
 - The input is samples, not RGB. Colour conversion is the caller's (the colour stays as the
@@ -67,22 +72,31 @@ pub fn encode(img: &Image, opts: &EncodeOptions, limits: &Limits, cancel: &Atomi
 - `Limits` is the decoder's struct: `max_alloc`, `max_threads`, `max_width`, `max_height`,
   `max_pixels`. The input size is checked first, then every working buffer is charged to the
   ledger. Cancel is checked per superblock row in each tile.
-- `quality` 100 maps to the lowest lossy qindex (1), never to lossless. New error variant: `InvalidInput(&'static str)` (plane too short, stride below width, bad bit depth or
-  layout). The limit errors are the decoder's.
+- `quality` 100 maps to the lowest lossy qindex (1), never to lossless. New error variant: `InvalidInput(&'static str)` (width or height 0 or above 65536, plane
+  too short, stride below width, a sample above `(1 << bit_depth) - 1`, bad bit depth, U/V not
+  empty for `Mono`, the colour rules above). The limit errors are the decoder's.
 
 ## Encoder structure
 
 ```
 encode()
-  check input vs Limits --> choose tiles (from size only) --> per tile, in parallel:
-      per 64x64 superblock (raster):
+  check input vs Limits --> choose tiles (from size only)
+  pass 1, per tile in parallel, per 64x64 superblock (raster):
         partition search (RD, recursive) --> per block:
           luma mode search  --> tx size + tx type search --> quantize --> recon (decoder code)
           chroma mode search (incl. CFL)  --> same
-        write symbols (range encoder, CDFs adapted as the decoder adapts them)
+        decisions stored in a FrameState; CDFs adapted as the decoder adapts them (costs only)
   frame filters: deblock level search, CDEF strength search (on the recon, decoder code)
+  pass 2, per tile in parallel: write the stored decisions as symbols, cdef_idx included
   write sequence header, frame header (filter params), tile group(s)
 ```
+
+Two passes because `cdef_idx` is coded inside the tile data (spec 5.11.56, an `L(cdef_bits)`
+literal) and `cdef_bits` and the strengths are only known after the filter search. Pass 2 makes
+no decision; `cdef_idx` is a literal, so the CDFs follow the same path in both passes.
+The decisions live in the decoder's `FrameState` (`src/frame.rs`); the filter search calls
+`crate::lf::loop_filter_frame` and `crate::cdef` with that state and with the
+`SequenceHeader` / `FrameHeader` parsed back from the headers the encoder wrote.
 
 Modules (`src/enc/`):
 
@@ -93,7 +107,7 @@ Modules (`src/enc/`):
 | `headers.rs` | sequence header, frame header (KEY_FRAME, reduced still header) |
 | `symbol.rs` | range encoder (spec 8.2 inverse, libaom `od_ec_enc` shape), CDF adaptation shared with `crate::symbol::adapt_cdf` |
 | `cost.rs` | symbol costs in 1/512 bit from the current CDFs |
-| `fdct.rs` | forward transforms: DCT 4..64, ADST 4..16, flipADST, identity |
+| `fdct.rs` | forward transforms for the intra sets: DCT 4..64, ADST 4..16, identity 4..32 |
 | `quantize.rs` | quantization with rounding offsets; later trellis (RDOQ) |
 | `rdo.rs` | lambda from qindex, RD cost `D + lambda * R` in integers |
 | `partition.rs`, `mode.rs`, `txfm.rs` | the searches |
@@ -102,19 +116,23 @@ Modules (`src/enc/`):
 
 The tile state mirrors the decoder's `TileDecoder` fields the syntax needs (above and left
 contexts, mode info), so the encoder writes each syntax element with the same context the
-decoder derives. A debug check in tests decodes every encoded tile and compares contexts.
+decoder derives. A context that differs desyncs the decode, so the bit-exact round trip tests
+catch it.
 
 ## Decisions
 
 - **Integer decisions.** Distortion (SSE, later a weighted SSE) and rate are integers; lambda is
   a fixed-point integer from a table by qindex. No floats in any decision, so every thread count,
   SIMD tier and CPU gives the same bytes.
-- **Tiles from size only.** The tile layout depends on the frame size (a tile is at most
-  about 1 MP, at most 64 tiles), never on `max_threads`. Threads take whole tiles.
+- **Tiles from size only.** The tile layout depends on the frame size, never on `max_threads`.
+  Uniform spacing; start at the spec minimums `minLog2TileCols` (MAX_TILE_WIDTH 4096) and
+  `minLog2Tiles` (MAX_TILE_AREA); then add rows before columns until a tile is at most about
+  1 MP; never above the level's MaxTiles and MaxTileCols (Annex A). Threads take whole tiles.
 - **Tools in v1:** 64x64 superblocks; all partitions down to 8x8 (4x4 at the slowest speed); DC,
   V, H, the 6 directional modes with angle deltas, SMOOTH (3), PAETH; CFL; transform sizes from
-  the block size down by RD (depth up to 2); DCT, ADST, flipADST and identity types
-  (reduced_tx_set off); one base qindex, delta-q for chroma from a table; deblocking and CDEF with
+  the block size down by RD (depth up to 2); the transform types of the intra set that
+  `get_tx_set` (spec 5.11.48) gives for each size (TX_SET_INTRA_1, TX_SET_INTRA_2, or DCT only
+  at 32 and above; flipADST is never an intra type; reduced_tx_set off); one base qindex, delta-q for chroma from a table; deblocking and CDEF with
   searched strengths. Loop restoration, palette, filter intra, quantizer matrices and RDOQ come
   after the quality and speed gates show where they pay.
 - **Quality knob.** `quality` maps to `base_q_idx` by a table per bit depth. The default value
@@ -141,6 +159,8 @@ decoder derives. A debug check in tests decodes every encoded tile and compares 
 - Fuzz: a target that encodes arbitrary small images from fuzz bytes and decodes the result
   (no panic, round trip exact). Limits tests: the ledger peak stays under `max_alloc`, the thread
   count under `max_threads`, for several values including 1.
+- Same bytes on every CPU: a test with fixed encodes and their stored 64-bit hashes runs in the
+  x86_64 `test` job and the native `arm64` job, both SIMD tiers.
 
 
 ## Quality gate: what is measured
@@ -155,8 +175,9 @@ decoder derives. A debug check in tests decodes every encoded tile and compares 
 - **10-bit set:** real 16-bit sources (openly licensed 16-bit PNG/TIFF) reduced to 10 bit, never
   8-bit images scaled up.
 - **Layouts gated:** 4:2:0 and 4:4:4. A monochrome alpha plane has no SSIMULACRA2; it is gated by
-  PSNR >= 45 dB against the source alpha.
-- **Failing checks:** the quality job is a failing check (exit status 1 under the bar). It runs on
+  PSNR >= 45 dB against the source alpha. Alpha sources: synthetic masks (hard edges, soft
+  gradients, text shapes) and the luma of the photographs.
+- **Failing checks:** the quality job is a failing check (exit status 1 under the bar), a job of `ci.yml` like `parity`. It runs on
   push to `main` and on dispatch; a PR that changes any encoder decision runs it by dispatch on
   its branch before merge, and its numbers go in the PR description. `bench.yml` reports only.
 
