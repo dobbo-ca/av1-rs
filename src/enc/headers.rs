@@ -1,0 +1,913 @@
+//! The sequence header (spec 5.5), the frame header (spec 5.9) and the `av1C` bytes the encoder
+//! writes: the field order mirrors `crate::seq` and `crate::header`.
+#![allow(dead_code)]
+
+use super::Layout;
+use super::bitwriter::BitWriter;
+use crate::ColorInfo;
+use crate::consts::*;
+use crate::error::Error;
+use crate::header::tile_log2;
+
+/// What the sequence header and `av1C` are made from.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SeqParams {
+    pub width: u32,
+    pub height: u32,
+    /// 8 or 10.
+    pub bit_depth: u8,
+    pub layout: Layout,
+    pub color: ColorInfo,
+    pub still_picture: bool,
+}
+
+/// Uniform tile spacing, as the two `increment_tile_*_log2` runs of spec 5.9.15.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct TileLayout {
+    pub cols_log2: u8,
+    pub rows_log2: u8,
+}
+
+/// What the frame header carries.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct FrameParams {
+    pub base_q_idx: u8,
+    pub delta_q_u_dc: i8,
+    pub delta_q_u_ac: i8,
+    /// `loop_filter_level[0..4]`; the last two are coded only for 3 planes and a nonzero
+    /// `loop_filter_level[0]` or `[1]`.
+    pub loop_filter_level: [u8; 4],
+    pub loop_filter_sharpness: u8,
+    pub cdef_damping_minus_3: u8,
+    /// 0 to 3; `1 << cdef_bits` entries of `cdef_y` and `cdef_uv` are coded.
+    pub cdef_bits: u8,
+    /// Per entry `(pri_strength << 2) | sec_strength` with the coded `sec_strength` (0 to 3, 3
+    /// meaning 4).
+    pub cdef_y: [u8; 8],
+    pub cdef_uv: [u8; 8],
+    pub tiles: TileLayout,
+}
+
+/// The colour rules of `color_config()` (spec 5.5.2): the identity matrix needs 4:4:4,
+/// BT.709 + sRGB + identity (which implies full range and is not coded) also needs
+/// `color_range`, and `chroma_sample_position` is at most 2.
+pub(crate) fn check_color(layout: Layout, c: &ColorInfo) -> Result<(), Error> {
+    if c.chroma_sample_position > CSP_COLOCATED {
+        return Err(Error::InvalidInput("chroma_sample_position above 2"));
+    }
+    if c.matrix_coefficients == MC_IDENTITY && layout != Layout::Yuv444 {
+        return Err(Error::InvalidInput("identity matrix needs 4:4:4"));
+    }
+    if c.color_primaries == CP_BT_709
+        && c.transfer_characteristics == TC_SRGB
+        && c.matrix_coefficients == MC_IDENTITY
+        && !c.color_range
+    {
+        return Err(Error::InvalidInput("(1, 13, 0) needs full range"));
+    }
+    Ok(())
+}
+
+/// The defined levels of spec Annex A table A.1 (2.0 to 6.3): `(seq_level_idx, MaxPicSize,
+/// MaxHSize, MaxVSize, MaxTiles, MaxTileCols)`, with `seq_level_idx` `(major - 2) * 4 + minor`.
+const LEVELS: [(u8, u64, u32, u32, u32, u32); 14] = [
+    (0, 147_456, 2048, 1152, 8, 4),
+    (1, 278_784, 2816, 1584, 8, 4),
+    (4, 665_856, 4352, 2448, 16, 6),
+    (5, 1_065_024, 5504, 3096, 16, 6),
+    (8, 2_359_296, 6144, 3456, 32, 8),
+    (9, 2_359_296, 6144, 3456, 32, 8),
+    (12, 8_912_896, 8192, 4352, 64, 8),
+    (13, 8_912_896, 8192, 4352, 64, 8),
+    (14, 8_912_896, 8192, 4352, 64, 8),
+    (15, 8_912_896, 8192, 4352, 64, 8),
+    (16, 35_651_584, 16384, 8704, 128, 16),
+    (17, 35_651_584, 16384, 8704, 128, 16),
+    (18, 35_651_584, 16384, 8704, 128, 16),
+    (19, 35_651_584, 16384, 8704, 128, 16),
+];
+
+/// The lowest defined level whose `MaxPicSize`, `MaxHSize` and `MaxVSize` hold, as
+/// `seq_level_idx`; 31 (no limit) above level 6.3.
+pub(crate) fn level_for(width: u32, height: u32) -> u8 {
+    let pic = u64::from(width) * u64::from(height);
+    LEVELS
+        .iter()
+        .find(|l| pic <= l.1 && width <= l.2 && height <= l.3)
+        .map_or(31, |l| l.0)
+}
+
+/// `(MaxTiles, MaxTileCols)` of `seq_level_idx` `level`; `None` for 31 (no limit).
+fn level_tile_limits(level: u8) -> Option<(u32, u32)> {
+    LEVELS.iter().find(|l| l.0 == level).map(|l| (l.4, l.5))
+}
+
+/// The checks every header writer runs first: width and height in 1..=65536 (16-bit
+/// `frame_*_minus_1`), bit depth 8 or 10, and [`check_color`].
+pub(crate) fn check_seq(p: &SeqParams) -> Result<(), Error> {
+    if !(1..=65536).contains(&p.width) || !(1..=65536).contains(&p.height) {
+        return Err(Error::InvalidInput("width or height outside 1..=65536"));
+    }
+    if p.bit_depth != 8 && p.bit_depth != 10 {
+        return Err(Error::InvalidInput("bit depth not 8 or 10"));
+    }
+    check_color(p.layout, &p.color)
+}
+
+/// `seq_profile`: 1 for 4:4:4, else 0 (8 and 10 bit).
+fn seq_profile(p: &SeqParams) -> u8 {
+    u8::from(p.layout == Layout::Yuv444)
+}
+
+/// Bits of `frame_width_minus_1`-style fields: `n` bits to hold `v`, at least 1.
+fn bits_for(v: u32) -> u32 {
+    (32 - v.leading_zeros()).max(1)
+}
+
+/// `color_config()` (spec 5.5.2).
+fn color_config(w: &mut BitWriter, p: &SeqParams) {
+    let c = &p.color;
+    w.f(1, u64::from(p.bit_depth > 8)); // high_bitdepth
+    if seq_profile(p) != 1 {
+        w.f(1, u64::from(p.layout == Layout::Mono)); // mono_chrome
+    }
+    let described = !(c.color_primaries == CP_UNSPECIFIED
+        && c.transfer_characteristics == TC_UNSPECIFIED
+        && c.matrix_coefficients == MC_UNSPECIFIED);
+    w.f(1, u64::from(described)); // color_description_present_flag
+    if described {
+        w.f(8, u64::from(c.color_primaries));
+        w.f(8, u64::from(c.transfer_characteristics));
+        w.f(8, u64::from(c.matrix_coefficients));
+    }
+    if p.layout == Layout::Mono {
+        w.f(1, u64::from(c.color_range));
+        return;
+    }
+    if !(c.color_primaries == CP_BT_709
+        && c.transfer_characteristics == TC_SRGB
+        && c.matrix_coefficients == MC_IDENTITY)
+    {
+        w.f(1, u64::from(c.color_range));
+        if p.layout == Layout::Yuv420 {
+            w.f(2, u64::from(c.chroma_sample_position));
+        }
+    }
+    w.f(1, 0); // separate_uv_delta_q
+}
+
+/// `sequence_header_obu()` (spec 5.5.1) payload, trailing bits included, no OBU header.
+///
+/// Fails with `InvalidInput` when `p` fails [`check_seq`].
+pub(crate) fn sequence_header(p: &SeqParams) -> Result<Vec<u8>, Error> {
+    check_seq(p)?;
+    let mut w = BitWriter::new();
+    let reduced = p.still_picture;
+    let level = u64::from(level_for(p.width, p.height));
+    w.f(3, u64::from(seq_profile(p)));
+    w.f(1, u64::from(p.still_picture));
+    w.f(1, u64::from(reduced)); // reduced_still_picture_header
+    if reduced {
+        w.f(5, level);
+    } else {
+        w.f(1, 0); // timing_info_present_flag
+        w.f(1, 0); // initial_display_delay_present_flag
+        w.f(5, 0); // operating_points_cnt_minus_1
+        w.f(12, 0); // operating_point_idc[0]
+        w.f(5, level);
+        if level > 7 {
+            w.f(1, 0); // seq_tier[0]
+        }
+    }
+    let wm1 = p.width.saturating_sub(1);
+    let hm1 = p.height.saturating_sub(1);
+    w.f(4, u64::from(bits_for(wm1) - 1));
+    w.f(4, u64::from(bits_for(hm1) - 1));
+    w.f(bits_for(wm1), u64::from(wm1));
+    w.f(bits_for(hm1), u64::from(hm1));
+    if !reduced {
+        w.f(1, 0); // frame_id_numbers_present_flag
+    }
+    w.f(1, 0); // use_128x128_superblock
+    w.f(1, 0); // enable_filter_intra
+    w.f(1, 1); // enable_intra_edge_filter
+    if !reduced {
+        w.f(1, 0); // enable_interintra_compound
+        w.f(1, 0); // enable_masked_compound
+        w.f(1, 0); // enable_warped_motion
+        w.f(1, 0); // enable_dual_filter
+        w.f(1, 0); // enable_order_hint
+        w.f(1, 0); // seq_choose_screen_content_tools
+        w.f(1, 0); // seq_force_screen_content_tools
+    }
+    w.f(1, 0); // enable_superres
+    w.f(1, 1); // enable_cdef
+    w.f(1, 0); // enable_restoration
+    color_config(&mut w, p);
+    w.f(1, 0); // film_grain_params_present
+    w.trailing_bits();
+    Ok(w.into_bytes())
+}
+
+/// The first four bytes of an `av1C` box (AV1-ISOBMFF 2.3.3): marker and version, profile and
+/// level, tier / bit depth / chroma, and no initial presentation delay. Fails as
+/// [`sequence_header`].
+pub(crate) fn av1c(p: &SeqParams) -> Result<[u8; 4], Error> {
+    check_seq(p)?;
+    let mono = p.layout == Layout::Mono;
+    let sub = u8::from(p.layout != Layout::Yuv444);
+    let csp = if p.layout == Layout::Yuv420 {
+        p.color.chroma_sample_position & 3
+    } else {
+        0
+    };
+    Ok([
+        0x81,
+        (seq_profile(p) << 5) | level_for(p.width, p.height),
+        (u8::from(p.bit_depth > 8) << 6) | (u8::from(mono) << 4) | (sub << 3) | (sub << 2) | csp,
+        0,
+    ])
+}
+
+/// One `read_delta_q()` (spec 5.9.13) value.
+fn delta_q(w: &mut BitWriter, d: i8) {
+    if d == 0 {
+        w.f(1, 0);
+    } else {
+        w.f(1, 1);
+        w.su(7, i32::from(d));
+    }
+}
+
+/// The `tile_info()` (spec 5.9.15) bounds for 64x64 superblocks: `(minLog2TileCols,
+/// maxLog2TileCols, maxLog2TileRows, minLog2Tiles)`.
+fn tile_bounds(width: u32, height: u32) -> (u32, u32, u32, u32) {
+    let mi_cols = 2 * (width.saturating_add(7) >> 3) as usize;
+    let mi_rows = 2 * (height.saturating_add(7) >> 3) as usize;
+    let sb_cols = (mi_cols + 15) >> 4;
+    let sb_rows = (mi_rows + 15) >> 4;
+    let min_log2_tile_cols = tile_log2(MAX_TILE_WIDTH >> 6, sb_cols);
+    let max_log2_tile_cols = tile_log2(1, sb_cols.min(MAX_TILE_COLS));
+    let max_log2_tile_rows = tile_log2(1, sb_rows.min(MAX_TILE_ROWS));
+    let min_log2_tiles = min_log2_tile_cols.max(tile_log2(
+        MAX_TILE_AREA >> 12,
+        sb_rows.saturating_mul(sb_cols),
+    ));
+    (
+        min_log2_tile_cols,
+        max_log2_tile_cols,
+        max_log2_tile_rows,
+        min_log2_tiles,
+    )
+}
+
+/// Whether `t` is a layout the decoder ends at exactly for a frame of `width` x `height`
+/// (spec 5.9.15), within the MaxTileCols and MaxTiles of the frame's level (Annex A). Both
+/// sizes are in 1..=65536 ([`check_seq`]).
+pub(crate) fn tile_layout_valid(width: u32, height: u32, t: TileLayout) -> bool {
+    let (min_cols, max_cols, max_rows, min_tiles) = tile_bounds(width, height);
+    let (cols, rows) = (u32::from(t.cols_log2), u32::from(t.rows_log2));
+    if !(min_cols..=max_cols).contains(&cols)
+        || !(min_tiles.saturating_sub(cols)..=max_rows).contains(&rows)
+    {
+        return false;
+    }
+    let Some((max_tiles, max_tile_cols)) = level_tile_limits(level_for(width, height)) else {
+        return true;
+    };
+    // Uniform spacing (spec 5.9.15): tiles of ceil(sb / 2^log2) superblocks, so the count is
+    // ceil(sb / that), which can be below 2^log2.
+    let count = |sb: u32, log2: u32| {
+        let size = (sb + (1 << log2) - 1) >> log2;
+        sb.div_ceil(size.max(1))
+    };
+    let sb_cols = width.div_ceil(64);
+    let sb_rows = height.div_ceil(64);
+    let tile_cols = count(sb_cols, cols);
+    tile_cols <= max_tile_cols && tile_cols * count(sb_rows, rows) <= max_tiles
+}
+
+/// `increment_tile_*_log2` bits (spec 5.9.15): from `min` up to `want`, then a 0 unless `want`
+/// is `max`. The caller has checked `min <= want <= max`.
+fn tile_increments(w: &mut BitWriter, min: u32, max: u32, want: u32) {
+    for _ in min..want {
+        w.f(1, 1);
+    }
+    if want < max {
+        w.f(1, 0);
+    }
+}
+
+/// `tile_info()` (spec 5.9.15) with `uniform_tile_spacing_flag = 1`; `t` passed
+/// [`tile_layout_valid`].
+fn tile_info(w: &mut BitWriter, width: u32, height: u32, t: TileLayout) {
+    let (min_cols, max_cols, max_rows, min_tiles) = tile_bounds(width, height);
+    let (cols, rows) = (u32::from(t.cols_log2), u32::from(t.rows_log2));
+    w.f(1, 1); // uniform_tile_spacing_flag
+    tile_increments(w, min_cols, max_cols, cols);
+    tile_increments(w, min_tiles.saturating_sub(cols), max_rows, rows);
+    if cols > 0 || rows > 0 {
+        w.f(rows + cols, 0); // context_update_tile_id
+        w.f(2, 3); // tile_size_bytes_minus_1
+    }
+}
+
+/// `uncompressed_header()` (spec 5.9.2) of a shown KEY_FRAME, without trailing bits.
+///
+/// Fails with `InvalidInput` when `s` fails [`check_seq`], a field is out of its coded range,
+/// or `f.tiles` fails [`tile_layout_valid`].
+pub(crate) fn frame_header(w: &mut BitWriter, s: &SeqParams, f: &FrameParams) -> Result<(), Error> {
+    check_seq(s)?;
+    let in_range = |d: i8| (-64..=63).contains(&d);
+    if !in_range(f.delta_q_u_dc) || !in_range(f.delta_q_u_ac) {
+        return Err(Error::InvalidInput("delta_q out of range"));
+    }
+    if f.loop_filter_level.iter().any(|&l| l > 63) || f.loop_filter_sharpness > 7 {
+        return Err(Error::InvalidInput("loop filter parameter out of range"));
+    }
+    if f.cdef_damping_minus_3 > 3 || f.cdef_bits > 3 {
+        return Err(Error::InvalidInput("CDEF parameter out of range"));
+    }
+    if f.cdef_y.iter().chain(&f.cdef_uv).any(|&c| c > 63) {
+        return Err(Error::InvalidInput("CDEF strength out of range"));
+    }
+    if !tile_layout_valid(s.width, s.height, f.tiles) {
+        return Err(Error::InvalidInput("tile layout out of range"));
+    }
+    let reduced = s.still_picture;
+    let planes_gt1 = s.layout != Layout::Mono;
+    if !reduced {
+        w.f(1, 0); // show_existing_frame
+        w.f(2, u64::from(KEY_FRAME)); // frame_type
+        w.f(1, 1); // show_frame
+    }
+    w.f(1, 0); // disable_cdf_update
+    if reduced {
+        // seq_force_screen_content_tools is SELECT_SCREEN_CONTENT_TOOLS in a reduced header.
+        w.f(1, 0); // allow_screen_content_tools
+    } else {
+        w.f(1, 0); // frame_size_override_flag
+    }
+    w.f(1, 0); // render_and_frame_size_different
+    if !reduced {
+        w.f(1, 1); // disable_frame_end_update_cdf
+    }
+    tile_info(w, s.width, s.height, f.tiles);
+    // quantization_params() (spec 5.9.12)
+    w.f(8, u64::from(f.base_q_idx));
+    delta_q(w, 0); // delta_q_y_dc
+    if planes_gt1 {
+        delta_q(w, f.delta_q_u_dc);
+        delta_q(w, f.delta_q_u_ac);
+    }
+    w.f(1, 0); // using_qmatrix
+    w.f(1, 0); // segmentation_enabled
+    if f.base_q_idx > 0 {
+        w.f(1, 0); // delta_q_present
+    }
+    // Spec 5.9.12: a one-plane frame codes no U/V deltas, so the decoder takes them as 0.
+    let coded_lossless =
+        f.base_q_idx == 0 && (!planes_gt1 || (f.delta_q_u_dc == 0 && f.delta_q_u_ac == 0));
+    if !coded_lossless {
+        // loop_filter_params() (spec 5.9.11)
+        let l = &f.loop_filter_level;
+        w.f(6, u64::from(l[0]));
+        w.f(6, u64::from(l[1]));
+        if planes_gt1 && (l[0] != 0 || l[1] != 0) {
+            w.f(6, u64::from(l[2]));
+            w.f(6, u64::from(l[3]));
+        }
+        w.f(3, u64::from(f.loop_filter_sharpness));
+        w.f(1, 0); // loop_filter_delta_enabled
+        // cdef_params() (spec 5.9.19)
+        let bits = f.cdef_bits;
+        w.f(2, u64::from(f.cdef_damping_minus_3));
+        w.f(2, u64::from(bits));
+        for (y, uv) in f.cdef_y.iter().zip(&f.cdef_uv).take(1 << bits) {
+            w.f(4, u64::from(y >> 2));
+            w.f(2, u64::from(y & 3));
+            if planes_gt1 {
+                w.f(4, u64::from(uv >> 2));
+                w.f(2, u64::from(uv & 3));
+            }
+        }
+        w.f(1, 1); // tx_mode_select
+    }
+    w.f(1, 0); // reduced_tx_set
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bits::BitReader;
+    use crate::header::{FrameHeader, RefState};
+    use crate::seq::SequenceHeader;
+
+    fn ci(cp: u8, tc: u8, mc: u8, range: bool, csp: u8) -> ColorInfo {
+        ColorInfo {
+            color_primaries: cp,
+            transfer_characteristics: tc,
+            matrix_coefficients: mc,
+            color_range: range,
+            chroma_sample_position: csp,
+        }
+    }
+
+    fn colors(layout: Layout) -> Vec<ColorInfo> {
+        match layout {
+            Layout::Yuv420 => vec![ci(9, 16, 9, false, 1), ci(2, 2, 2, true, 2)],
+            Layout::Yuv444 => vec![ci(1, 13, 0, true, 0), ci(1, 1, 1, false, 0)],
+            Layout::Mono => vec![ci(6, 6, 6, true, 0), ci(6, 6, 6, false, 0)],
+        }
+    }
+
+    /// Every `SeqParams` of the test matrix.
+    fn cases() -> Vec<SeqParams> {
+        let mut v = Vec::new();
+        for bit_depth in [8u8, 10] {
+            for layout in [Layout::Yuv420, Layout::Yuv444, Layout::Mono] {
+                for still_picture in [true, false] {
+                    for (width, height) in
+                        [(1, 1), (4000, 1), (1, 4000), (4000, 3000), (8192, 4352)]
+                    {
+                        for color in colors(layout) {
+                            v.push(SeqParams {
+                                width,
+                                height,
+                                bit_depth,
+                                layout,
+                                color,
+                                still_picture,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        v
+    }
+
+    #[test]
+    fn check_color_rules() {
+        assert!(check_color(Layout::Yuv444, &ci(1, 13, 0, true, 0)).is_ok());
+        assert!(check_color(Layout::Yuv444, &ci(1, 13, 0, false, 0)).is_err());
+        assert!(check_color(Layout::Yuv420, &ci(1, 13, 0, true, 0)).is_err());
+        assert!(check_color(Layout::Mono, &ci(2, 2, 0, true, 0)).is_err());
+        assert!(check_color(Layout::Yuv444, &ci(2, 2, 0, false, 0)).is_ok());
+        assert!(check_color(Layout::Yuv420, &ci(2, 2, 2, false, 3)).is_err());
+        assert!(check_color(Layout::Yuv420, &ci(2, 2, 2, false, 2)).is_ok());
+    }
+
+    #[test]
+    fn sequence_header_parses() {
+        for p in cases() {
+            let s = SequenceHeader::parse(&sequence_header(&p).unwrap(), 0).unwrap();
+            assert_eq!(s.still_picture, p.still_picture);
+            assert_eq!(s.reduced_still_picture_header, p.still_picture);
+            assert_eq!(s.seq_profile, seq_profile(&p));
+            assert_eq!(s.max_frame_width_minus_1, p.width - 1);
+            assert_eq!(s.max_frame_height_minus_1, p.height - 1);
+            assert_eq!(s.bit_depth, p.bit_depth);
+            assert_eq!(s.mono_chrome, p.layout == Layout::Mono);
+            let sub = u8::from(p.layout != Layout::Yuv444);
+            assert_eq!((s.subsampling_x, s.subsampling_y), (sub, sub));
+            assert_eq!(s.color_primaries, p.color.color_primaries);
+            assert_eq!(s.transfer_characteristics, p.color.transfer_characteristics);
+            assert_eq!(s.matrix_coefficients, p.color.matrix_coefficients);
+            assert_eq!(s.color_range, p.color.color_range);
+            if p.layout == Layout::Yuv420 {
+                assert_eq!(s.chroma_sample_position, p.color.chroma_sample_position);
+            }
+            assert_eq!(s.seq_level_idx[0], level_for(p.width, p.height));
+            assert!(!s.use_128x128_superblock && !s.enable_filter_intra);
+            assert!(s.enable_intra_edge_filter && s.enable_cdef);
+            assert!(!s.enable_superres && !s.enable_restoration && !s.film_grain_params_present);
+            assert!(!s.separate_uv_delta_q);
+            assert_eq!(s.seq_force_screen_content_tools == 0, !p.still_picture);
+        }
+    }
+
+    #[test]
+    fn level_for_table() {
+        assert_eq!(level_for(1920, 1080), 8);
+        assert_eq!(level_for(4000, 3000), 16);
+        assert_eq!(level_for(65536, 65536), 31);
+        assert_eq!(level_for(1, 1), 0);
+        assert_eq!(level_for(8192, 4352), 16);
+        assert_eq!(level_for(16384, 8704), 31);
+    }
+
+    fn frame_cases() -> Vec<(SeqParams, FrameParams)> {
+        let mut v = Vec::new();
+        for still_picture in [true, false] {
+            for layout in [Layout::Yuv420, Layout::Yuv444, Layout::Mono] {
+                for (size, cols_log2, rows_log2) in [(64, 0, 0), (1024, 1, 1), (1024, 2, 0)] {
+                    let s = SeqParams {
+                        width: size,
+                        height: size,
+                        bit_depth: 8,
+                        layout,
+                        color: colors(layout)[0],
+                        still_picture,
+                    };
+                    let f = FrameParams {
+                        base_q_idx: 100,
+                        delta_q_u_dc: -3,
+                        delta_q_u_ac: 5,
+                        loop_filter_level: [10, 20, 5, 6],
+                        loop_filter_sharpness: 3,
+                        cdef_damping_minus_3: 2,
+                        cdef_bits: 1,
+                        cdef_y: [(3 << 2) | 1, (15 << 2) | 3, 0, 0, 0, 0, 0, 0],
+                        cdef_uv: [(7 << 2) | 2, (1 << 2) | 3, 0, 0, 0, 0, 0, 0],
+                        tiles: TileLayout {
+                            cols_log2,
+                            rows_log2,
+                        },
+                    };
+                    v.push((s, f));
+                }
+            }
+        }
+        v
+    }
+
+    fn sec(coded: u8) -> u8 {
+        if coded == 3 { 4 } else { coded }
+    }
+
+    #[test]
+    fn frame_header_parses() {
+        for (p, f) in frame_cases() {
+            let seq = SequenceHeader::parse(&sequence_header(&p).unwrap(), 0).unwrap();
+            let mut w = BitWriter::new();
+            frame_header(&mut w, &p, &f).unwrap();
+            let bits = w.bit_len();
+            let bytes = w.into_bytes();
+            let mut r = BitReader::new(&bytes);
+            let h = FrameHeader::parse(&mut r, &seq, &mut RefState::default(), 0, 0).unwrap();
+            assert_eq!(r.get_position(), bits);
+            assert_eq!(h.frame_type, KEY_FRAME);
+            assert!(h.show_frame && !h.show_existing_frame && !h.disable_cdf_update);
+            assert!(!h.allow_screen_content_tools && !h.use_superres && !h.allow_intrabc);
+            assert_eq!((h.frame_width, h.frame_height), (p.width, p.height));
+            assert_eq!((h.render_width, h.render_height), (p.width, p.height));
+            assert_eq!(h.tile_info.tile_cols_log2, u32::from(f.tiles.cols_log2));
+            assert_eq!(h.tile_info.tile_rows_log2, u32::from(f.tiles.rows_log2));
+            assert_eq!(h.tile_info.tile_cols, 1 << f.tiles.cols_log2);
+            assert_eq!(h.tile_info.tile_rows, 1 << f.tiles.rows_log2);
+            assert_eq!(h.base_q_idx, f.base_q_idx);
+            assert_eq!(h.delta_q_y_dc, 0);
+            let chroma = p.layout != Layout::Mono;
+            if chroma {
+                assert_eq!((h.delta_q_u_dc, h.delta_q_u_ac), (-3, 5));
+                assert_eq!((h.delta_q_v_dc, h.delta_q_v_ac), (-3, 5));
+            }
+            assert!(!h.using_qmatrix && !h.segmentation_enabled && !h.delta_q_present);
+            assert_eq!(h.loop_filter_level[..2], f.loop_filter_level[..2]);
+            if chroma {
+                assert_eq!(h.loop_filter_level[2..], f.loop_filter_level[2..]);
+            }
+            assert_eq!(h.loop_filter_sharpness, f.loop_filter_sharpness);
+            assert!(!h.loop_filter_delta_enabled);
+            assert_eq!(h.cdef_damping, f.cdef_damping_minus_3 + 3);
+            assert_eq!(h.cdef_bits, f.cdef_bits);
+            for i in 0..2 {
+                assert_eq!(h.cdef_y_pri_strength[i], f.cdef_y[i] >> 2);
+                assert_eq!(h.cdef_y_sec_strength[i], sec(f.cdef_y[i] & 3));
+                if chroma {
+                    assert_eq!(h.cdef_uv_pri_strength[i], f.cdef_uv[i] >> 2);
+                    assert_eq!(h.cdef_uv_sec_strength[i], sec(f.cdef_uv[i] & 3));
+                }
+            }
+            assert!(!h.uses_lr);
+            assert_eq!(h.tx_mode, TX_MODE_SELECT);
+            assert!(!h.reduced_tx_set);
+        }
+    }
+
+    /// `parse_av1c` of `isobmff` is `pub(crate)` and a unit test cannot reach it without
+    /// building a whole AVIF, so the four bytes are decoded here by hand against the bit layout
+    /// of AV1-ISOBMFF 2.3.3 (marker 1, version 7, seq_profile 3, seq_level_idx_0 5, seq_tier_0
+    /// 1, high_bitdepth 1, twelve_bit 1, monochrome 1, chroma_subsampling_x 1,
+    /// chroma_subsampling_y 1, chroma_sample_position 2, reserved 3, initial presentation delay
+    /// present 1, reserved or delay 4) and compared with the parsed sequence header.
+    #[test]
+    fn av1c_matches() {
+        for p in cases() {
+            let s = SequenceHeader::parse(&sequence_header(&p).unwrap(), 0).unwrap();
+            let b = av1c(&p).unwrap();
+            assert_eq!(b[0], 0x81); // marker = 1, version = 1
+            assert_eq!(b[1] >> 5, s.seq_profile);
+            assert_eq!(b[1] & 0x1f, s.seq_level_idx[0]);
+            assert_eq!(b[2] >> 7, 0); // seq_tier_0
+            assert_eq!((b[2] >> 6) & 1 == 1, s.bit_depth > 8);
+            assert_eq!((b[2] >> 5) & 1, 0); // twelve_bit
+            assert_eq!((b[2] >> 4) & 1 == 1, s.mono_chrome);
+            assert_eq!((b[2] >> 3) & 1, s.subsampling_x);
+            assert_eq!((b[2] >> 2) & 1, s.subsampling_y);
+            assert_eq!(b[2] & 3, s.chroma_sample_position);
+            assert_eq!(b[3], 0);
+        }
+    }
+
+    /// Parses a frame header written for `p`, `f` and checks that every bit was read.
+    fn parse_back(p: &SeqParams, f: &FrameParams) -> FrameHeader {
+        let seq = SequenceHeader::parse(&sequence_header(p).unwrap(), 0).unwrap();
+        let mut w = BitWriter::new();
+        frame_header(&mut w, p, f).unwrap();
+        let bits = w.bit_len();
+        let bytes = w.into_bytes();
+        let mut r = BitReader::new(&bytes);
+        let h = FrameHeader::parse(&mut r, &seq, &mut RefState::default(), 0, 0).unwrap();
+        assert_eq!(r.get_position(), bits);
+        h
+    }
+
+    #[test]
+    fn lossless_headers_parse() {
+        // A one-plane frame at q 0 is lossless whatever U deltas the caller passes; a
+        // three-plane frame only with zero deltas.
+        for (layout, dc, ac, lossless) in [
+            (Layout::Mono, -3, 5, true),
+            (Layout::Yuv420, 0, 0, true),
+            (Layout::Yuv420, -3, 5, false),
+            (Layout::Yuv444, 0, 2, false),
+        ] {
+            for (mut p, mut f) in frame_cases() {
+                p.layout = layout;
+                p.color = colors(layout)[0];
+                f.base_q_idx = 0;
+                f.delta_q_u_dc = dc;
+                f.delta_q_u_ac = ac;
+                let h = parse_back(&p, &f);
+                assert_eq!(h.coded_lossless, lossless, "{layout:?} {dc} {ac}");
+                let tx_mode = if lossless { ONLY_4X4 } else { TX_MODE_SELECT };
+                assert_eq!(h.tx_mode, tx_mode);
+            }
+        }
+    }
+
+    #[test]
+    fn frame_header_rejects_bad_fields() {
+        let (p, f) = frame_cases()[0];
+        let bad = |g: FrameParams, s: &SeqParams| {
+            let mut w = BitWriter::new();
+            assert!(matches!(
+                frame_header(&mut w, s, &g),
+                Err(Error::InvalidInput(_))
+            ));
+        };
+        bad(
+            FrameParams {
+                delta_q_u_dc: 64,
+                ..f
+            },
+            &p,
+        );
+        bad(
+            FrameParams {
+                delta_q_u_ac: -65,
+                ..f
+            },
+            &p,
+        );
+        let mut l = f;
+        l.loop_filter_level[3] = 64;
+        bad(l, &p);
+        bad(
+            FrameParams {
+                loop_filter_sharpness: 8,
+                ..f
+            },
+            &p,
+        );
+        bad(
+            FrameParams {
+                cdef_damping_minus_3: 4,
+                ..f
+            },
+            &p,
+        );
+        bad(FrameParams { cdef_bits: 4, ..f }, &p);
+        let mut c = f;
+        c.cdef_uv[7] = 64;
+        bad(c, &p);
+        // 64x64 is one superblock: one tile only.
+        let one_sb = SeqParams {
+            width: 64,
+            height: 64,
+            ..p
+        };
+        bad(
+            FrameParams {
+                tiles: TileLayout {
+                    cols_log2: 1,
+                    rows_log2: 0,
+                },
+                ..f
+            },
+            &one_sb,
+        );
+        bad(
+            FrameParams {
+                tiles: TileLayout {
+                    cols_log2: 0,
+                    rows_log2: 1,
+                },
+                ..f
+            },
+            &one_sb,
+        );
+        // 8192x4352 is 128x68 superblocks: at least 2 tile columns and 4 tiles.
+        let big = SeqParams {
+            width: 8192,
+            height: 4352,
+            ..p
+        };
+        bad(
+            FrameParams {
+                tiles: TileLayout {
+                    cols_log2: 0,
+                    rows_log2: 0,
+                },
+                ..f
+            },
+            &big,
+        );
+        bad(
+            FrameParams {
+                tiles: TileLayout {
+                    cols_log2: 1,
+                    rows_log2: 0,
+                },
+                ..f
+            },
+            &big,
+        );
+        assert!(!tile_layout_valid(
+            8192,
+            4352,
+            TileLayout {
+                cols_log2: 1,
+                rows_log2: 0
+            }
+        ));
+        assert!(tile_layout_valid(
+            8192,
+            4352,
+            TileLayout {
+                cols_log2: 1,
+                rows_log2: 1
+            }
+        ));
+        assert!(tile_layout_valid(
+            8192,
+            4352,
+            TileLayout {
+                cols_log2: 2,
+                rows_log2: 0
+            }
+        ));
+        let h = parse_back(
+            &big,
+            &FrameParams {
+                tiles: TileLayout {
+                    cols_log2: 1,
+                    rows_log2: 1,
+                },
+                ..f
+            },
+        );
+        assert_eq!(
+            (h.tile_info.tile_cols_log2, h.tile_info.tile_rows_log2),
+            (1, 1)
+        );
+        // Level 6.0 (8192x4352) allows 16 tile columns and 128 tiles.
+        let h = parse_back(
+            &big,
+            &FrameParams {
+                tiles: TileLayout {
+                    cols_log2: 4,
+                    rows_log2: 2,
+                },
+                ..f
+            },
+        );
+        assert_eq!((h.tile_info.tile_cols, h.tile_info.tile_rows), (16, 4));
+        for (cols_log2, rows_log2) in [(5, 0), (6, 6), (4, 4)] {
+            let t = TileLayout {
+                cols_log2,
+                rows_log2,
+            };
+            assert!(!tile_layout_valid(8192, 4352, t), "{t:?}");
+            bad(FrameParams { tiles: t, ..f }, &big);
+        }
+        // Level 4.0 (1920x1080, 30 superblock columns) allows 8 tile columns.
+        assert!(tile_layout_valid(
+            1920,
+            1080,
+            TileLayout {
+                cols_log2: 3,
+                rows_log2: 0
+            }
+        ));
+        assert!(!tile_layout_valid(
+            1920,
+            1080,
+            TileLayout {
+                cols_log2: 4,
+                rows_log2: 0
+            }
+        ));
+    }
+
+    #[test]
+    fn check_seq_rejects() {
+        let p = cases()[0];
+        for q in [
+            SeqParams { width: 0, ..p },
+            SeqParams { height: 0, ..p },
+            SeqParams { width: 65537, ..p },
+            SeqParams { height: 65537, ..p },
+            SeqParams { bit_depth: 12, ..p },
+            SeqParams { bit_depth: 9, ..p },
+            SeqParams {
+                color: ci(1, 13, 0, true, 0),
+                ..p
+            },
+        ] {
+            assert!(
+                matches!(sequence_header(&q), Err(Error::InvalidInput(_))),
+                "{q:?}"
+            );
+            assert!(matches!(av1c(&q), Err(Error::InvalidInput(_))), "{q:?}");
+            let (_, f) = frame_cases()[0];
+            assert!(matches!(
+                frame_header(&mut BitWriter::new(), &q, &f),
+                Err(Error::InvalidInput(_))
+            ));
+        }
+        let edge = SeqParams {
+            width: 65536,
+            height: 65536,
+            ..p
+        };
+        let s = SequenceHeader::parse(&sequence_header(&edge).unwrap(), 0).unwrap();
+        assert_eq!(
+            (s.max_frame_width_minus_1, s.max_frame_height_minus_1),
+            (65535, 65535)
+        );
+    }
+
+    #[test]
+    fn level_for_width_and_height_limits() {
+        // MaxPicSize of level 2.0 holds, MaxHSize / MaxVSize do not.
+        assert_eq!(level_for(2049, 1), 1);
+        assert_eq!(level_for(1, 1153), 1);
+        // 2048 x 72 = 147456: exactly MaxPicSize and MaxHSize of level 2.0.
+        assert_eq!(level_for(2048, 72), 0);
+        assert_eq!(level_for(2048, 73), 1);
+        // MaxVSize of level 2.0 is 1152, inclusive.
+        assert_eq!(level_for(1, 1152), 0);
+    }
+
+    /// Non-square sizes, so a width/height swap or a `1 << log2` tile count fails.
+    #[test]
+    fn tile_layout_not_square() {
+        let t = |cols_log2, rows_log2| TileLayout {
+            cols_log2,
+            rows_log2,
+        };
+        // Level 3.0 allows 6 tile columns. 640 wide is 10 superblocks: (3, 0) gives tiles of 2
+        // superblocks, thus 5 columns. 480 wide is 8 superblocks: 8 columns.
+        assert!(tile_layout_valid(640, 480, t(3, 0)));
+        assert!(!tile_layout_valid(480, 640, t(3, 0)));
+        // Level 6.0: exactly 16 x 8 = 128 tiles.
+        assert!(tile_layout_valid(8192, 4352, t(4, 3)));
+        // 576x576 is 9x9 superblocks: (3, 2) gives 5 columns x 3 rows = 15 tiles <= 16.
+        assert!(tile_layout_valid(576, 576, t(3, 2)));
+        // 4096x128 is level 3.0 (6 tile columns); 128x4096 would be level 5.0 (8).
+        assert!(!tile_layout_valid(4096, 128, t(3, 0)));
+        // 4096x128 is 64x2 superblocks.
+        let (p, f) = frame_cases()[0];
+        let wide = SeqParams {
+            width: 4096,
+            height: 128,
+            ..p
+        };
+        let h = parse_back(
+            &wide,
+            &FrameParams {
+                tiles: t(2, 1),
+                ..f
+            },
+        );
+        assert_eq!(
+            (h.tile_info.tile_cols_log2, h.tile_info.tile_rows_log2),
+            (2, 1)
+        );
+        assert_eq!((h.tile_info.tile_cols, h.tile_info.tile_rows), (4, 2));
+    }
+}

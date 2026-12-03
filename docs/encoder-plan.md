@@ -91,7 +91,7 @@ CI oracles: dav1d, aomdec, aomenc, libjxl `ssimulacra2`, in `.github/ci/Dockerfi
     (`obu_has_size_field = 1`, no extension).
   - `pub(crate) struct SeqParams { width: u32, height: u32, bit_depth: u8, layout: Layout,
     color: ColorInfo, still_picture: bool }` and
-    `pub(crate) fn sequence_header(p: &SeqParams) -> Vec<u8>` (payload, no OBU header;
+    `pub(crate) fn sequence_header(p: &SeqParams) -> Result<Vec<u8>, Error>` (payload, no OBU header;
     `Encoded::sequence_header` is this payload wrapped by `write_obu`).
     `chroma_sample_position` is written only for 4:2:0 (else 0 is implied).
     `reduced_still_picture_header = still_picture`; `use_128x128_superblock = 0`;
@@ -100,15 +100,18 @@ CI oracles: dav1d, aomdec, aomenc, libjxl `ssimulacra2`, in `.github/ci/Dockerfi
     mono, 1 for 4:4:4; `seq_level_idx` from `level_for(width, height)`.
   - `pub(crate) fn level_for(width: u32, height: u32) -> u8`: the lowest level of spec Annex A
     table A.1 whose MaxPicSize, MaxHSize and MaxVSize hold; 31 above level 6.3.
-  - `pub(crate) fn av1c(p: &SeqParams) -> [u8; 4]` (AV1-ISOBMFF 2.3.3 first 4 bytes).
+  - `pub(crate) fn av1c(p: &SeqParams) -> Result<[u8; 4], Error>` (AV1-ISOBMFF 2.3.3 first
+    4 bytes). All three writers return `Error::InvalidInput` for a `SeqParams` outside
+    width/height 1..=65536, bit depth 8 or 10, or the colour rules; `frame_header` also for
+    out-of-range fields and a tile layout the spec or the level does not allow.
   - `pub(crate) struct FrameParams { base_q_idx: u8, delta_q_u_dc: i8, delta_q_u_ac: i8,
     loop_filter_level: [u8; 4], loop_filter_sharpness: u8, cdef_damping_minus_3: u8,
     cdef_bits: u8, cdef_y: [u8; 8], cdef_uv: [u8; 8], tiles: TileLayout }` and
-    `pub(crate) fn frame_header(w: &mut BitWriter, s: &SeqParams, f: &FrameParams)`
+    `pub(crate) fn frame_header(w: &mut BitWriter, s: &SeqParams, f: &FrameParams) -> Result<(), Error>`
     (KEY_FRAME, show_frame 1, `disable_cdf_update = 0`, `allow_screen_content_tools = 0`,
     `tx_mode_select = 1`, `reduced_tx_set = 0`, V delta = U delta).
   - `pub(crate) struct TileLayout { cols_log2: u8, rows_log2: u8 }` (uniform spacing).
-  - `pub enum Layout { Yuv420, Yuv444, Mono }` (public, `src/enc/mod.rs`, re-exported).
+  - `pub enum Layout { Yuv420, Yuv444, Mono }` (public, `src/enc/mod.rs`; Task 4 re-exports it).
 
 - [ ] **Step 1: Tests.** `bitwriter_round_trip`: 1000 xorshift records of (kind, n, value) written
   by `BitWriter` then read by `crate::bits::BitReader` give the same values (f, su,
@@ -119,7 +122,8 @@ CI oracles: dav1d, aomdec, aomenc, libjxl `ssimulacra2`, in `.github/ci/Dockerfi
   `level_for_table`: `level_for(1920, 1080) == 8` (level 4.0), `level_for(4000, 3000) == 16`
   (6.0), `level_for(65536, 65536) == 31`. `frame_header_parses`: a header written for a 64x64
   still parses with `crate::header` and gives back `base_q_idx`, deltas, LF and CDEF fields.
-  `av1c_matches`: for each `SeqParams` case above, `isobmff`'s `Av1c` parse of `av1c(p)` gives
+  `av1c_matches`: for each `SeqParams` case above, the bytes of `av1c(p)`, decoded by hand
+  against the AV1-ISOBMFF 2.3.3 bit layout (`isobmff`'s `parse_av1c` is `pub(crate)`), give
   the profile, level, high bit depth, monochrome, subsampling and chroma sample position of
   the sequence header.
 - [ ] **Step 2:** Push; expect the five tests to fail to compile.

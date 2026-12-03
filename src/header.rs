@@ -315,7 +315,7 @@ impl RefState {
 }
 
 /// `tile_log2( blkSize, target )` of spec 5.9.16.
-fn tile_log2(blk_size: usize, target: usize) -> u32 {
+pub(crate) fn tile_log2(blk_size: usize, target: usize) -> u32 {
     let mut k = 0;
     while (blk_size << k) < target {
         k += 1;
