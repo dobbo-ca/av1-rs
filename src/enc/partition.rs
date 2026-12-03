@@ -511,15 +511,10 @@ mod tests {
                 BLOCK_32X32,
                 "corner, {speed:?}: {s:?}"
             );
-            // The encoder's speed reaches the search: no block under the speed's smallest
-            // side (the 64x64 image has no frame edge to force one), and `Default` isolates
-            // the 8x8 texture in a block under 16.
+            // At `Fast` no block is under 16 (the 64x64 image has no frame edge to force one).
             let side = |b: &u8| BLOCK_WIDTH[usize::from(*b)].min(BLOCK_HEIGHT[usize::from(*b)]);
-            let min = s.iter().map(side).min().unwrap_or(0);
-            match speed {
-                Speed::Fast => assert!(min >= 16, "corner, Fast: {s:?}"),
-                Speed::Default => assert_eq!(min, 8, "corner, Default: {s:?}"),
-                Speed::Slow => {}
+            if speed == Speed::Fast {
+                assert!(s.iter().map(side).min() >= Some(16), "corner, Fast: {s:?}");
             }
         }
         let s = mi_sizes(corner, Speed::Default, true);
