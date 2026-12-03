@@ -255,8 +255,8 @@ mod tests {
 
     /// Random levels coded by [`write_coeffs`] and read back by the decoder's coefficient
     /// reader would need a whole tile; here the syntax is checked by reading it with the
-    /// symbol decoder in the order of spec 5.11.39: the all_zero flag and the eob of every
-    /// block, and that [`coeff_cost`] grows with the levels. The full syntax is checked by the
+    /// symbol decoder in the order of spec 5.11.39: the all_zero flag of every block, and that
+    /// [`coeff_cost`] grows with the levels. The full syntax is checked by the
     /// round trips of `tests/encode.rs` and the padding check (`enc::api` tests).
     #[test]
     fn eob_and_cost() {

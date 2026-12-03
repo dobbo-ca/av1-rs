@@ -258,8 +258,8 @@ transform measures its basis with), `src/tile.rs` (the `#[cfg(test)]` padding re
   100 xorshift blocks, `crate::transform` inverse of the dequantized-at-q=1 output is within 4
   per sample of the input for every size (the forward and the spec's integer inverse round at
   different stages; libaom's own round-trip tests allow errors of this order). For 64-point
-  sizes the inputs are smooth (rounded sums of the 32 lowest DCT basis functions), so that the
-  dropped coefficients stay small.
+  sizes the inputs are smooth (the inverse of random coefficients in the first coded rows
+  only), so that the dropped coefficients stay small.
   `round_trip_photo_like`: synthetic gradients plus
   noise, 8 and 10 bit, three `quality` values, each layout: decode equals reconstruction, and
   PSNR against the source rises with `quality`. Extend `round_trip_odd_sizes` with residual on.
@@ -304,6 +304,9 @@ mode). The encoder calls these; it never re-derives them.
   SMOOTH_H, PAETH; `mode::search_chroma(...)` adds UV_CFL_PRED with alpha search.
   Each candidate is predicted by `crate::predict`, transformed, quantized, costed; the winner is
   re-run into the reconstruction.
+- Before the search feeds candidate levels to `write_coeffs`, its contract (eob within the scan,
+  luma `tx_type` in the set, a nonzero level at `scan[eob - 1]`, levels below the 20-bit Golomb
+  limit) is checked and a breach returns an error instead of a silently wrong stream.
 - [ ] **Step 1: Tests.** `rd_picks_vertical`: an image of vertical stripes: in most blocks the chosen
   luma prediction equals the V_PRED prediction (V_PRED and PAETH both give it there, and PAETH
   can cost fewer bits, so the test compares predictions, not modes);
@@ -348,6 +351,9 @@ to eob; grown with `try_reserve_exact` after a ledger charge, so the capacity is
   rows, then columns, until a tile is at most 1 MP of luma, never above the level's MaxTiles and
   MaxTileCols. Tiles run on `crate::parallel::run_parallel` with `max_threads`.
 - Cancel checked per superblock row per tile and before each filter stage.
+- `cdef_idx`: Tasks 5-8 rely on `cdef_bits = 0` (a 0-bit literal). This task writes
+  `cdef_idx` as `L(cdef_bits)` at the first non-skip block of each 64x64, as `read_cdef` reads
+  it, from `fh.cdef_bits`; a test with `cdef_bits > 0` round-trips.
 - [ ] **Step 1: Tests.** `threads_same_bytes` (Review Focus 5) on a 2048x1536 image.
   `cancel_returns_cancelled`: flag set before the call, and `DebugHooks { cancel_after_sb_rows:
   Some(1), .. }` on a 1024x1024 image (several superblock rows per tile): `Err(Cancelled)`. `encode_alloc_peak` (as the decoder's alloc tests: the
