@@ -74,7 +74,10 @@ fn search(te: &mut TileEncoder<'_>, r: usize, c: usize, b_size: usize) -> Result
     if r >= te.fs.mi_rows || c >= te.fs.mi_cols {
         return Ok(0);
     }
-    let (parts, n) = candidates(te, r, c, b_size);
+    let half = NUM_4X4_BLOCKS_WIDE[b_size] >> 1;
+    let has_rows = r + half < te.fs.mi_rows;
+    let has_cols = c + half < te.fs.mi_cols;
+    let (parts, n) = candidates(te.speed, te.fixed_partition, b_size, has_rows, has_cols);
     let snap = (n > 1).then(|| Snapshot::take(te, r, c, b_size));
     let start = te.n_steps;
     let mut best = (u64::MAX, 0);
@@ -216,14 +219,18 @@ fn partition_symbol(
     }
 }
 
-/// The partitions tried for the block at (`r`, `c`), in order, and their number. Every block
-/// they make (and the quarters of a split) has both sides at least the smallest of the speed;
-/// where none is left, or with `DebugHooks::fixed_partition`, the one partition is
-/// `PARTITION_NONE`, or `PARTITION_SPLIT` at the frame edge.
-fn candidates(te: &TileEncoder<'_>, r: usize, c: usize, b_size: usize) -> ([usize; 10], usize) {
-    let half = NUM_4X4_BLOCKS_WIDE[b_size] >> 1;
-    let has_rows = r + half < te.fs.mi_rows;
-    let has_cols = c + half < te.fs.mi_cols;
+/// The partitions tried for a block of size `b_size` (a square) at `speed`, in order, and
+/// their number; `has_rows` and `has_cols` as in spec 5.11.4. Every block they make (and the
+/// quarters of a split) has both sides at least the smallest of the speed; where none is left,
+/// or with `fixed` (`DebugHooks::fixed_partition`), the one partition is `PARTITION_NONE`, or
+/// `PARTITION_SPLIT` at the frame edge.
+fn candidates(
+    speed: Speed,
+    fixed: bool,
+    b_size: usize,
+    has_rows: bool,
+    has_cols: bool,
+) -> ([usize; 10], usize) {
     let mut out = [PARTITION_NONE; 10];
     if b_size < BLOCK_8X8 {
         return (out, 1);
@@ -233,11 +240,11 @@ fn candidates(te: &TileEncoder<'_>, r: usize, c: usize, b_size: usize) -> ([usiz
     } else {
         PARTITION_SPLIT
     };
-    if te.fixed_partition {
+    if fixed {
         out[0] = forced;
         return (out, 1);
     }
-    let (min, ext) = match te.speed {
+    let (min, ext) = match speed {
         Speed::Slow => (4, b_size >= BLOCK_16X16),
         Speed::Default => (8, false),
         Speed::Fast => (16, false),
@@ -277,11 +284,12 @@ fn candidates(te: &TileEncoder<'_>, r: usize, c: usize, b_size: usize) -> ([usiz
         // The A and B partitions also code blocks of the split size.
         let ab = (PARTITION_HORZ_A..=PARTITION_VERT_B).contains(&p);
         let split = PARTITION_SUBSIZE[PARTITION_SPLIT][b_size];
-        if side(PARTITION_SUBSIZE[p][b_size]) >= min && (!ab || side(split) >= min) {
-            if let Some(o) = out.get_mut(n) {
-                *o = p;
-                n += 1;
-            }
+        if side(PARTITION_SUBSIZE[p][b_size]) >= min
+            && (!ab || side(split) >= min)
+            && let Some(o) = out.get_mut(n)
+        {
+            *o = p;
+            n += 1;
         }
     }
     if n == 0 {
@@ -440,7 +448,7 @@ mod tests {
     use crate::consts::*;
     use crate::enc::api::{DebugHooks, encode_frame};
     use crate::enc::{EncodeOptions, Image, Layout, Speed};
-    use crate::tables::{BLOCK_HEIGHT, BLOCK_WIDTH};
+    use crate::tables::{BLOCK_HEIGHT, BLOCK_WIDTH, PARTITION_SUBSIZE};
     use crate::{ColorInfo, Limits};
 
     /// `MiSizes` (16 x 16 entries) of the encode of a 64x64 8-bit 4:2:0 image whose luma is
@@ -477,14 +485,6 @@ mod tests {
         fs.mi_sizes.clone()
     }
 
-    /// The shorter side of each block of `sizes`.
-    fn sides(sizes: &[u8]) -> Vec<usize> {
-        sizes
-            .iter()
-            .map(|&s| BLOCK_WIDTH[usize::from(s)].min(BLOCK_HEIGHT[usize::from(s)]))
-            .collect()
-    }
-
     /// A flat 64x64 image stays one 64x64 block. With one textured 8x8 corner (a checkerboard,
     /// which costs many coefficients in any transform that covers more than it) the 64x64
     /// splits, and the flat bottom-right quarter away from the texture stays one 32x32 block.
@@ -495,7 +495,7 @@ mod tests {
         let flat = |_: usize, _: usize| 100u16;
         let corner = |x: usize, y: usize| -> u16 {
             if x < 8 && y < 8 {
-                if (x + y) % 2 == 0 { 30 } else { 220 }
+                if (x + y).is_multiple_of(2) { 30 } else { 220 }
             } else {
                 100
             }
@@ -517,25 +517,54 @@ mod tests {
         assert_eq!(n, 256, "fixed partition: {s:?}");
     }
 
-    /// Noise in the top-left 32x32: at `Default` some of its blocks have a side of 8, at `Fast`
-    /// no block of the 256 mode info units has a side below 16.
+    /// The candidates of each speed, for every square size and frame edge case: every block a
+    /// candidate makes (and the quarters of a split) has both sides at least 4 (`Slow`), 8
+    /// (`Default`) or 16 (`Fast`), except the one forced partition when nothing else fits; the
+    /// syntax allows each candidate there; `Slow` alone tries the A, B and 4-way partitions.
+    /// The expected counts pin each rule: inside the frame a 64x64 has 10 candidates at
+    /// `Slow`, 4 at `Default` and `Fast`; a 16x16 has 10, 4 and 1; an 8x8 has 4, 1 and 1.
     #[test]
-    fn fast_keeps_blocks_of_16() {
-        let noise = |x: usize, y: usize| {
-            if x < 32 && y < 32 {
-                let mut v = (x * 64 + y) as u32 ^ 0x9e37_79b9;
-                v ^= v << 13;
-                v ^= v >> 17;
-                v ^= v << 5;
-                (v % 256) as u16
-            } else {
-                100
+    fn candidates_follow_speed() {
+        let side = |b: usize| BLOCK_WIDTH[b].min(BLOCK_HEIGHT[b]);
+        let mut checked = 0;
+        for (speed, min) in [(Speed::Slow, 4), (Speed::Default, 8), (Speed::Fast, 16)] {
+            for b in [BLOCK_8X8, BLOCK_16X16, BLOCK_32X32, BLOCK_64X64] {
+                for (has_rows, has_cols) in [(true, true), (false, true), (true, false)] {
+                    let (parts, n) = super::candidates(speed, false, b, has_rows, has_cols);
+                    let parts = &parts[..n];
+                    let allowed: &[usize] = match (has_rows, has_cols) {
+                        (true, true) if b == BLOCK_8X8 => &[0, 1, 2, 3],
+                        (true, true) => &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9],
+                        (false, true) => &[PARTITION_HORZ, PARTITION_SPLIT],
+                        _ => &[PARTITION_VERT, PARTITION_SPLIT],
+                    };
+                    for &p in parts {
+                        assert!(allowed.contains(&p), "{speed:?} {b} {p}");
+                        let ab = (PARTITION_HORZ_A..=PARTITION_VERT_B).contains(&p);
+                        let fits = side(PARTITION_SUBSIZE[p][b]) >= min
+                            && (!ab || side(PARTITION_SUBSIZE[PARTITION_SPLIT][b]) >= min);
+                        assert!(fits || n == 1, "{speed:?} {b} {p}");
+                        assert!(
+                            p < PARTITION_HORZ_A || speed == Speed::Slow,
+                            "{speed:?} {p}"
+                        );
+                        checked += 1;
+                    }
+                    if (has_rows, has_cols) == (true, true) {
+                        let want = match (speed, b) {
+                            (Speed::Slow, BLOCK_8X8) => 4,
+                            (Speed::Slow, _) => 10,
+                            (Speed::Default, BLOCK_8X8) | (Speed::Fast, BLOCK_8X8) => 1,
+                            (Speed::Fast, BLOCK_16X16) => 1,
+                            _ => 4,
+                        };
+                        assert_eq!(n, want, "{speed:?} {b}: {parts:?}");
+                    }
+                }
             }
-        };
-        let d = sides(&mi_sizes(noise, Speed::Default, false));
-        assert!(d.iter().any(|&s| s == 8), "Default: {d:?}");
-        let f = sides(&mi_sizes(noise, Speed::Fast, false));
-        assert_eq!(f.len(), 256);
-        assert!(f.iter().all(|&s| s >= 16), "Fast: {f:?}");
+        }
+        assert!(checked > 60, "{checked}");
+        let (parts, n) = super::candidates(Speed::Slow, true, BLOCK_64X64, false, true);
+        assert_eq!(&parts[..n], &[PARTITION_SPLIT]);
     }
 }
