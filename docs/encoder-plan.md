@@ -330,7 +330,8 @@ The same commit moves the `BlockDecoded` array with its accessors and
   image and below 0.95x on the sum (the fixed choice is one of the RD candidates; 1% allows for
   CDF path effects); round trip still exact. The sum bound was 0.9 here; measured 0.915,
   because with only the 64x64 transform (lowest 32x32 coefficients kept) sharp edges leave
-  error no mode removes, which dominates the sum; the Task 8 search is what removes it. The stripe
+  error no mode removes, which dominates the sum; the Task 8 search is what removes it (Task 8
+  restored the 0.9 bound; measured 0.271 there). The stripe
   images are triangle waves for the same reason. This task adds `rd_cost: u64` to `EncodeStats`.
 - [ ] **Steps 2-5:** Push fails; implement; green; commit `enc: RD intra mode decision`.
 
@@ -350,6 +351,34 @@ the search needs, moved first in a no-behaviour-change commit as in Task 7; test
   that with `DebugHooks { fixed_partition: true, .. }` per image and below 0.95x on the sum.
   Round trip exact for each `Speed`.
 - [ ] **Steps 2-5:** as above; commit `enc: partition and transform search`.
+
+As built (deviations and choices the text above leaves open):
+- The no-behaviour-change commit moved only `partition_blocks` (the blocks each partition of
+  `decode_partition` codes, in order, with the edge rules of HORZ, VERT and the 4-way
+  partitions) into `src/ctx.rs`; the `tx_depth` context and CDF were already shared.
+- The speeds as block sides: `Default` tries NONE, HORZ, VERT, SPLIT and keeps every block side
+  at 8 or more (so an 8x8 is not split, and HORZ / VERT reach 16x8 and 8x16); `Fast` keeps sides
+  of 16 or more; `Slow` allows sides of 4 (down to 4x4) and adds the A, B and 4-way partitions
+  from 16x16 up. At the frame edge only what the syntax allows is tried (HORZ or SPLIT, VERT or
+  SPLIT, or the implied SPLIT); where no candidate fits the speed, the forced one is taken.
+- The luma mode is searched at the largest transform with `DCT_DCT` (as in Task 7), then the
+  transform depth (0 to 2, with the `tx_depth` symbol cost) and, per luma transform block in
+  coding order, the type, for that mode only: not a joint search of mode, size and type.
+- A trial costs its symbols from the CDFs as they are, without writing; a snapshot of the area
+  (mode info arrays, coefficient contexts, `BlockDecoded`, samples) puts it back between
+  candidates. The chosen decisions go to a per-tile list (1400 entries, booked in the ledger),
+  and the superblock is put back and coded from it after the search.
+- `DebugHooks::fixed_modes` also keeps the largest transform and `DCT_DCT` but leaves the
+  partition searched; `rd_picks_vertical` sets `fixed_partition` so that it still sees 64x64
+  blocks. `EncodeStats::rd_cost` now also counts the `skip`, `tx_depth` and partition symbols.
+- Tests added beyond the list: `candidates_follow_speed` (the speed rules, as a unit test of
+  the candidate list) and `round_trip_speeds` (odd sizes at each speed, and different bytes per
+  speed on a photo-like image). `examples/encx.rs` writes every image at each speed (360 files,
+  the floor of `enc-oracle.sh`).
+- Measured on the structured images (128x128, 4:2:0 8-bit and 4:4:4 10-bit): RD cost against
+  the fixed partition 0.231 on the sum, per image 0.054 to 1.000 (gradient 4:2:0 1.000);
+  against the fixed modes (partition searched in both) 0.271 on the sum, so `rd_cost_drops`
+  is back to its 0.9 bound; against both fixed 0.029.
 
 ### Task 9: Loop filter and CDEF search, tiles, threads, cancel, limits
 

@@ -153,9 +153,10 @@ const STRUCTURED: [(&str, Gen); 5] = [
 /// On the structured images, the RD cost (`EncodeStats::rd_cost`, the same lambda) of the mode
 /// search is at most 1.01 times that of the fixed `DC_PRED` decisions on every image (the
 /// fixed choice is one of the candidates; the 1% allows for the CDFs adapting along a
-/// different path) and below 0.95 times on the sum. Both round trip exactly. With only the
-/// 64x64 transform (which keeps the lowest 32x32 coefficients), sharp edges leave error no
-/// mode removes, and that error dominates the sum (measured 0.915 against the fixed modes).
+/// different path) and below 0.9 times on the sum. Both round trip exactly. The fixed
+/// decisions keep the largest transform and `DCT_DCT`; the partition is searched in both
+/// (measured 0.27 on the sum; 0.915 before the partition and transform search, when only the
+/// 64x64 transform existed and sharp edges left error no mode removed).
 #[test]
 fn rd_cost_drops() {
     let (w, h) = (128u32, 128u32);
@@ -188,7 +189,7 @@ fn rd_cost_drops() {
     }
     eprintln!("rd_cost ratios: {ratios:?}");
     assert!(
-        u128::from(sum_rd) * 20 < u128::from(sum_fixed) * 19,
+        u128::from(sum_rd) * 10 < u128::from(sum_fixed) * 9,
         "sum: RD {sum_rd} fixed {sum_fixed}; {ratios:?}"
     );
 }
@@ -278,54 +279,6 @@ fn round_trip_speeds() {
     assert_eq!(bytes.len(), 3);
     assert_ne!(bytes[0], bytes[1], "Slow and Default");
     assert_ne!(bytes[2], bytes[1], "Fast and Default");
-}
-
-/// Temporary: prints the RD cost ratios (CI only shows the output of a failing test).
-#[test]
-fn zz_measure_ratios() {
-    let (w, h) = (128u32, 128u32);
-    let mut out = Vec::new();
-    let mut sums = [0u64; 4];
-    for (name, f) in STRUCTURED {
-        for (layout, bit_depth) in [(Layout::Yuv420, 8u8), (Layout::Yuv444, 10)] {
-            let scale = 1u16 << (bit_depth - 8);
-            let planes = make_planes(w, h, layout, |p, x, y| f(p, x, y) * scale);
-            let img = image(w, h, bit_depth, layout, &planes);
-            let opts = EncodeOptions::default();
-            let run = |fixed_modes, fixed_partition| {
-                let hooks = DebugHooks {
-                    fixed_modes,
-                    fixed_partition,
-                    ..DebugHooks::default()
-                };
-                round_trip_with(&img, &opts, &hooks).1.rd_cost
-            };
-            let c = [
-                run(false, false),
-                run(false, true),
-                run(true, false),
-                run(true, true),
-            ];
-            for (s, v) in sums.iter_mut().zip(c) {
-                *s += v;
-            }
-            let r = |i: usize| c[0] as f64 / c[i] as f64;
-            out.push(format!(
-                "{name} {layout:?} {bit_depth}: /fixed_part {:.3} /fixed_modes {:.3} /both {:.3}",
-                r(1),
-                r(2),
-                r(3)
-            ));
-        }
-    }
-    let r = |i: usize| sums[0] as f64 / sums[i] as f64;
-    panic!(
-        "MEASURE sums: /fixed_part {:.3} /fixed_modes {:.3} /both {:.3}\n{}",
-        r(1),
-        r(2),
-        r(3),
-        out.join("\n")
-    );
 }
 
 #[test]
