@@ -90,7 +90,8 @@ fn round_trip_with(
         &enc.sequence_header[..]
     );
     // The same bytes come out of `encode`.
-    if *hooks == DebugHooks::default() {
+    // (`DebugHooks` holds a reference to a counter, so it has no `PartialEq`.)
+    if format!("{hooks:?}") == format!("{:?}", DebugHooks::default()) {
         assert_eq!(encode(img, opts, &limits, &cancel).unwrap(), enc);
     }
     let frames = av1::decode(
