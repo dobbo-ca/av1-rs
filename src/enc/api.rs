@@ -98,10 +98,13 @@ impl Encoded {
 }
 
 /// Test hooks of the encoder (feature `fuzzing`, `av1::fuzzing::encode_debug`).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct DebugHooks {
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DebugHooks<'a> {
     /// Sets the cancel flag after this many superblock rows (counted over all tiles).
     pub cancel_after_sb_rows: Option<u32>,
+    /// Counts the superblock rows that start with the cancel flag set (0 while every tile
+    /// checks the flag before each row).
+    pub rows_after_cancel: Option<&'a AtomicU32>,
     /// `DC_PRED`, the largest transform size and `DCT_DCT` for every block.
     pub fixed_modes: bool,
     /// `PARTITION_NONE` at 64x64 plus the forced splits at the frame edges.
@@ -308,6 +311,7 @@ pub(crate) fn encode_frame(
     let ledger = Arc::new(Ledger::default());
     ledger.reset(limits.max_alloc, 0)?;
     let mut fs = FrameState::new(&fh, &seq, &ledger)?;
+    ledger.reserve(size_of::<CdfContext>())?;
     let mut frame_cdf = CdfContext::new_boxed();
     frame_cdf.init_non_coeff_cdfs();
     frame_cdf.init_coeff_cdfs(fh.base_q_idx);
@@ -327,7 +331,12 @@ pub(crate) fn encode_frame(
         te.fixed_modes = hooks.fixed_modes;
         te.fixed_partition = hooks.fixed_partition;
         te.speed = opts.speed;
-        te.encode_tile(cancel, hooks.cancel_after_sb_rows, &sb_rows)
+        te.encode_tile(
+            cancel,
+            hooks.cancel_after_sb_rows,
+            hooks.rows_after_cancel,
+            &sb_rows,
+        )
     };
     let mut outs: Vec<TileOut> = if num_tiles == 1 {
         peak.store(1, Ordering::Relaxed);
@@ -363,7 +372,7 @@ pub(crate) fn encode_frame(
             let mut te = TileEncoder::new(row, col, &frame_cdf, &mut fs, &fh, &seq, img)?;
             te.steps = std::mem::take(&mut out.3.list);
             te.replay = Some(0);
-            let (bytes, charged, _, _) = te.encode_tile(cancel, None, &sb_rows)?;
+            let (bytes, charged, _, _) = te.encode_tile(cancel, None, None, &sb_rows)?;
             ledger.release(out.1);
             (out.0, out.1) = (bytes, charged);
         }
@@ -384,7 +393,7 @@ pub(crate) fn encode_frame(
     // last.
     let tile_bytes = outs.iter().fold(0usize, |s, o| s.saturating_add(o.0.len()));
     let sizes = if num_tiles > 1 {
-        1 + 4 * (num_tiles - 1)
+        (num_tiles - 1).saturating_mul(4).saturating_add(1)
     } else {
         0
     };

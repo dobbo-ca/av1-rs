@@ -7,7 +7,7 @@ use av1::{
     ColorInfo, EncodeOptions, Error, Format, Image, Layout, Limits, Options, PlaneData, Speed,
     encode,
 };
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 const LAYOUTS: [Layout; 3] = [Layout::Yuv420, Layout::Yuv444, Layout::Mono];
 
@@ -291,7 +291,8 @@ fn round_trip_flat() {
 }
 
 /// `cancel_after_sb_rows`: 0 cancels before any row, 1 after the first of two rows, 2 after the
-/// last row (the flag is still set when the tiles end), and 3 never.
+/// last row (the flag is still set when the tiles end), and 3 never. No row starts once the
+/// flag is set.
 #[test]
 fn cancel_hook() {
     let planes = make_planes(64, 128, Layout::Yuv420, |_, _, _| 100);
@@ -300,13 +301,16 @@ fn cancel_hook() {
     let limits = Limits::default();
     for (n, cancelled) in [(0, true), (1, true), (2, true), (3, false)] {
         let cancel = AtomicBool::new(false);
+        let rows = AtomicU32::new(0);
         let hooks = DebugHooks {
             cancel_after_sb_rows: Some(n),
+            rows_after_cancel: Some(&rows),
             ..DebugHooks::default()
         };
         let r = encode_debug(&img, &opts, &limits, &cancel, &hooks);
         assert_eq!(matches!(r, Err(Error::Cancelled)), cancelled, "n = {n}");
         assert_eq!(r.is_ok(), !cancelled, "n = {n}");
+        assert_eq!(rows.load(Ordering::Relaxed), 0, "n = {n}");
     }
 }
 
@@ -655,8 +659,10 @@ fn filters_lower_sse() {
 }
 
 /// Multi-tile layouts (set by `DebugHooks::tile_layout_log2`): columns, rows and both round
-/// trip in each layout, with the tile counts asked for, and give the same bytes on one thread
-/// as on four.
+/// trip in each layout, with the tile counts asked for, and give the same bytes with
+/// `max_threads` 1 (one tile at a time) as with 4. Whether the tiles of the 4-thread encode ran
+/// at once is not checked here (small tiles can finish one after the other);
+/// `threads_same_bytes` checks bytes with two tiles live at once.
 #[test]
 fn round_trip_tile_layouts() {
     let mut n = 0;
@@ -773,7 +779,9 @@ fn threads_same_bytes() {
 /// Review Focus 4: a cancel flag set before the call, and one set by the encoder after the
 /// first superblock row of a 1024x1024 image (one tile of 16 superblock rows), give
 /// `Cancelled` (`cancel_hook` covers the flag set after the last row, which the check before
-/// the filter search catches). `Speed::Fast`, to keep the test time down.
+/// the filter search catches). No superblock row starts after the flag is set: the check before
+/// each row stops the tile, not only the check before the filter search. `Speed::Fast`, to
+/// keep the test time down.
 #[test]
 fn cancel_returns_cancelled() {
     let planes = photo(1024, 1024, Layout::Yuv420, 8, 5);
@@ -785,14 +793,17 @@ fn cancel_returns_cancelled() {
     let limits = Limits::default();
     let set = AtomicBool::new(true);
     assert_eq!(encode(&img, &opts, &limits, &set), Err(Error::Cancelled));
+    let rows = AtomicU32::new(0);
     let hooks = DebugHooks {
         cancel_after_sb_rows: Some(1),
+        rows_after_cancel: Some(&rows),
         ..DebugHooks::default()
     };
     let cancel = AtomicBool::new(false);
     let r = encode_debug(&img, &opts, &limits, &cancel, &hooks);
     assert!(matches!(r, Err(Error::Cancelled)), "{:?}", r.map(|_| ()));
-    assert!(cancel.load(std::sync::atomic::Ordering::Relaxed));
+    assert!(cancel.load(Ordering::Relaxed));
+    assert_eq!(rows.load(Ordering::Relaxed), 0);
 }
 
 /// The ledger holds for every `max_alloc` and `max_threads`: each encode of a 2048x1536 image

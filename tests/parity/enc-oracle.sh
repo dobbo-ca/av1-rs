@@ -3,8 +3,9 @@
 # the encoder's own reconstruction, byte for byte.
 #   enc-oracle.sh <encx-binary> <report-dir>
 # Writes <report-dir>/summary.md, <report-dir>/encx.txt (the counts encx prints) and, on a
-# difference, <report-dir>/enc.diff. Exit status 1 on a difference, a failed decode, or fewer than
-# MIN files compared.
+# difference, <report-dir>/enc.diff. Exit status 1 on a difference, a failed decode, fewer than
+# MIN files compared, or encx failing (it fails when no image has a nonzero loop filter level,
+# `cdef_bits` above 0 or more than one tile).
 set -u
 ENCX=$1
 REP=$2
@@ -12,7 +13,7 @@ MIN=433
 W=/work-enc
 rm -rf "$W"; mkdir -p "$W" "$REP"
 : > "$W/diff"
-"$ENCX" "$W" > "$REP/encx.txt" || { echo "encx failed" >> "$W/diff"; }
+"$ENCX" "$W" > "$REP/encx.txt" || { echo "encx failed: $(tail -n 1 "$REP/encx.txt")" >> "$W/diff"; }
 n=0
 for o in "$W"/*.obu; do
   [ -f "$o" ] || break

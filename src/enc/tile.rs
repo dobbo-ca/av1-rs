@@ -129,7 +129,7 @@ pub(crate) struct TileEncoder<'a> {
     /// first non-skip block, and every block is non-skip).
     cdef_pending: bool,
 
-    /// Ledger bytes of the symbol encoder's buffer and of the reconstruction scratch.
+    /// Ledger bytes of the symbol encoder's buffer, of the reconstruction scratch and of `cdf`.
     out_charged: usize,
     _charged: Charged,
 }
@@ -184,8 +184,9 @@ impl<'a> TileEncoder<'a> {
         let left_level_context = arrays(rows)?;
         let left_dc_context = arrays(rows)?;
         let steps = charged.vec(MAX_STEPS)?;
-        // The reconstruction scratch, released with the output buffer at the end of the tile.
-        let itx_bytes = size_of::<ItxScratch>();
+        // The reconstruction scratch and the tile's CDFs, released with the output buffer at the
+        // end of the tile.
+        let itx_bytes = size_of::<ItxScratch>().saturating_add(size_of::<CdfContext>());
         fs.ledger.reserve(itx_bytes)?;
         let records = Records::new(&fs.ledger);
         Ok(TileEncoder {
@@ -240,7 +241,8 @@ impl<'a> TileEncoder<'a> {
     ///
     /// `cancel` is checked once per superblock row. `sb_rows` counts the superblock rows done
     /// in all tiles of the frame; when it reaches `cancel_after_sb_rows` the encoder sets
-    /// `cancel` itself (a test hook).
+    /// `cancel` itself (a test hook); `rows_after_cancel` counts the rows that start with
+    /// `cancel` set (a test hook).
     ///
     /// # Errors
     /// `Cancelled`, `AllocLimit` / `OutOfMemory` from the output buffer.
@@ -248,6 +250,7 @@ impl<'a> TileEncoder<'a> {
         mut self,
         cancel: &AtomicBool,
         cancel_after_sb_rows: Option<u32>,
+        rows_after_cancel: Option<&AtomicU32>,
         sb_rows: &AtomicU32,
     ) -> Result<(Vec<u8>, usize, u64, Records), Error> {
         let ledger = std::sync::Arc::clone(&self.fs.ledger);
@@ -263,6 +266,11 @@ impl<'a> TileEncoder<'a> {
             hook(sb_rows.load(Ordering::Relaxed));
             if cancel.load(Ordering::Relaxed) {
                 return Err(Error::Cancelled);
+            }
+            if let Some(n) = rows_after_cancel
+                && cancel.load(Ordering::Relaxed)
+            {
+                n.fetch_add(1, Ordering::Relaxed);
             }
             self.clear_left_context();
             for c in (self.mi_col_start..self.mi_col_end).step_by(sb_size4) {
