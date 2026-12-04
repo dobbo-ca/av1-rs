@@ -107,8 +107,8 @@ fn ycc(rgb: &Rgb, bit_depth: u8) -> [Vec<f64>; 3] {
     let scale = f64::from((1u32 << bit_depth) - 1) / f64::from(rgb.max);
     let half = f64::from(1u32 << (bit_depth - 1));
     let mut out: [Vec<f64>; 3] = Default::default();
-    for p in rgb.px.chunks_exact(3) {
-        let [r, g, b] = [p[0], p[1], p[2]].map(|v| f64::from(v) * scale);
+    for p in rgb.px.as_chunks::<3>().0 {
+        let [r, g, b] = p.map(|v| f64::from(v) * scale);
         let y = 0.299 * r + 0.587 * g + 0.114 * b;
         out[0].push(y);
         out[1].push((b - y) / 1.772 + half);
@@ -181,8 +181,10 @@ fn read_raw(path: &str, n: usize, bit_depth: u8) -> Vec<u16> {
     let v: Vec<u16> = if bit_depth == 8 {
         data.iter().map(|&b| u16::from(b)).collect()
     } else {
-        data.chunks_exact(2)
-            .map(|b| u16::from_le_bytes([b[0], b[1]]))
+        data.as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&b| u16::from_le_bytes(b))
             .collect()
     };
     assert!(v.len() >= n, "{path}: {} samples, need {n}", v.len());
