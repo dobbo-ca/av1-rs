@@ -32,3 +32,11 @@ required-features = ["fuzzing"]
 [[example]]
 name = "encx"
 required-features = ["fuzzing"]
+
+# Reads the PNG photographs of the quality job (examples/encq.rs, CI only).
+[dev-dependencies]
+png = { git = "https://github.com/dobbo-ca/png-rs", rev = "31aa8d98dc1b6c5c7c5fab8f94149095520a183a" }
+
+# The quality job's harness (CI only): PNG to Y'CbCr, encode, conversions, PSNR.
+[[example]]
+name = "encq"

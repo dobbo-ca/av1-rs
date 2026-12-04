@@ -7,9 +7,23 @@ name = "av1"
 version = "0.1.0"
 dependencies = [
  "isobmff",
+ "png",
 ]
+
+[[package]]
+name = "deflate"
+version = "0.1.0"
+source = "git+https://github.com/dobbo-ca/deflate-rs?rev=211232f521f4378efd74f224df2fc05213cec94a#211232f521f4378efd74f224df2fc05213cec94a"
 
 [[package]]
 name = "isobmff"
 version = "0.1.0"
 source = "git+https://github.com/dobbo-ca/isobmff-rs?rev=439720afc00ff988ff8e25fe3b2f932b09e809e2#439720afc00ff988ff8e25fe3b2f932b09e809e2"
+
+[[package]]
+name = "png"
+version = "0.1.0"
+source = "git+https://github.com/dobbo-ca/png-rs?rev=31aa8d98dc1b6c5c7c5fab8f94149095520a183a#31aa8d98dc1b6c5c7c5fab8f94149095520a183a"
+dependencies = [
+ "deflate",
+]

@@ -79,3 +79,18 @@ strength, a greedy pick of the signalled strengths, and the damping 3 + (base_q_
 No code is copied; the license above applies to that design.
 
 Everything else: dav1d and rav1d were used only as design guides (see docs/dependencies.md).
+
+Test and CI tools (not part of the library)
+-------------------------------------------
+
+examples/encq.rs (the quality job's harness) reads PNG files with png-rs
+(github.com/dobbo-ca/png-rs, Apache-2.0), a dev-dependency, which uses deflate-rs
+(github.com/dobbo-ca/deflate-rs, Apache-2.0).
+
+The quality job scores with the ssimulacra2 tool of libjxl v0.11.2, built in CI only and never
+linked or distributed with the crate. libjxl is distributed under the BSD-3-Clause license,
+Copyright (c) the JPEG XL Project Authors.
+
+The photographs of the quality job (tests/parity/enc-corpus.txt) are public domain or CC0
+1.0; they are downloaded in CI and are not in the repository. Each line names its licence and
+the page that states it.

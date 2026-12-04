@@ -59,6 +59,33 @@ The `parity` job on `main` gates: 289 streams (240 libaom + 49 dav1d-test-data) 
 
 The `enc-oracle` job (push to `main` and `workflow_dispatch`, not on pull requests) checks the encoder against dav1d and aomdec. `examples/encx.rs` (`--features fuzzing`) encodes the synthetic images of `tests/encode.rs` (a flat image, noise at odd sizes in 4:2:0, 4:4:4 and monochrome, 8 and 10 bit, three qualities, photo-like gradients, the structured images of the RD test (gradient, edge, stripes, box) in 4:2:0 8-bit and 4:4:4 10-bit, one image of two tile columns), each at every `Speed` (`Slow` and `Fast` with the suffixes `_slow` and `_fast`), and writes `<name>.obu`, the whole temporal unit as a low-overhead OBU stream, and `<name>.recon.yuv`, the encoder's reconstruction. `tests/parity/enc-oracle.sh` decodes each `.obu` with `dav1d --demuxer section5 -o x.yuv` and `aomdec --rawvideo -o x.yuv` (it detects a raw OBU stream; it has no `--obu` flag in 3.6.0) and compares both outputs byte for byte with the reconstruction (`cmp`); any difference, any failed decode, or fewer than 360 files compared fails the job. The sample layout is that of the decoders' `.yuv` output: planes Y, U, V one after the other, visible size only, 8-bit samples as bytes, 10-bit samples as little-endian 16-bit words, and monochrome writes the Y plane only (dav1d writes Y only for I400, and `aomdec --rawvideo` does the same; the neutral chroma planes are written only for y4m output). The number of files compared is the first line of the job summary.
 
+## Encoder quality
+
+The `quality` job (push to `main` and `workflow_dispatch`, not on pull requests; its own
+timeout) gates the default `quality` (docs/encoder.md, "Quality gate: what is measured").
+`tests/parity/fetch.sh` fetches the photographs of `tests/parity/enc-corpus.txt` into the
+`av1-rs-data` cache mount and checks each SHA-256 (a mismatch fails the build). Then
+`tests/parity/enc-quality.sh` runs `examples/encq.rs` on each photograph cut to its central
+512x512: Y'CbCr BT.601 full range, encoded at `Speed::Default` at qualities 60 to 90 in steps of
+5 (the default is one of them), 4:2:0 and 4:4:4, decoded by dav1d, converted back to RGB and
+scored by `ssimulacra2` (libjxl v0.11.2) against the PNG. `aomenc --allintra --cpu-used=6
+--end-usage=q` encodes the same Y4M at `--cq-level` 4 to 40 in steps of 4; our bytes over
+aomenc's at the same score (aomenc's bytes interpolated linearly between the two cq levels that
+bracket our score) are listed per bit depth and layout. Alpha: three synthetic masks (edges,
+gradient, text, 512x512) and the luma of each photograph, encoded as `Mono`, PSNR against the
+source plane.
+
+The job fails when a corpus line is not SHA-256 with a CC0-1.0 or public-domain licence and the
+page that states it, when any encode, decode or score fails, when fewer than 30 8-bit or 10
+16-bit photographs (plus the 3 masks for alpha) are scored at the default, or when at the
+default the 5th percentile SSIMULACRA2 is below 80 for 8 or 10 bit, 4:2:0 or 4:4:4, or the 5th
+percentile alpha PSNR is below 45 dB for 8 or 10 bit. Percentiles are nearest-rank (p5 is the
+`ceil(n / 20)`-th lowest).
+
+| Set | Files | Licence |
+|---|---|---|
+| Wikimedia Commons photographs (`tests/parity/enc-corpus.txt`) | 32 8-bit PNG (encoded at 8 bit; nine of 11 to 13 MP, three greyscale), 10 16-bit PNG (encoded at 10 bit) | 28 CC0-1.0, 14 public domain, per file with its Commons page |
+
 ## Known oracle differences
 
 - Layered streams (`svc-L2T1-2`, `svc-L2T2-2`, and the dav1d-test-data `svc-L2*` copies): the upper

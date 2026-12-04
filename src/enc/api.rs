@@ -59,7 +59,7 @@ pub enum Speed {
 /// What to encode and how.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EncodeOptions {
-    /// 0 (smallest) to 100 (best, still lossy); default 75.
+    /// 0 (smallest) to 100 (best, still lossy); default 85.
     pub quality: u8,
     pub speed: Speed,
     /// `true` (default): a still picture (`still_picture` and `reduced_still_picture_header`
@@ -70,7 +70,7 @@ pub struct EncodeOptions {
 impl Default for EncodeOptions {
     fn default() -> Self {
         Self {
-            quality: 75,
+            quality: DEFAULT_QUALITY,
             speed: Speed::Default,
             still_picture: true,
         }
@@ -116,9 +116,29 @@ pub struct DebugHooks<'a> {
     pub tile_layout_log2: Option<(u8, u8)>,
 }
 
-/// `base_q_idx` of `quality` (0..=100): 100 gives 1, 0 gives 255.
-fn base_q_idx(quality: u8) -> u8 {
-    (255 - u32::from(quality.min(100)) * 254 / 100) as u8
+/// `EncodeOptions::default().quality`: the lowest quality (in steps of 5) whose SSIMULACRA2 on
+/// the quality job's photographs was at least 80 at the 5th percentile for 8 and 10 bit,
+/// 4:2:0 and 4:4:4, when every bit depth and layout had the map `255 - 254 * quality / 100`
+/// (8-bit 4:2:0 was the last to reach it; `tests/parity/enc-quality.sh`, docs/parity.md).
+const DEFAULT_QUALITY: u8 = 85;
+
+/// `base_q_idx` at `DEFAULT_QUALITY`, per bit depth (8, 10) and layout (4:2:0, 4:4:4, Mono),
+/// from the same sweep: 2 to 3 below the qindex at which the 5th percentile crossed
+/// SSIMULACRA2 80 (colour) or alpha PSNR 45 dB (`Mono`), interpolated between the swept values.
+const DEFAULT_Q_IDX: [[u8; 3]; 2] = [[45, 55, 27], [51, 57, 37]];
+
+/// `base_q_idx` of `quality` (0..=100) for the bit depth and layout: 255 at 0, the
+/// `DEFAULT_Q_IDX` entry at `DEFAULT_QUALITY`, 1 at 100, linear in between.
+fn base_q_idx(quality: u8, bit_depth: u8, layout: Layout) -> u8 {
+    let q = u32::from(quality.min(100));
+    let d = u32::from(DEFAULT_QUALITY);
+    let k = u32::from(DEFAULT_Q_IDX[usize::from(bit_depth > 8)][layout as usize]);
+    let v = if q <= d {
+        255 - (255 - k) * q / d
+    } else {
+        k - (k - 1) * (q - d) / (100 - d)
+    };
+    v as u8
 }
 
 /// The `InvalidInput` checks of an image and its options. The sizes are checked first, so the
@@ -293,7 +313,7 @@ pub(crate) fn encode_frame(
         None => tile_layout(img.width, img.height),
     };
     let mut fp = FrameParams {
-        base_q_idx: base_q_idx(opts.quality),
+        base_q_idx: base_q_idx(opts.quality, img.bit_depth, img.layout),
         delta_q_u_dc: 0,
         delta_q_u_ac: 0,
         // Loop filter and CDEF off in pass 1; the filter search sets them.
