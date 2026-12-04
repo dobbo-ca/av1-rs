@@ -511,6 +511,45 @@ from `oracles`, which already has dav1d and aomenc, that runs `enc-quality.sh`; 
   hashes of `same_bytes_every_cpu` in `tests/encode.rs` in the same PR (any later task that
   changes the bytes, Task 11 and the tuning PRs included, does the same and says so).
 
+As built (deviations and choices the text above leaves open):
+- Corpus: 42 photographs from Wikimedia Commons, 32 under `enc/8` (8-bit PNG; nine of 11 to
+  13 MP; three greyscale) and 10 under `enc/16` (16-bit PNG,
+  eight of them Poly Haven RAW exports); 28 CC0-1.0, 14 public domain. Each line of
+  `enc-corpus.txt` has a sixth field, the Commons page that states the licence. The SHA-256
+  values were taken in CI, and the SHA-1 of every file matched the one Commons publishes.
+  `fetch.sh` reads the licence and page fields and ignores them; it sends a User-Agent, as
+  Commons asks of scripts. Commons still answers 429 often and `curl --retry` waits, so the
+  fetch takes about 40 minutes when the cache mount is cold (no `actions/cache`: the repository
+  cache is already full). `enc-quality.sh` checks the licence and page.
+- Each photograph is cut to its central 512x512 (`ENCQ_CROP`, set by `enc-quality.sh`): a
+  full-size encode at `Speed::Default` takes minutes, and a first run over whole photographs at
+  qualities 40 to 100 hit the 6-hour job limit. The sweep is 60 to 90 in steps of 5, which
+  brackets the bar for every bit depth and layout; the default quality is one of the swept
+  values and its rows are repeated as `default` (`encq encode <png> default ...` takes the
+  default and prints `quality N`). The synthetic masks are 512x512 too.
+- `Speed::Default` throughout (the options are `EncodeOptions::default()` with `quality` set).
+- `encq refppm` prints `<w> <h> <max>`: the script checks the maximum (255 or 65535) against the
+  set, so a file's bit depth must match its directory. The conversion runs in `f64` on RGB
+  scaled by `1023 / 65535` (16-bit PNG) and rounds once, at the end; grey is read as R = G = B.
+- The summary gives bits per pixel, not bytes per pixel. Percentiles are nearest-rank.
+- aomenc: `--allintra --cpu-used=6 --passes=1 --end-usage=q --cq-level=4..40 step 4 --profile 0
+  (4:2:0) or 1 (4:4:4) --bit-depth --obu`. Our bytes over aomenc's at the same score: per
+  photograph at the default, aomenc's bytes interpolated linearly between the two cq levels whose
+  scores bracket ours; the median and the number of photographs matched are listed.
+- The quality map is piecewise linear with one knee: 255 at 0, `DEFAULT_Q_IDX[bd][layout]` at
+  `DEFAULT_QUALITY`, 1 at 100. The default (85) was found with the old map `255 - 254 * quality
+  / 100` for every bit depth and layout (8-bit 4:2:0 was the last to reach p5 80, at 85; the
+  others at 80). The knee qindex per bit depth and layout (8 bit: 45, 55, 27; 10 bit: 51, 57,
+  37 for 4:2:0, 4:4:4, `Mono`) is 2 to 3 below the qindex at which p5 crossed the bar in that
+  sweep, interpolated between the swept values. With the tables, 85 passes every bar and 80
+  fails every colour bar, so 85 is still the lowest default in steps of 5.
+- The gate fails on a hash mismatch (in `fetch.sh`, so the build fails), on a corpus line without
+  SHA-256, a CC0-1.0 or public-domain licence and an https page, on a file under the wrong
+  directory or bit depth, on any failed encode, decode or score, on fewer than 30 8-bit or 10
+  16-bit photographs (plus the 3 masks for alpha) scored at the default, or below either bar.
+- `same_bytes_every_cpu` hashes updated from the CI failure message (equal on x86_64 and
+  arm64). No test was added to `--test encode`; the quality job is the only slow part.
+
 ### Task 11: Speed bench and SIMD
 
 **Files:** Create `examples/encbench.rs` (`std::time::Instant`, std only; reads Y4M files that `encq toyuv` makes in the bench stage from the 11-13 MP 8-bit corpus photos,
