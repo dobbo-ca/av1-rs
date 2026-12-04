@@ -3,7 +3,7 @@
 #   enc-quality.sh <encq-binary> <enc-corpus.txt> <data-dir> <report-dir>
 # Every photograph of enc-corpus.txt (enc/8: 8-bit PNG, encoded at 8 bit; enc/16: 16-bit PNG,
 # encoded at 10 bit), cut to its central CROP x CROP, goes through examples/encq.rs: Y'CbCr
-# BT.601 full range, encoded at each quality of SWEEP and at the default quality, 4:2:0 and
+# BT.601 full range, encoded at each quality of SWEEP and the default quality, 4:2:0 and
 # 4:4:4, decoded by dav1d, converted back to RGB and scored by ssimulacra2 against the RGB
 # source. aomenc (--allintra --cpu-used=6) encodes the same Y'CbCr at each --cq-level of CQS,
 # for its bytes at a matched score. Alpha: the masks of `encq mask` and the luma of every
@@ -20,8 +20,8 @@
 # ceil(n / 2)-th. Jobs run on every CPU (xargs -P).
 set -u
 CROP=512
-SWEEP="60 75 90"
-CQS="16 32"
+SWEEP="60 65 70 75 80 85 90"
+CQS="4 8 12 16 20 24 28 32 36 40"
 MIN8=30
 MIN16=10
 W=/work-q
@@ -56,8 +56,7 @@ if [ "${1:-}" = job ]; then
     ours) # <png> <name> <bit depth> <layout> <quality>
       png=$1 n=$2 bd=$3 l=$4 q=$5
       o=$W/$n.$l.q$q
-      v=$("$ENCQ" encode "$png" "$q" "$l" "$o.obu") || { echo "FAIL ours $n $l $q: encode"; exit 0; }
-      [ "$q" = default ] && echo "${v#quality }" > "$W/default-quality"
+      "$ENCQ" encode "$png" "$q" "$l" "$o.obu" > /dev/null || { echo "FAIL ours $n $l $q: encode"; exit 0; }
       score "$o" ours "$q" ;;
     aom) # <name> <bit depth> <layout> <cq>
       n=$1 bd=$2 l=$3 cq=$4
@@ -101,7 +100,7 @@ grep -v '^#' "$LIST" | while read -r kind sum url name lic page; do
     *) echo "FAIL corpus $name: not under enc/8/ or enc/16/" ;;
   esac
 done >> "$W/results"
-awk "NR % 4 == 1" "$W/images" > "$W/i2"; mv "$W/i2" "$W/images"; n8=$(awk '$2 == 8' "$W/images" | wc -l)
+n8=$(awk '$2 == 8' "$W/images" | wc -l)
 n16=$(awk '$2 == 10' "$W/images" | wc -l)
 
 # Masks (alpha sources besides the photographs' luma), at both bit depths.
@@ -112,10 +111,17 @@ for k in edges gradient text; do
   done
 done
 
+# The default quality (`encq` prints the quality of each encode): added to the sweep, and its
+# results are also the rows of setting `default`.
+DQ=$("$ENCQ" encode-mono "$W/mask-edges-8.luma.yuv" $CROP $CROP 8 default "$W/dq.obu") || DQ=
+DQ=${DQ#quality }
+[ -n "$DQ" ] || { echo "FAIL default quality" >> "$W/results"; DQ=none; }
+QS=$(printf '%s\n' $SWEEP $DQ | grep -x '[0-9]*' | sort -nu)
+
 awk '{ print "prep", $3, $1, $2 }' "$W/images" > "$W/jobs.prep"
 run "$W/jobs.prep"
 t1=$(date +%s)
-for q in default $SWEEP; do
+for q in $QS; do
   for l in 420 444; do awk -v l=$l -v q="$q" '{ print "ours", $3, $1, $2, l, q }' "$W/images" >> "$W/jobs.ours"; done
   awk -v q="$q" '{ print "mono", "'"$W"'/" $1 ".luma.yuv", $1, $2, q }' "$W/images" >> "$W/jobs.mono"
   for k in edges gradient text; do
@@ -132,7 +138,8 @@ t3=$(date +%s)
 run "$W/jobs.aom"
 t4=$(date +%s)
 cp "$W/results" "$REP/results.txt"
-DQ=$(cat "$W/default-quality" 2>/dev/null || echo '?')
+awk -v d="$DQ" '($1 == "ours" || $1 == "mono") && $4 == d { $4 = "default"; print }' "$W/results" > "$W/default"
+cat "$W/default" >> "$W/results"
 
 # Per encoder, bit depth, layout and setting: n, min, p5, median score, bits per pixel (all
 # bytes over all pixels).
