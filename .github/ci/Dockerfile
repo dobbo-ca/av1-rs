@@ -154,9 +154,12 @@ COPY . .
 RUN --mount=type=cache,id=av1-rs-target-quality,sharing=locked,target=/src/target \
     find src examples tests -name '*.rs' -exec touch {} + \
     && cargo build --locked --release --example encq && cp target/release/examples/encq /usr/local/bin/av1-encq
+ARG SHARD=0
+ARG SHARDS=1
 RUN --mount=type=cache,id=av1-rs-data,target=/data,sharing=locked \
-    sh tests/parity/fetch.sh tests/parity/enc-corpus.txt /data \
-    && mkdir -p /report && { sh tests/parity/enc-quality.sh /usr/local/bin/av1-encq tests/parity/enc-corpus.txt /data /report; echo $? > /report/status; } \
+    grep -v '^#' tests/parity/enc-corpus.txt | awk -v s=$SHARDS -v k=$SHARD 'NR % s == k' > /shard.txt \
+    && sh tests/parity/fetch.sh /shard.txt /data \
+    && mkdir -p /report && { sh tests/parity/enc-quality.sh /usr/local/bin/av1-encq /shard.txt /data /report; echo $? > /report/status; } \
     && rm -rf /work-q
 
 FROM scratch AS quality-report

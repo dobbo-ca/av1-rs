@@ -6,8 +6,9 @@ permissions:
   contents: read
 jobs:
   quality:
+    strategy: { fail-fast: false, matrix: { shard: [0, 1, 2, 3] } }
     runs-on: ubuntu-24.04
-    timeout-minutes: 360
+    timeout-minutes: 240
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { lfs: false }
@@ -22,13 +23,15 @@ jobs:
           push: false
           outputs: type=local,dest=quality-out
           cache-from: type=gha,scope=av1-rs-quality-tmp
-          cache-to: type=gha,mode=max,scope=av1-rs-quality-tmp
+          build-args: |
+            SHARD=${{ matrix.shard }}
+            SHARDS=4
       - if: always()
         run: '[ ! -f quality-out/summary.md ] || cat quality-out/summary.md >> "$GITHUB_STEP_SUMMARY"'
       - if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: quality
+          name: quality-${{ matrix.shard }}
           path: quality-out
           if-no-files-found: ignore
       - if: always()
