@@ -1,0 +1,21 @@
+# Temporary: downloads the candidate photographs once, checks each against the SHA-1 that
+# Wikimedia Commons publishes, and prints its SHA-256 and PNG header. Removed before merge.
+name: corpus-probe
+on: { push: { branches: [enc-q-8d2f] } }
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: |
+          while read -r kind sum url name rest; do
+            sleep 3
+            curl -fsSL --retry 5 --retry-delay 20 -A 'av1-rs-ci/1.0 (corpus fetch for codec tests)' -o f "$url" || { echo "FAIL $name"; continue; }
+            s1=$(sha1sum f | cut -d' ' -f1); s256=$(sha256sum f | cut -d' ' -f1)
+            ok=NO; [ "$s1" = "$sum" ] && ok=yes
+            echo "PROBE $name sha1=$ok sha256=$s256 $(stat -c %s f) $(file -b f)"
+            rm -f f
+          done < tests/parity/enc-corpus-candidates.txt
