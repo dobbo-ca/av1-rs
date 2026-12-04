@@ -160,7 +160,7 @@ fn main() {
     // Two tile rows from the size alone (over 1 MP).
     let (w, h) = (1280, 1024);
     let planes = make_planes(w, h, Layout::Yuv420, |p, x, y| {
-        (40 + (x + y / 2) % 160 * (p + 1) / 2 + (x * 7 + y * 13) % 17) as u16
+        (40 + (x + y / 2) % 160 * (p + 1) / 2 + (x * 7 + y * 13) % 17).min(255) as u16
     });
     out.write(
         "photo_1280x1024_420_8b",
@@ -321,7 +321,7 @@ fn images(out: &mut Out) {
     ] {
         for (layout, l) in LAYOUTS {
             let planes = make_planes(w, h, layout, |p, x, y| {
-                (40 + (x + y / 2) % 160 * (p + 1) / 2 + (x * 7 + y * 13) % 17) as u16
+                (40 + (x + y / 2) % 160 * (p + 1) / 2 + (x * 7 + y * 13) % 17).min(255) as u16
             });
             out.4.tile_layout_log2 = Some((cols_log2, rows_log2));
             let name = format!("tiles{cols_log2}{rows_log2}_{w}x{h}_{l}_8b");
