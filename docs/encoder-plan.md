@@ -466,8 +466,9 @@ As built (deviations and choices the text above leaves open):
   0.796 (box) to 1.000 (hstripes, where every level stays 0). `cdef_bits` is 1 on the two
   mixed images and 0 on the rest; the deblocking levels are nonzero on all but hstripes.
 - `threads_same_bytes` and `encode_alloc_peak` (2048x1536) are most of the encode tests' time:
-  the `--test encode` run takes 905 s (best tier) and 1131 s (scalar) on the x86_64 runner,
-  762 s and 916 s on arm64, so the `test` job takes about 44 of its 60 minutes.
+  the `--test encode` run takes 1009 to 1129 s (best tier) and 1286 to 1426 s (scalar) on the
+  x86_64 runner, 595 to 764 s and 695 to 911 s on arm64 (two runs of the same commit), so the
+  `test` job takes 44 to 50 of its 60 minutes and the `arm64` job 24 to 32.
 
 ### Task 10: Quality job and default tuning
 
