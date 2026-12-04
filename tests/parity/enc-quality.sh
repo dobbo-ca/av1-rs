@@ -115,21 +115,22 @@ done
 awk '{ print "prep", $3, $1, $2 }' "$W/images" > "$W/jobs.prep"
 run "$W/jobs.prep"
 t1=$(date +%s)
-: > "$W/jobs"
 for q in default $SWEEP; do
-  for l in 420 444; do awk -v l=$l -v q="$q" '{ print "ours", $3, $1, $2, l, q }' "$W/images" >> "$W/jobs"; done
-done
-for q in default $SWEEP; do
-  awk -v q="$q" '{ print "mono", "'"$W"'/" $1 ".luma.yuv", $1, $2, q }' "$W/images" >> "$W/jobs"
+  for l in 420 444; do awk -v l=$l -v q="$q" '{ print "ours", $3, $1, $2, l, q }' "$W/images" >> "$W/jobs.ours"; done
+  awk -v q="$q" '{ print "mono", "'"$W"'/" $1 ".luma.yuv", $1, $2, q }' "$W/images" >> "$W/jobs.mono"
   for k in edges gradient text; do
-    for bd in 8 10; do echo "mono $W/mask-$k-$bd.luma.yuv mask-$k-$bd $bd $q" >> "$W/jobs"; done
+    for bd in 8 10; do echo "mono $W/mask-$k-$bd.luma.yuv mask-$k-$bd $bd $q" >> "$W/jobs.mono"; done
   done
 done
 for cq in $CQS; do
-  for l in 420 444; do awk -v l=$l -v cq="$cq" '{ print "aom", $1, $2, l, cq }' "$W/images" >> "$W/jobs"; done
+  for l in 420 444; do awk -v l=$l -v cq="$cq" '{ print "aom", $1, $2, l, cq }' "$W/images" >> "$W/jobs.aom"; done
 done
-run "$W/jobs"
+run "$W/jobs.ours"
 t2=$(date +%s)
+run "$W/jobs.mono"
+t3=$(date +%s)
+run "$W/jobs.aom"
+t4=$(date +%s)
 cp "$W/results" "$REP/results.txt"
 DQ=$(cat "$W/default-quality" 2>/dev/null || echo '?')
 
@@ -185,7 +186,7 @@ grep '^FAIL' "$W/results" > "$W/failed"
   echo "$n8 8-bit and $n16 16-bit photographs (the 16-bit ones encoded at 10 bit), each cut to its central ${CROP}x${CROP};"
   echo "\`Speed::Default\`, default quality $DQ. SSIMULACRA2 after dav1d and the inverse BT.601 matrix;"
   echo "alpha: PSNR of the Mono decode (3 masks plus the luma of each photograph). Bits per pixel: all bytes over all pixels."
-  echo "Time: preparation $((t1 - t0)) s, encodes and scores $((t2 - t1)) s on $J CPUs."
+  echo "Time on $J CPUs: preparation $((t1 - t0)) s, our colour encodes $((t2 - t1)) s ($(wc -l < "$W/jobs.ours") jobs), alpha $((t3 - t2)) s ($(wc -l < "$W/jobs.mono")), aomenc $((t4 - t3)) s ($(wc -l < "$W/jobs.aom"))."
   echo
   echo "### Gates (default quality)"
   echo
