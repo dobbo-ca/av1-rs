@@ -70,7 +70,7 @@ pub struct EncodeOptions {
 impl Default for EncodeOptions {
     fn default() -> Self {
         Self {
-            quality: 75,
+            quality: DEFAULT_QUALITY,
             speed: Speed::Default,
             still_picture: true,
         }
@@ -116,9 +116,28 @@ pub struct DebugHooks<'a> {
     pub tile_layout_log2: Option<(u8, u8)>,
 }
 
-/// `base_q_idx` of `quality` (0..=100): 100 gives 1, 0 gives 255.
-fn base_q_idx(quality: u8) -> u8 {
-    (255 - u32::from(quality.min(100)) * 254 / 100) as u8
+/// `EncodeOptions::default().quality`: the lowest quality whose SSIMULACRA2 on the quality
+/// job's photographs is at least 80 at the 5th percentile for 8 and 10 bit, 4:2:0 and 4:4:4
+/// (`tests/parity/enc-quality.sh`, docs/parity.md).
+const DEFAULT_QUALITY: u8 = 75;
+
+/// `base_q_idx` at `DEFAULT_QUALITY`, per bit depth (8, 10) and layout (4:2:0, 4:4:4, Mono),
+/// from the quality job: the colour layouts at SSIMULACRA2 80 (5th percentile), `Mono` at
+/// alpha PSNR 45 dB (5th percentile).
+const DEFAULT_Q_IDX: [[u8; 3]; 2] = [[65, 65, 65], [65, 65, 65]];
+
+/// `base_q_idx` of `quality` (0..=100) for the bit depth and layout: 255 at 0, the
+/// `DEFAULT_Q_IDX` entry at `DEFAULT_QUALITY`, 1 at 100, linear in between.
+fn base_q_idx(quality: u8, bit_depth: u8, layout: Layout) -> u8 {
+    let q = u32::from(quality.min(100));
+    let d = u32::from(DEFAULT_QUALITY);
+    let k = u32::from(DEFAULT_Q_IDX[usize::from(bit_depth > 8)][layout as usize]);
+    let v = if q <= d {
+        255 - (255 - k) * q / d
+    } else {
+        k - (k - 1) * (q - d) / (100 - d)
+    };
+    v as u8
 }
 
 /// The `InvalidInput` checks of an image and its options. The sizes are checked first, so the
@@ -293,7 +312,7 @@ pub(crate) fn encode_frame(
         None => tile_layout(img.width, img.height),
     };
     let mut fp = FrameParams {
-        base_q_idx: base_q_idx(opts.quality),
+        base_q_idx: base_q_idx(opts.quality, img.bit_depth, img.layout),
         delta_q_u_dc: 0,
         delta_q_u_ac: 0,
         // Loop filter and CDEF off in pass 1; the filter search sets them.

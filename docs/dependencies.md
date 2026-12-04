@@ -2,6 +2,19 @@
 
 The crate depends on `isobmff` (our container parser, pinned by rev) and otherwise on std only. The fuzz crate (`tests/fuzz`) uses `libfuzzer-sys`.
 
+One dev-dependency: `png` (`github.com/dobbo-ca/png-rs`, Apache-2.0, pure Rust, pinned by rev;
+it depends on `deflate` from `github.com/dobbo-ca/deflate-rs`, Apache-2.0, pinned by its own
+manifest). Only `examples/encq.rs`, the harness of the quality job, uses it, to read the PNG
+photographs of `tests/parity/enc-corpus.txt`; the library never links it.
+
+## CI tools (never linked)
+
+- libjxl v0.11.2 (BSD-3-Clause, Copyright (c) the JPEG XL Project Authors): its `ssimulacra2`
+  tool scores the quality job (`.github/ci/Dockerfile`, stage `ssimulacra2`, built from the
+  tag at commit `332feb17d173` with the highway, brotli and skcms submodules it pins).
+- dav1d, aomdec, aomenc (bookworm packages), libavif and libheif: the decoder and encoder
+  oracles, in the stages named in `docs/parity.md`.
+
 ## Sources used as guides
 
 - The AV1 specification (`github.com/AOMediaCodec/av1-spec`, Copyright 2018 The Alliance for

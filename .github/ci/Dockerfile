@@ -8,7 +8,7 @@ RUN rustup component add rustfmt clippy
 WORKDIR /src
 COPY tests/fuzz/Cargo.toml tests/fuzz/Cargo.lock tests/fuzz/
 COPY Cargo.toml Cargo.lock ./
-RUN mkdir -p src examples tests/fuzz/fuzz_targets && touch src/lib.rs tests/encode.rs examples/encx.rs \
+RUN mkdir -p src examples tests/fuzz/fuzz_targets && touch src/lib.rs tests/encode.rs examples/encx.rs examples/encq.rs \
     && for t in probe decode frames_threads avif simd_lf simd_grain simd_lr simd_cdef simd_ipred simd_itx simd_threads simd_entropy simd_alloc; do touch tests/fuzz/fuzz_targets/$t.rs; done
 RUN CARGO_NET_GIT_FETCH_WITH_CLI=true cargo fetch --locked \
     && CARGO_NET_GIT_FETCH_WITH_CLI=true cargo fetch --locked --manifest-path tests/fuzz/Cargo.toml \
@@ -125,6 +125,42 @@ RUN mkdir -p /report && { sh tests/parity/enc-oracle.sh /usr/local/bin/av1-encx 
 
 FROM scratch AS enc-oracle-report
 COPY --from=enc-oracle /report /
+
+# ssimulacra2 from libjxl v0.11.2 (BSD-3-Clause, commit 332feb17d173), the score of the quality
+# gate (CI only, never linked into the crate). Only that tool is built, static, with highway,
+# brotli and skcms from the submodules at the commits libjxl pins; it reads the PPM files that
+# examples/encq.rs writes, so no image library is needed.
+FROM debian:bookworm AS ssimulacra2
+RUN apt-get update && apt-get install -y --no-install-recommends build-essential cmake git ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+RUN git clone -q --depth 1 --branch v0.11.2 https://github.com/libjxl/libjxl.git /libjxl \
+    && test "$(git -C /libjxl rev-parse HEAD)" = 332feb17d17311c748445f7ee75c4fb55cc38530 \
+    && git -C /libjxl submodule update -q --init third_party/highway third_party/brotli third_party/skcms
+RUN --network=none cmake -S /libjxl -B /b -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF -DBUILD_TESTING=OFF \
+       -DJPEGXL_ENABLE_DEVTOOLS=ON -DJPEGXL_ENABLE_JPEGLI=OFF -DJPEGXL_ENABLE_SJPEG=OFF -DJPEGXL_ENABLE_OPENEXR=OFF \
+       -DJPEGXL_ENABLE_BENCHMARK=OFF -DJPEGXL_ENABLE_EXAMPLES=OFF -DJPEGXL_ENABLE_MANPAGES=OFF \
+       -DJPEGXL_ENABLE_DOXYGEN=OFF -DJPEGXL_ENABLE_JNI=OFF -DJPEGXL_ENABLE_TCMALLOC=OFF \
+       -DJPEGXL_ENABLE_TRANSCODE_JPEG=OFF -DJPEGXL_BUNDLE_LIBPNG=OFF -DJPEGXL_ENABLE_SKCMS=ON \
+    && cmake --build /b --target ssimulacra2 -j"$(nproc)" && cp /b/tools/ssimulacra2 /usr/local/bin/ssimulacra2
+
+# Quality gate (tests/parity/enc-quality.sh): examples/encq.rs, dav1d and aomenc (bookworm's
+# aom-tools 3.6.0, in `oracles`) and ssimulacra2 (above) on the photographs of
+# tests/parity/enc-corpus.txt, fetched into the data cache mount (fetch.sh checks every SHA-256;
+# a mismatch fails the build). Same layout as `parity`: the report (summary.md, results.txt,
+# status) is the build output (target quality-report), and the workflow fails on `status`.
+FROM oracles AS quality
+COPY --from=ssimulacra2 /usr/local/bin/ssimulacra2 /usr/local/bin/ssimulacra2
+COPY . .
+RUN --mount=type=cache,id=av1-rs-target-quality,sharing=locked,target=/src/target \
+    find src examples tests -name '*.rs' -exec touch {} + \
+    && cargo build --locked --release --example encq && cp target/release/examples/encq /usr/local/bin/av1-encq
+RUN --mount=type=cache,id=av1-rs-data,target=/data,sharing=locked \
+    sh tests/parity/fetch.sh tests/parity/enc-corpus.txt /data \
+    && mkdir -p /report && { sh tests/parity/enc-quality.sh /usr/local/bin/av1-encq tests/parity/enc-corpus.txt /data /report; echo $? > /report/status; } \
+    && rm -rf /work-q
+
+FROM scratch AS quality-report
+COPY --from=quality /report /
 
 # libheif v1.23.7 (LGPL-3.0, commit 12a259a5882d), the oracle of the transform gate (CI only, never
 # linked into the crate): built from git, static, with dav1d from bookworm as its AV1 decoder and
