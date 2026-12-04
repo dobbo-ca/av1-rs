@@ -59,7 +59,7 @@ pub enum Speed {
 /// What to encode and how.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EncodeOptions {
-    /// 0 (smallest) to 100 (best, still lossy); default 75.
+    /// 0 (smallest) to 100 (best, still lossy); default 85.
     pub quality: u8,
     pub speed: Speed,
     /// `true` (default): a still picture (`still_picture` and `reduced_still_picture_header`
@@ -116,15 +116,16 @@ pub struct DebugHooks<'a> {
     pub tile_layout_log2: Option<(u8, u8)>,
 }
 
-/// `EncodeOptions::default().quality`: the lowest quality whose SSIMULACRA2 on the quality
-/// job's photographs is at least 80 at the 5th percentile for 8 and 10 bit, 4:2:0 and 4:4:4
-/// (`tests/parity/enc-quality.sh`, docs/parity.md).
-const DEFAULT_QUALITY: u8 = 75;
+/// `EncodeOptions::default().quality`: the lowest quality (in steps of 5) whose SSIMULACRA2 on
+/// the quality job's photographs was at least 80 at the 5th percentile for 8 and 10 bit,
+/// 4:2:0 and 4:4:4, when every bit depth and layout had the map `255 - 254 * quality / 100`
+/// (8-bit 4:2:0 was the last to reach it; `tests/parity/enc-quality.sh`, docs/parity.md).
+const DEFAULT_QUALITY: u8 = 85;
 
 /// `base_q_idx` at `DEFAULT_QUALITY`, per bit depth (8, 10) and layout (4:2:0, 4:4:4, Mono),
-/// from the quality job: the colour layouts at SSIMULACRA2 80 (5th percentile), `Mono` at
-/// alpha PSNR 45 dB (5th percentile).
-const DEFAULT_Q_IDX: [[u8; 3]; 2] = [[65, 65, 65], [65, 65, 65]];
+/// from the same sweep: 2 to 3 below the qindex at which the 5th percentile crossed
+/// SSIMULACRA2 80 (colour) or alpha PSNR 45 dB (`Mono`), interpolated between the swept values.
+const DEFAULT_Q_IDX: [[u8; 3]; 2] = [[45, 55, 27], [51, 57, 37]];
 
 /// `base_q_idx` of `quality` (0..=100) for the bit depth and layout: 255 at 0, the
 /// `DEFAULT_Q_IDX` entry at `DEFAULT_QUALITY`, 1 at 100, linear in between.
