@@ -142,10 +142,10 @@ awk -v d="$DQ" '($1 == "ours" || $1 == "mono") && $4 == d { $4 = "default"; prin
 cat "$W/default" >> "$W/results"
 
 # Per encoder, bit depth, layout and setting: n, min, p5, median score, bits per pixel (all
-# bytes over all pixels).
+# bytes over all pixels), then p5 unrounded, which the bars compare.
 grep -v '^FAIL' "$W/results" | sort -k1,1 -k2,2n -k3,3 -k4,4 -k8,8g | awk '
 function flush() {
-  if (n) printf "%s %d %.2f %.2f %.2f %.3f\n", key, n, v[1], v[int((n * 5 + 99) / 100)], v[int((n + 1) / 2)], bits / px
+  if (n) printf "%s %d %.2f %.2f %.2f %.3f %.17g\n", key, n, v[1], v[int((n * 5 + 99) / 100)], v[int((n + 1) / 2)], bits / px, v[int((n * 5 + 99) / 100)]
   n = 0; bits = 0; px = 0
 }
 { k = $1 " " $2 " " $3 " " $4; if (k != key) { flush(); key = k } v[++n] = $8; bits += $6 * 8; px += $7 }
@@ -155,7 +155,7 @@ END { flush() }' > "$W/stats"
 awk -v min8=$MIN8 -v min16=$MIN16 '
 $4 == "default" && ($1 == "ours" || $1 == "mono") {
   mono = $1 == "mono"; need = ($2 == 8 ? min8 : min16) + (mono ? 3 : 0); bar = mono ? 45 : 80
-  verdict = ($5 >= need && $7 >= bar) ? "PASS" : "FAIL"; what = mono ? "alpha PSNR" : "SSIMULACRA2"; lay = mono ? "Mono" : $3
+  verdict = ($5 >= need && $10 + 0 >= bar) ? "PASS" : "FAIL"; what = mono ? "alpha PSNR" : "SSIMULACRA2"; lay = mono ? "Mono" : $3
   printf "%s %s %d-bit %s: p5 %.2f (bar %d), %d scored (at least %d)\n", verdict, what, $2, lay, $7, bar, $5, need
   seen[$1 " " $2 " " $3] = 1
 }
@@ -209,7 +209,7 @@ grep '^FAIL' "$W/results" > "$W/failed"
   echo
   echo "### Lowest swept quality at the bar (p5 >= 80, alpha p5 >= 45 dB)"
   echo
-  awk '$4 != "default" && ($1 == "ours" || $1 == "mono") { bar = $1 == "mono" ? 45 : 80; k = $2 "-bit " ($1 == "mono" ? "Mono" : $3); if (!(k in low)) low[k] = "none"; if ($7 >= bar && (low[k] == "none" || $4 + 0 < low[k])) low[k] = $4 + 0 }
+  awk '$4 != "default" && ($1 == "ours" || $1 == "mono") { bar = $1 == "mono" ? 45 : 80; k = $2 "-bit " ($1 == "mono" ? "Mono" : $3); if (!(k in low)) low[k] = "none"; if ($10 + 0 >= bar && (low[k] == "none" || $4 + 0 < low[k])) low[k] = $4 + 0 }
     END { for (k in low) print "- " k ": " low[k] }' "$W/stats" | sort
   echo
   echo "### Sweep (ours: quality; aomenc: cq-level)"

@@ -21,8 +21,8 @@
 //! range). `encode` and `encode-mono` use the default `EncodeOptions` (so `Speed::Default`)
 //! with the given quality and print `quality <n>`; `default` is
 //! `EncodeOptions::default().quality`. `refppm` prints the width, height and maximum sample
-//! value (255 or 65535) it wrote, `psnr`
-//! the PSNR in dB with peak `(1 << bit_depth) - 1` (100 for equal planes).
+//! value (255 or 65535) it wrote, `psnr` the PSNR in dB with peak `(1 << bit_depth) - 1` (100
+//! for equal planes).
 
 use av1::{ColorInfo, EncodeOptions, Image, Layout, Limits, encode};
 use std::sync::atomic::AtomicBool;

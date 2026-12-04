@@ -525,8 +525,12 @@ As built (deviations and choices the text above leaves open):
   full-size encode at `Speed::Default` takes minutes, and a first run over whole photographs at
   qualities 40 to 100 hit the 6-hour job limit. The sweep is 60 to 90 in steps of 5, which
   brackets the bar for every bit depth and layout; the default quality is one of the swept
-  values and its rows are repeated as `default` (`encq encode <png> default ...` takes the
-  default and prints `quality N`). The synthetic masks are 512x512 too.
+  values and its rows are repeated as `default`; the script finds the default with `encq
+  encode-mono <mask> ... default`, which prints `quality N`. The synthetic masks are 512x512 too.
+  The bars compare the unrounded p5, not the 2-decimal value in the table.
+- The crop hides each photograph's full size, so this job cannot check the "at least 5 of 11 to
+  13 MP" rule. Task 11's bench reads the full-size photographs and must fail if fewer than 5
+  8-bit ones are 11 to 13 MP.
 - `Speed::Default` throughout (the options are `EncodeOptions::default()` with `quality` set).
 - `encq refppm` prints `<w> <h> <max>`: the script checks the maximum (255 or 65535) against the
   set, so a file's bit depth must match its directory. The conversion runs in `f64` on RGB
@@ -552,8 +556,8 @@ As built (deviations and choices the text above leaves open):
 
 ### Task 11: Speed bench and SIMD
 
-**Files:** Create `examples/encbench.rs` (`std::time::Instant`, std only; reads Y4M files that `encq toyuv` makes in the bench stage from the 11-13 MP 8-bit corpus photos,
-plus a synthetic 12 MP one, 1 and 4 threads, each `Speed`); modify `Cargo.toml` (`[[example]]`),
+**Files:** Create `examples/encbench.rs` (`std::time::Instant`, std only; reads Y4M files that `encq toyuv` makes in the bench stage from the 11-13 MP 8-bit corpus photos
+(the bench fails if fewer than 5 are found), plus a synthetic 12 MP one, 1 and 4 threads, each `Speed`); modify `Cargo.toml` (`[[example]]`),
 the `bench` stage of `.github/ci/Dockerfile` (adds `aomenc`, `ssimulacra2` and the corpus cache
 mount, and the `toolchain` stub), `tests/parity/bench.sh` (encoder column, aomenc at matched
 SSIMULACRA2), `tests/parity/profile.sh` and the `profile` stage (an encoder profile of
