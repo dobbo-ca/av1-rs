@@ -282,6 +282,31 @@ fn round_trip_speeds() {
     assert_ne!(bytes[2], bytes[1], "Fast and Default");
 }
 
+/// `EncodeOptions::speed` reaches the partition search: on the photo-like image of
+/// `round_trip_speeds` (where `Slow` and `Default` write different bytes, and the partition
+/// candidates are all that differs between those two) `Fast` and `Slow` choose different
+/// partitions (`EncodeStats::mi_sizes`).
+#[test]
+fn speed_reaches_partition_search() {
+    let planes = make_planes(96, 72, Layout::Yuv420, |p, x, y| {
+        let t = (x * 7 + y * 3) % 23;
+        (20 + x / 2 + y / 2 + p * 10 + t * 4) as u16
+    });
+    let img = image(96, 72, 8, Layout::Yuv420, &planes);
+    let mi_sizes = |speed| {
+        let opts = EncodeOptions {
+            speed,
+            ..EncodeOptions::default()
+        };
+        round_trip_with(&img, &opts, &DebugHooks::default())
+            .1
+            .mi_sizes
+    };
+    let (fast, slow) = (mi_sizes(Speed::Fast), mi_sizes(Speed::Slow));
+    assert_eq!(fast.len(), 24 * 18, "MiCols x MiRows");
+    assert_ne!(fast, slow, "Fast and Slow chose the same partitions");
+}
+
 #[test]
 fn round_trip_flat() {
     let planes = make_planes(64, 64, Layout::Yuv420, |_, _, _| 100);

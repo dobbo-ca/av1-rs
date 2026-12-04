@@ -1,0 +1,234 @@
+//! The encoder speed bench (CI only, never part of the library; `tests/parity/bench.sh enc`,
+//! docs/benchmarks.md). Standard library only.
+//!
+//! ```text
+//! encbench <y4m-dir> <slow|default|fast> <threads> [<obu-dir>]
+//! ```
+//!
+//! Encodes every `.y4m` file of `<y4m-dir>` (one frame, 8-bit 4:2:0, as `encq toyuv` writes
+//! them from the 8-bit corpus photographs), then a synthetic 4000x3000 (12 MP) 8-bit 4:2:0
+//! photo-like image, once each, with the default options at the given speed and
+//! `Limits::max_threads` = `<threads>`. The time is the wall time of the `encode` call
+//! (`std::time::Instant`), not the file read. Every photograph must have 11 to 13 million
+//! pixels, and there must be at least 5 of them, or nothing is encoded.
+//!
+//! Prints one line per image, `photo <name> <pixels> <seconds> <MP/s> <bytes>` (the synthetic
+//! image as `synthetic`), then `median <photos> <seconds> <MP/s>`: the median over the
+//! photographs of the seconds and of the MP/s, each nearest-rank (the `ceil(n / 2)`-th lowest).
+//! With `<obu-dir>`, each photograph's output goes to `<obu-dir>/<name>.obu`.
+//! Exit status 1 on a bad photograph, fewer than 5, or a failed encode; 2 on bad arguments.
+
+use av1::{ColorInfo, EncodeOptions, Image, Layout, Limits, Speed, encode};
+use std::path::Path;
+use std::sync::atomic::AtomicBool;
+use std::time::Instant;
+
+/// The colour description of `encq`'s encodes: BT.709 primaries, sRGB transfer, BT.601
+/// matrix, full range.
+const COLOR: ColorInfo = ColorInfo {
+    color_primaries: 1,
+    transfer_characteristics: 13,
+    matrix_coefficients: 6,
+    color_range: true,
+    chroma_sample_position: 0,
+};
+
+/// The photographs of the bench: 11 to 13 million pixels.
+const PIXELS: std::ops::RangeInclusive<usize> = 11_000_000..=13_000_000;
+const MIN_PHOTOS: usize = 5;
+
+/// An 8-bit 4:2:0 picture, planes packed (stride = width).
+struct Yuv {
+    w: usize,
+    h: usize,
+    planes: [Vec<u16>; 3],
+}
+
+impl Yuv {
+    fn image(&self) -> Result<Image<'_>, String> {
+        let cw = self.w.div_ceil(2);
+        Ok(Image {
+            width: u32::try_from(self.w).map_err(|e| e.to_string())?,
+            height: u32::try_from(self.h).map_err(|e| e.to_string())?,
+            bit_depth: 8,
+            layout: Layout::Yuv420,
+            planes: [&self.planes[0], &self.planes[1], &self.planes[2]],
+            strides: [self.w, cw, cw],
+            color: COLOR,
+        })
+    }
+}
+
+/// The first frame of a Y4M file with `C420` (8-bit 4:2:0).
+fn read_y4m(path: &Path) -> Result<Yuv, String> {
+    let data = std::fs::read(path).map_err(|e| e.to_string())?;
+    let end = data
+        .iter()
+        .position(|&b| b == b'\n')
+        .ok_or("no header line")?;
+    let header = std::str::from_utf8(&data[..end]).map_err(|e| e.to_string())?;
+    let (mut w, mut h, mut c) = (0usize, 0usize, "");
+    for t in header.split(' ').skip(1) {
+        let (k, v) = t.split_at_checked(1).unwrap_or(("", ""));
+        match k {
+            "W" => w = v.parse().map_err(|_| format!("width {v}"))?,
+            "H" => h = v.parse().map_err(|_| format!("height {v}"))?,
+            "C" => c = v,
+            _ => {}
+        }
+    }
+    if c != "420" {
+        return Err(format!("colour space '{c}', want C420 (8-bit 4:2:0)"));
+    }
+    let frame = data[end + 1..]
+        .strip_prefix(b"FRAME\n")
+        .ok_or("no FRAME line")?;
+    let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
+    let (ny, nc) = (w.checked_mul(h).ok_or("size")?, cw * ch);
+    if w == 0 || h == 0 || frame.len() < ny + 2 * nc {
+        return Err(format!("{w}x{h}: frame too short ({} bytes)", frame.len()));
+    }
+    let plane =
+        |a: usize, n: usize| -> Vec<u16> { frame[a..a + n].iter().map(|&b| b.into()).collect() };
+    Ok(Yuv {
+        w,
+        h,
+        planes: [plane(0, ny), plane(ny, nc), plane(ny + nc, nc)],
+    })
+}
+
+/// A 4000x3000 photo-like picture (the `photo` images of tests/encode.rs: diagonal ramps with
+/// noise), fixed seed.
+fn synthetic() -> Yuv {
+    let (w, h) = (4000, 3000);
+    let mut x = 0x5eed_u64 | 1;
+    let mut plane = |p: usize, pw: usize, ph: usize| -> Vec<u16> {
+        (0..pw * ph)
+            .map(|i| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                let noise = (x % 17) as i64 - 8;
+                let (px, py) = (i % pw, i / pw);
+                let v = 40 + ((px + py / 2) % 160) as i64 * (p as i64 + 1) / 2 + noise;
+                v.clamp(0, 255) as u16
+            })
+            .collect()
+    };
+    let planes = [
+        plane(0, w, h),
+        plane(1, w / 2, h / 2),
+        plane(2, w / 2, h / 2),
+    ];
+    Yuv { w, h, planes }
+}
+
+/// Encodes `yuv` and prints its line; returns the seconds, the MP/s and the output.
+fn bench(
+    kind: &str,
+    name: &str,
+    yuv: &Yuv,
+    opts: &EncodeOptions,
+    limits: &Limits,
+) -> Result<(f64, f64, Vec<u8>), String> {
+    let img = yuv.image()?;
+    let t0 = Instant::now();
+    let enc = encode(&img, opts, limits, &AtomicBool::new(false))
+        .map_err(|e| format!("{name}: encode failed: {e:?}"))?;
+    let s = t0.elapsed().as_secs_f64();
+    let px = yuv.w * yuv.h;
+    let rate = px as f64 / 1e6 / s;
+    println!("{kind} {name} {px} {s:.3} {rate:.4} {}", enc.obus.len());
+    Ok((s, rate, enc.obus))
+}
+
+/// The nearest-rank median: the `ceil(n / 2)`-th lowest.
+fn median(mut v: Vec<f64>) -> f64 {
+    v.sort_by(f64::total_cmp);
+    v.get(v.len().saturating_sub(1) / 2).copied().unwrap_or(0.0)
+}
+
+fn run(dir: &str, speed: &str, threads: &str, out: Option<&str>) -> Result<(), String> {
+    let speed = match speed {
+        "slow" => Speed::Slow,
+        "default" => Speed::Default,
+        "fast" => Speed::Fast,
+        _ => return Err(format!("speed {speed}: slow, default or fast")),
+    };
+    let threads: usize = threads.parse().map_err(|_| format!("threads {threads}"))?;
+    let mut paths: Vec<_> = std::fs::read_dir(dir)
+        .map_err(|e| format!("{dir}: {e}"))?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().is_some_and(|x| x == "y4m"))
+        .collect();
+    paths.sort();
+    let mut photos = Vec::new();
+    for p in &paths {
+        let yuv = read_y4m(p).map_err(|e| format!("{}: {e}", p.display()))?;
+        if !PIXELS.contains(&(yuv.w * yuv.h)) {
+            return Err(format!(
+                "{}: {}x{}, not 11 to 13 million pixels",
+                p.display(),
+                yuv.w,
+                yuv.h
+            ));
+        }
+        let name = p.file_stem().unwrap_or_default().to_string_lossy();
+        photos.push((name.into_owned(), yuv));
+    }
+    if photos.len() < MIN_PHOTOS {
+        return Err(format!(
+            "{} photographs of 11 to 13 MP in {dir}, need at least {MIN_PHOTOS}",
+            photos.len()
+        ));
+    }
+    let opts = EncodeOptions {
+        speed,
+        ..EncodeOptions::default()
+    };
+    let limits = Limits {
+        max_threads: threads,
+        ..Limits::default()
+    };
+    let (mut secs, mut rates) = (Vec::new(), Vec::new());
+    for (name, yuv) in &photos {
+        let (s, rate, obus) = bench("photo", name, yuv, &opts, &limits)?;
+        if let Some(out) = out {
+            std::fs::write(Path::new(out).join(format!("{name}.obu")), obus)
+                .map_err(|e| format!("{out}: {e}"))?;
+        }
+        secs.push(s);
+        rates.push(rate);
+    }
+    bench(
+        "synthetic",
+        "synthetic-4000x3000",
+        &synthetic(),
+        &opts,
+        &limits,
+    )?;
+    println!(
+        "median {} {:.3} {:.4}",
+        photos.len(),
+        median(secs),
+        median(rates)
+    );
+    Ok(())
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let a: Vec<&str> = args.iter().map(String::as_str).collect();
+    let r = match a.as_slice() {
+        [dir, speed, threads] => run(dir, speed, threads, None),
+        [dir, speed, threads, out] => run(dir, speed, threads, Some(out)),
+        _ => {
+            eprintln!("usage: encbench <y4m-dir> <slow|default|fast> <threads> [<obu-dir>]");
+            std::process::exit(2);
+        }
+    };
+    if let Err(e) = r {
+        eprintln!("encbench: {e}");
+        std::process::exit(1);
+    }
+}

@@ -7,6 +7,10 @@
 #         <class>.symbol.txt, all.srcline.txt, all.memcallers.txt (callers of mem*),
 #         all.annotate.<n>.txt and all.noinline.annotate.<n>.txt (instructions of the hottest
 #         functions), summary.md.
+#         Then the encoder (perf only): av1-encbench-prof (examples/encbench.rs, the same
+#         build flags) at Speed::Default with one thread on /enc-bench; enc.symbol.txt,
+#         enc.srcfile.txt (self time), enc.bench.txt (its timings), in summary.md too.
+#   enc-prep: the encoder bench's photographs (bench-lib.sh enc_photos) into <dir>.
 set -u
 W=/work
 B=/bench
@@ -15,8 +19,12 @@ prep)
   . tests/parity/bench-lib.sh
   classes "$2"
   exit 0 ;;
+enc-prep)
+  . tests/parity/bench-lib.sh
+  enc_photos "$2"
+  exit 0 ;;
 run) REP=$2 ;;
-*) echo "usage: profile.sh prep <dir> | run <report-dir>" >&2; exit 2 ;;
+*) echo "usage: profile.sh prep <dir> | enc-prep <dir> | run <report-dir>" >&2; exit 2 ;;
 esac
 . tests/parity/bench-lib.sh
 rm -rf $W; mkdir -p $W/all "$REP"
@@ -107,5 +115,30 @@ for c in all $CLASSES; do
     echo
   } >> "$REP/summary.md"
 done
+# The encoder: one encode per image of a full encbench run (about an hour and a half at one
+# thread), so 499 Hz and no call graphs; callgrind would take days.
+if [ -n "$PERF" ]; then
+  $PERF record -q --all-user -F 499 -o $W/enc.data -- av1-encbench-prof /enc-bench default 1 > "$REP/enc.bench.txt" 2>&1
+  $PERF report -i $W/enc.data --stdio --no-children --sort symbol --percent-limit 0.2 > "$REP/enc.symbol.txt" 2>/dev/null
+  $PERF report -i $W/enc.data --stdio --no-children --sort srcfile --percent-limit 0.3 > "$REP/enc.srcfile.txt" 2> "$REP/enc.srcfile.err"
+  {
+    echo "### encoder: encbench, Speed::Default, 1 thread (499 Hz)"
+    echo
+    echo '```'
+    cat "$REP/enc.bench.txt"
+    echo '```'
+    echo
+    echo '```'
+    grep -v '^#' "$REP/enc.symbol.txt" | grep -v '^$' | head -n 40
+    echo '```'
+    echo
+    echo '```'
+    grep -v '^#' "$REP/enc.srcfile.txt" | grep -v '^$' | head -n 25
+    echo '```'
+    echo
+  } >> "$REP/summary.md"
+else
+  echo "No encoder profile: perf was not usable in the container." >> "$REP/summary.md"
+fi
 [ -n "$PERF" ] && echo "Tool: $PERF (user-space samples, 1999 Hz)." >> "$REP/summary.md" || echo "Tool: callgrind (perf was not usable in the container)." >> "$REP/summary.md"
 cat "$REP/summary.md"
