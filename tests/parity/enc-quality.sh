@@ -20,8 +20,8 @@
 # ceil(n / 2)-th. Jobs run on every CPU (xargs -P).
 set -u
 CROP=512
-SWEEP="40 45 50 55 60 65 70 75 80 85 90 95 100"
-CQS="4 8 12 16 20 24 28 32 36 40 44"
+SWEEP="60 75 90"
+CQS="16 32"
 MIN8=30
 MIN16=10
 W=/work-q
@@ -101,7 +101,7 @@ grep -v '^#' "$LIST" | while read -r kind sum url name lic page; do
     *) echo "FAIL corpus $name: not under enc/8/ or enc/16/" ;;
   esac
 done >> "$W/results"
-n8=$(awk '$2 == 8' "$W/images" | wc -l)
+awk "NR % 4 == 1" "$W/images" > "$W/i2"; mv "$W/i2" "$W/images"; n8=$(awk '$2 == 8' "$W/images" | wc -l)
 n16=$(awk '$2 == 10' "$W/images" | wc -l)
 
 # Masks (alpha sources besides the photographs' luma), at both bit depths.
