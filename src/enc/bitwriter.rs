@@ -77,18 +77,7 @@ impl BitWriter {
 /// `InvalidInput` if `obu_type` does not fit 4 bits or the payload is above `u32::MAX` bytes
 /// (the conformance limit of `leb128`), `OutOfMemory` if `out` cannot grow.
 pub(crate) fn write_obu(out: &mut Vec<u8>, obu_type: u8, payload: &[u8]) -> Result<(), Error> {
-    if obu_type > 15 {
-        return Err(Error::InvalidInput("obu_type above 15"));
-    }
-    let size = u32::try_from(payload.len()).map_err(|_| Error::InvalidInput("OBU too large"))?;
-    let mut w = BitWriter::new();
-    w.f(1, 0); // obu_forbidden_bit
-    w.f(4, u64::from(obu_type));
-    w.f(1, 0); // obu_extension_flag
-    w.f(1, 1); // obu_has_size_field
-    w.f(1, 0); // obu_reserved_1bit
-    w.leb128(u64::from(size));
-    let head = w.into_bytes();
+    let head = obu_head(obu_type, payload.len())?;
     let total = head
         .len()
         .checked_add(payload.len())
@@ -97,6 +86,25 @@ pub(crate) fn write_obu(out: &mut Vec<u8>, obu_type: u8, payload: &[u8]) -> Resu
     out.extend_from_slice(&head);
     out.extend_from_slice(payload);
     Ok(())
+}
+
+/// The OBU header and `obu_size` that [`write_obu`] puts before a payload of `size` bytes.
+///
+/// # Errors
+/// As [`write_obu`].
+pub(crate) fn obu_head(obu_type: u8, size: usize) -> Result<Vec<u8>, Error> {
+    if obu_type > 15 {
+        return Err(Error::InvalidInput("obu_type above 15"));
+    }
+    let size = u32::try_from(size).map_err(|_| Error::InvalidInput("OBU too large"))?;
+    let mut w = BitWriter::new();
+    w.f(1, 0); // obu_forbidden_bit
+    w.f(4, u64::from(obu_type));
+    w.f(1, 0); // obu_extension_flag
+    w.f(1, 1); // obu_has_size_field
+    w.f(1, 0); // obu_reserved_1bit
+    w.leb128(u64::from(size));
+    Ok(w.into_bytes())
 }
 
 #[cfg(test)]

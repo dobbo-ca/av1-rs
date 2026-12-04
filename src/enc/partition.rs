@@ -52,19 +52,27 @@ pub(crate) enum Step {
 pub(crate) const MAX_STEPS: usize = 1400;
 
 /// Searches and codes the superblock at (`r`, `c`): the search leaves the decision list, then
-/// the frame state, contexts and samples of the superblock are put back and the decisions are
-/// coded.
+/// the frame state, contexts and samples of the superblock are put back, the decisions are
+/// coded and appended to the tile's records (`TileEncoder::records`). In pass 2
+/// (`TileEncoder::replay`) the decision list is the tile's records and the superblock is coded
+/// from its next entries, with no search.
 ///
 /// # Errors
 /// `AllocLimit` / `OutOfMemory`, `Invalid` from the block path or a full decision list.
 pub(crate) fn encode_superblock(te: &mut TileEncoder<'_>, r: usize, c: usize) -> Result<(), Error> {
+    if let Some(mut at) = te.replay {
+        code(te, r, c, BLOCK_64X64, &mut at, true)?;
+        te.replay = Some(at);
+        return Ok(());
+    }
     let snap = Snapshot::take(te, r, c, BLOCK_64X64);
     te.n_steps = 0;
     search(te, r, c, BLOCK_64X64)?;
     snap.restore(te);
     let mut at = 0;
     code(te, r, c, BLOCK_64X64, &mut at, true)?;
-    Ok(())
+    let steps = te.steps.get(..at).unwrap_or_default();
+    te.records.extend(steps)
 }
 
 /// Searches the partition of the block of size `b_size` at (`r`, `c`): appends the decisions of
@@ -480,9 +488,9 @@ mod tests {
             ..DebugHooks::default()
         };
         let cancel = std::sync::atomic::AtomicBool::new(false);
-        let (_, fs, _) = encode_frame(&img, &opts, &Limits::default(), &cancel, &hooks).unwrap();
-        assert_eq!(fs.mi_sizes.len(), 256);
-        fs.mi_sizes.clone()
+        let (_, out) = encode_frame(&img, &opts, &Limits::default(), &cancel, &hooks).unwrap();
+        assert_eq!(out.fs.mi_sizes.len(), 256);
+        out.fs.mi_sizes.clone()
     }
 
     /// A flat 64x64 image stays one 64x64 block. With one textured 8x8 corner (a checkerboard,

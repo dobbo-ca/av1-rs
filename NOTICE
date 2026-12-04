@@ -73,4 +73,9 @@ aom_dsp/entenc.c (od_ec_enc). libaom is distributed under the following license:
 libaom is also subject to the Alliance for Open Media Patent License 1.0
 (aomedia.org/license/patent-license).
 
+src/enc/filters.rs (the CDEF strength search) follows the design of libaom's
+av1/encoder/pickcdef.c (av1_cdef_search): the error of every 64x64 for every candidate
+strength, a greedy pick of the signalled strengths, and the damping 3 + (base_q_idx >> 6).
+No code is copied; the license above applies to that design.
+
 Everything else: dav1d and rav1d were used only as design guides (see docs/dependencies.md).

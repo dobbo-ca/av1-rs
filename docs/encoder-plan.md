@@ -413,6 +413,63 @@ to eob; grown with `try_reserve_exact` after a ledger charge, so the capacity is
   Round trip exact with filters on.
 - [ ] **Steps 2-5:** as above; commit `enc: filter search, tiles and threads`.
 
+As built (deviations and choices the text above leaves open):
+- No decoder code moved: the encoder calls `crate::lf::loop_filter_rows`,
+  `crate::lf::loop_filter_frame`, `crate::cdef::{cdef_frame, cdef_alloc}`,
+  `FrameState::{new_tile, merge_tile}` and `crate::parallel::run_parallel` as they are.
+- The block records hold the decisions (the partition search's step list per superblock), not
+  quantized coefficients. Pass 2 recomputes each residual from the same unfiltered
+  reconstruction, so it quantizes to the same coefficients; this keeps the records small
+  (`src/enc/blocks.rs`, charged before each `try_reserve_exact`, released on drop).
+- Pass 2 runs only when the search picks `cdef_bits > 0` (with `cdef_bits` 0 the `cdef_idx`
+  literal has no bits and pass 1's bytes are final). It runs on the calling thread on the frame
+  state, tile after tile: it makes no decision, so threads would buy little.
+- With more than one tile, pass 1 always codes each tile on its own tile state
+  (`FrameState::new_tile`, merged after it) whatever `max_threads` is, so the bytes do not
+  depend on the thread count.
+- `tile_layout(width, height)` has no `level` parameter: the level is a function of the size
+  (`min_tile_layout`), and the layout is checked against it (`tile_layout_valid`) at every step.
+  A tile is at most 256 superblocks (1 MP of luma).
+- Deblocking: each level by SSE over 0 and every 8th level, then steps of 4, 2 and 1 around the
+  best; luma vertical, then luma horizontal on the vertically filtered frame, then U and V (both
+  passes each), searched only when a luma level is not 0. Sharpness 0.
+- CDEF: 16 candidate strengths (8 at `Speed::Fast`), one `cdef_frame` each on the deblocked
+  frame; a greedy pick of up to 8 (luma, chroma) entries; `cdef_bits` 0 to 3 by
+  `D + lambda * R` with `R` the `cdef_idx` literals plus the strength fields. Damping
+  `3 + (base_q_idx >> 6)`, as libaom (`pickcdef.c`, design only; NOTICE).
+- New test hooks: `DebugHooks::no_filters` (filters off, for the comparison),
+  `DebugHooks::tile_layout_log2` (a forced layout, for multi-tile coverage on small images) and
+  `DebugHooks::rows_after_cancel` (counts the superblock rows that start with the cancel flag
+  set; `cancel_hook` and `cancel_returns_cancelled` assert 0, which fails without the check
+  before each row, since the check before the filter search would still return `Cancelled`);
+  `EncodeStats` gains `loop_filter_level`, `cdef_bits` and `tiles`.
+- Ledger: the reconstruction scratch (`ItxScratch`) and the working CDFs (`CdfContext`) of each
+  tile are now charged, as is the frame's `CdfContext`; the tile bytes
+  stay charged (pending bytes plus the 2 of the flush) only until they are copied into the
+  output; the output is assembled in place at
+  its exact size (one reservation, no payload copy), which removes the Task 8 over-count and
+  the generous output reservation.
+- Test speeds: the 1024x1024 and 2048x1536 encodes (`threads_same_bytes`,
+  `cancel_returns_cancelled`, `encode_alloc_peak`), `round_trip_filters` and
+  `round_trip_tile_layouts` use `Speed::Fast` to keep CI time down; `filters_lower_sse` and
+  `same_bytes_every_cpu` use `Speed::Default`.
+- Tests added beyond the list: `round_trip_filters` (mixed images, every layout, asserts a
+  nonzero loop filter level and `cdef_bits > 0` occur), `filters_lower_sse` (SSE with the filters
+  at most that without on every image and below it on the sum), `round_trip_tile_layouts`
+  (columns, rows and both, each layout, same bytes on 1 and 4 threads). `examples/encx.rs` adds
+  the mixed and multi-tile images and a 1280x1024 image (two tile rows from its size) at `Fast`
+  (433 files, the floor of `enc-oracle.sh`), and prints how many have the filters on and more
+  than one tile; it exits with status 1 when any of the three counts is 0, which fails the
+  `enc-oracle` job (the line `encx failed: <counts>` in `enc.diff`).
+- Measured (`filters_lower_sse`, `Speed::Default`, quality 30; the same on x86_64 and arm64):
+  SSE with the filters against without, 0.925 on the sum (the test's bound is 0.95); per image
+  0.796 (box) to 1.000 (hstripes, where every level stays 0). `cdef_bits` is 1 on the two
+  mixed images and 0 on the rest; the deblocking levels are nonzero on all but hstripes.
+- `threads_same_bytes` and `encode_alloc_peak` (2048x1536) are most of the encode tests' time:
+  the `--test encode` run takes 1009 to 1129 s (best tier) and 1286 to 1426 s (scalar) on the
+  x86_64 runner, 595 to 764 s and 695 to 911 s on arm64 (two runs of the same commit), so the
+  `test` job takes 44 to 50 of its 60 minutes and the `arm64` job 24 to 32.
+
 ### Task 10: Quality job and default tuning
 
 **Files:** Create `tests/parity/enc-corpus.txt` (URL, SHA-256, licence per photo: public domain

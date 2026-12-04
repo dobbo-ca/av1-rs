@@ -8,8 +8,6 @@
 //! propagates the carries. The partition points are the decoder's own `crate::symbol::cur`, so
 //! both sides split every interval the same way.
 
-#![allow(dead_code)] // `literal` has its caller from `cdef_idx` (Task 9)
-
 use crate::error::Error;
 use crate::ledger::Ledger;
 use crate::symbol::{adapt_cdf, cur};

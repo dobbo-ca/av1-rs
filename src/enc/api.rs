@@ -1,22 +1,30 @@
-//! The public entry point of the encoder: the input checks, the headers and the temporal unit.
+//! The public entry point of the encoder: the input checks, the two passes over the tiles with
+//! the filter search between them, the headers and the temporal unit.
 
 use super::Layout;
-use super::bitwriter::{BitWriter, write_obu};
+use super::bitwriter::{BitWriter, obu_head, write_obu};
+use super::blocks::Records;
+use super::filters;
 use super::headers::{
-    FrameParams, SeqParams, av1c, check_seq, frame_header, min_tile_layout, sequence_header,
+    FrameParams, SeqParams, TileLayout, av1c, check_seq, frame_header, sequence_header, tile_layout,
 };
+use super::rdo::lambda;
 use super::tile::TileEncoder;
 use crate::bits::BitReader;
+use crate::cdef::{cdef_alloc, cdef_on};
 use crate::cdf::CdfContext;
-use crate::consts::{OBU_FRAME, OBU_SEQUENCE_HEADER};
+use crate::consts::{MI_SIZE, OBU_FRAME, OBU_SEQUENCE_HEADER};
+use crate::decoder::check_cancel;
 use crate::error::Error;
 use crate::frame::FrameState;
 use crate::header::{FrameHeader, RefState};
 use crate::ledger::Ledger;
+use crate::lf::loop_filter_frame;
+use crate::parallel::run_parallel;
 use crate::seq::SequenceHeader;
 use crate::{ColorInfo, Limits};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 /// An image to encode: samples, not RGB (colour conversion is the caller's).
 #[derive(Debug, Clone, Copy)]
@@ -90,14 +98,22 @@ impl Encoded {
 }
 
 /// Test hooks of the encoder (feature `fuzzing`, `av1::fuzzing::encode_debug`).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct DebugHooks {
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DebugHooks<'a> {
     /// Sets the cancel flag after this many superblock rows (counted over all tiles).
     pub cancel_after_sb_rows: Option<u32>,
+    /// Counts the superblock rows that start with the cancel flag set (0 while every tile
+    /// checks the flag before each row).
+    pub rows_after_cancel: Option<&'a AtomicU32>,
     /// `DC_PRED`, the largest transform size and `DCT_DCT` for every block.
     pub fixed_modes: bool,
     /// `PARTITION_NONE` at 64x64 plus the forced splits at the frame edges.
     pub fixed_partition: bool,
+    /// No filter search: loop filter and CDEF strengths 0, as before the search existed.
+    pub no_filters: bool,
+    /// The tile layout `(cols_log2, rows_log2)` instead of the one the size gives; a layout the
+    /// spec or the level does not allow is `InvalidInput`.
+    pub tile_layout_log2: Option<(u8, u8)>,
 }
 
 /// `base_q_idx` of `quality` (0..=100): 100 gives 1, 0 gives 255.
@@ -149,8 +165,9 @@ fn check_input(img: &Image<'_>, opts: &EncodeOptions, seq: &SeqParams) -> Result
 /// Encodes `img` as one AV1 key frame.
 ///
 /// The size limits of `limits` are checked before anything else, the input next, and every
-/// working buffer is charged to `max_alloc` before it is allocated. Cancel is checked once per
-/// superblock row of each tile.
+/// working buffer is charged to `max_alloc` before it is allocated. The tiles of a frame over
+/// 1 MP run on up to `max_threads` threads; the output is the same for every thread count.
+/// Cancel is checked once per superblock row of each tile and before each filter stage.
 ///
 /// # Errors
 /// `WidthLimit`, `HeightLimit`, `PixelLimit` for an image over `limits`; `InvalidInput` for an
@@ -164,18 +181,91 @@ pub fn encode(
     limits: &Limits,
     cancel: &AtomicBool,
 ) -> Result<Encoded, Error> {
-    encode_frame(img, opts, limits, cancel, &DebugHooks::default()).map(|(e, _, _)| e)
+    encode_frame(img, opts, limits, cancel, &DebugHooks::default()).map(|(e, _)| e)
 }
 
-/// [`encode`] with test hooks; also returns the frame state, whose `CurrFrame` is the
-/// reconstruction, and the sum of the RD cost of the coded blocks.
+/// What [`encode_frame`] leaves besides the bytes, for the test hooks.
+#[cfg_attr(not(feature = "fuzzing"), allow(dead_code))]
+pub(crate) struct FrameOut {
+    /// The frame state, whose `CurrFrame` is the reconstruction after the in-loop filters.
+    pub fs: FrameState,
+    /// The sum of the RD cost of the coded blocks (pass 1, before the filters).
+    pub rd_cost: u64,
+    /// The most tile encodes that ran at once.
+    pub max_live_threads: usize,
+    /// The frame header parameters written, the filter strengths among them.
+    pub fp: FrameParams,
+}
+
+/// The bytes of one tile, the ledger bytes charged for them, its RD cost and its block records.
+type TileOut = (Vec<u8>, usize, u64, Records);
+
+/// The frame header of `fp` (with `byte_alignment( )`, as in an `OBU_FRAME`), and the
+/// decoder's parse of it, which the decoder processes take.
+fn frame_header_bytes(
+    sp: &SeqParams,
+    fp: &FrameParams,
+    seq: &SequenceHeader,
+) -> Result<(Vec<u8>, FrameHeader), Error> {
+    let mut w = BitWriter::new();
+    frame_header(&mut w, sp, fp)?;
+    w.f(((8 - w.bit_len() % 8) % 8) as u32, 0);
+    let header = w.into_bytes();
+    let fh = FrameHeader::parse(
+        &mut BitReader::new(&header),
+        seq,
+        &mut RefState::default(),
+        0,
+        0,
+    )?;
+    Ok((header, fh))
+}
+
+/// The part of `img` from luma sample (`x0`, `y0`) on, both multiples of 64: the source of a
+/// tile state ([`FrameState::new_tile`]), whose coordinates start there.
+fn sub_image<'a>(img: &Image<'a>, x0: usize, y0: usize) -> Result<Image<'a>, Error> {
+    let outside = Error::Invalid("tile outside the image");
+    let mut s = *img;
+    s.width = u32::try_from(x0)
+        .ok()
+        .and_then(|x| img.width.checked_sub(x))
+        .ok_or(outside)?;
+    s.height = u32::try_from(y0)
+        .ok()
+        .and_then(|y| img.height.checked_sub(y))
+        .ok_or(outside)?;
+    let sub = usize::from(img.layout == Layout::Yuv420);
+    for (p, (plane, &stride)) in s.planes.iter_mut().zip(&img.strides).enumerate() {
+        let full: &'a [u16] = plane;
+        if full.is_empty() {
+            continue;
+        }
+        let shift = if p == 0 { 0 } else { sub };
+        let at = (y0 >> shift)
+            .checked_mul(stride)
+            .and_then(|v| v.checked_add(x0 >> shift))
+            .ok_or(outside)?;
+        *plane = full.get(at..).ok_or(outside)?;
+    }
+    Ok(s)
+}
+
+/// [`encode`] with test hooks; also returns the frame state, the RD cost, the thread count and
+/// the header parameters ([`FrameOut`]).
+///
+/// Pass 1 searches and reconstructs the tiles, in parallel on `max_threads` threads when there
+/// are several (each on its own tile state, merged into the frame state after it); the filter
+/// search (`crate::enc::filters`) then sets the loop filter and CDEF parameters, and when
+/// `cdef_bits` is not 0 pass 2 codes the tiles again from their records with `cdef_idx` (on
+/// the calling thread: it makes no decision). Last the decoder's loop filter and CDEF turn
+/// `CurrFrame` into the decoder's output.
 pub(crate) fn encode_frame(
     img: &Image<'_>,
     opts: &EncodeOptions,
     limits: &Limits,
     cancel: &AtomicBool,
     hooks: &DebugHooks,
-) -> Result<(Encoded, FrameState, u64), Error> {
+) -> Result<(Encoded, FrameOut), Error> {
     // Nothing is read or allocated for an image over the limits.
     if img.width > limits.max_width {
         return Err(Error::WidthLimit);
@@ -195,38 +285,33 @@ pub(crate) fn encode_frame(
         still_picture: opts.still_picture,
     };
     check_input(img, opts, &sp)?;
-    let fp = FrameParams {
+    let tiles = match hooks.tile_layout_log2 {
+        Some((cols_log2, rows_log2)) => TileLayout {
+            cols_log2,
+            rows_log2,
+        },
+        None => tile_layout(img.width, img.height),
+    };
+    let mut fp = FrameParams {
         base_q_idx: base_q_idx(opts.quality),
         delta_q_u_dc: 0,
         delta_q_u_ac: 0,
-        // Loop filter and CDEF off.
+        // Loop filter and CDEF off in pass 1; the filter search sets them.
         loop_filter_level: [0; 4],
         loop_filter_sharpness: 0,
         cdef_damping_minus_3: 0,
         cdef_bits: 0,
         cdef_y: [0; 8],
         cdef_uv: [0; 8],
-        tiles: min_tile_layout(img.width, img.height),
+        tiles,
     };
     let seq_payload = sequence_header(&sp)?;
-    let mut w = BitWriter::new();
-    frame_header(&mut w, &sp, &fp)?;
-    // byte_alignment( ) after the frame header of an OBU_FRAME (spec 5.10).
-    w.f(((8 - w.bit_len() % 8) % 8) as u32, 0);
-    let header = w.into_bytes();
-
-    // The decoder's view of the headers just written, which the decoder processes take.
     let seq = SequenceHeader::parse(&seq_payload, 0)?;
-    let fh = FrameHeader::parse(
-        &mut BitReader::new(&header),
-        &seq,
-        &mut RefState::default(),
-        0,
-        0,
-    )?;
+    let (_, fh) = frame_header_bytes(&sp, &fp, &seq)?;
     let ledger = Arc::new(Ledger::default());
     ledger.reset(limits.max_alloc, 0)?;
     let mut fs = FrameState::new(&fh, &seq, &ledger)?;
+    ledger.reserve(size_of::<CdfContext>())?;
     let mut frame_cdf = CdfContext::new_boxed();
     frame_cdf.init_non_coeff_cdfs();
     frame_cdf.init_coeff_cdfs(fh.base_q_idx);
@@ -236,78 +321,132 @@ pub(crate) fn encode_frame(
         .tile_cols
         .checked_mul(ti.tile_rows)
         .ok_or(Error::AllocLimit)?;
-    ledger.reserve(num_tiles.saturating_mul(size_of::<Vec<u8>>()))?;
-    let mut tiles: Vec<Vec<u8>> = Vec::new();
-    tiles
-        .try_reserve_exact(num_tiles)
-        .map_err(|_| Error::OutOfMemory)?;
-    let mut sb_rows = 0;
-    let mut rd_cost = 0u64;
-    // Tiles run one after the other on the calling thread.
-    for t in 0..num_tiles {
-        let (row, col) = (t / ti.tile_cols, t % ti.tile_cols);
-        let mut te = TileEncoder::new(row, col, &frame_cdf, &mut fs, &fh, &seq, img)?;
+    // The result list, and the one `run_parallel` collects it in.
+    ledger.reserve(num_tiles.saturating_mul(2 * size_of::<Option<TileOut>>()))?;
+    let sb_rows = AtomicU32::new(0);
+    let (live, peak) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    // Tile `t` of the frame on the state `tfs` (tile `(row, col)` of it) with the source `src`.
+    let tile = |tfs: &mut FrameState, src: &Image<'_>, (row, col)| -> Result<TileOut, Error> {
+        let mut te = TileEncoder::new(row, col, &frame_cdf, tfs, &fh, &seq, src)?;
         te.fixed_modes = hooks.fixed_modes;
         te.fixed_partition = hooks.fixed_partition;
         te.speed = opts.speed;
-        let (bytes, rd) = te.encode_tile(cancel, hooks.cancel_after_sb_rows, &mut sb_rows)?;
-        tiles.push(bytes);
-        rd_cost = rd_cost.saturating_add(rd);
+        te.encode_tile(
+            cancel,
+            hooks.cancel_after_sb_rows,
+            hooks.rows_after_cancel,
+            &sb_rows,
+        )
+    };
+    let mut outs: Vec<TileOut> = if num_tiles == 1 {
+        peak.store(1, Ordering::Relaxed);
+        vec![tile(&mut fs, img, (0, 0))?]
+    } else {
+        let frame = Mutex::new(&mut fs);
+        run_parallel(num_tiles, limits.max_threads, |t| {
+            peak.fetch_max(live.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
+            let (row, col) = (t / ti.tile_cols, t % ti.tile_cols);
+            let r = FrameState::new_tile(&fh, &seq, &ledger, row, col).and_then(|mut tfs| {
+                let src = sub_image(img, tfs.mi_col0 * MI_SIZE, tfs.mi_row0 * MI_SIZE)?;
+                let out = tile(&mut tfs, &src, (0, 0))?;
+                let mut f = frame.lock().unwrap_or_else(|e| e.into_inner());
+                f.merge_tile(&tfs, 64);
+                Ok(out)
+            });
+            live.fetch_sub(1, Ordering::Relaxed);
+            r
+        })?
+    };
+    let rd_cost = outs.iter().fold(0u64, |s, o| s.saturating_add(o.2));
+
+    if !hooks.no_filters {
+        let lambda = lambda(fh.base_q_idx, seq.bit_depth);
+        filters::search(&mut fs, &seq, &fh, img, opts.speed, lambda, &mut fp, cancel)?;
     }
-    if cancel.load(Ordering::Relaxed) {
-        return Err(Error::Cancelled);
+    let (header, fh) = frame_header_bytes(&sp, &fp, &seq)?;
+    if fp.cdef_bits > 0 {
+        // Pass 2: the same blocks with `cdef_idx`, from the records.
+        for (t, out) in outs.iter_mut().enumerate() {
+            check_cancel(cancel)?;
+            let (row, col) = (t / ti.tile_cols, t % ti.tile_cols);
+            let mut te = TileEncoder::new(row, col, &frame_cdf, &mut fs, &fh, &seq, img)?;
+            te.steps = std::mem::take(&mut out.3.list);
+            te.replay = Some(0);
+            let (bytes, charged, _, _) = te.encode_tile(cancel, None, None, &sb_rows)?;
+            ledger.release(out.1);
+            (out.0, out.1) = (bytes, charged);
+        }
     }
+    check_cancel(cancel)?;
+    // The decoder's in-loop filters (spec 7.14, 7.15) on the reconstruction.
+    loop_filter_frame(&mut fs, &seq, &fh, cancel)?;
+    if cdef_on(&fs, &fs.curr_frame, &seq, &fh, &fs.curr_frame) {
+        let out = cdef_alloc(&fs, &seq, &fh, cancel)?;
+        let old = std::mem::replace(&mut fs.curr_frame, out);
+        ledger.put_planes(old);
+    }
+    check_cancel(cancel)?;
 
     // frame_obu( ): the header, then tile_group_obu( ). With more than one tile:
     // tile_start_and_end_present_flag 0 and byte_alignment( ) (one zero byte), then
     // tile_size_minus_1 in TileSizeBytes (4, as the header writes) before every tile but the
     // last.
-    let tile_bytes: usize = tiles.iter().map(|t| t.len().saturating_add(4)).sum();
-    let payload_len = header.len().saturating_add(1).saturating_add(tile_bytes);
-    let seq_obu_len = seq_payload.len().saturating_add(2);
-    // The frame payload, then `obus` (the payload with up to 2 + 5 header bytes, the sequence
-    // header OBU and the temporal delimiter).
-    let total = payload_len
-        .saturating_mul(2)
-        .saturating_add(seq_obu_len.saturating_mul(2))
-        .saturating_add(16);
-    ledger.reserve(total)?;
-    let mut payload = Vec::new();
-    payload
-        .try_reserve_exact(payload_len)
-        .map_err(|_| Error::OutOfMemory)?;
-    payload.extend_from_slice(&header);
-    if num_tiles > 1 {
-        payload.push(0);
-    }
-    for (i, t) in tiles.iter().enumerate() {
-        if i + 1 < num_tiles {
-            let size = u32::try_from(t.len().saturating_sub(1))
-                .map_err(|_| Error::InvalidInput("tile too large"))?;
-            payload.extend_from_slice(&size.to_le_bytes());
-        }
-        payload.extend_from_slice(t);
-    }
+    let tile_bytes = outs.iter().fold(0usize, |s, o| s.saturating_add(o.0.len()));
+    let sizes = if num_tiles > 1 {
+        (num_tiles - 1).saturating_mul(4).saturating_add(1)
+    } else {
+        0
+    };
+    let payload_len = header
+        .len()
+        .saturating_add(sizes)
+        .saturating_add(tile_bytes);
+    let frame_head = obu_head(OBU_FRAME, payload_len)?;
+    // A few dozen bytes, inside the ledger's allowance for small allocations.
     let mut sequence_header = Vec::new();
     write_obu(&mut sequence_header, OBU_SEQUENCE_HEADER, &seq_payload)?;
+    // `obus`, exactly: the temporal delimiter, the sequence header OBU and the frame OBU,
+    // whose payload is written in place.
+    let obus_len = 2usize
+        .saturating_add(sequence_header.len())
+        .saturating_add(frame_head.len())
+        .saturating_add(payload_len);
+    ledger.reserve(obus_len)?;
     let mut obus = Vec::new();
-    obus.try_reserve_exact(
-        sequence_header
-            .len()
-            .saturating_add(payload.len())
-            .saturating_add(10),
-    )
-    .map_err(|_| Error::OutOfMemory)?;
+    obus.try_reserve_exact(obus_len)
+        .map_err(|_| Error::OutOfMemory)?;
     // The temporal delimiter OBU: obu_type 2, obu_has_size_field, size 0.
     obus.extend_from_slice(&[0x12, 0x00]);
     obus.extend_from_slice(&sequence_header);
-    write_obu(&mut obus, OBU_FRAME, &payload)?;
+    obus.extend_from_slice(&frame_head);
+    obus.extend_from_slice(&header);
+    if num_tiles > 1 {
+        obus.push(0);
+    }
+    for (i, o) in outs.iter().enumerate() {
+        if i + 1 < num_tiles {
+            let size = u32::try_from(o.0.len().saturating_sub(1))
+                .map_err(|_| Error::InvalidInput("tile too large"))?;
+            obus.extend_from_slice(&size.to_le_bytes());
+        }
+        obus.extend_from_slice(&o.0);
+    }
+    // The tile bytes are in `obus` now.
+    for o in outs.drain(..) {
+        ledger.release(o.1);
+    }
     let encoded = Encoded {
         obus,
         sequence_header,
         av1c: av1c(&sp)?,
     };
-    Ok((encoded, fs, rd_cost))
+    let out = FrameOut {
+        fs,
+        rd_cost,
+        max_live_threads: peak.load(Ordering::Relaxed),
+        fp,
+    };
+    Ok((encoded, out))
 }
 
 #[cfg(test)]

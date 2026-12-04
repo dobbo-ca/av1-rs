@@ -297,6 +297,39 @@ pub(crate) fn min_tile_layout(width: u32, height: u32) -> TileLayout {
     }
 }
 
+/// Most 64x64 superblocks in a tile of [`tile_layout`]: 1 MP of luma (`1 << 20` samples).
+const TILE_SBS: u32 = 256;
+
+/// The tile layout of a `width` x `height` frame (both in 1..=65536): from
+/// [`min_tile_layout`], tile rows are added, then tile columns once the rows are at their
+/// maximum, until a tile (uniform spacing, spec 5.9.15) holds at most [`TILE_SBS`]
+/// superblocks, as long as [`tile_layout_valid`] holds (the spec bounds and the level's
+/// MaxTiles and MaxTileCols). Depends on the size only, so every thread count gets the same.
+pub(crate) fn tile_layout(width: u32, height: u32) -> TileLayout {
+    let (sb_cols, sb_rows) = (width.div_ceil(64), height.div_ceil(64));
+    // Superblocks along one side of a tile: ceil(sb / 2^log2), as spec 5.9.15 spaces them.
+    let side = |sb: u32, log2: u8| (sb + (1 << log2) - 1) >> log2;
+    let mut t = min_tile_layout(width, height);
+    while side(sb_cols, t.cols_log2) * side(sb_rows, t.rows_log2) > TILE_SBS {
+        let rows = TileLayout {
+            rows_log2: t.rows_log2 + 1,
+            ..t
+        };
+        let cols = TileLayout {
+            cols_log2: t.cols_log2 + 1,
+            ..t
+        };
+        t = if tile_layout_valid(width, height, rows) {
+            rows
+        } else if tile_layout_valid(width, height, cols) {
+            cols
+        } else {
+            break;
+        };
+    }
+    t
+}
+
 /// `increment_tile_*_log2` bits (spec 5.9.15): from `min` up to `want`, then a 0 unless `want`
 /// is `max`. The caller has checked `min <= want <= max`.
 fn tile_increments(w: &mut BitWriter, min: u32, max: u32, want: u32) {
@@ -919,5 +952,58 @@ mod tests {
             (2, 1)
         );
         assert_eq!((h.tile_info.tile_cols, h.tile_info.tile_rows), (4, 2));
+    }
+
+    /// `tile_layout`: the layout parses back, passes `tile_layout_valid` (the spec bounds and
+    /// the level's MaxTiles and MaxTileCols) for every size tried, and its largest tile is at
+    /// most 1 MP unless no row or column can be added. Pinned cases: 8192x64 (128 superblock
+    /// columns, over MAX_TILE_WIDTH) gets the 2 columns the spec requires and no row; 1024x1024
+    /// is one tile; 4000x3000 gets rows only (16 rows of at most 4000x192), 2048x1536 4 rows;
+    /// 4160x512 2 columns and 2 rows.
+    #[test]
+    fn tile_layout_rules() {
+        let (p, f) = frame_cases()[0];
+        // (tile columns, tile rows, largest tile in luma samples, at the maximum)
+        let layout = |width: u32, height: u32| {
+            let t = tile_layout(width, height);
+            assert!(
+                tile_layout_valid(width, height, t),
+                "{width}x{height} {t:?}"
+            );
+            let s = SeqParams { width, height, ..p };
+            let h = parse_back(&s, &FrameParams { tiles: t, ..f });
+            let ti = &h.tile_info;
+            let largest = |starts: &[u32], size: u32| {
+                starts
+                    .windows(2)
+                    .map(|w| u64::from((w[1] * 4).min(size) - w[0] * 4))
+                    .max()
+                    .unwrap()
+            };
+            let area = largest(&ti.mi_col_starts, width) * largest(&ti.mi_row_starts, height);
+            let up = |c: u8, r: u8| TileLayout {
+                cols_log2: t.cols_log2 + c,
+                rows_log2: t.rows_log2 + r,
+            };
+            let at_max = !tile_layout_valid(width, height, up(0, 1))
+                && !tile_layout_valid(width, height, up(1, 0));
+            (ti.tile_cols, ti.tile_rows, area, at_max)
+        };
+        assert_eq!(layout(8192, 64), (2, 1, 4096 * 64, false));
+        assert_eq!(layout(1024, 1024), (1, 1, 1 << 20, false));
+        assert_eq!(layout(4000, 3000), (1, 16, 4000 * 192, false));
+        assert_eq!(layout(2048, 1536), (1, 4, 2048 * 384, false));
+        assert_eq!(layout(4160, 512), (2, 2, 33 * 64 * 256, false));
+        let mut n = 0;
+        for w in [
+            1u32, 63, 64, 65, 640, 1088, 2047, 4096, 4097, 8192, 16384, 65536,
+        ] {
+            for h in [1u32, 64, 65, 1080, 1536, 3000, 4352, 8704, 65536] {
+                let (_, _, area, at_max) = layout(w, h);
+                assert!(area <= 1 << 20 || at_max, "{w}x{h}: {area}");
+                n += 1;
+            }
+        }
+        assert_eq!(n, 108);
     }
 }
