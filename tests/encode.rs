@@ -590,7 +590,7 @@ fn round_trip_filters() {
 
 /// The squared error against the source after the filters is at most that with the filters
 /// off (`DebugHooks::no_filters`) on every image (level 0 and strength 0 are candidates, and
-/// pass 1 is the same), and below it on the sum, so the filters run and the search keeps what
+/// pass 1 is the same), and 5% below it on the sum, so the filters run and the search keeps what
 /// helps. Both round trip. `Speed::Default` (16 CDEF candidates), quality 30.
 #[test]
 fn filters_lower_sse() {
@@ -647,12 +647,11 @@ fn filters_lower_sse() {
     }
     assert_eq!(ratios.len(), 9);
     eprintln!("SSE with / without filters: {ratios:?}");
+    // Measured 0.925 on the sum (x86_64 and arm64).
     assert!(
-        on < off,
+        on * 100 < off * 95,
         "sum: {on} with filters, {off} without; {ratios:?}"
     );
-    // A one-off print of the measurement for the plan notes (removed once read).
-    panic!("MEASURE sum {:.4}; {ratios:?}", on as f64 / off as f64);
 }
 
 /// Multi-tile layouts (set by `DebugHooks::tile_layout_log2`): columns, rows and both round
@@ -718,8 +717,9 @@ fn round_trip_tile_layouts() {
 }
 
 /// Review Focus 5: `max_threads` 0, 1, 2 and the default give the same bytes on a 2048x1536
-/// image (4 tile rows, so the tiles run in parallel), which round trips. `Speed::Fast`, to keep
-/// the test time down. Two threads were live at once with `max_threads` 2.
+/// image (4 tile rows, so the tiles run in parallel), which round trips. `Speed::Fast`, and one
+/// encode per thread count (the default one also decoded), to keep the test time down. Two
+/// threads were live at once with `max_threads` 2.
 #[test]
 fn threads_same_bytes() {
     let (w, h) = (2048, 1536);
@@ -729,9 +729,28 @@ fn threads_same_bytes() {
         speed: Speed::Fast,
         ..EncodeOptions::default()
     };
-    let (_, s) = round_trip_with(&img, &opts, &DebugHooks::default());
+    let limits = Limits::default();
+    let cancel = AtomicBool::new(false);
+    let (want, recon, s) =
+        encode_debug(&img, &opts, &limits, &cancel, &DebugHooks::default()).unwrap();
     assert_eq!(s.tiles, (1, 4));
-    let want = encode(&img, &opts, &Limits::default(), &AtomicBool::new(false)).unwrap();
+    let frames = av1::decode(
+        &want.obus,
+        Format::Section5,
+        &Options::default(),
+        &limits,
+        &cancel,
+    )
+    .unwrap();
+    let got: Vec<Vec<u16>> = frames[0]
+        .planes
+        .iter()
+        .map(|p| match &p.data {
+            PlaneData::U8(v) => v.iter().map(|&x| u16::from(x)).collect(),
+            PlaneData::U16(v) => v.clone(),
+        })
+        .collect();
+    assert!(got == recon, "decode differs from the reconstruction");
     for threads in [0, 1, 2] {
         let limits = Limits {
             max_threads: threads,
@@ -852,7 +871,14 @@ fn fnv1a(b: &[u8]) -> u64 {
 /// decisions changes them; the PR that makes it updates the hashes (from the failure message).
 #[test]
 fn same_bytes_every_cpu() {
-    const WANT: [u64; 6] = [0; 6];
+    const WANT: [u64; 6] = [
+        0xacc9_88e5_9cb4_49b1,
+        0xa9d6_ab3e_5e3f_cd38,
+        0x0c99_3ff9_d812_4ada,
+        0xd03e_bea7_e026_04dc,
+        0x7a8c_797b_c871_23bb,
+        0x8dfd_a40e_0e68_8c71,
+    ];
     let mut got = Vec::new();
     for layout in LAYOUTS {
         for bit_depth in [8u8, 10] {

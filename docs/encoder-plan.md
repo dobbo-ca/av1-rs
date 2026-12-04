@@ -456,7 +456,13 @@ As built (deviations and choices the text above leaves open):
   the mixed and multi-tile images and a 1280x1024 image (two tile rows from its size) at `Fast`
   (433 files, the floor of `enc-oracle.sh`), and prints how many have the filters on and more
   than one tile.
-- Measured: MEASURE_PLACEHOLDER
+- Measured (`filters_lower_sse`, `Speed::Default`, quality 30; the same on x86_64 and arm64):
+  SSE with the filters against without, 0.925 on the sum (the test's bound is 0.95); per image
+  0.796 (box) to 1.000 (hstripes, where every level stays 0). `cdef_bits` is 1 on the two
+  mixed images and 0 on the rest; the deblocking levels are nonzero on all but hstripes.
+- `threads_same_bytes` and `encode_alloc_peak` (2048x1536) are most of the encode tests' time:
+  with them the `--test encode` run takes about 17 minutes on the x86_64 runner and 12 on
+  arm64, per SIMD tier.
 
 ### Task 10: Quality job and default tuning
 
