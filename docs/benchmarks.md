@@ -525,13 +525,16 @@ The profile (profile.yml, now with call graphs: frame pointers at 199 Hz over th
 `encbench` run, and DWARF unwinding over its first 300 seconds for the callers of the inlined
 code and of the glibc `mem*` kernels) ran on a Xeon 6975P-C before (run 47494601860, commit
 70d1772) and after (run 47503907702): median 477 s to 451 s with the profile build (1.06 times).
-memset went from 3.7% to 0.8% of the samples (3.1 of its 3.4 points came from
-`code_residual`). Inclusive time: `code_residual` 91.5% (85.8% self, with the forward
-transform, quantization, coefficient costing and SSE inlined into it), the decoder's
-reconstruction (`transform_dq`) 5.3%, intra prediction 5.0%. Inside `code_residual` (DWARF,
-inlined frames): `fdct::forward` about 33% of all samples, coefficient costing
-(`code_levels`, `symbol_cost`, `log2_q9`) about 10%, `quantize` 2.1%, the dequantization of the
-reconstruction 1.6%; about 24% is `code_residual`'s own lines (the residual and SSE loops).
+memset went from 3.7% to 0.8% of the frame-pointer samples (in the DWARF record it was 3.4%,
+3.1 points of it from `code_residual`). Inclusive time: `code_residual` 91.5% (85.8% self,
+with the forward transform, quantization, coefficient costing and SSE inlined into it), the
+decoder's reconstruction (`transform_dq`) 5.3%, intra prediction 5.0%. Inside `code_residual`
+(DWARF, inlined frames): branches through `fdct::forward` about 40% of all samples, plus more
+under the frames labelled `code_residual` itself; coefficient costing (`code_levels`,
+`symbol_cost`, `log2_q9`) about 10%; `quantize` 2.1%; the dequantization of the reconstruction
+1.6%. A 24% entry labelled `code_residual` mixes the residual and SSE loops with further
+forward-transform, costing, reconstruction and quantization frames, so the loops' own share is
+not measured; the frame-pointer source-file report puts `tile.rs` itself at 2%.
 
 ## Earlier runs
 

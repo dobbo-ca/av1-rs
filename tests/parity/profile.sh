@@ -10,7 +10,7 @@
 #         Then the encoder (perf only): av1-encbench-prof (examples/encbench.rs, the same
 #         build flags) at Speed::Default with one thread on /enc-bench, with call graphs;
 #         enc.children.txt (inclusive), enc.symbol.txt, enc.srcfile.txt (self time),
-#         enc.srcfile.callers.txt, enc.memcallers.txt, enc.bench.txt (its timings), in
+#         enc.srcfile.callers.txt, enc.dwarf.txt, enc.bench.txt (its timings), in
 #         summary.md too.
 #   enc-prep: the encoder bench's photographs (bench-lib.sh enc_photos) into <dir>.
 set -u
@@ -122,7 +122,8 @@ done
 # enc.symbol.txt (self), enc.srcfile.txt (self by source file), enc.srcfile.callers.txt (the
 # functions each source file's samples land in, for inlined integer helpers). The glibc mem*
 # kernels have no frame pointer, so their caller comes from a second record with DWARF
-# unwinding, cut off after 300 seconds (the first photograph only): enc.memcallers.txt.
+# unwinding, cut off after 300 seconds (the first photograph only): enc.dwarf.txt (all symbols,
+# with the inlined frames under each). The summary says if that record holds no samples.
 # callgrind would take days.
 if [ -n "$PERF" ]; then
   $PERF record -q --all-user -F 199 -g -o $W/enc.data -- av1-encbench-prof /enc-bench default 1 > "$REP/enc.bench.txt" 2>&1
@@ -131,7 +132,7 @@ if [ -n "$PERF" ]; then
   $PERF report -i $W/enc.data --stdio --no-children --sort srcfile --percent-limit 0.3 -g none > "$REP/enc.srcfile.txt" 2> "$REP/enc.srcfile.err"
   $PERF report -i $W/enc.data --stdio --no-children --sort srcfile --percent-limit 1 -g graph,0.5,callee,function > "$REP/enc.srcfile.callers.txt" 2>/dev/null
   $PERF record -q --all-user -F 99 --call-graph dwarf,16384 -o $W/enccg.data -- timeout 300 av1-encbench-prof /enc-bench default 1 >/dev/null 2>&1
-  $PERF report -i $W/enccg.data --stdio --no-children --sort symbol --symbol-filter=mem -g graph,0.5,callee,function --percent-limit 0.3 > "$REP/enc.memcallers.txt" 2> "$REP/enc.memcallers.err"
+  $PERF report -i $W/enccg.data --stdio --no-children --sort symbol -g graph,0.5,callee,function --percent-limit 0.3 > "$REP/enc.dwarf.txt" 2> "$REP/enc.dwarf.err"
   {
     echo "### encoder: encbench, Speed::Default, 1 thread (199 Hz, call graphs)"
     echo
@@ -150,6 +151,12 @@ if [ -n "$PERF" ]; then
     echo '```'
     grep -v '^#' "$REP/enc.srcfile.txt" | grep -v '^$' | head -n 25
     echo '```'
+    echo
+    if grep -q 'Samples:' "$REP/enc.dwarf.txt"; then
+      echo "DWARF record (enc.dwarf.txt): $(grep -m 1 'Samples:' "$REP/enc.dwarf.txt" | sed 's/^# *//')"
+    else
+      echo "DWARF record FAILED: enc.dwarf.txt has no samples (see enc.dwarf.err)."
+    fi
     echo
   } >> "$REP/summary.md"
 else

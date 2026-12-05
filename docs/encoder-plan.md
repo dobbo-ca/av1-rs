@@ -628,13 +628,14 @@ As built, Step 1 (deviations and choices the text above leaves open):
   writes only what a transform block uses; `fdct::forward` scales by a shift, then for 2:1
   sizes divides by the constant 2896. The encoder profile now records call graphs (frame
   pointers, plus a 300-second DWARF record for inlined code and `mem*` callers). It showed the
-  zeroing was smaller than thought once #90 landed: memset 3.7% (3.1 points from
-  `code_residual`), now 0.8%; memmove 0.8%, spread over callers under 0.5% each. Bench run
+  zeroing was smaller than thought once #90 landed: memset 3.7% of the frame-pointer samples
+  (3.4% in the DWARF record, 3.1 points of it from `code_residual`), now 0.8%; memmove 0.8%, spread over callers under 0.5% each. Bench run
   47503905347, `Speed::Default`, 12 MP: x86_64 451 s with 1 thread (Xeon 6975P-C, 462 s
   before on the same CPU) and 181 s with 4 (Xeon 6975P-C; 213 s before was a Xeon 8573C);
   aarch64 (Neoverse-N2) 382 s and 101 s, 1.07 and 1.06 times faster. Next, by the call graph:
-  the forward transform's matrix products (about 33% of the samples), `code_residual`'s own
-  residual and SSE loops (about 24%), coefficient costing (about 10%), the decoder's
+  the forward transform's matrix products (about 40% of the samples, more under frames
+  labelled `code_residual`), the residual and SSE loops (share not measured: `tile.rs` itself
+  is 2% by source file), coefficient costing (about 10%), the decoder's
   reconstruction (5.3%) and intra prediction (5.0%). The 120 s / 40 s bar needs fewer trials
   (search shortcuts) or SIMD on those, not more scratch reuse.
 
