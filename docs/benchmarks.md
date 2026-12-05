@@ -481,6 +481,25 @@ forward transform is not separable. The memset (12.3%) may be those zeroed array
 a call graph the link is not shown. The reconstruction's inverse transform (the decoder's AVX2
 path) is under 3%.
 
+### Forward transform table
+
+Bench run 47479634455 (dispatch, PR #90, commit 6e68bb8): `fdct::forward` measures its bases
+once per process into a fixed table instead of on every call, works one coded row at a time
+(no zeroed 64x64 arrays) and divides in `u64` instead of `i128`. The bytes are unchanged (every
+image's size equals the first run's). Median over the 5 photographs, seconds per image; in
+brackets, 12 MP at the median MP/s; then the runner's CPU:
+
+| arch | speed | 1 thread | 4 threads |
+|---|---|---|---|
+| x86_64 | Default | 462 s (455 s), Xeon 6975P-C | 213 s (210 s), Xeon 8573C |
+| x86_64 | Fast | 284 s (280 s), Xeon 6973P-C | 93 s (94 s), EPYC 9V45 |
+| aarch64 | Default | 408 s (401 s) | 108 s (106 s) |
+| aarch64 | Fast | 257 s (253 s) | 57 s (57 s), V3 |
+
+On the same CPU (aarch64, Neoverse-N2) `Default` is 1.55 times faster with 1 thread (632 s to
+408 s) and 1.51 times with 4 (163 s to 108 s). The x86_64 jobs landed on other CPUs than the
+first run's, so their ratios mix in the runner. The `Slow` jobs are left out.
+
 ## Earlier runs
 
 2026-11-23, main 49f2864 (old bench, 24 streams, 100 frames, `.yuv` written by av1-rs only):
