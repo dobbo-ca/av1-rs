@@ -616,6 +616,13 @@ As built, Step 1 (deviations and choices the text above leaves open):
   shortcuts the target moves to the measured number, as rule 3 says. Before the SIMD kernels, a
   forward transform that keeps its basis between calls (same bytes, no SIMD) is the largest
   single gain the profile shows.
+- Forward transform without per-call basis builds (PR #90, same bytes, no SIMD): the bases are
+  measured once per process into a fixed 16 KB table, the two passes run one coded row at a
+  time, and the scale is an exact `u64` division instead of `i128`. The old code stays as a
+  test reference (`forward_matches_reference`, every size, intra type and bit depth 8/10/12,
+  extreme and random residuals). Bench run 47479634455, `Speed::Default`, 12 MP: x86_64 462 s
+  with 1 thread (Xeon 6975P-C) and 213 s with 4 (Xeon 8573C); aarch64 (Neoverse-N2) 408 s and
+  108 s, 1.55 and 1.51 times faster on the same CPU. Encoded bytes unchanged.
 
 ### Task 12: Fuzz target and docs
 
