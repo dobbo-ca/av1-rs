@@ -284,9 +284,9 @@ fn round_trip_speeds() {
 
 /// `EncodeOptions::speed` reaches the partition search. Both encodes use
 /// `DebugHooks::fixed_modes` (`DC_PRED`, the largest transform size and `DCT_DCT`, so the
-/// transform type search, the other user of the speed inside a tile, is off; the mode
-/// candidates do not depend on the speed, and the filter search runs after the partitions are
-/// chosen), so the partition candidates are all that differs between `Fast` and `Slow`. The
+/// transform type search, the other user of the speed inside a tile, is off; with
+/// `fixed_modes` the mode search tries `DC_PRED` alone at every speed; and the filter search
+/// runs after the partitions are chosen), so the partition candidates are all that differs between `Fast` and `Slow`. The
 /// image is flat 8x8 tiles of different levels (a block that follows the tiles leaves at most a
 /// DC residual; a larger one codes the tile edges; a periodic texture costs about the same at
 /// every size, so it gives no split under `DC_PRED`), at 128x64 so that every superblock is

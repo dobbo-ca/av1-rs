@@ -649,6 +649,14 @@ As built, Step 1 (deviations and choices the text above leaves open):
   unchanged. Bench run 47536625131, `Speed::Default`, 12 MP: x86_64 350 s with 1 thread and
   148 s with 4 (Xeon 6975P-C both; 451 s and 181 s before on the same CPU, 1.29 and 1.23 times);
   aarch64 (Neoverse-N2) 330 s and 89 s (382 s and 101 s before, 1.16 and 1.15 times).
+- Staged luma mode search (changes bytes at `Default` and `Fast`; `Slow` unchanged): `Slow`
+  tries all 61 luma candidates of a block from 8x8 up, as before. `Default` and `Fast` run
+  stage 1 on the 13 modes at angle delta 0, rank the 8 directional modes by their stage-1 RD
+  cost (ties to the lower mode), and run stage 2 on deltas -3..=3 except 0 of the best 2
+  (`Default`) or 1 (`Fast`) of them: 25 and 19 trials instead of 61 (13 below 8x8 at every
+  speed). Each tried candidate is costed exactly as before. Chroma is unchanged (a later PR,
+  with its own quality reading). `luma_trials_follow_speed` pins the counts. Quality run and
+  bench run: to be filled in.
 
 ### Task 12: Fuzz target and docs
 
