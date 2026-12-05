@@ -575,13 +575,18 @@ list of `fuzz.yml`.
 
 As built, Step 1 (deviations and choices the text above leaves open):
 - The encoder bench is its own stage (`enc-bench`, target `enc-bench-report`) and its own
-  matrix job `enc` in `bench.yml` (architecture x `Speed` x 1 or 4 threads, 12 jobs, timeout
-  355 minutes), not part of the decoder's `bench` stage: one 12 MP encode takes 1.4 to 46
-  minutes, and the slowest job (`Slow`, 1 thread) took 4 h 50 min. `bench.sh` takes
-  `<report-dir> enc <speed> <threads>`; `encbench` takes one speed and one thread count per run.
+  workflow, `enc-bench.yml` (matrix job `enc`: architecture x `Speed` x 1 or 4 threads, timeout
+  355 minutes; its own concurrency group, so the decoder's `bench.yml` on a push to `main` does
+  not wait for it), not part of the decoder's `bench` stage: one 12 MP encode takes 1.3 to 46
+  minutes. A push to `main` runs `Default` only (4 jobs); a dispatch runs all three speeds (12
+  jobs). `bench.sh` takes `<report-dir> enc <speed> <threads>`; `encbench` takes one speed and
+  one thread count per run.
 - 5 photographs, not all nine: the first 5 by name of the 8-bit ones with 11 to 13 million
   pixels (read from the PNG header by `enc_photos` in `bench-lib.sh`; `encbench` checks the size
-  again and fails below 5). One encode per image, no best-of-N. Only the `enc/8` lines of
+  again and fails below 5). At `Slow` `encbench` encodes only the first 3 (and the synthetic
+  image), still failing below 5: with all 5 the 1-thread job took 4 h 50 min on the Xeon runner
+  and would end at about 345 to 355 minutes on the EPYC (about 1.21 times slower), against the
+  355-minute limit (GitHub stops hosted jobs at 360). One encode per image, no best-of-N. Only the `enc/8` lines of
   `enc-corpus.txt` are fetched; each job fetches into its own builder (about 30 minutes) and
   exports no cache (the repository cache is full).
 - aomenc at a matched score: the highest `--cq-level`, from 40 down in steps of 2, whose
@@ -590,14 +595,18 @@ As built, Step 1 (deviations and choices the text above leaves open):
 - The profile is `perf record -F 499` without call graphs over a whole `encbench` run (one
   thread, `Default`); no callgrind fallback and no build with inlining off for the encoder.
 - `EncodeStats` gains `mi_sizes` (so it is no longer `Copy`), and `speed_reaches_partition_search`
-  in `tests/encode.rs` checks that `Fast` and `Slow` choose different partitions on the 96x72
-  photo-like image of `round_trip_speeds`. The encoder's bytes are unchanged.
+  in `tests/encode.rs` checks that `Fast` and `Slow` choose different partitions, and that no
+  `Fast` block has a side under 16, with `DebugHooks::fixed_modes` (so the transform type sets,
+  which also follow the speed, are out of it) on the textured image of `round_trip_speeds` at
+  128x64 (no frame edge forces a small block). The encoder's bytes are unchanged.
 - First numbers (bench run 47413733369, profile run 47413738212, docs/benchmarks.md, "Encoder"):
   `Speed::Default`, 12 MP 8-bit 4:2:0, median of 5 photographs: x86_64 (AMD EPYC 7763) 921 s
   with 1 thread and 407 s with 4, against 10 s and 3 s; aarch64 (Neoverse-N2) 632 s and 163 s.
-  aomenc `--cpu-used=6` at a matched score: 5.8 s and 2.6 s on x86_64. Over half of the
-  profile is the forward transform (`enc/fdct.rs` measures its basis again on every call, then
-  plain matrix products and an `i128` division per coefficient).
+  aomenc `--cpu-used=6` at a matched score: 5.8 s and 2.6 s on x86_64. Profile (self
+  time): `code_residual` 48.9% with the search inlined into it; `transform_1d` 15.9% (each
+  `fdct::forward` call measures its bases again with it); `enc/fdct.rs` 18.2% by file; the
+  `i128` division of `fdct::div_round` 7.5% (`u128_div_rem`) plus 2.7% (`__divti3`); memset
+  12.3%, its link to the forward transform not shown (no call graph).
 - Target revision (Priorities rule 3), proposed, not yet in docs/encoder.md: the target is about
   90 times away, which SIMD alone cannot close. Proposed: keep 10 s / 3 s as the goal of the
   search-shortcut work, and set the target that Step 2 is judged by to 120 s with 1 thread and

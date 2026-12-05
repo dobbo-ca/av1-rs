@@ -115,7 +115,7 @@ for c in all $CLASSES; do
     echo
   } >> "$REP/summary.md"
 done
-# The encoder: one encode per image of a full encbench run (about an hour and a half at one
+# The encoder: one encode per image of a full encbench run (78 minutes measured at one
 # thread), so 499 Hz and no call graphs; callgrind would take days.
 if [ -n "$PERF" ]; then
   $PERF record -q --all-user -F 499 -o $W/enc.data -- av1-encbench-prof /enc-bench default 1 > "$REP/enc.bench.txt" 2>&1
@@ -140,5 +140,5 @@ if [ -n "$PERF" ]; then
 else
   echo "No encoder profile: perf was not usable in the container." >> "$REP/summary.md"
 fi
-[ -n "$PERF" ] && echo "Tool: $PERF (user-space samples, 1999 Hz)." >> "$REP/summary.md" || echo "Tool: callgrind (perf was not usable in the container)." >> "$REP/summary.md"
+[ -n "$PERF" ] && echo "Tool: $PERF (user-space samples, 1999 Hz for the decoders, 499 Hz for the encoder)." >> "$REP/summary.md" || echo "Tool: callgrind (perf was not usable in the container)." >> "$REP/summary.md"
 cat "$REP/summary.md"

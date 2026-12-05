@@ -6,13 +6,15 @@
 # On aarch64: dav1d (with its NEON asm and with --cpumask none) and av1-rs with AV1_SIMD=scalar
 # and with NEON, no aomdec and no v4 build.
 #
-# bench.sh <report-dir> enc <slow|default|fast> <threads>: the encoder instead (bench.yml job
-# `enc`). examples/encbench.rs at that speed and thread count on the photographs of
-# `enc_photos` (bench-lib.sh) and its synthetic 12 MP image, one encode each. At `default`
-# also aomenc (--allintra --cpu-used=6, the same thread count) at a matched SSIMULACRA2: per
-# photograph, the highest --cq-level (from 40 down in steps of 2) whose score is at least ours,
-# scored as tests/parity/enc-quality.sh does (dav1d, `encq torgb`, ssimulacra2 against
-# `encq refppm`). Exit status: encbench's (1 when fewer than 5 photographs are found).
+# bench.sh <report-dir> enc <slow|default|fast> <threads>: the encoder instead (enc-bench.yml).
+# examples/encbench.rs at that speed and thread count on the photographs of `enc_photos`
+# (bench-lib.sh; the first 3 of them at `slow`) and its synthetic 12 MP image, one encode each.
+# At `default` also aomenc (--allintra --cpu-used=6, the same thread count) at a matched
+# SSIMULACRA2: per photograph, the highest --cq-level (from 40 down in steps of 2) whose score
+# is at least ours, scored as tests/parity/enc-quality.sh does (dav1d, `encq torgb`, ssimulacra2
+# against `encq refppm`); "not bracketed" when cq 40 already scores at least ours (a higher cq
+# might too), a failure when no cq does. Exit status: encbench's (1 when fewer than 5
+# photographs are found).
 set -u
 W=/work
 REP=$1
@@ -49,14 +51,17 @@ if [ "${2:-}" = enc ]; then
       while [ $cq -ge 0 ]; do
         t0=$(date +%s%N)
         aomenc --allintra --cpu-used=6 --threads="$T" --passes=1 --end-usage=q --cq-level=$cq --profile=0 \
-          --bit-depth=8 --obu -q -o $E/aom.obu "$y" 2>/dev/null || { echo "aomenc failed on $n cq $cq" >> "$REP/failures.txt"; break; }
+          --bit-depth=8 --obu -q -o $E/aom.obu "$y" 2>/dev/null || { echo "aomenc failed on $n cq $cq" >> "$REP/failures.txt"; found=err; break; }
         t1=$(date +%s%N)
-        a=$(score $E/aom.obu) || { echo "score failed on $n aomenc cq $cq" >> "$REP/failures.txt"; break; }
+        a=$(score $E/aom.obu) || { echo "score failed on $n aomenc cq $cq" >> "$REP/failures.txt"; found=err; break; }
         if awk -v a="$a" -v s="$s" 'BEGIN { exit !(a + 0 >= s + 0) }'; then found=1; break; fi
         cq=$((cq - 2))
       done
-      # <name> <our score> <our bytes> <cq> <aomenc score> <aomenc bytes> <aomenc ms>
-      [ -n "$found" ] && echo "$n $s $(stat -c %s $E/obu/$n.obu) $cq $a $(stat -c %s $E/aom.obu) $(((t1 - t0) / 1000000))" >> $E/aom
+      # <name> <our score> <our bytes> <cq> <aomenc score> <aomenc bytes> <aomenc ms> <bracketed>
+      case $found in
+        1) echo "$n $s $(stat -c %s $E/obu/$n.obu) $cq $a $(stat -c %s $E/aom.obu) $(((t1 - t0) / 1000000)) $([ $cq -lt 40 ] && echo yes || echo no)" >> $E/aom ;;
+        '') echo "aomenc reaches our score ($s) at no cq from 40 to 0 on $n" >> "$REP/failures.txt" ;;
+      esac
     done
   fi
   {
@@ -73,21 +78,22 @@ if [ "${2:-}" = enc ]; then
       echo
       echo "### aomenc at a matched SSIMULACRA2 ($T thread(s))"
       echo
-      echo "aomenc 3.6.0 --allintra --cpu-used=6 --end-usage=q: the highest --cq-level (40 down in steps of 2) whose score is at least ours. Time: one aomenc run, wall time."
+      echo "aomenc 3.6.0 --allintra --cpu-used=6 --end-usage=q: the highest --cq-level (40 down in steps of 2) whose score is at least ours; \"40, not bracketed\" when cq 40 already is (aomenc's quality may be higher than ours, so the row is no match and is left out of the medians). Time: ours is the \`encode\` call only, aomenc's the whole process (startup, Y4M read, .obu write); one run, wall time."
       echo
       echo "| photograph | ours score | ours bytes | ours s | cq | aomenc score | aomenc bytes | aomenc s | ours / aomenc bytes | ours / aomenc time |"
       echo "|---|---|---|---|---|---|---|---|---|---|"
       awk 'FILENAME == ARGV[1] { if ($1 == "photo") t[$2] = $4; next }
-        { s = t[$1] + 0; a = $7 / 1000; printf "| %s | %.2f | %d | %.1f | %d | %.2f | %d | %.2f | %.3f | %.1f |\n", $1, $2, $3, s, $4, $5, $6, a, $3 / $6, (a > 0 ? s / a : 0) }' \
+        { s = t[$1] + 0; a = $7 / 1000; printf "| %s | %.2f | %d | %.1f | %s | %.2f | %d | %.2f | %.3f | %.1f |\n", $1, $2, $3, s, $4 ($8 == "no" ? ", not bracketed" : ""), $5, $6, a, $3 / $6, (a > 0 ? s / a : 0) }' \
         "$REP/encbench.txt" $E/aom
       awk 'FILENAME == ARGV[1] { if ($1 == "photo") t[$2] = $4; next }
+        $8 == "no" { next }
         { n++; at[n] = $7 / 1000; br[n] = $3 / $6; tr[n] = (at[n] > 0 ? t[$1] / at[n] : 0) }
         function med(v,   i, j, x) { for (i = 2; i <= n; i++) { x = v[i]; for (j = i - 1; j >= 1 && v[j] > x; j--) v[j + 1] = v[j]; v[j + 1] = x } return v[int((n + 1) / 2)] }
-        END { if (n) printf "\nMedian over %d photographs: aomenc %.2f s; ours / aomenc bytes %.3f, time %.1f.\n", n, med(at), med(br), med(tr) }' \
+        END { if (n) printf "\nMedian over %d bracketed photographs: aomenc %.2f s; ours / aomenc bytes %.3f, time %.1f.\n", n, med(at), med(br), med(tr) }' \
         "$REP/encbench.txt" $E/aom
     fi
   } > "$REP/summary.md"
-  [ -s "$REP/failures.txt" ] && { echo; echo "WARNING: a command failed:"; sed 's/^/    /' "$REP/failures.txt"; } >> "$REP/summary.md"
+  [ -s "$REP/failures.txt" ] && { echo; echo "WARNING: a command failed, or aomenc matched our score at no cq:"; sed 's/^/    /' "$REP/failures.txt"; } >> "$REP/summary.md"
   cat "$REP/summary.md"
   rm -rf $E
   exit "$st"

@@ -276,11 +276,11 @@ RUN --mount=type=cache,id=av1-rs-data,target=/data,sharing=locked \
 FROM scratch AS bench-report
 COPY --from=bench /report /
 
-# Encoder bench (bench.yml job `enc`, tests/parity/bench.sh enc): examples/encbench.rs at the
-# speed ENC_SPEED with ENC_THREADS threads on 5 of the 8-bit photographs of 11 to 13 MP of
-# tests/parity/enc-corpus.txt (only its enc/8 lines are fetched, into the data cache mount) and
-# a synthetic 12 MP image; at `default` also aomenc (bookworm's aom-tools, in `oracles`) at a
-# matched SSIMULACRA2 (ssimulacra2 from its stage above). Information only, but the stage
+# Encoder bench (enc-bench.yml, tests/parity/bench.sh enc): examples/encbench.rs at the speed
+# ENC_SPEED with ENC_THREADS threads on 5 (3 at `slow`) of the 8-bit photographs of 11 to 13 MP
+# of tests/parity/enc-corpus.txt (only its enc/8 lines are fetched, into the data cache mount)
+# and a synthetic 12 MP image; at `default` also aomenc (bookworm's aom-tools, in `oracles`) at
+# a matched SSIMULACRA2 (ssimulacra2 from its stage above). Information only, but the stage
 # reports a failure (status) when encbench fails, as when fewer than 5 such photographs exist.
 # BENCH_RUN changes per run, so a cache hit does not reuse an old timing.
 FROM oracles AS enc-bench
@@ -301,8 +301,9 @@ FROM scratch AS enc-bench-report
 COPY --from=enc-bench /report /
 
 # Profile (profile.yml): the oracle and examples/encbench.rs with line tables and frame pointers,
-# perf and valgrind, and the bench classes and the encoder bench's photographs copied into the image (the workflow runs it with `docker run --privileged`,
-# because perf_event_open is not allowed inside a BuildKit RUN).
+# perf and valgrind, and the bench classes and the encoder bench's photographs copied into the
+# image (the workflow runs it with `docker run --privileged`, because perf_event_open is not
+# allowed inside a BuildKit RUN).
 FROM bench-bin AS profile
 RUN apt-get update && apt-get install -y --no-install-recommends linux-perf valgrind \
     && rm -rf /var/lib/apt/lists/*

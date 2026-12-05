@@ -10,11 +10,14 @@
 //! photo-like image, once each, with the default options at the given speed and
 //! `Limits::max_threads` = `<threads>`. The time is the wall time of the `encode` call
 //! (`std::time::Instant`), not the file read. Every photograph must have 11 to 13 million
-//! pixels, and there must be at least 5 of them, or nothing is encoded.
+//! pixels, and there must be at least 5 of them, or nothing is encoded. At `slow` only the
+//! first 3 photographs (by name) are encoded, then the synthetic image: the 1-thread job
+//! would not finish all of them inside its time limit.
 //!
 //! Prints one line per image, `photo <name> <pixels> <seconds> <MP/s> <bytes>` (the synthetic
 //! image as `synthetic`), then `median <photos> <seconds> <MP/s>`: the median over the
-//! photographs of the seconds and of the MP/s, each nearest-rank (the `ceil(n / 2)`-th lowest).
+//! encoded photographs of the seconds and of the MP/s, each nearest-rank (the
+//! `ceil(n / 2)`-th lowest).
 //! With `<obu-dir>`, each photograph's output goes to `<obu-dir>/<name>.obu`.
 //! Exit status 1 on a bad photograph, fewer than 5, or a failed encode; 2 on bad arguments.
 
@@ -36,6 +39,9 @@ const COLOR: ColorInfo = ColorInfo {
 /// The photographs of the bench: 11 to 13 million pixels.
 const PIXELS: std::ops::RangeInclusive<usize> = 11_000_000..=13_000_000;
 const MIN_PHOTOS: usize = 5;
+/// The photographs encoded at `slow` (the first by name), so the 1-thread job stays inside
+/// its time limit on the slower hosted runners.
+const SLOW_PHOTOS: usize = 3;
 
 /// An 8-bit 4:2:0 picture, planes packed (stride = width).
 struct Yuv {
@@ -149,10 +155,10 @@ fn median(mut v: Vec<f64>) -> f64 {
 }
 
 fn run(dir: &str, speed: &str, threads: &str, out: Option<&str>) -> Result<(), String> {
-    let speed = match speed {
-        "slow" => Speed::Slow,
-        "default" => Speed::Default,
-        "fast" => Speed::Fast,
+    let (speed, timed) = match speed {
+        "slow" => (Speed::Slow, SLOW_PHOTOS),
+        "default" => (Speed::Default, usize::MAX),
+        "fast" => (Speed::Fast, usize::MAX),
         _ => return Err(format!("speed {speed}: slow, default or fast")),
     };
     let threads: usize = threads.parse().map_err(|_| format!("threads {threads}"))?;
@@ -191,7 +197,7 @@ fn run(dir: &str, speed: &str, threads: &str, out: Option<&str>) -> Result<(), S
         ..Limits::default()
     };
     let (mut secs, mut rates) = (Vec::new(), Vec::new());
-    for (name, yuv) in &photos {
+    for (name, yuv) in photos.iter().take(timed) {
         let (s, rate, obus) = bench("photo", name, yuv, &opts, &limits)?;
         if let Some(out) = out {
             std::fs::write(Path::new(out).join(format!("{name}.obu")), obus)
@@ -209,7 +215,7 @@ fn run(dir: &str, speed: &str, threads: &str, out: Option<&str>) -> Result<(), S
     )?;
     println!(
         "median {} {:.3} {:.4}",
-        photos.len(),
+        secs.len(),
         median(secs),
         median(rates)
     );

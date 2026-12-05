@@ -399,17 +399,28 @@ dependency chain, so unchecked indexing can give at most about 1%; the stop rule
 
 ## Encoder
 
-Job `enc` of `bench.yml` (push to `main` and dispatch) runs `tests/parity/bench.sh enc` in the
-`enc-bench` image, one job per architecture (`ubuntu-24.04`, `ubuntu-24.04-arm`), `Speed` and
-thread count (1 and 4): a 12 MP encode takes minutes, and the slowest job (`Speed::Slow`, one
-thread) took 4 h 50 min of its 355-minute limit. `examples/encbench.rs` encodes 5 of the 8-bit photographs of
-`tests/parity/enc-corpus.txt` with 11 to 13 million pixels (the first 5 by name; the job fails
-when fewer than 5 exist), full size, as 8-bit 4:2:0 Y4M from `encq toyuv`, then a synthetic
-4000x3000 photo-like image; one encode each, default quality, timed around the `encode` call. The
-summary gives seconds and MP/s per image and the median over the photographs, and "12 MP at the
-median rate". The jobs at `Speed::Default` also encode the photographs with `aomenc --allintra
---cpu-used=6` (bookworm's 3.6.0, same thread count) at the highest `--cq-level` (40 down in
-steps of 2) whose SSIMULACRA2 is at least ours, scored as the quality job scores. Each job
+Job `enc` of `enc-bench.yml` runs `tests/parity/bench.sh enc` in the `enc-bench` image, one job
+per architecture (`ubuntu-24.04`, `ubuntu-24.04-arm`), `Speed` and thread count (1 and 4): a
+12 MP encode takes minutes. It is its own workflow with its own concurrency group, so the
+decoder bench (`bench.yml`) on a push to `main` does not wait for it. A push to `main` runs
+`Speed::Default` only (4 jobs); a dispatch runs all three speeds (12 jobs).
+
+`examples/encbench.rs` encodes 5 of the 8-bit photographs of `tests/parity/enc-corpus.txt` with
+11 to 13 million pixels (the first 5 by name; the job fails when fewer than 5 exist), full size,
+as 8-bit 4:2:0 Y4M from `encq toyuv`, then a synthetic 4000x3000 photo-like image; one encode
+each, default quality, timed around the `encode` call. At `Speed::Slow` it encodes only the
+first 3 photographs (and the synthetic image; it still fails when fewer than 5 exist): with all
+5 the 1-thread job took 4 h 50 min on the faster runner (Intel Xeon 6975P-C), and on the AMD
+EPYC 7763 (about 1.21 times slower) it would end at about 345 to 355 minutes, against the job's
+355-minute limit (GitHub stops hosted jobs at 360). With 3 the encodes take about 2 h 50 min on
+the Xeon and 3 h 30 min on the EPYC. The summary gives seconds and MP/s per image and the median
+over the photographs it encoded, and "12 MP at the median rate". The jobs at `Speed::Default`
+also encode the photographs with `aomenc --allintra --cpu-used=6` (bookworm's 3.6.0, same
+thread count) at the highest `--cq-level` (40 down in steps of 2) whose SSIMULACRA2 is at least
+ours, scored as the quality job scores; a photograph
+whose score at cq 40 is already at least ours is marked "not bracketed" and left out of the
+medians, and one that no cq reaches is a warning in the summary. aomenc's time is the whole
+process (startup, Y4M read, `.obu` write), ours the `encode` call only. Each job
 fetches the `enc/8` photographs into its own builder (about 30 minutes; no cache export).
 
 `profile.yml` adds an encoder profile: `encbench` built with line tables and frame pointers, at
@@ -461,11 +472,14 @@ LLVM inlining on, so the search code is folded into its callers:
 
 By source file: `enc/fdct.rs` 18.2%, memset 12.3%, `mod.rs` 8.3%, `transform.rs` 7.6%, `cmp.rs`
 7.0%, memmove 4.9%, integer helpers (`uint_macros.rs`, `int_macros.rs`, `num.rs`) 11.5%,
-`enc/cost.rs` 3.0%, `enc/coefw.rs` 2.4%, `enc/quantize.rs` 2.3%. Most of it is the forward
-transform (`enc/fdct.rs`): each call measures its two bases again (up to 64 scalar inverse 1D
-transforms into zeroed 64x64 arrays, so probably much of the memset too; the profile has no call
-graph to show it), then takes plain matrix products and an `i128` division per coefficient. The
-reconstruction's inverse transform (the decoder's AVX2 path) is under 3%.
+`enc/cost.rs` 3.0%, `enc/coefw.rs` 2.4%, `enc/quantize.rs` 2.3%. What the profile shows of the
+forward transform: `enc/fdct.rs` is 18.2% by file; `transform_1d` (15.9%), with which each
+`fdct::forward` call measures its two bases again (up to 64 scalar inverse 1D transforms into
+zeroed 64x64 arrays); and the `i128` division of `fdct::div_round` (`u128_div_rem` 7.5% and
+`__divti3` 2.7%). `code_residual` (48.9% self) has the search inlined, so its share of the
+forward transform is not separable. The memset (12.3%) may be those zeroed arrays, but without
+a call graph the link is not shown. The reconstruction's inverse transform (the decoder's AVX2
+path) is under 3%.
 
 ## Earlier runs
 
