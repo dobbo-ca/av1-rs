@@ -568,10 +568,43 @@ kernel, kept only at about 1% or more gain. Each kernel PR also adds its differe
 `src/fuzzing.rs`, `tests/fuzz/Cargo.toml` (`[[bin]]`), the `toolchain` stub loop and the target
 list of `fuzz.yml`.
 
-- [ ] **Step 1:** Bench PR; record the first number; send it with the target revision (Priorities
+- [x] **Step 1:** Bench PR; record the first number; send it with the target revision (Priorities
   rule 3 of the design).
 - [ ] **Step 2:** One PR per kernel; each keeps `threads_same_bytes` and the oracle job green and
   gives the same bytes on every tier.
+
+As built, Step 1 (deviations and choices the text above leaves open):
+- The encoder bench is its own stage (`enc-bench`, target `enc-bench-report`) and its own
+  matrix job `enc` in `bench.yml` (architecture x `Speed` x 1 or 4 threads, 12 jobs, timeout
+  355 minutes), not part of the decoder's `bench` stage: one 12 MP encode takes 1.4 to 46
+  minutes, and the slowest job (`Slow`, 1 thread) took 4 h 50 min. `bench.sh` takes
+  `<report-dir> enc <speed> <threads>`; `encbench` takes one speed and one thread count per run.
+- 5 photographs, not all nine: the first 5 by name of the 8-bit ones with 11 to 13 million
+  pixels (read from the PNG header by `enc_photos` in `bench-lib.sh`; `encbench` checks the size
+  again and fails below 5). One encode per image, no best-of-N. Only the `enc/8` lines of
+  `enc-corpus.txt` are fetched; each job fetches into its own builder (about 30 minutes) and
+  exports no cache (the repository cache is full).
+- aomenc at a matched score: the highest `--cq-level`, from 40 down in steps of 2, whose
+  SSIMULACRA2 is at least ours, in the `Default` jobs only, timed once with the job's thread
+  count. Its bytes ratio is not a compression figure (aomenc scores 0.3 to 2.2 higher there).
+- The profile is `perf record -F 499` without call graphs over a whole `encbench` run (one
+  thread, `Default`); no callgrind fallback and no build with inlining off for the encoder.
+- `EncodeStats` gains `mi_sizes` (so it is no longer `Copy`), and `speed_reaches_partition_search`
+  in `tests/encode.rs` checks that `Fast` and `Slow` choose different partitions on the 96x72
+  photo-like image of `round_trip_speeds`. The encoder's bytes are unchanged.
+- First numbers (bench run 47413733369, profile run 47413738212, docs/benchmarks.md, "Encoder"):
+  `Speed::Default`, 12 MP 8-bit 4:2:0, median of 5 photographs: x86_64 (AMD EPYC 7763) 921 s
+  with 1 thread and 407 s with 4, against 10 s and 3 s; aarch64 (Neoverse-N2) 632 s and 163 s.
+  aomenc `--cpu-used=6` at a matched score: 5.8 s and 2.6 s on x86_64. Over half of the
+  profile is the forward transform (`enc/fdct.rs` measures its basis again on every call, then
+  plain matrix products and an `i128` division per coefficient).
+- Target revision (Priorities rule 3), proposed, not yet in docs/encoder.md: the target is about
+  90 times away, which SIMD alone cannot close. Proposed: keep 10 s / 3 s as the goal of the
+  search-shortcut work, and set the target that Step 2 is judged by to 120 s with 1 thread and
+  40 s with 4 threads on the x86_64 runner (12 MP, `Speed::Default`); after Step 2 and the
+  shortcuts the target moves to the measured number, as rule 3 says. Before the SIMD kernels, a
+  forward transform that keeps its basis between calls (same bytes, no SIMD) is the largest
+  single gain the profile shows.
 
 ### Task 12: Fuzz target and docs
 
