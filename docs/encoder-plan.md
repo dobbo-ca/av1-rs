@@ -597,8 +597,9 @@ As built, Step 1 (deviations and choices the text above leaves open):
 - `EncodeStats` gains `mi_sizes` (so it is no longer `Copy`), and `speed_reaches_partition_search`
   in `tests/encode.rs` checks that `Fast` and `Slow` choose different partitions, and that no
   `Fast` block has a side under 16, with `DebugHooks::fixed_modes` (so the transform type sets,
-  which also follow the speed, are out of it) on the textured image of `round_trip_speeds` at
-  128x64 (no frame edge forces a small block). The encoder's bytes are unchanged.
+  which also follow the speed, are out of it) on a 128x64 image of flat 8x8 tiles of
+  different levels (no frame edge forces a small block; the photo-like texture of
+  `round_trip_speeds` gave 32x32 blocks at both speeds with the modes fixed). The encoder's bytes are unchanged.
 - First numbers (bench run 47413733369, profile run 47413738212, docs/benchmarks.md, "Encoder"):
   `Speed::Default`, 12 MP 8-bit 4:2:0, median of 5 photographs: x86_64 (AMD EPYC 7763) 921 s
   with 1 thread and 407 s with 4, against 10 s and 3 s; aarch64 (Neoverse-N2) 632 s and 163 s.
