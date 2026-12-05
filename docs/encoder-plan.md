@@ -236,7 +236,8 @@ is exercised.
 `src/enc/tile.rs` (residual on, transform size = largest allowed for the block, DCT_DCT, `skip`
 always 0 until the RD search decides it), `src/coef.rs` (`recon_params` and `set_ctx` for the
 encoder), `src/recon.rs` (`dq_shift`), `src/transform.rs` (`inverse_1d`, which the forward
-transform measures its basis with), `src/tile.rs` (the `#[cfg(test)]` padding record); test
+transform's test reference measures its basis with; the forward transform itself runs the
+transposed butterflies since the butterfly PR), `src/tile.rs` (the `#[cfg(test)]` padding record); test
 `tests/encode.rs`, `src/enc/api.rs` (`tile_exit_padding`).
 
 **Interfaces:**
