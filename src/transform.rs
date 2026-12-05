@@ -502,8 +502,9 @@ fn transform_1d(t: &mut T, kind: Kind, n: u32, r: u32) {
 }
 
 /// The 1D inverse transform `kind` of length `1 << n` on `t`, with the Hadamard steps clamped to
-/// 31 bits only: the encoder's forward transform (`crate::enc::fdct`) measures its basis with
-/// it, on values far inside that range.
+/// 31 bits only: the test reference of `crate::enc::fdct` measures its basis with it, on values
+/// far inside that range.
+#[cfg(test)]
 pub(crate) fn inverse_1d(t: &mut [i32; 64], kind: Kind, n: u32) {
     transform_1d(t, kind, n, 31);
 }
