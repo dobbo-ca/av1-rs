@@ -152,8 +152,8 @@ if [ -n "$PERF" ]; then
     grep -v '^#' "$REP/enc.srcfile.txt" | grep -v '^$' | head -n 25
     echo '```'
     echo
-    if grep -q 'Samples:' "$REP/enc.dwarf.txt"; then
-      echo "DWARF record (enc.dwarf.txt): $(grep -m 1 'Samples:' "$REP/enc.dwarf.txt" | sed 's/^# *//')"
+    if grep -q '^# Samples:' "$REP/enc.dwarf.txt"; then
+      echo "DWARF record (enc.dwarf.txt): $(grep -m 1 '^# Samples:' "$REP/enc.dwarf.txt" | sed 's/^# *//')"
     else
       echo "DWARF record FAILED: enc.dwarf.txt has no samples (see enc.dwarf.err)."
     fi
