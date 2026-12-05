@@ -586,9 +586,9 @@ As built, Step 1 (deviations and choices the text above leaves open):
   again and fails below 5). At `Slow` `encbench` encodes only the first 3 (and the synthetic
   image), still failing below 5: with all 5 the 1-thread job took 4 h 50 min on the Xeon runner
   and would end at about 345 to 355 minutes on the EPYC (about 1.21 times slower), against the
-  355-minute limit (GitHub stops hosted jobs at 360). One encode per image, no best-of-N. Only the `enc/8` lines of
-  `enc-corpus.txt` are fetched; each job fetches into its own builder (about 30 minutes) and
-  exports no cache (the repository cache is full).
+  355-minute limit (GitHub stops hosted jobs at 360). One encode per image, no best-of-N. Only
+  the `enc/8` lines of `enc-corpus.txt` are fetched; each job fetches into its own builder
+  (about 30 minutes) and exports no cache (the repository cache is full).
 - aomenc at a matched score: the highest `--cq-level`, from 40 down in steps of 2, whose
   SSIMULACRA2 is at least ours, in the `Default` jobs only, timed once with the job's thread
   count. Its bytes ratio is not a compression figure (aomenc scores 0.3 to 2.2 higher there).

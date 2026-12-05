@@ -417,11 +417,11 @@ the Xeon and 3 h 30 min on the EPYC. The summary gives seconds and MP/s per imag
 over the photographs it encoded, and "12 MP at the median rate". The jobs at `Speed::Default`
 also encode the photographs with `aomenc --allintra --cpu-used=6` (bookworm's 3.6.0, same
 thread count) at the highest `--cq-level` (40 down in steps of 2) whose SSIMULACRA2 is at least
-ours, scored as the quality job scores; a photograph
-whose score at cq 40 is already at least ours is marked "not bracketed" and left out of the
-medians, and one that no cq reaches is a warning in the summary. aomenc's time is the whole
-process (startup, Y4M read, `.obu` write), ours the `encode` call only. Each job
-fetches the `enc/8` photographs into its own builder (about 30 minutes; no cache export).
+ours, scored as the quality job scores; a photograph whose score at cq 40 is already at least
+ours is marked "not bracketed" and left out of the medians, and one that no cq reaches is a
+warning in the summary. aomenc's time is the whole process (startup, Y4M read, `.obu` write),
+ours the `encode` call only. Each job fetches the `enc/8` photographs into its own builder
+(about 30 minutes; no cache export).
 
 `profile.yml` adds an encoder profile: `encbench` built with line tables and frame pointers, at
 `Speed::Default` with one thread on the same photographs, under `perf record -F 499` (no call
