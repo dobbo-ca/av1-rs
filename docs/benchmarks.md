@@ -536,6 +536,26 @@ under the frames labelled `code_residual` itself; coefficient costing (`code_lev
 forward-transform, costing, reconstruction and quantization frames, so the loops' own share is
 not measured; the frame-pointer source-file report puts `tile.rs` itself at 2%.
 
+### Butterfly forward transforms
+
+Bench run 47536625131 (dispatch, PR #93, commit 777a078): `fdct::forward` runs the transpose of
+the decoder's butterflies instead of two matrix products. Every coefficient is within 1 of the
+old result, so the bytes can change (the quality gates moved by at most 0.13, run
+47536622022). Median over the 5 photographs, seconds per image; in brackets, 12 MP at the
+median MP/s; then the runner's CPU:
+
+| arch | speed | 1 thread | 4 threads |
+|---|---|---|---|
+| x86_64 | Default | 350 s (345 s), Xeon 6975P-C | 148 s (145 s), Xeon 6975P-C |
+| x86_64 | Fast | 204 s (201 s), Xeon 6975P-C | 118 s (116 s), Xeon 8573C |
+| aarch64 | Default | 330 s (327 s), Neoverse-N2 | 89 s (87 s), Neoverse-N2 |
+| aarch64 | Fast | 190 s (188 s), Neoverse-N2 | 51 s (50 s), Neoverse-N2 |
+
+Same CPU as the RD scratch reuse run: x86_64 `Default` 451 s to 350 s with 1 thread and 181 s to
+148 s with 4 (Xeon 6975P-C, 1.29 and 1.23 times), `Fast` 301 s to 204 s with 1 thread (1.47
+times); aarch64 `Default` 382 s to 330 s and 101 s to 89 s (Neoverse-N2, 1.16 and 1.15 times),
+`Fast` 247 s to 190 s and 65 s to 51 s (1.30 and 1.28 times). The `Slow` jobs are left out.
+
 ## Earlier runs
 
 2026-11-23, main 49f2864 (old bench, 24 streams, 100 frames, `.yuv` written by av1-rs only):
