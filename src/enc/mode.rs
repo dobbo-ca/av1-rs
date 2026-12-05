@@ -102,8 +102,9 @@ pub(crate) fn cfl_symbols(alpha_u: i32, alpha_v: i32) -> (usize, [Option<(usize,
 ///
 /// `Speed::Slow` tries every candidate (61 from 8x8 up). `Default` and `Fast` search in two
 /// stages: the 13 modes at angle delta 0, then the six non-zero deltas of the 2 (`Default`)
-/// or 1 (`Fast`) directional modes of least stage-1 cost: 25 and 19 trials from 8x8 up, 13
-/// below. Every trial is costed in full; the least cost over all of them wins.
+/// or 1 (`Fast`) directional modes of least stage-1 cost: 25 and 19 trials for sizes that code
+/// an angle delta (`BLOCK_8X8` and up in enum order, so 4x16 and 16x4 too), 13 for 4x4, 4x8
+/// and 8x4. Every trial is costed in full; the least cost over all of them wins.
 ///
 /// # Errors
 /// `AllocLimit` / `OutOfMemory`, `Invalid` from the transform block path.
@@ -125,7 +126,7 @@ pub(crate) fn search_luma(te: &mut TileEncoder<'_>) -> Result<PlaneMode, Error> 
         }
         last = Some(m);
         #[cfg(test)]
-        tests::count_trial();
+        tests::record_trial(m, cost);
         Ok(cost)
     };
     // The number of directional modes whose non-zero angle deltas are tried; None: every
@@ -302,20 +303,20 @@ fn cfl_alpha(te: &TileEncoder<'_>, plane: usize) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::cell::{Cell, RefCell};
+    use std::cell::RefCell;
 
     thread_local! {
         /// Per block searched: whether it has a row above, the winner, and the largest
         /// difference between its luma prediction and the `V_PRED` prediction (luma blocks of
         /// one transform block only).
         static SAME_AS_V: RefCell<Vec<(bool, PlaneMode, u16)>> = const { RefCell::new(Vec::new()) };
-        /// The luma RD trials of `search_luma`.
-        static TRIALS: Cell<usize> = const { Cell::new(0) };
+        /// The luma RD trials of `search_luma`, in order, with their costs.
+        static TRIALS: RefCell<Vec<(PlaneMode, u64)>> = const { RefCell::new(Vec::new()) };
     }
 
-    /// Counts one luma RD trial.
-    pub(super) fn count_trial() {
-        TRIALS.with(|t| t.set(t.get() + 1));
+    /// Records one luma RD trial.
+    pub(super) fn record_trial(m: PlaneMode, cost: u64) {
+        TRIALS.with(|t| t.borrow_mut().push((m, cost)));
     }
 
     /// The number of luma trials per speed: one 64x64 block (`fixed_partition`) of a diagonal
@@ -361,10 +362,31 @@ mod tests {
                 speed,
                 ..Default::default()
             };
-            TRIALS.with(|t| t.set(0));
+            TRIALS.with(|t| t.borrow_mut().clear());
             crate::enc::api::encode_frame(&img, &opts, &Limits::default(), &cancel, &hooks)
                 .unwrap();
-            assert_eq!(TRIALS.with(Cell::get), want, "{speed:?} fixed {f}");
+            let t = TRIALS.with(|t| t.take());
+            assert_eq!(t.len(), want, "{speed:?} fixed {f}");
+            // Stage 2 refines the k directional modes of least stage-1 cost, cheapest first.
+            let k = match speed {
+                Speed::Default if !f => 2,
+                Speed::Fast => 1,
+                _ => continue,
+            };
+            let mut stage1: Vec<(u64, usize)> = t
+                .iter()
+                .filter(|(m, _)| m.angle_delta == 0 && is_directional(m.mode))
+                .map(|&(m, c)| (c, m.mode))
+                .collect();
+            stage1.sort_unstable();
+            let best: Vec<usize> = stage1.iter().take(k).map(|&(_, m)| m).collect();
+            let mut refined: Vec<usize> = t
+                .iter()
+                .filter(|(m, _)| m.angle_delta != 0)
+                .map(|(m, _)| m.mode)
+                .collect();
+            refined.dedup();
+            assert_eq!(refined, best, "{speed:?}");
         }
     }
 

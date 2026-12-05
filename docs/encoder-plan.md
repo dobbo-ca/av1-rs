@@ -653,9 +653,11 @@ As built, Step 1 (deviations and choices the text above leaves open):
   tries all 61 luma candidates of a block from 8x8 up, as before. `Default` and `Fast` run
   stage 1 on the 13 modes at angle delta 0, rank the 8 directional modes by their stage-1 RD
   cost (ties to the lower mode), and run stage 2 on deltas -3..=3 except 0 of the best 2
-  (`Default`) or 1 (`Fast`) of them: 25 and 19 trials instead of 61 (13 below 8x8 at every
-  speed). Each tried candidate is costed exactly as before. Chroma is unchanged (a later PR,
-  with its own quality reading). `luma_trials_follow_speed` pins the counts. Quality run and
+  (`Default`) or 1 (`Fast`) of them: 25 and 19 trials instead of 61 for every size that codes
+  an angle delta (`BLOCK_8X8` and up in enum order, so 4x16 and 16x4 too; 4x4, 4x8 and 8x4 get
+  13 at every speed). Each tried candidate is costed exactly as before. Chroma is unchanged (a
+  later PR, with its own quality reading). `luma_trials_follow_speed` pins the counts and that
+  stage 2 refines the modes of least stage-1 cost. Quality run and
   bench run: to be filled in.
 
 ### Task 12: Fuzz target and docs
