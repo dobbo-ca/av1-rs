@@ -649,6 +649,21 @@ As built, Step 1 (deviations and choices the text above leaves open):
   unchanged. Bench run 47536625131, `Speed::Default`, 12 MP: x86_64 350 s with 1 thread and
   148 s with 4 (Xeon 6975P-C both; 451 s and 181 s before on the same CPU, 1.29 and 1.23 times);
   aarch64 (Neoverse-N2) 330 s and 89 s (382 s and 101 s before, 1.16 and 1.15 times).
+- Staged luma mode search (changes bytes at `Default` and `Fast`; `Slow` unchanged): `Slow`
+  tries all 61 luma candidates of a block from 8x8 up, as before. `Default` and `Fast` run
+  stage 1 on the 13 modes at angle delta 0, rank the 8 directional modes by their stage-1 RD
+  cost (ties to the lower mode), and run stage 2 on deltas -3..=3 except 0 of the best 2
+  (`Default`) or 1 (`Fast`) of them: 25 and 19 trials instead of 61 for every size that codes
+  an angle delta (`BLOCK_8X8` and up in enum order, so 4x16 and 16x4 too; 4x4, 4x8 and 8x4 get
+  13 at every speed). Each tried candidate is costed exactly as before. Chroma is unchanged (a
+  later PR, with its own quality reading). `luma_trials_follow_speed` pins the counts and that
+  stage 2 refines the modes of least stage-1 cost. Quality run 47569891192: every gate passes,
+  each p5 within 0.13 of PR #93 (8-bit 4:4:4 81.28 to 81.15; 10-bit 4:4:4 80.97 unchanged),
+  bits per pixel unchanged. Bench run 47569894075, 12 MP: aarch64 (Neoverse-N2) `Default` 330 s
+  to 216 s with 1 thread and 89 s to 58 s with 4 (1.53 times both); x86_64 `Fast` 204 s to
+  112 s with 1 thread (Xeon 6975P-C, 1.83 times). The x86_64 `Default` jobs ran on EPYC CPUs
+  (248 s with 1 thread on an EPYC 9V74, 139 s with 4 on an EPYC 7763), so they have no
+  same-CPU ratio. `Slow` aarch64 with 1 thread is unchanged (968 s both times).
 
 ### Task 12: Fuzz target and docs
 

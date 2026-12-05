@@ -556,6 +556,25 @@ Same CPU as the RD scratch reuse run: x86_64 `Default` 451 s to 350 s with 1 thr
 times); aarch64 `Default` 382 s to 330 s and 101 s to 89 s (Neoverse-N2, 1.16 and 1.15 times),
 `Fast` 247 s to 190 s and 65 s to 51 s (1.30 and 1.28 times). The `Slow` jobs are left out.
 
+### Staged luma mode search
+
+Bench run 47569894075 (dispatch, PR #94, commit 900a5b4): `Default` and `Fast` try 25 and 19 of
+the 61 luma mode and angle candidates of a block (`Slow` all 61, unchanged). The quality gates
+moved by at most 0.13 (run 47569891192). Median over the 5 photographs, seconds per image; in
+brackets, 12 MP at the median MP/s; then the runner's CPU:
+
+| arch | speed | 1 thread | 4 threads |
+|---|---|---|---|
+| x86_64 | Default | 248 s (244 s), EPYC 9V74 | 139 s (137 s), EPYC 7763 |
+| x86_64 | Fast | 112 s (110 s), Xeon 6975P-C | 39 s (38 s), EPYC 9V45 |
+| aarch64 | Default | 216 s (212 s), Neoverse-N2 | 58 s (57 s), Neoverse-N2 |
+| aarch64 | Fast | 78 s (77 s), Neoverse-V3 | 28 s (28 s), Neoverse-N2 |
+
+Same CPU as the butterfly run: aarch64 `Default` 330 s to 216 s with 1 thread and 89 s to 58 s
+with 4 (Neoverse-N2, 1.53 times both), `Fast` 51 s to 28 s with 4 (1.81 times); x86_64 `Fast`
+204 s to 112 s with 1 thread (Xeon 6975P-C, 1.83 times). The x86_64 `Default` jobs ran on other
+CPUs than before, so their ratios mix in the runner. The `Slow` jobs are left out.
+
 ## Earlier runs
 
 2026-11-23, main 49f2864 (old bench, 24 streams, 100 frames, `.yuv` written by av1-rs only):

@@ -284,9 +284,10 @@ fn round_trip_speeds() {
 
 /// `EncodeOptions::speed` reaches the partition search. Both encodes use
 /// `DebugHooks::fixed_modes` (`DC_PRED`, the largest transform size and `DCT_DCT`, so the
-/// transform type search, the other user of the speed inside a tile, is off; the mode
-/// candidates do not depend on the speed, and the filter search runs after the partitions are
-/// chosen), so the partition candidates are all that differs between `Fast` and `Slow`. The
+/// transform type search, the other user of the speed inside a tile, is off; with
+/// `fixed_modes` the mode search tries `DC_PRED` alone at every speed; and the filter search
+/// runs after the partitions are chosen), so the partition candidates are all that differs
+/// between `Fast` and `Slow`. The
 /// image is flat 8x8 tiles of different levels (a block that follows the tiles leaves at most a
 /// DC residual; a larger one codes the tile edges; a periodic texture costs about the same at
 /// every size, so it gives no split under `DC_PRED`), at 128x64 so that every superblock is
@@ -923,12 +924,12 @@ fn fnv1a(b: &[u8]) -> u64 {
 #[test]
 fn same_bytes_every_cpu() {
     const WANT: [u64; 6] = [
-        0xee24_1520_3893_275e,
-        0x89f7_a614_a276_4237,
-        0xd0f5_a903_d787_13e3,
-        0x9caa_8fb3_4286_7ab2,
-        0xaf6c_92d8_04e7_73ad,
-        0x1444_d69d_4669_b512,
+        0x0c9a_1934_587f_d0b4,
+        0xec65_a678_ca9d_c2ca,
+        0x23f6_8739_d119_0471,
+        0x6dff_2bfc_7844_0687,
+        0x1ffe_f916_87e8_f7f3,
+        0x4a70_3d97_4733_1e5d,
     ];
     let mut got = Vec::new();
     for layout in LAYOUTS {
