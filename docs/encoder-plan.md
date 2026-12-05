@@ -236,7 +236,8 @@ is exercised.
 `src/enc/tile.rs` (residual on, transform size = largest allowed for the block, DCT_DCT, `skip`
 always 0 until the RD search decides it), `src/coef.rs` (`recon_params` and `set_ctx` for the
 encoder), `src/recon.rs` (`dq_shift`), `src/transform.rs` (`inverse_1d`, which the forward
-transform measures its basis with), `src/tile.rs` (the `#[cfg(test)]` padding record); test
+transform's test reference measures its basis with; the forward transform itself runs the
+transposed butterflies since the butterfly PR), `src/tile.rs` (the `#[cfg(test)]` padding record); test
 `tests/encode.rs`, `src/enc/api.rs` (`tile_exit_padding`).
 
 **Interfaces:**
@@ -638,6 +639,16 @@ As built, Step 1 (deviations and choices the text above leaves open):
   is 2% by source file), coefficient costing (about 10%), the decoder's
   reconstruction (5.3%) and intra prediction (5.0%). The 120 s / 40 s bar needs fewer trials
   (search shortcuts) or SIMD on those, not more scratch reuse.
+- Butterfly forward transforms (PR #93, may change bytes, no SIMD): `fdct::forward` runs the
+  transpose of the decoder's own flow graphs (DCT 4 to 64, ADST 4 to 16, identity as a scale)
+  in `i64` with 16 fraction bits and one final rounding, instead of two matrix products. Every
+  coefficient is within 1 of the old exact result and at least 99% are equal
+  (`forward_close_to_reference`, against the matrix version kept as a test reference). The six
+  `same_bytes_every_cpu` encodes did not change. Quality run 47536622022: every gate within
+  0.13 of main (8-bit 4:2:0 p5 81.11 to 81.24, 10-bit 4:4:4 80.90 to 80.97), bits per pixel
+  unchanged. Bench run 47536625131, `Speed::Default`, 12 MP: x86_64 350 s with 1 thread and
+  148 s with 4 (Xeon 6975P-C both; 451 s and 181 s before on the same CPU, 1.29 and 1.23 times);
+  aarch64 (Neoverse-N2) 330 s and 89 s (382 s and 101 s before, 1.16 and 1.15 times).
 
 ### Task 12: Fuzz target and docs
 
