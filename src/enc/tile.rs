@@ -56,6 +56,15 @@ const MAX_SB4: usize = 32;
 /// blocks.
 const SB_SYMBOLS: usize = 85 + 256 * 9;
 
+/// The buffers of [`TileEncoder::code_residual`], kept across its calls: each call writes the
+/// part its transform block uses (`w * h` residuals, `Min( 32, w ) * Min( 32, h )` values)
+/// before reading it, instead of zeroing whole arrays on every trial.
+struct ResidScratch {
+    resid: [i32; 64 * 64],
+    coefs: [i32; QUANT_LEN],
+    quant: [i32; QUANT_LEN],
+}
+
 /// The state of the encode of one tile.
 pub(crate) struct TileEncoder<'a> {
     pub enc: SymbolEncoder,
@@ -69,6 +78,8 @@ pub(crate) struct TileEncoder<'a> {
     pub img: &'a Image<'a>,
     /// The scratch of the decoder's reconstruction.
     itx: Box<ItxScratch>,
+    /// The scratch of [`TileEncoder::code_residual`].
+    rd: Box<ResidScratch>,
 
     pub mi_row_start: usize,
     pub mi_row_end: usize,
@@ -184,9 +195,11 @@ impl<'a> TileEncoder<'a> {
         let left_level_context = arrays(rows)?;
         let left_dc_context = arrays(rows)?;
         let steps = charged.vec(MAX_STEPS)?;
-        // The reconstruction scratch and the tile's CDFs, released with the output buffer at the
-        // end of the tile.
-        let itx_bytes = size_of::<ItxScratch>().saturating_add(size_of::<CdfContext>());
+        // The reconstruction and residual scratch and the tile's CDFs, released with the output
+        // buffer at the end of the tile.
+        let itx_bytes = size_of::<ItxScratch>()
+            .saturating_add(size_of::<ResidScratch>())
+            .saturating_add(size_of::<CdfContext>());
         fs.ledger.reserve(itx_bytes)?;
         let records = Records::new(&fs.ledger);
         Ok(TileEncoder {
@@ -197,6 +210,11 @@ impl<'a> TileEncoder<'a> {
             fs,
             img,
             itx: ItxScratch::new(),
+            rd: Box::new(ResidScratch {
+                resid: [0; 64 * 64],
+                coefs: [0; QUANT_LEN],
+                quant: [0; QUANT_LEN],
+            }),
             mi_row_start,
             mi_row_end,
             mi_col_start,
@@ -793,7 +811,20 @@ impl<'a> TileEncoder<'a> {
         let ph = (self.img.height as usize + sub_y) >> sub_y;
         let (src, src_stride) = (self.img.planes[plane], self.img.strides[plane]);
         let fp = &self.fs.curr_frame[plane];
-        let mut resid = [0i32; 64 * 64];
+        let n = w.min(32) * h.min(32);
+        let rd = &mut *self.rd;
+        let (Some(resid), Some(coefs), Some(quant)) = (
+            rd.resid.get_mut(..w * h),
+            rd.coefs.get_mut(..n),
+            rd.quant.get_mut(..n),
+        ) else {
+            return Err(Error::Invalid("transform block above 64x64"));
+        };
+        // The loop below writes every residual of a block inside the image; outside it they
+        // are 0.
+        if start_x + w > pw || start_y + h > ph {
+            resid.fill(0);
+        }
         for (i, row) in resid
             .chunks_exact_mut(w)
             .take(h.min(ph.saturating_sub(start_y)))
@@ -821,12 +852,12 @@ impl<'a> TileEncoder<'a> {
             tx_sz,
             tx_type,
         );
-        let mut coefs = [0i32; QUANT_LEN];
-        forward(tx_type, tx_sz, bit_depth, &resid[..w * h], &mut coefs);
-        let mut quant = [0i32; QUANT_LEN];
+        coefs.fill(0);
+        forward(tx_type, tx_sz, bit_depth, resid, coefs);
+        quant.fill(0);
         let eob = quantize(
-            &coefs,
-            &mut quant,
+            coefs,
+            quant,
             p.dc_q,
             p.ac_q,
             tx_sz,
@@ -855,7 +886,7 @@ impl<'a> TileEncoder<'a> {
             qindex: fh.get_qindex(true, 0, qindex),
             intra_dir,
         };
-        let (rate, mut word) = coeff_cost(&mut self.cdf, &cc, &quant, eob, tx_sz, tx_type, plane);
+        let (rate, mut word) = coeff_cost(&mut self.cdf, &cc, quant, eob, tx_sz, tx_type, plane);
         if write {
             let n = eob.saturating_mul(LEVEL_SYMBOLS).saturating_add(16);
             let ledger = std::sync::Arc::clone(&self.fs.ledger);
@@ -866,7 +897,7 @@ impl<'a> TileEncoder<'a> {
                 &mut self.enc,
                 &mut self.cdf,
                 &cc,
-                &quant,
+                quant,
                 eob,
                 tx_sz,
                 tx_type,
@@ -887,7 +918,7 @@ impl<'a> TileEncoder<'a> {
                 start_x,
                 start_y,
                 &p,
-                &quant,
+                quant,
                 &mut self.itx,
                 simd,
             );

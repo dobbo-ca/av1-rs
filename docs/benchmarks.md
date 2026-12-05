@@ -500,6 +500,42 @@ On the same CPU (aarch64, Neoverse-N2) `Default` is 1.55 times faster with 1 thr
 408 s) and 1.51 times with 4 (163 s to 108 s). The x86_64 jobs landed on other CPUs than the
 first run's, so their ratios mix in the runner. The `Slow` jobs are left out.
 
+### RD scratch reuse
+
+Bench run 47503905347 (dispatch, PR #91, commit dec63ec): `code_residual` keeps its residual,
+coefficient and `Quant[ ]` arrays on the tile encoder and writes only the part a transform block
+uses, instead of zeroing 24 KB on every trial, and `fdct::forward` scales by a shift (and a
+division by the constant 2896 for 2:1 sizes) instead of a `u64` division by a runtime divisor.
+The bytes are unchanged (every image's size equals the previous run's). Median over the 5
+photographs, seconds per image; in brackets, 12 MP at the median MP/s; then the runner's CPU:
+
+| arch | speed | 1 thread | 4 threads |
+|---|---|---|---|
+| x86_64 | Default | 451 s (444 s), Xeon 6975P-C | 181 s (178 s), Xeon 6975P-C |
+| x86_64 | Fast | 301 s (296 s), Xeon 6975P-C | 162 s (159 s), EPYC 7763 |
+| aarch64 | Default | 382 s (377 s), Neoverse-N2 | 101 s (100 s), Neoverse-N2 |
+| aarch64 | Fast | 247 s (244 s), Neoverse-N2 | 65 s (64 s), Neoverse-N2 |
+
+Same CPU as the forward transform run: x86_64 `Default` with 1 thread 462 s to 451 s (Xeon
+6975P-C, 1.02 times); aarch64 `Default` 408 s to 382 s with 1 thread and 108 s to 101 s with 4
+(Neoverse-N2, 1.07 and 1.06 times). The other x86_64 jobs ran on other CPUs than before, so
+their ratios mix in the runner. The `Slow` jobs are left out.
+
+The profile (profile.yml, now with call graphs: frame pointers at 199 Hz over the whole
+`encbench` run, and DWARF unwinding over its first 300 seconds for the callers of the inlined
+code and of the glibc `mem*` kernels) ran on a Xeon 6975P-C before (run 47494601860, commit
+70d1772) and after (run 47503907702): median 477 s to 451 s with the profile build (1.06 times).
+memset went from 3.7% to 0.8% of the frame-pointer samples (in the DWARF record it was 3.4%,
+3.1 points of it from `code_residual`). Inclusive time: `code_residual` 91.5% (85.8% self,
+with the forward transform, quantization, coefficient costing and SSE inlined into it), the
+decoder's reconstruction (`transform_dq`) 5.3%, intra prediction 5.0%. Inside `code_residual`
+(DWARF, inlined frames): branches through `fdct::forward` about 40% of all samples, plus more
+under the frames labelled `code_residual` itself; coefficient costing (`code_levels`,
+`symbol_cost`, `log2_q9`) about 10%; `quantize` 2.1%; the dequantization of the reconstruction
+1.6%. A 24% entry labelled `code_residual` mixes the residual and SSE loops with further
+forward-transform, costing, reconstruction and quantization frames, so the loops' own share is
+not measured; the frame-pointer source-file report puts `tile.rs` itself at 2%.
+
 ## Earlier runs
 
 2026-11-23, main 49f2864 (old bench, 24 streams, 100 frames, `.yuv` written by av1-rs only):

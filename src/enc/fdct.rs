@@ -126,12 +126,14 @@ pub(crate) fn forward(tx_type: usize, tx_sz: usize, bit_depth: u8, src: &[i32], 
     // `den` = 2^( 26 + log2W + log2H - rowShift ), or 2896 * 2^( 14 + log2W + log2H - rowShift )
     // for 2:1 (the exponents are at least 14: rowShift <= 2). For an even `den`,
     // `( |s| G + G den / 2 ) / ( G den )` = `( |s| + den / 2 ) / den` (floors), so the `u64`
-    // division below is the `i128` one it replaces, bit for bit.
+    // division below is the `i128` one it replaces, bit for bit. It is a shift by `pow`
+    // (`floor( a / ( m 2^pow ) ) = floor( floor( a / 2^pow ) / m )`), then for 2:1 a division
+    // by the constant 2896, so no `u64` division by a runtime divisor per coefficient.
     let shift = 26 + p.log2_w + p.log2_h - p.row_shift;
-    let den: u64 = if p.rect {
-        2896 << (shift - 12)
+    let (half, pow): (u64, u32) = if p.rect {
+        (2896 << (shift - 13), shift - 12)
     } else {
-        1 << shift
+        (1 << (shift - 1), shift)
     };
     let lim = 1i64 << (7 + bit_depth);
     for (mk, ok) in mh.chunks_exact(h).zip(out.chunks_exact_mut(tw)).take(th) {
@@ -146,7 +148,8 @@ pub(crate) fn forward(tx_type: usize, tx_sz: usize, bit_depth: u8, src: &[i32], 
         // The row pass: c M_w, then the scale.
         for (o, ml) in ok.iter_mut().zip(mw.chunks_exact(w)) {
             let s: i64 = c.iter().zip(ml).map(|(&a, &b)| a * i64::from(b)).sum();
-            let q = ((s.unsigned_abs() + den / 2) / den) as i64;
+            let a = (s.unsigned_abs() + half) >> pow;
+            let q = (if p.rect { a / 2896 } else { a }) as i64;
             let d = if s < 0 { -q } else { q };
             *o = d.clamp(-lim, lim - 1) as i32;
         }
