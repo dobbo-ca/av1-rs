@@ -486,11 +486,12 @@ path) is under 3%.
 Bench run 47479634455 (dispatch, PR #90, commit 6e68bb8): `fdct::forward` measures its bases
 once per process into a fixed table instead of on every call, works one coded row at a time
 (no zeroed 64x64 arrays) and divides in `u64` instead of `i128`. The bytes are unchanged (every
-image's size equals the first run's). Median over the 5 photographs, seconds per image:
+image's size equals the first run's). Median over the 5 photographs, seconds per image; in
+brackets, 12 MP at the median MP/s; then the runner's CPU:
 
 | arch | speed | 1 thread | 4 threads |
 |---|---|---|---|
-| x86_64 | Default | 462 s (455 s), X | 213 s (210 s), Xeon 8573C |
+| x86_64 | Default | 462 s (455 s), Xeon 6975P-C | 213 s (210 s), Xeon 8573C |
 | x86_64 | Fast | 284 s (280 s), Xeon 6973P-C | 93 s (94 s), EPYC 9V45 |
 | aarch64 | Default | 408 s (401 s) | 108 s (106 s) |
 | aarch64 | Fast | 257 s (253 s) | 57 s (57 s), V3 |

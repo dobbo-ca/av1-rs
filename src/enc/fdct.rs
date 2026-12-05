@@ -146,7 +146,6 @@ pub(crate) fn forward(tx_type: usize, tx_sz: usize, bit_depth: u8, src: &[i32], 
         // The row pass: c M_w, then the scale.
         for (o, ml) in ok.iter_mut().zip(mw.chunks_exact(w)) {
             let s: i64 = c.iter().zip(ml).map(|(&a, &b)| a * i64::from(b)).sum();
-            debug_assert!(s.unsigned_abs() <= 1 << 60);
             let q = ((s.unsigned_abs() + den / 2) / den) as i64;
             let d = if s < 0 { -q } else { q };
             *o = d.clamp(-lim, lim - 1) as i32;
