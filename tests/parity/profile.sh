@@ -8,8 +8,10 @@
 #         all.annotate.<n>.txt and all.noinline.annotate.<n>.txt (instructions of the hottest
 #         functions), summary.md.
 #         Then the encoder (perf only): av1-encbench-prof (examples/encbench.rs, the same
-#         build flags) at Speed::Default with one thread on /enc-bench; enc.symbol.txt,
-#         enc.srcfile.txt (self time), enc.bench.txt (its timings), in summary.md too.
+#         build flags) at Speed::Default with one thread on /enc-bench, with call graphs;
+#         enc.children.txt (inclusive), enc.symbol.txt, enc.srcfile.txt (self time),
+#         enc.srcfile.callers.txt, enc.memcallers.txt, enc.bench.txt (its timings), in
+#         summary.md too.
 #   enc-prep: the encoder bench's photographs (bench-lib.sh enc_photos) into <dir>.
 set -u
 W=/work
@@ -115,17 +117,30 @@ for c in all $CLASSES; do
     echo
   } >> "$REP/summary.md"
 done
-# The encoder: one encode per image of a full encbench run (78 minutes measured at one
-# thread), so 499 Hz and no call graphs; callgrind would take days.
+# The encoder: one encode per image of a full encbench run (about 50 minutes at one thread),
+# with frame-pointer call graphs at 199 Hz: enc.children.txt (inclusive time by symbol),
+# enc.symbol.txt (self), enc.srcfile.txt (self by source file), enc.srcfile.callers.txt (the
+# functions each source file's samples land in, for inlined integer helpers). The glibc mem*
+# kernels have no frame pointer, so their caller comes from a second record with DWARF
+# unwinding, cut off after 300 seconds (the first photograph only): enc.memcallers.txt.
+# callgrind would take days.
 if [ -n "$PERF" ]; then
-  $PERF record -q --all-user -F 499 -o $W/enc.data -- av1-encbench-prof /enc-bench default 1 > "$REP/enc.bench.txt" 2>&1
-  $PERF report -i $W/enc.data --stdio --no-children --sort symbol --percent-limit 0.2 > "$REP/enc.symbol.txt" 2>/dev/null
-  $PERF report -i $W/enc.data --stdio --no-children --sort srcfile --percent-limit 0.3 > "$REP/enc.srcfile.txt" 2> "$REP/enc.srcfile.err"
+  $PERF record -q --all-user -F 199 -g -o $W/enc.data -- av1-encbench-prof /enc-bench default 1 > "$REP/enc.bench.txt" 2>&1
+  $PERF report -i $W/enc.data --stdio --children --sort symbol --percent-limit 0.5 -g none > "$REP/enc.children.txt" 2>/dev/null
+  $PERF report -i $W/enc.data --stdio --no-children --sort symbol --percent-limit 0.2 -g none > "$REP/enc.symbol.txt" 2>/dev/null
+  $PERF report -i $W/enc.data --stdio --no-children --sort srcfile --percent-limit 0.3 -g none > "$REP/enc.srcfile.txt" 2> "$REP/enc.srcfile.err"
+  $PERF report -i $W/enc.data --stdio --no-children --sort srcfile --percent-limit 1 -g graph,0.5,callee,function > "$REP/enc.srcfile.callers.txt" 2>/dev/null
+  $PERF record -q --all-user -F 99 --call-graph dwarf,16384 -o $W/enccg.data -- timeout 300 av1-encbench-prof /enc-bench default 1 >/dev/null 2>&1
+  $PERF report -i $W/enccg.data --stdio --no-children --sort symbol --symbol-filter=mem -g graph,0.5,callee,function --percent-limit 0.3 > "$REP/enc.memcallers.txt" 2> "$REP/enc.memcallers.err"
   {
-    echo "### encoder: encbench, Speed::Default, 1 thread (499 Hz)"
+    echo "### encoder: encbench, Speed::Default, 1 thread (199 Hz, call graphs)"
     echo
     echo '```'
     cat "$REP/enc.bench.txt"
+    echo '```'
+    echo
+    echo '```'
+    grep -v '^#' "$REP/enc.children.txt" | grep -v '^$' | head -n 40
     echo '```'
     echo
     echo '```'
@@ -140,5 +155,5 @@ if [ -n "$PERF" ]; then
 else
   echo "No encoder profile: perf was not usable in the container." >> "$REP/summary.md"
 fi
-[ -n "$PERF" ] && echo "Tool: $PERF (user-space samples, 1999 Hz for the decoders, 499 Hz for the encoder)." >> "$REP/summary.md" || echo "Tool: callgrind (perf was not usable in the container)." >> "$REP/summary.md"
+[ -n "$PERF" ] && echo "Tool: $PERF (user-space samples, 1999 Hz for the decoders, 199 Hz for the encoder)." >> "$REP/summary.md" || echo "Tool: callgrind (perf was not usable in the container)." >> "$REP/summary.md"
 cat "$REP/summary.md"
