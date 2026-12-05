@@ -46,3 +46,20 @@ classes() {
   multitile $C/tiles8/fox8-tiles4x2.ivf "$(ls $C/avif8/*fox.profile0.8bpc*.obu | head -n 1)" 8
   multitile $C/tiles10/fox10-tiles4x2.ivf "$(ls $C/avifhi/*fox.profile0.10bpc*.obu | head -n 1)" 10
 }
+
+# enc_photos <dst>: the first 5 (by name) of the 8-bit corpus photographs (/data/enc/8,
+# tests/parity/enc-corpus.txt) with 11 to 13 million pixels (width and height from the PNG
+# header), as 8-bit 4:2:0 Y4M (examples/encq.rs toyuv), the input of examples/encbench.rs.
+# Needs av1-encq on PATH.
+enc_photos() {
+  ed=$1
+  mkdir -p "$ed"
+  for ef in /data/enc/8/*.png; do
+    # IHDR width and height: big-endian, bytes 16 to 23 of the file.
+    set -- $(od -An -tu1 -j16 -N8 "$ef") 0 0 0 0 0 0 0 0
+    epx=$(((($1 << 24) + ($2 << 16) + ($3 << 8) + $4) * (($5 << 24) + ($6 << 16) + ($7 << 8) + $8)))
+    if [ "$epx" -ge 11000000 ] && [ "$epx" -le 13000000 ]; then echo "$ef"; fi
+  done | head -n 5 | while IFS= read -r ef; do
+    av1-encq toyuv "$ef" 420 "$ed/$(basename "$ef" .png).y4m" || echo "encq toyuv failed on $ef" >&2
+  done
+}

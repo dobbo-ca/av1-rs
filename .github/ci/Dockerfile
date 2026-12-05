@@ -8,7 +8,7 @@ RUN rustup component add rustfmt clippy
 WORKDIR /src
 COPY tests/fuzz/Cargo.toml tests/fuzz/Cargo.lock tests/fuzz/
 COPY Cargo.toml Cargo.lock ./
-RUN mkdir -p src examples tests/fuzz/fuzz_targets && touch src/lib.rs tests/encode.rs examples/encx.rs examples/encq.rs \
+RUN mkdir -p src examples tests/fuzz/fuzz_targets && touch src/lib.rs tests/encode.rs examples/encx.rs examples/encq.rs examples/encbench.rs \
     && for t in probe decode frames_threads avif simd_lf simd_grain simd_lr simd_cdef simd_ipred simd_itx simd_threads simd_entropy simd_alloc; do touch tests/fuzz/fuzz_targets/$t.rs; done
 RUN CARGO_NET_GIT_FETCH_WITH_CLI=true cargo fetch --locked \
     && CARGO_NET_GIT_FETCH_WITH_CLI=true cargo fetch --locked --manifest-path tests/fuzz/Cargo.toml \
@@ -276,9 +276,34 @@ RUN --mount=type=cache,id=av1-rs-data,target=/data,sharing=locked \
 FROM scratch AS bench-report
 COPY --from=bench /report /
 
-# Profile (profile.yml): the oracle with line tables and frame pointers, perf and valgrind, and
-# the bench classes copied into the image (the workflow runs it with `docker run --privileged`,
-# because perf_event_open is not allowed inside a BuildKit RUN).
+# Encoder bench (enc-bench.yml, tests/parity/bench.sh enc): examples/encbench.rs at the speed
+# ENC_SPEED with ENC_THREADS threads on 5 (3 at `slow`) of the 8-bit photographs of 11 to 13 MP
+# of tests/parity/enc-corpus.txt (only its enc/8 lines are fetched, into the data cache mount)
+# and a synthetic 12 MP image; at `default` also aomenc (bookworm's aom-tools, in `oracles`) at
+# a matched SSIMULACRA2 (ssimulacra2 from its stage above). Information only, but the stage
+# reports a failure (status) when encbench fails, as when fewer than 5 such photographs exist.
+# BENCH_RUN changes per run, so a cache hit does not reuse an old timing.
+FROM oracles AS enc-bench
+COPY --from=ssimulacra2 /usr/local/bin/ssimulacra2 /usr/local/bin/ssimulacra2
+COPY . .
+RUN --mount=type=cache,id=av1-rs-target-bench,sharing=locked,target=/src/target \
+    find src examples tests -name '*.rs' -exec touch {} + \
+    && cargo build --locked --release --example encbench --example encq \
+    && cp target/release/examples/encbench /usr/local/bin/av1-encbench && cp target/release/examples/encq /usr/local/bin/av1-encq
+ARG BENCH_RUN=0
+ARG ENC_SPEED=default
+ARG ENC_THREADS=1
+RUN --mount=type=cache,id=av1-rs-data,target=/data,sharing=locked \
+    echo "run $BENCH_RUN" && grep -v ' enc/16/' tests/parity/enc-corpus.txt > /enc8.txt && sh tests/parity/fetch.sh /enc8.txt /data \
+    && mkdir -p /report && { sh tests/parity/bench.sh /report enc "$ENC_SPEED" "$ENC_THREADS"; echo $? > /report/status; }
+
+FROM scratch AS enc-bench-report
+COPY --from=enc-bench /report /
+
+# Profile (profile.yml): the oracle and examples/encbench.rs with line tables and frame pointers,
+# perf and valgrind, and the bench classes and the encoder bench's photographs copied into the
+# image (the workflow runs it with `docker run --privileged`, because perf_event_open is not
+# allowed inside a BuildKit RUN).
 FROM bench-bin AS profile
 RUN apt-get update && apt-get install -y --no-install-recommends linux-perf valgrind \
     && rm -rf /var/lib/apt/lists/*
@@ -291,13 +316,19 @@ RUN echo 'deb http://deb.debian.org/debian-debug bookworm-debug bookworm-propose
 RUN --mount=type=cache,id=av1-rs-target-bench,sharing=locked,target=/src/target \
     find src examples tests -name '*.rs' -exec touch {} + \
     && RUSTFLAGS="-C force-frame-pointers=yes" CARGO_PROFILE_RELEASE_DEBUG=line-tables-only \
-       cargo build --locked --release --example oracle --target-dir target/prof \
+       cargo build --locked --release --example oracle --example encbench --target-dir target/prof \
     && cp target/prof/release/examples/oracle /usr/local/bin/av1-oracle-prof \
+    && cp target/prof/release/examples/encbench /usr/local/bin/av1-encbench-prof \
+    && cargo build --locked --release --example encq && cp target/release/examples/encq /usr/local/bin/av1-encq \
     && RUSTFLAGS="-C force-frame-pointers=yes -C llvm-args=-inline-threshold=0" CARGO_PROFILE_RELEASE_DEBUG=line-tables-only \
        cargo build --locked --release --example oracle --target-dir target/noinline \
     && cp target/noinline/release/examples/oracle /usr/local/bin/av1-oracle-noinline
 RUN --mount=type=cache,id=av1-rs-data,target=/data,sharing=locked \
     sh tests/parity/fetch.sh tests/parity/corpus.txt /data && sh tests/parity/profile.sh prep /bench && du -sh /bench
+# The encoder's input (profile.sh enc-prep): the photographs of the encoder bench as Y4M.
+RUN --mount=type=cache,id=av1-rs-data,target=/data,sharing=locked \
+    grep -v ' enc/16/' tests/parity/enc-corpus.txt > /enc8.txt && sh tests/parity/fetch.sh /enc8.txt /data \
+    && sh tests/parity/profile.sh enc-prep /enc-bench && du -sh /enc-bench
 
 # v4-diag.yml: which false-deps target features this rustc knows (tests/parity/v4-diag.sh).
 # Needs no crate source.

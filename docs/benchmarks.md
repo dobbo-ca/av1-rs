@@ -397,6 +397,90 @@ bounds check costs time and safe Rust cannot remove it): not tried. The bounds c
 coefficient loop take about 3% of the `coeffs` samples (about 1% of the run) and sit off the
 dependency chain, so unchecked indexing can give at most about 1%; the stop rule came first.
 
+## Encoder
+
+Job `enc` of `enc-bench.yml` runs `tests/parity/bench.sh enc` in the `enc-bench` image, one job
+per architecture (`ubuntu-24.04`, `ubuntu-24.04-arm`), `Speed` and thread count (1 and 4): a
+12 MP encode takes minutes. It is its own workflow with its own concurrency group, so the
+decoder bench (`bench.yml`) on a push to `main` does not wait for it. A push to `main` runs
+`Speed::Default` only (4 jobs); a dispatch runs all three speeds (12 jobs).
+
+`examples/encbench.rs` encodes 5 of the 8-bit photographs of `tests/parity/enc-corpus.txt` with
+11 to 13 million pixels (the first 5 by name; the job fails when fewer than 5 exist), full size,
+as 8-bit 4:2:0 Y4M from `encq toyuv`, then a synthetic 4000x3000 photo-like image; one encode
+each, default quality, timed around the `encode` call. At `Speed::Slow` it encodes only the
+first 3 photographs (and the synthetic image; it still fails when fewer than 5 exist): with all
+5 the 1-thread job took 4 h 50 min on the faster runner (Intel Xeon 6975P-C), and on the AMD
+EPYC 7763 (about 1.21 times slower) it would end at about 345 to 355 minutes, against the job's
+355-minute limit (GitHub stops hosted jobs at 360). With 3 the encodes take about 2 h 50 min on
+the Xeon and 3 h 30 min on the EPYC. The summary gives seconds and MP/s per image and the median
+over the photographs it encoded, and "12 MP at the median rate". The jobs at `Speed::Default`
+also encode the photographs with `aomenc --allintra --cpu-used=6` (bookworm's 3.6.0, same
+thread count) at the highest `--cq-level` (40 down in steps of 2) whose SSIMULACRA2 is at least
+ours, scored as the quality job scores; a photograph whose score at cq 40 is already at least
+ours is marked "not bracketed" and left out of the medians, and one that no cq reaches is a
+warning in the summary. aomenc's time is the whole process (startup, Y4M read, `.obu` write),
+ours the `encode` call only. Each job fetches the `enc/8` photographs into its own builder
+(about 30 minutes; no cache export).
+
+`profile.yml` adds an encoder profile: `encbench` built with line tables and frame pointers, at
+`Speed::Default` with one thread on the same photographs, under `perf record -F 499` (no call
+graphs; about 75 minutes): `enc.symbol.txt` and `enc.srcfile.txt` (self time), in the summary.
+
+### First run
+
+Bench run 47413733369 and profile run 47413738212 (dispatch, branch of plan Task 11 step 1,
+commit 8f54e6b). Median over the 5 photographs, seconds per image (12 MP at the median MP/s in
+brackets). Hosted runners differ between jobs of one run, so the CPU of each job is given: the
+x86_64 jobs landed on an AMD EPYC 7763 (E) or an Intel Xeon 6975P-C (X), the aarch64 jobs on a
+Neoverse-N2, except `Fast` with 4 threads (Neoverse-V3).
+
+| arch | speed | 1 thread | 4 threads |
+|---|---|---|---|
+| x86_64 | Slow | 2505 s (2449 s), X | 929 s (916 s), X |
+| x86_64 | Default | 921 s (909 s), E | 407 s (400 s), E |
+| x86_64 | Fast | 438 s (430 s), X | 174 s (171 s), X |
+| aarch64 | Slow | 2017 s (2000 s) | 523 s (515 s) |
+| aarch64 | Default | 632 s (622 s) | 163 s (160 s) |
+| aarch64 | Fast | 373 s (367 s) | 83 s (82 s), V3 |
+
+The synthetic 12 MP image takes 10 to 13% longer than the median photograph in every job.
+Target (docs/encoder.md, Speed): 10 s with 1 thread and 3 s with 4 threads at `Speed::Default`
+on x86_64; measured 921 s and 407 s, about 92 and 136 times the target.
+
+aomenc at a matched SSIMULACRA2 (scores 80.7 to 85.0 against ours 78.6 to 83.7; cq 10 or 12):
+on x86_64 (E) 5.83 s with 1 thread and 2.56 s with 4, so ours is 159 and 160 times slower; on
+aarch64 5.67 s and 1.59 s (113 and 109 times). Our bytes are 0.87 of aomenc's at the median, but
+aomenc's score is 0.3 to 2.2 above ours at the cq the 2-step sweep finds, so this is not a
+compression figure (the quality job's interpolated ratio is).
+
+Profile (Xeon 6975P-C, AVX2 and AVX-512 tiers available, 2M samples), self time by symbol with
+LLVM inlining on, so the search code is folded into its callers:
+
+| % | symbol |
+|---|---|
+| 48.9 | `TileEncoder::code_residual` (the forward transform, quantiser, cost and reconstruction of the RD search, inlined) |
+| 15.9 | `transform::transform_1d` (scalar; `fdct::basis` measures the forward basis with it on every `fdct::forward` call) |
+| 12.3 | `__memset_avx512_unaligned_erms` |
+| 7.5 | `u128_div_rem` (the `i128` division of `fdct::div_round`) |
+| 4.9 | `__memmove_avx512_unaligned_erms` |
+| 2.7 | `__divti3` (same) |
+| 2.3 | `predict::predict_intra_simd` |
+| 1.4 | `simd::itx::avx2::inverse_transform_add` |
+| 0.8 | `TileEncoder::plane_pass` |
+| 0.5 | `simd::itx::avx2::transform_1d::<false, 16>` |
+
+By source file: `enc/fdct.rs` 18.2%, memset 12.3%, `mod.rs` 8.3%, `transform.rs` 7.6%, `cmp.rs`
+7.0%, memmove 4.9%, integer helpers (`uint_macros.rs`, `int_macros.rs`, `num.rs`) 11.5%,
+`enc/cost.rs` 3.0%, `enc/coefw.rs` 2.4%, `enc/quantize.rs` 2.3%. What the profile shows of the
+forward transform: `enc/fdct.rs` is 18.2% by file; `transform_1d` (15.9%), with which each
+`fdct::forward` call measures its two bases again (up to 64 scalar inverse 1D transforms into
+zeroed 64x64 arrays); and the `i128` division of `fdct::div_round` (`u128_div_rem` 7.5% and
+`__divti3` 2.7%). `code_residual` (48.9% self) has the search inlined, so its share of the
+forward transform is not separable. The memset (12.3%) may be those zeroed arrays, but without
+a call graph the link is not shown. The reconstruction's inverse transform (the decoder's AVX2
+path) is under 3%.
+
 ## Earlier runs
 
 2026-11-23, main 49f2864 (old bench, 24 streams, 100 frames, `.yuv` written by av1-rs only):

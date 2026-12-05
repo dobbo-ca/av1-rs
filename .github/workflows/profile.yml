@@ -1,6 +1,7 @@
 name: profile
-# Where the decoder spends its time (tests/parity/profile.sh), on the bench classes. Dispatch
-# only; information for the speed work, not a check.
+# Where the decoder spends its time (tests/parity/profile.sh), on the bench classes, and the
+# encoder, on the encoder bench's photographs. Dispatch only; information for the speed work,
+# not a check.
 on:
   workflow_dispatch:
     inputs:
@@ -15,7 +16,7 @@ concurrency:
 jobs:
   profile:
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 300
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { lfs: false }

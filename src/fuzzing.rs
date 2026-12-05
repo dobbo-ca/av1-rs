@@ -366,7 +366,7 @@ pub fn alloc(data: &[u8]) {
 pub use crate::enc::DebugHooks;
 
 /// What one [`encode_debug`] call measured.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct EncodeStats {
     /// The most bytes booked in the call's ledger at once.
     pub ledger_peak: usize,
@@ -384,6 +384,9 @@ pub struct EncodeStats {
     pub cdef_bits: u8,
     /// Tile columns and rows of the frame.
     pub tiles: (usize, usize),
+    /// `MiSizes` of the frame: the block size of each 4x4 luma unit, `MiCols` per row (the
+    /// partitions the search chose).
+    pub mi_sizes: Vec<u8>,
 }
 
 /// [`crate::encode`] with test `hooks`, for tests, examples and fuzz targets. Also returns the
@@ -423,6 +426,7 @@ pub fn encode_debug(
             fs.mi_col_starts.len().saturating_sub(1),
             fs.mi_row_starts.len().saturating_sub(1),
         ),
+        mi_sizes: fs.mi_sizes.clone(),
     };
     Ok((encoded, recon, stats))
 }

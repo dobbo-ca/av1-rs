@@ -282,6 +282,45 @@ fn round_trip_speeds() {
     assert_ne!(bytes[2], bytes[1], "Fast and Default");
 }
 
+/// `EncodeOptions::speed` reaches the partition search. Both encodes use
+/// `DebugHooks::fixed_modes` (`DC_PRED`, the largest transform size and `DCT_DCT`, so the
+/// transform type search, the other user of the speed inside a tile, is off; the mode
+/// candidates do not depend on the speed, and the filter search runs after the partitions are
+/// chosen), so the partition candidates are all that differs between `Fast` and `Slow`. The
+/// image is flat 8x8 tiles of different levels (a block that follows the tiles leaves at most a
+/// DC residual; a larger one codes the tile edges; a periodic texture costs about the same at
+/// every size, so it gives no split under `DC_PRED`), at 128x64 so that every superblock is
+/// inside the frame and no frame edge forces a small block. `Fast` and `Slow` choose different
+/// partitions (`EncodeStats::mi_sizes`), and no `Fast` block has a side under 16. If
+/// `partition.rs` ignored `te.speed` (say a fixed `Speed::Default` in `candidates`), both
+/// encodes would run the same search on the same input and choose the same partitions, so the
+/// first assertion fails; if `Fast` lost its 16 minimum, the second does wherever smaller
+/// blocks win.
+#[test]
+fn speed_reaches_partition_search() {
+    let planes = make_planes(128, 64, Layout::Yuv420, |p, x, y| {
+        (20 + (x / 8 * 73 + y / 8 * 151 + p * 29) % 11 * 20) as u16
+    });
+    let img = image(128, 64, 8, Layout::Yuv420, &planes);
+    let hooks = DebugHooks {
+        fixed_modes: true,
+        ..DebugHooks::default()
+    };
+    let mi_sizes = |speed| {
+        let opts = EncodeOptions {
+            speed,
+            ..EncodeOptions::default()
+        };
+        round_trip_with(&img, &opts, &hooks).1.mi_sizes
+    };
+    let (fast, slow) = (mi_sizes(Speed::Fast), mi_sizes(Speed::Slow));
+    assert_eq!(fast.len(), 32 * 16, "MiCols x MiRows");
+    assert_ne!(fast, slow, "Fast and Slow chose the same partitions");
+    // The block sizes with a side under 16 (spec order): 4x4 to 16x8, 4x16 to 32x8.
+    let small = |&b: &u8| matches!(b, 0..=5 | 16..=19);
+    assert!(!fast.iter().any(small), "Fast: {fast:?}");
+}
+
 #[test]
 fn round_trip_flat() {
     let planes = make_planes(64, 64, Layout::Yuv420, |_, _, _| 100);
