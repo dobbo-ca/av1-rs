@@ -924,10 +924,10 @@ fn fnv1a(b: &[u8]) -> u64 {
 #[test]
 fn same_bytes_every_cpu() {
     const WANT: [u64; 6] = [
-        0x0c9a_1934_587f_d0b4,
-        0xec65_a678_ca9d_c2ca,
-        0x23f6_8739_d119_0471,
-        0x6dff_2bfc_7844_0687,
+        0xc269_0514_4010_2c51,
+        0x9172_11c0_afd8_6e27,
+        0x53cb_3340_9aeb_a56e,
+        0x6a09_78ec_c263_8dae,
         0x1ffe_f916_87e8_f7f3,
         0x4a70_3d97_4733_1e5d,
     ];

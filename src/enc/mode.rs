@@ -3,9 +3,10 @@
 //! path ([`TileEncoder::plane_pass`], which calls the decoder's prediction and reconstruction),
 //! and the one of least `D + lambda * R` (`crate::enc::rdo`) wins. Ties go to the earlier
 //! candidate, so the search is deterministic. Luma is searched first and its winner is left
-//! in `CurrFrame`, because chroma from luma (CFL) predicts from it. The luma search is
-//! exhaustive at `Speed::Slow`; at `Default` and `Fast` it tries every mode at angle delta 0
-//! and the other deltas of only the best 2 or 1 directional modes (`search_luma`).
+//! in `CurrFrame`, because chroma from luma (CFL) predicts from it. The luma and chroma
+//! searches are exhaustive at `Speed::Slow`; at `Default` and `Fast` they try every mode at
+//! angle delta 0 and the other deltas of only the best 2 or 1 directional modes
+//! (`staged_search`).
 
 use super::Speed;
 use super::cost::symbol_cost;
@@ -97,38 +98,19 @@ pub(crate) fn cfl_symbols(alpha_u: i32, alpha_v: i32) -> (usize, [Option<(usize,
     )
 }
 
-/// Searches `YMode` and `AngleDeltaY` of the current block of `te` and leaves the winner's
-/// luma reconstruction in `CurrFrame`.
-///
-/// `Speed::Slow` tries every candidate (61 from 8x8 up). `Default` and `Fast` search in two
-/// stages: the 13 modes at angle delta 0, then the six non-zero deltas of the 2 (`Default`)
-/// or 1 (`Fast`) directional modes of least stage-1 cost: 25 and 19 trials for sizes that code
-/// an angle delta (`BLOCK_8X8` and up in enum order, so 4x16 and 16x4 too), 13 for 4x4, 4x8
-/// and 8x4. Every trial is costed in full; the least cost over all of them wins.
-///
-/// # Errors
-/// `AllocLimit` / `OutOfMemory`, `Invalid` from the transform block path.
-pub(crate) fn search_luma(te: &mut TileEncoder<'_>) -> Result<PlaneMode, Error> {
-    let (above, left) = ctx::intra_y_mode_ctx(te.fs, te.mi_row, te.mi_col, te.avail_u, te.avail_l);
-    let y_cost: [u32; INTRA_MODES] =
-        std::array::from_fn(|m| symbol_cost(&te.cdf.intra_frame_y_mode_cdf[above][left], m));
-    let angle_cost = angle_costs(te);
-    let (mi_size, fixed, speed) = (te.mi_size, te.fixed_modes, te.speed);
-    let mut best = (u64::MAX, DC);
-    let mut last = None;
-    // One full RD trial of `m`; returns its cost.
-    let mut trial = |m: PlaneMode| -> Result<u64, Error> {
-        let rate = y_cost[m.mode].saturating_add(mode_angle_cost(&angle_cost, mi_size, m));
-        let (sse, r) = te.plane_pass(0, m, false, true)?;
-        let cost = rd_cost(sse, rate.saturating_add(r), te.lambda);
-        if cost < best.0 {
-            best = (cost, m);
-        }
-        last = Some(m);
-        #[cfg(test)]
-        tests::record_trial(m, cost);
-        Ok(cost)
-    };
+/// Runs `trial` (one full RD trial of a candidate, returning its cost) on the candidates of a
+/// block of size `mi_size` that `speed` tries. `Speed::Slow` (and `fixed`) tries every
+/// candidate, in the order of `candidates` (61 from 8x8 up). `Default` and `Fast` search in two
+/// stages: the 13 modes at angle delta 0, then the six non-zero deltas of the 2 (`Default`) or
+/// 1 (`Fast`) directional modes of least stage-1 cost, ties to the lower mode: 25 and 19 trials
+/// for sizes that code an angle delta (`BLOCK_8X8` and up in enum order, so 4x16 and 16x4 too),
+/// 13 for 4x4, 4x8 and 8x4. Every trial is costed in full; the caller keeps the least.
+fn staged_search(
+    mi_size: usize,
+    fixed: bool,
+    speed: Speed,
+    mut trial: impl FnMut(PlaneMode) -> Result<u64, Error>,
+) -> Result<(), Error> {
     // The number of directional modes whose non-zero angle deltas are tried; None: every
     // candidate, in the order of `candidates`.
     let refine = match speed {
@@ -168,6 +150,36 @@ pub(crate) fn search_luma(te: &mut TileEncoder<'_>) -> Result<PlaneMode, Error> 
             }
         }
     }
+    Ok(())
+}
+
+/// Searches `YMode` and `AngleDeltaY` of the current block of `te` and leaves the winner's
+/// luma reconstruction in `CurrFrame`. The candidates tried at each speed (61, 25 or 19 from
+/// 8x8 up, 13 below) are those of `staged_search`; the least cost over all of them wins.
+///
+/// # Errors
+/// `AllocLimit` / `OutOfMemory`, `Invalid` from the transform block path.
+pub(crate) fn search_luma(te: &mut TileEncoder<'_>) -> Result<PlaneMode, Error> {
+    let (above, left) = ctx::intra_y_mode_ctx(te.fs, te.mi_row, te.mi_col, te.avail_u, te.avail_l);
+    let y_cost: [u32; INTRA_MODES] =
+        std::array::from_fn(|m| symbol_cost(&te.cdf.intra_frame_y_mode_cdf[above][left], m));
+    let angle_cost = angle_costs(te);
+    let (mi_size, fixed, speed) = (te.mi_size, te.fixed_modes, te.speed);
+    let mut best = (u64::MAX, DC);
+    let mut last = None;
+    // One full RD trial of `m`; returns its cost.
+    staged_search(mi_size, fixed, speed, |m| {
+        let rate = y_cost[m.mode].saturating_add(mode_angle_cost(&angle_cost, mi_size, m));
+        let (sse, r) = te.plane_pass(0, m, false, true)?;
+        let cost = rd_cost(sse, rate.saturating_add(r), te.lambda);
+        if cost < best.0 {
+            best = (cost, m);
+        }
+        last = Some(m);
+        #[cfg(test)]
+        tests::record_trial(m, cost);
+        Ok(cost)
+    })?;
     #[cfg(test)]
     tests::record_luma(te, best.1);
     if cfg!(test) || last != Some(best.1) {
@@ -179,6 +191,11 @@ pub(crate) fn search_luma(te: &mut TileEncoder<'_>) -> Result<PlaneMode, Error> 
 /// Searches `UVMode`, `AngleDeltaUV` and the CFL alphas of the current block of `te`, whose
 /// luma mode is `y_mode` and whose luma reconstruction is in `CurrFrame`. Returns the
 /// prediction of U and of V (the same mode, each with its own alpha).
+///
+/// The `UVMode` and `AngleDeltaUV` candidates tried are those of `staged_search` for the luma
+/// block size, which decides whether `AngleDeltaUV` is coded: 61, 25 or 19 (`Slow`, `Default`,
+/// `Fast`) from 8x8 up, 13 below. Then `UV_CFL_PRED` is tried at every speed when CFL is
+/// allowed and its alphas are not both 0. Each trial runs U and V; the least cost wins.
 ///
 /// # Errors
 /// `AllocLimit` / `OutOfMemory`, `Invalid` from the transform block path.
@@ -196,11 +213,12 @@ pub(crate) fn search_chroma(
         }
     });
     let angle_cost = angle_costs(te);
+    let (mi_size, fixed, speed) = (te.mi_size, te.fixed_modes, te.speed);
     let mut best = (u64::MAX, [DC; 2]);
-    for m in candidates(te.mi_size, te.fixed_modes) {
-        let rate = uv_cost[m.mode].saturating_add(mode_angle_cost(&angle_cost, te.mi_size, m));
-        try_chroma(te, [m; 2], rate, &mut best)?;
-    }
+    staged_search(mi_size, fixed, speed, |m| {
+        let rate = uv_cost[m.mode].saturating_add(mode_angle_cost(&angle_cost, mi_size, m));
+        try_chroma(te, [m; 2], rate, &mut best)
+    })?;
     if cfl && !te.fixed_modes {
         let (alpha_u, alpha_v) = (cfl_alpha(te, 1), cfl_alpha(te, 2));
         if (alpha_u, alpha_v) != (0, 0) {
@@ -221,14 +239,14 @@ pub(crate) fn search_chroma(
     Ok(best.1)
 }
 
-/// Runs the chroma candidate `ms` (U, V) whose mode symbols cost `rate`, and makes it `best`
-/// if its RD cost is lower.
+/// Runs the chroma candidate `ms` (U, V) whose mode symbols cost `rate`, makes it `best` if
+/// its RD cost is lower, and returns that cost.
 fn try_chroma(
     te: &mut TileEncoder<'_>,
     ms: [PlaneMode; 2],
     rate: u32,
     best: &mut (u64, [PlaneMode; 2]),
-) -> Result<(), Error> {
+) -> Result<u64, Error> {
     let (su, ru) = te.plane_pass(1, ms[0], false, true)?;
     let (sv, rv) = te.plane_pass(2, ms[1], false, true)?;
     let rate = rate.saturating_add(ru).saturating_add(rv);
@@ -236,7 +254,9 @@ fn try_chroma(
     if cost < best.0 {
         *best = (cost, ms);
     }
-    Ok(())
+    #[cfg(test)]
+    tests::record_chroma(ms[0], cost);
+    Ok(cost)
 }
 
 /// The costs of every `angle_delta` symbol of every directional mode, from the current CDFs.
@@ -312,11 +332,100 @@ mod tests {
         static SAME_AS_V: RefCell<Vec<(bool, PlaneMode, u16)>> = const { RefCell::new(Vec::new()) };
         /// The luma RD trials of `search_luma`, in order, with their costs.
         static TRIALS: RefCell<Vec<(PlaneMode, u64)>> = const { RefCell::new(Vec::new()) };
+        /// The chroma RD trials of `search_chroma` (the U mode), in order, with their costs.
+        static CHROMA: RefCell<Vec<(PlaneMode, u64)>> = const { RefCell::new(Vec::new()) };
     }
 
     /// Records one luma RD trial.
     pub(super) fn record_trial(m: PlaneMode, cost: u64) {
         TRIALS.with(|t| t.borrow_mut().push((m, cost)));
+    }
+
+    /// Records one chroma RD trial.
+    pub(super) fn record_chroma(m: PlaneMode, cost: u64) {
+        CHROMA.with(|t| t.borrow_mut().push((m, cost)));
+    }
+
+    /// The number of chroma trials per speed: one 32x32 4:4:4 block (`fixed_partition`: the
+    /// 64x64 superblock is split at the frame edge, its one inside quarter is not) where CFL is
+    /// allowed and angle deltas are coded. The chroma follows the luma, so the CFL alphas are
+    /// not 0 and `UV_CFL_PRED` is tried last.
+    #[test]
+    fn chroma_trials_follow_speed() {
+        use crate::enc::{EncodeOptions, Image, Layout, Speed};
+        use crate::{ColorInfo, Limits};
+        let (w, h) = (32u32, 32u32);
+        let y: Vec<u16> = (0..w * h)
+            .map(|i| 20 + ((3 * (i % w) + 2 * (i / w)) % 200) as u16)
+            .collect();
+        let c: Vec<u16> = y.iter().map(|&v| v / 2 + 40).collect();
+        let img = Image {
+            width: w,
+            height: h,
+            bit_depth: 8,
+            layout: Layout::Yuv444,
+            planes: [&y[..], &c[..], &c[..]],
+            strides: [w as usize; 3],
+            color: ColorInfo {
+                color_primaries: 2,
+                transfer_characteristics: 2,
+                matrix_coefficients: 2,
+                color_range: false,
+                chroma_sample_position: 0,
+            },
+        };
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        for (speed, f, want) in [
+            (Speed::Slow, false, 62),
+            (Speed::Default, false, 26),
+            (Speed::Fast, false, 20),
+            (Speed::Default, true, 1),
+        ] {
+            let hooks = crate::enc::api::DebugHooks {
+                fixed_partition: true,
+                fixed_modes: f,
+                ..Default::default()
+            };
+            let opts = EncodeOptions {
+                speed,
+                ..Default::default()
+            };
+            CHROMA.with(|t| t.borrow_mut().clear());
+            crate::enc::api::encode_frame(&img, &opts, &Limits::default(), &cancel, &hooks)
+                .unwrap();
+            let t = CHROMA.with(|t| t.take());
+            assert_eq!(t.len(), want, "{speed:?} fixed {f}");
+            if f {
+                continue;
+            }
+            let cfl: Vec<usize> = t
+                .iter()
+                .enumerate()
+                .filter(|(_, (m, _))| m.mode == UV_CFL_PRED)
+                .map(|(i, _)| i)
+                .collect();
+            assert_eq!(cfl, [t.len() - 1], "{speed:?}: CFL once, last");
+            // Stage 2 refines the k directional modes of least stage-1 cost, cheapest first.
+            let k = match speed {
+                Speed::Default => 2,
+                Speed::Fast => 1,
+                Speed::Slow => continue,
+            };
+            let mut stage1: Vec<(u64, usize)> = t
+                .iter()
+                .filter(|(m, _)| m.angle_delta == 0 && is_directional(m.mode))
+                .map(|&(m, c)| (c, m.mode))
+                .collect();
+            stage1.sort_unstable();
+            let best: Vec<usize> = stage1.iter().take(k).map(|&(_, m)| m).collect();
+            let mut refined: Vec<usize> = t
+                .iter()
+                .filter(|(m, _)| m.angle_delta != 0)
+                .map(|(m, _)| m.mode)
+                .collect();
+            refined.dedup();
+            assert_eq!(refined, best, "{speed:?}");
+        }
     }
 
     /// The number of luma trials per speed: one 64x64 block (`fixed_partition`) of a diagonal

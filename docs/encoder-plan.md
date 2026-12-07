@@ -664,6 +664,23 @@ As built, Step 1 (deviations and choices the text above leaves open):
   112 s with 1 thread (Xeon 6975P-C, 1.83 times). The x86_64 `Default` jobs ran on EPYC CPUs
   (248 s with 1 thread on an EPYC 9V74, 139 s with 4 on an EPYC 7763), so they have no
   same-CPU ratio. `Slow` aarch64 with 1 thread is unchanged (968 s both times).
+- Staged chroma mode search (changes bytes at `Default` and `Fast` where a block has chroma;
+  `Slow` and Mono unchanged): `search_chroma` runs its `UVMode` / `AngleDeltaUV` candidates
+  through the same two stages as luma, now one helper (`staged_search`) that both searches
+  call. Whether `AngleDeltaUV` is coded follows the luma block size, so the counts are luma's:
+  61, 25 and 19 (`Slow`, `Default`, `Fast`) from 8x8 up, 13 for 4x4, 4x8 and 8x4. CFL is
+  unchanged: one more trial after those, at every speed, where CFL is allowed and its alphas
+  are not both 0. Each trial still runs U and V and is costed exactly as before. The luma
+  search is the same code with the same trial closure, so its decisions do not change; the
+  Mono `same_bytes_every_cpu` hashes (no chroma search) stay as they were.
+  `chroma_trials_follow_speed` pins the counts (62, 26, 20 on a 32x32 4:4:4 block with CFL),
+  that CFL is tried once and last, and that stage 2 refines the modes of least stage-1 cost.
+  Quality run 47910068054: every gate passes, each p5 within 0.11 of PR #94 (8-bit 4:4:4 81.15
+  to 81.26; 10-bit 4:4:4 80.97 to 80.95, the tightest margin; Mono unchanged), bits per pixel
+  within 0.002. A/B run 47909904637 against fe708dc, same runner per job, median of 5 photographs
+  at 12 MP: `Default` 1.27 to 1.30 times faster (x86_64 EPYC 7763 310 s to 239 s with 1 thread,
+  139 s to 107 s with 4; aarch64 Neoverse-N2 215 s to 166 s and 58 s to 45 s), `Fast` 1.42 to
+  1.47 times (x86_64 Xeon 6975P-C 111 s to 76 s with 1 thread).
 
 ### Task 12: Fuzz target and docs
 
