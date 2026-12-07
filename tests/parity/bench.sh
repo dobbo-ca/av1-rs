@@ -33,24 +33,30 @@ if [ "${2:-}" = enc ]; then
   : > "$REP/failures.txt"
   enc_photos $E/y4m 2>> "$REP/failures.txt"
   if command -v av1-encbench-base >/dev/null; then
-    # A/B (enc-bench.yml input `base`): each photograph encoded by the base build, then by this
-    # one (the same encbench.rs, ENCBENCH_ONE), so drift of the runner cancels. No aomenc.
+    # A/B (enc-bench.yml input `base`): each photograph encoded by the base build and by this one
+    # (the same encbench.rs, ENCBENCH_ONE), the order alternating from one photograph to the
+    # next, so drift and warm-up of the runner cancel. No aomenc.
     : > $E/ab-base; : > $E/ab
     n=0
+    want=5; [ "$SPEED" = slow ] && want=3
     for y in $E/y4m/*.y4m; do
       n=$((n + 1))
       { [ "$SPEED" != slow ] || [ $n -le 3 ]; } || break
-      for w in -base ""; do
+      if [ $((n % 2)) = 1 ]; then order="-base this"; else order="this -base"; fi
+      for w in $order; do
+        [ "$w" = this ] && w=
         rm -rf $E/one; mkdir $E/one; ln -s "$y" $E/one/
         ENCBENCH_ONE=1 av1-encbench$w $E/one "$SPEED" "$T" > $E/one.txt || echo "encbench$w failed on $y" >> "$REP/failures.txt"
         echo "encbench$w: $(grep '^photo ' $E/one.txt)"
         grep '^photo ' $E/one.txt >> "$E/ab$([ -n "$w" ] && echo -base)"
       done
     done
+    # As in the normal mode: too few photographs fail the job (3 for slow, else 5).
+    [ "$(wc -l < $E/ab)" -ge $want ] || echo "A/B: only $(wc -l < $E/ab) photographs timed, $want needed" >> "$REP/failures.txt"
     {
       echo "## av1-rs encoder A/B (information only)"
       echo
-      echo "$ARCH, ${CPU:-unknown CPU}, $NT vCPU (nproc). Speed $SPEED, $T thread(s). Base $(cat /ab-base.rev) against this commit, same runner, each photograph encoded by the base and then by this build."
+      echo "$ARCH, ${CPU:-unknown CPU}, $NT vCPU (nproc). Speed $SPEED, $T thread(s). Base $(cat /ab-base.rev) against this commit, same runner, each photograph encoded by both builds, the order alternating."
       echo
       echo "| photograph | base s | this s | base / this | base bytes | this bytes |"
       echo "|---|---|---|---|---|---|"

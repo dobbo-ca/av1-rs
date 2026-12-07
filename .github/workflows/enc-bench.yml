@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
     inputs:
       base:
-        description: A commit or branch to time against this one on the same runner (A/B, photo by photo; no aomenc)
+        description: A branch, tag or full commit SHA to time against this one on the same runner (A/B, photo by photo; no aomenc)
         default: ''
       speeds:
         description: 'Speeds to run, comma separated (default,fast,slow); empty = all three'
@@ -28,7 +28,7 @@ jobs:
         run: echo "speeds=[\"$(echo "$SPEEDS" | tr -d ' ' | sed 's/,/","/g')\"]" >> "$GITHUB_OUTPUT"
   # The encoder (tests/parity/bench.sh enc, docs/benchmarks.md): one job per architecture, speed
   # and thread count, because one 12 MP encode takes minutes. A push to main runs `default` only;
-  # a dispatch runs all three speeds. Each fetches the 8-bit photographs into its own builder's
+  # a dispatch runs the speeds of its `speeds` input (all three when empty). Each fetches the 8-bit photographs into its own builder's
   # cache mount. No cache export: the repository's Actions cache is full, so the jobs only read
   # the layers that bench.yml's `bench` and ci.yml's `quality` (ssimulacra2) export.
   enc:
