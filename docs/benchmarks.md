@@ -581,6 +581,28 @@ with 4 (Neoverse-N2, 1.53 times both), `Fast` 51 s to 28 s with 4 (1.81 times); 
 204 s to 112 s with 1 thread (Xeon 6975P-C, 1.83 times). The x86_64 `Default` jobs ran on other
 CPUs than before, so their ratios mix in the runner. The `Slow` jobs are left out.
 
+### Staged chroma mode search
+
+A/B run 47909904637 (dispatch, PR #96, commit a96efa9, `base` fe708dc, `speeds` default,fast):
+`Default` and `Fast` try 25 and 19 of the 61 chroma mode and angle candidates of a block, plus
+CFL (`Slow` unchanged). The quality gates moved by at most 0.11 (run 47910068054; 10-bit 4:4:4
+p5 80.97 to 80.95). Each job encodes every photograph with both builds on the same runner, the
+order alternating; median over the 5 photographs, seconds per image:
+
+| arch | speed | threads | CPU | base | this | base / this |
+|---|---|---|---|---|---|---|
+| x86_64 | Default | 1 | EPYC 7763 | 310 s | 239 s | 1.30 |
+| x86_64 | Default | 4 | EPYC 7763 | 139 s | 107 s | 1.30 |
+| x86_64 | Fast | 1 | Xeon 6975P-C | 111 s | 76 s | 1.45 |
+| x86_64 | Fast | 4 | EPYC 9V45 | 38 s | 26 s | 1.44 |
+| aarch64 | Default | 1 | Neoverse-N2 | 215 s | 166 s | 1.30 |
+| aarch64 | Default | 4 | Neoverse-N2 | 58 s | 45 s | 1.27 |
+| aarch64 | Fast | 1 | Neoverse-V3 | 79 s | 54 s | 1.47 |
+| aarch64 | Fast | 4 | Neoverse-V3 | 22 s | 15 s | 1.42 |
+
+The ratio is the base median over this median. Per photograph it is 1.26 to 1.36 at `Default`
+and 1.42 to 1.56 at `Fast`. The output size moves by less than 0.25% per photograph.
+
 ## Earlier runs
 
 2026-11-23, main 49f2864 (old bench, 24 streams, 100 frames, `.yuv` written by av1-rs only):
