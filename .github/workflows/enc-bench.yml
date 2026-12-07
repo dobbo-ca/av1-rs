@@ -1,6 +1,13 @@
 name: enc-bench
 on:
   workflow_dispatch:
+    inputs:
+      base:
+        description: A branch, tag or full commit SHA to time against this one on the same runner (A/B, photo by photo; no aomenc)
+        default: ''
+      speeds:
+        description: 'Speeds to run, comma separated (default,fast,slow); empty = all three'
+        default: ''
   push: { branches: [main] }
 permissions:
   contents: read
@@ -10,9 +17,18 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: false
 jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    outputs:
+      speeds: ${{ steps.s.outputs.speeds }}
+    steps:
+      - id: s
+        env:
+          SPEEDS: ${{ github.event_name == 'push' && 'default' || inputs.speeds || 'default,fast,slow' }}
+        run: echo "speeds=[\"$(echo "$SPEEDS" | tr -d ' ' | sed 's/,/","/g')\"]" >> "$GITHUB_OUTPUT"
   # The encoder (tests/parity/bench.sh enc, docs/benchmarks.md): one job per architecture, speed
   # and thread count, because one 12 MP encode takes minutes. A push to main runs `default` only;
-  # a dispatch runs all three speeds. Each fetches the 8-bit photographs into its own builder's
+  # a dispatch runs the speeds of its `speeds` input (all three when empty). Each fetches the 8-bit photographs into its own builder's
   # cache mount. No cache export: the repository's Actions cache is full, so the jobs only read
   # the layers that bench.yml's `bench` and ci.yml's `quality` (ssimulacra2) export.
   enc:
@@ -20,13 +36,20 @@ jobs:
       fail-fast: false
       matrix:
         arch: [x86_64, arm64]
-        speed: ${{ github.event_name == 'push' && fromJSON('["default"]') || fromJSON('["default","fast","slow"]') }}
+        speed: ${{ fromJSON(needs.plan.outputs.speeds) }}
         threads: [1, 4]
+    needs: plan
     runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
     timeout-minutes: 355
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { lfs: false }
+      # The base of the A/B run: built in the image next to this commit (Dockerfile enc-bench).
+      - if: ${{ inputs.base != '' }}
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { ref: '${{ inputs.base }}', path: ab-base, lfs: false }
+      - if: ${{ inputs.base != '' }}
+        run: git -C ab-base rev-parse --short HEAD > ab-base/REV
       - name: Free disk
         run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc && df -h /
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
