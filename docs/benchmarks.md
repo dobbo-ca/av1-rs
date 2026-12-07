@@ -600,7 +600,7 @@ order alternating; median over the 5 photographs, seconds per image:
 | aarch64 | Fast | 1 | Neoverse-V3 | 79 s | 54 s | 1.47 |
 | aarch64 | Fast | 4 | Neoverse-V3 | 22 s | 15 s | 1.42 |
 
-The ratio is the base median over this median. Per photograph it is 1.26 to 1.36 at `Default`
+The ratio is the base median over this median. Per photograph it is 1.26 to 1.35 at `Default`
 and 1.42 to 1.56 at `Fast`. The output size moves by less than 0.25% per photograph.
 
 ## Earlier runs
