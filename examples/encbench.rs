@@ -182,9 +182,13 @@ fn run(dir: &str, speed: &str, threads: &str, out: Option<&str>) -> Result<(), S
         let name = p.file_stem().unwrap_or_default().to_string_lossy();
         photos.push((name.into_owned(), yuv));
     }
-    if photos.len() < MIN_PHOTOS {
+    // ENCBENCH_ONE (set): one photograph and no synthetic image, for the A/B run of
+    // tests/parity/bench.sh, which times each photograph on its own.
+    let one = std::env::var_os("ENCBENCH_ONE").is_some();
+    let min = if one { 1 } else { MIN_PHOTOS };
+    if photos.len() < min {
         return Err(format!(
-            "{} photographs of 11 to 13 MP in {dir}, need at least {MIN_PHOTOS}",
+            "{} photographs of 11 to 13 MP in {dir}, need at least {min}",
             photos.len()
         ));
     }
@@ -206,13 +210,15 @@ fn run(dir: &str, speed: &str, threads: &str, out: Option<&str>) -> Result<(), S
         secs.push(s);
         rates.push(rate);
     }
-    bench(
-        "synthetic",
-        "synthetic-4000x3000",
-        &synthetic(),
-        &opts,
-        &limits,
-    )?;
+    if !one {
+        bench(
+            "synthetic",
+            "synthetic-4000x3000",
+            &synthetic(),
+            &opts,
+            &limits,
+        )?;
+    }
     println!(
         "median {} {:.3} {:.4}",
         secs.len(),

@@ -32,6 +32,39 @@ if [ "${2:-}" = enc ]; then
   rm -rf $E; mkdir -p $E/obu "$REP"
   : > "$REP/failures.txt"
   enc_photos $E/y4m 2>> "$REP/failures.txt"
+  if command -v av1-encbench-base >/dev/null; then
+    # A/B (enc-bench.yml input `base`): each photograph encoded by the base build, then by this
+    # one (the same encbench.rs, ENCBENCH_ONE), so drift of the runner cancels. No aomenc.
+    : > $E/ab-base; : > $E/ab
+    n=0
+    for y in $E/y4m/*.y4m; do
+      n=$((n + 1))
+      { [ "$SPEED" != slow ] || [ $n -le 3 ]; } || break
+      for w in -base ""; do
+        rm -rf $E/one; mkdir $E/one; ln -s "$y" $E/one/
+        ENCBENCH_ONE=1 av1-encbench$w $E/one "$SPEED" "$T" > $E/one.txt || echo "encbench$w failed on $y" >> "$REP/failures.txt"
+        echo "encbench$w: $(grep '^photo ' $E/one.txt)"
+        grep '^photo ' $E/one.txt >> "$E/ab$([ -n "$w" ] && echo -base)"
+      done
+    done
+    {
+      echo "## av1-rs encoder A/B (information only)"
+      echo
+      echo "$ARCH, ${CPU:-unknown CPU}, $NT vCPU (nproc). Speed $SPEED, $T thread(s). Base $(cat /ab-base.rev) against this commit, same runner, each photograph encoded by the base and then by this build."
+      echo
+      echo "| photograph | base s | this s | base / this | base bytes | this bytes |"
+      echo "|---|---|---|---|---|---|"
+      awk 'function med(v, k,   i, j, x) { for (i = 2; i <= k; i++) { x = v[i]; for (j = i - 1; j >= 1 && v[j] > x; j--) v[j + 1] = v[j]; v[j + 1] = x } return v[int((k + 1) / 2)] }
+        FILENAME == ARGV[1] { bs[$2] = $4; bb[$2] = $6; next }
+        { k++; b[k] = bs[$2]; t[k] = $4; printf "| %s | %.3f | %.3f | %.3f | %d | %d |\n", $2, bs[$2], $4, (bs[$2] > 0 && $4 > 0 ? bs[$2] / $4 : 0), bb[$2], $6 }
+        END { mb = med(b, k); mt = med(t, k); printf "| median of %d | %.3f | %.3f | %.3f | | |\n", k, mb, mt, (mt > 0 ? mb / mt : 0) }' $E/ab-base $E/ab
+    } > "$REP/summary.md"
+    [ -s "$REP/failures.txt" ] && { echo; echo "WARNING: a command failed:"; sed 's/^/    /' "$REP/failures.txt"; } >> "$REP/summary.md"
+    cat "$REP/summary.md"
+    st=0; [ -s "$REP/failures.txt" ] && st=1
+    rm -rf $E
+    exit $st
+  fi
   { av1-encbench $E/y4m "$SPEED" "$T" $E/obu; echo $? > $E/status; } | tee "$REP/encbench.txt"
   st=$(cat $E/status)
   : > $E/aom
