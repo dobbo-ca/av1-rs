@@ -155,9 +155,10 @@ catch it.
   (not the mean), so most images pass with margin. The `Mono` table is set so that the same
   default `quality` gives alpha PSNR >= 45 dB at the 5th percentile.
 - **Speed presets:** `Speed::Slow`, `Default`, `Fast`. They change search depth only (partition
-  depth, modes tried, tx types tried), never the bitstream format. The luma mode search tries
-  every mode and angle delta at `Slow`; at `Default` and `Fast` it tries the 13 modes at angle
-  delta 0, then the non-zero deltas of the best 2 (`Default`) or 1 (`Fast`) directional modes.
+  depth, modes tried, tx types tried), never the bitstream format. The luma and chroma mode
+  searches try every mode and angle delta at `Slow`; at `Default` and `Fast` they try the 13
+  modes at angle delta 0, then the non-zero deltas of the best 2 (`Default`) or 1 (`Fast`)
+  directional modes. CFL is tried wherever it is allowed, at every speed.
 
 ## Verification
 
