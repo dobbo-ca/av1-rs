@@ -719,8 +719,8 @@ Per photograph the ratio is 1.30 to 1.49 at `Default` and 1.70 to 2.08 at `Fast`
 
 A/B run 48086902532 (dispatch, PR #102, `base` 51d8e32, `speeds` default,fast): `quantize`
 skips the division for coefficients inside the dead zone, the zero fills that `forward` and a
-full scan overwrite are gone, and the reconstruction SSE works on whole rows. The output bytes are the
-same. Each job encodes every photograph with both builds on the same runner, the order
+full scan overwrite are gone, and the reconstruction SSE works on whole rows. The output bytes
+are the same. Each job encodes every photograph with both builds on the same runner, the order
 alternating; median over the 5 photographs, seconds per image:
 
 | arch | speed | threads | CPU | base | this | base / this |
