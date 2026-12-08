@@ -19,7 +19,7 @@ use super::fdct::forward;
 use super::mode::{self, PlaneMode};
 use super::partition::{self, BlockDec, MAX_STEPS, Step};
 use super::quantize::quantize;
-use super::rdo::{lambda, rd_cost};
+use super::rdo::{self, lambda, rd_cost};
 use super::symbol::SymbolEncoder;
 use super::txfm::{self, MAX_TX_BLOCKS};
 use super::{Image, Speed};
@@ -787,6 +787,72 @@ impl<'a> TileEncoder<'a> {
             .collect()
     }
 
+    /// The ranking score of `m` for `plane` of the current block, whose `plane` must be one
+    /// transform block: its prediction into `CurrFrame` (as the first transform block of a
+    /// trial predicts it), then [`rdo::satd`] of the source minus it. Changes no context.
+    ///
+    /// # Errors
+    /// `Invalid` for a transform block above 64x64.
+    pub(crate) fn pred_satd(&mut self, plane: usize, m: PlaneMode) -> Result<u64, Error> {
+        let (sub_x, sub_y) = self.plane_subsampling(plane);
+        let tx_sz = ctx::get_tx_size(self.mi_size, plane, self.tx_size, sub_x, sub_y);
+        let (x, y) = (
+            (self.mi_col >> sub_x) * MI_SIZE,
+            (self.mi_row >> sub_y) * MI_SIZE,
+        );
+        self.predict(plane, x, y, tx_sz, false, false, m);
+        let (w, h) = (TX_WIDTH[tx_sz], TX_HEIGHT[tx_sz]);
+        self.load_residual(plane, x, y, w, h)?;
+        Ok(rdo::satd(
+            self.rd.resid.get(..w * h).unwrap_or_default(),
+            w,
+            h,
+        ))
+    }
+
+    /// Writes the source minus the prediction in `CurrFrame` of the `w` x `h` block at
+    /// (`start_x`, `start_y`) of `plane` to the residual scratch, rows packed; 0 outside the
+    /// image.
+    ///
+    /// # Errors
+    /// `Invalid` for a block above 64x64.
+    fn load_residual(
+        &mut self,
+        plane: usize,
+        start_x: usize,
+        start_y: usize,
+        w: usize,
+        h: usize,
+    ) -> Result<(), Error> {
+        let (sub_x, sub_y) = self.plane_subsampling(plane);
+        let pw = (self.img.width as usize + sub_x) >> sub_x;
+        let ph = (self.img.height as usize + sub_y) >> sub_y;
+        let (src, src_stride) = (self.img.planes[plane], self.img.strides[plane]);
+        let fp = &self.fs.curr_frame[plane];
+        let Some(resid) = self.rd.resid.get_mut(..w * h) else {
+            return Err(Error::Invalid("transform block above 64x64"));
+        };
+        // The loop below writes every residual of a block inside the image; outside it they
+        // are 0.
+        if start_x + w > pw || start_y + h > ph {
+            resid.fill(0);
+        }
+        for (i, row) in resid
+            .chunks_exact_mut(w)
+            .take(h.min(ph.saturating_sub(start_y)))
+            .enumerate()
+        {
+            let y = start_y + i;
+            for (j, r) in row.iter_mut().take(pw.saturating_sub(start_x)).enumerate() {
+                let x = start_x + j;
+                let pred = fp.px.get(y * fp.stride + x).copied().unwrap_or(0);
+                let s = src.get(y * src_stride + x).copied().unwrap_or(pred);
+                *r = i32::from(s) - i32::from(pred);
+            }
+        }
+        Ok(())
+    }
+
     /// The residual of a transform block at (`start_x`, `start_y`) of `plane`, predicted in
     /// `CurrFrame`: the forward transform of type `tx_type` (`PlaneTxType`) of the source minus
     /// the prediction (0 outside the image), quantization, the cost of `coeffs( )` and, when
@@ -813,7 +879,7 @@ impl<'a> TileEncoder<'a> {
         let pw = (self.img.width as usize + sub_x) >> sub_x;
         let ph = (self.img.height as usize + sub_y) >> sub_y;
         let (src, src_stride) = (self.img.planes[plane], self.img.strides[plane]);
-        let fp = &self.fs.curr_frame[plane];
+        self.load_residual(plane, start_x, start_y, w, h)?;
         let n = w.min(32) * h.min(32);
         let rd = &mut *self.rd;
         let (Some(resid), Some(coefs), Some(quant)) = (
@@ -823,24 +889,6 @@ impl<'a> TileEncoder<'a> {
         ) else {
             return Err(Error::Invalid("transform block above 64x64"));
         };
-        // The loop below writes every residual of a block inside the image; outside it they
-        // are 0.
-        if start_x + w > pw || start_y + h > ph {
-            resid.fill(0);
-        }
-        for (i, row) in resid
-            .chunks_exact_mut(w)
-            .take(h.min(ph.saturating_sub(start_y)))
-            .enumerate()
-        {
-            let y = start_y + i;
-            for (j, r) in row.iter_mut().take(pw.saturating_sub(start_x)).enumerate() {
-                let x = start_x + j;
-                let pred = fp.px.get(y * fp.stride + x).copied().unwrap_or(0);
-                let s = src.get(y * src_stride + x).copied().unwrap_or(pred);
-                *r = i32::from(s) - i32::from(pred);
-            }
-        }
 
         let fh = self.fh;
         let bit_depth = self.seq.bit_depth;
