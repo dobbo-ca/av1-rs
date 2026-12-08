@@ -712,6 +712,13 @@ As built, Step 1 (deviations and choices the text above leaves open):
   `load_residual` subtracts whole row slices. A/B run 48052457776 against 7f11bc7, same runner
   per job, median of 5 photographs at 12 MP: `Default` 1.28 to 1.38 times faster (x86_64 EPYC
   7763 167 s to 131 s with 1 thread, EPYC 9V74 79 s to 57 s with 4), `Fast` 1.46 to 1.53.
+- Transform type search reuse (same bytes): `txfm::search_type` saves the winner's w×h luma
+  pixels and its four context spans and writes them back after the loop, so `transform_block`
+  skips the second `code_residual`. `search_luma` skips its last pass unless the modes are
+  fixed, because the depth-0 trial of `search_tx` codes the same block again. A/B run
+  48068683479 against 57be71a, same runner per job, median of 5 photographs at 12 MP:
+  `Default` 1.08 to 1.09 times faster (x86_64 EPYC 7763 131 s to 121 s with 1 thread, Xeon
+  6975P-C 43 s to 39 s with 4), `Fast` 1.04 to 1.06.
 
 ### Task 12: Fuzz target and docs
 
