@@ -11,7 +11,8 @@ const ROUND_INTRA_Q8: i64 = 85;
 /// Quantizes the `Dequant`-domain values `coefs` (layout of `Quant[ ]`, see
 /// `crate::enc::fdct::forward`) of a transform block of size `tx_sz` with the quantizers
 /// `dc_q` (position 0) and `ac_q`, so that `Dequant` of each level is near its value:
-/// `level = ( |c| << dqShift + offset ) / q`. Writes every position of `scan` in `out` and
+/// `level = ( |c| << dqShift + offset ) / q`, which is 0 (no division) when
+/// `|c| << dqShift < q - offset`. Writes every position of `scan` in `out` and
 /// returns `eob`, one past the scan index of the last nonzero level (0 when all are zero).
 /// Positions outside `coefs` or `out` are skipped.
 pub(crate) fn quantize(
@@ -30,7 +31,14 @@ pub(crate) fn quantize(
             continue;
         };
         let q = i64::from(if pos == 0 { dc_q } else { ac_q }).max(1);
-        let level = ((i64::from(v).abs() << shift) + ((q * ROUND_INTRA_Q8) >> 8)) / q;
+        let a = i64::from(v).abs() << shift;
+        let off = (q * ROUND_INTRA_Q8) >> 8;
+        // The level is 0 exactly when `a + off < q`: no division then.
+        if a < q - off {
+            *o = 0;
+            continue;
+        }
+        let level = (a + off) / q;
         *o = (if v < 0 { -level } else { level }) as i32;
         if level != 0 {
             eob = c + 1;
