@@ -688,6 +688,24 @@ As built, Step 1 (deviations and choices the text above leaves open):
   never-cleared scratch across all calls. A/B run 47982544279 against 789671c, same runner per
   job, median of 5 photographs at 12 MP: `Default` 1.06 to 1.10 times faster (x86_64 EPYC 7763
   107 s to 97 s with 4 threads; Xeon 6975P-C 179 s to 169 s with 1), `Fast` 1.04 to 1.06.
+- SATD mode ranking (changes bytes at `Default` and `Fast`; `Slow` unchanged): `staged_search`
+  takes the same 25 or 19 candidates (13 below 8x8) but scores them first (`rdo::satd_cost`:
+  the SATD of the prediction, 8x8 or 4x4 Hadamard tiles, plus `sqrt( lambda ) / 2` per bit of
+  the mode rate) and runs the full RD trial only on `DC_PRED` and the 5 (`Default`) or 2
+  (`Fast`) other candidates of least score. Stage 2 refines the directional modes of least
+  score. Luma is one transform block in the search; chroma is ranked where each plane is one
+  transform block (the 4:4:4 blocks with a side of 64 try every candidate in full). CFL is
+  still tried in full. Every score comes before every full trial, so the luma re-pass skip
+  holds. `luma_trials_follow_speed` pins 61 / 6 / 3 / 1 full trials and 24 / 18 scores and the
+  order of the full trials; `chroma_trials_follow_speed` pins 62 / 7 / 4 / 1 on a 32x32 4:4:4
+  block and 25 / 19 on a 64x64 one. Quality run 48004027163: every gate passes. Against run
+  47910068054 the p5 moved by -0.29 (8-bit 4:2:0, 81.29 to 81.00) to +0.04; 10-bit 4:4:4, the
+  tightest, 80.95 to 80.81. Bits per pixel fell in every row (by up to 0.013), and the bytes
+  against aomenc at the same score moved from -0.7% to +0.7% (8-bit 4:2:0 0.962 to 0.955, 8-bit
+  4:4:4 0.954 to 0.961). A/B run 48004030953 against 3bd3999, same runner per job, median of 5
+  photographs at 12 MP: `Default` 1.23 to 1.33 times faster (x86_64 Xeon 6975P-C 169 s to 135 s
+  with 1 thread, EPYC 9V74 75 s to 61 s with 4), `Fast` 1.44 to 1.47; the output 0.26% to
+  0.88% smaller.
 
 ### Task 12: Fuzz target and docs
 
