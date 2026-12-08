@@ -31,39 +31,65 @@ pub(crate) fn rd_cost(sse: u64, rate: u32, lambda: u64) -> u64 {
 /// tile when a side is 4, with the 4x4 sums doubled, so both are 8 times the sum over the
 /// orthonormal transform. Missing samples count as 0.
 pub(crate) fn satd(r: &[i32], w: usize, h: usize) -> u64 {
-    let n = if w.min(h) >= 8 { 8 } else { 4 };
+    if w.min(h) >= 8 {
+        satd_tiles::<8>(r, w, h)
+    } else {
+        satd_tiles::<4>(r, w, h).saturating_mul(2)
+    }
+}
+
+/// The sum over the `N` x `N` tiles of `r` (`w` x `h`, rows packed) of the absolute values of
+/// their unnormalized 2-D Walsh-Hadamard transforms.
+fn satd_tiles<const N: usize>(r: &[i32], w: usize, h: usize) -> u64 {
     let mut sum = 0u64;
-    for ty in (0..h).step_by(n) {
-        for tx in (0..w).step_by(n) {
-            let mut t = [0i32; 64];
-            for i in 0..n {
-                for j in 0..n {
-                    t[i * n + j] = r.get((ty + i) * w + tx + j).copied().unwrap_or(0);
+    for ty in (0..h).step_by(N) {
+        for tx in (0..w).step_by(N) {
+            let mut t = [[0i32; N]; N];
+            for (i, row) in t.iter_mut().enumerate() {
+                let at = (ty + i) * w + tx;
+                match r.get(at..at + N) {
+                    Some(s) => row.copy_from_slice(s),
+                    None => {
+                        for (k, v) in row.iter_mut().enumerate() {
+                            *v = r.get(at + k).copied().unwrap_or(0);
+                        }
+                    }
                 }
             }
-            for i in 0..n {
-                hadamard(&mut t, i * n, 1, n);
+            // The columns, then (transposed) the rows: the sum of the absolute values does not
+            // depend on the order of the outputs.
+            hadamard(&mut t);
+            let mut u = [[0i32; N]; N];
+            for (i, row) in t.iter().enumerate() {
+                for (j, &v) in row.iter().enumerate() {
+                    u[j][i] = v;
+                }
             }
-            for j in 0..n {
-                hadamard(&mut t, j, n, n);
-            }
-            let s: u64 = t[..n * n].iter().map(|v| u64::from(v.unsigned_abs())).sum();
-            sum = sum.saturating_add(if n == 4 { 2 * s } else { s });
+            hadamard(&mut u);
+            let s: u64 = u
+                .iter()
+                .flatten()
+                .map(|v| u64::from(v.unsigned_abs()))
+                .sum();
+            sum = sum.saturating_add(s);
         }
     }
     sum
 }
 
-/// The unnormalized Walsh-Hadamard transform, in place, of the `n` values of `t` at `start`,
-/// `start + stride`, ...
-fn hadamard(t: &mut [i32; 64], start: usize, stride: usize, n: usize) {
+/// The unnormalized Walsh-Hadamard transform of length `N` along the first index of `t`, each
+/// of the `N` columns at once.
+fn hadamard<const N: usize>(t: &mut [[i32; N]; N]) {
     let mut len = 1;
-    while len < n {
-        for i in (0..n).filter(|i| i & len == 0) {
-            let (a, b) = (start + i * stride, start + (i + len) * stride);
-            let (x, y) = (t[a], t[b]);
-            t[a] = x + y;
-            t[b] = x - y;
+    while len < N {
+        for i in 0..N {
+            if i & len == 0 {
+                let (a, b) = (t[i], t[i + len]);
+                for k in 0..N {
+                    t[i][k] = a[k] + b[k];
+                    t[i + len][k] = a[k] - b[k];
+                }
+            }
         }
         len *= 2;
     }

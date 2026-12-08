@@ -706,6 +706,12 @@ As built, Step 1 (deviations and choices the text above leaves open):
   photographs at 12 MP: `Default` 1.23 to 1.33 times faster (x86_64 Xeon 6975P-C 169 s to 135 s
   with 1 thread, EPYC 9V74 75 s to 61 s with 4), `Fast` 1.44 to 1.47; the output 0.26% to
   0.88% smaller.
+- Faster SATD (same bytes): `rdo::satd` keeps each 8x8 or 4x4 tile as rows of `[i32; N]` and
+  runs fixed-length butterflies across the rows (they vectorize), transposes and runs them
+  again; the sum of the absolute values does not depend on the order of the outputs.
+  `load_residual` subtracts whole row slices. A/B run 48052457776 against 7f11bc7, same runner
+  per job, median of 5 photographs at 12 MP: `Default` 1.28 to 1.38 times faster (x86_64 EPYC
+  7763 167 s to 131 s with 1 thread, EPYC 9V74 79 s to 57 s with 4), `Fast` 1.46 to 1.53.
 
 ### Task 12: Fuzz target and docs
 
