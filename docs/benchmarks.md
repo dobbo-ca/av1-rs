@@ -603,6 +603,28 @@ order alternating; median over the 5 photographs, seconds per image:
 The ratio is the base median over this median. Per photograph it is 1.26 to 1.35 at `Default`
 and 1.42 to 1.56 at `Fast`. The output size moves by less than 0.25% per photograph.
 
+### Forward transform scratch
+
+A/B run 47982544279 (dispatch, PR #97, commit ea4a37c, `base` 789671c, `speeds` default,fast):
+the forward transform keeps its intermediate rows in the tile's scratch and permutes in place,
+instead of zeroing 16 KB and copying 512 bytes per row on every call. Each job encodes every
+photograph with both builds on the same runner, the order alternating; median over the 5
+photographs, seconds per image:
+
+| arch | speed | threads | CPU | base | this | base / this |
+|---|---|---|---|---|---|---|
+| x86_64 | Default | 1 | Xeon 6975P-C | 179 s | 169 s | 1.06 |
+| x86_64 | Default | 4 | EPYC 7763 | 107 s | 97 s | 1.10 |
+| x86_64 | Fast | 1 | EPYC 9V74 | 80 s | 77 s | 1.05 |
+| x86_64 | Fast | 4 | Xeon 6975P-C | 33 s | 32 s | 1.04 |
+| aarch64 | Default | 1 | Neoverse-N2 | 165 s | 150 s | 1.10 |
+| aarch64 | Default | 4 | Neoverse-N2 | 45 s | 41 s | 1.10 |
+| aarch64 | Fast | 1 | Neoverse-N2 | 70 s | 66 s | 1.06 |
+| aarch64 | Fast | 4 | Neoverse-N2 | 20 s | 19 s | 1.05 |
+
+Per photograph the ratio is 1.05 to 1.13 at `Default` and 1.02 to 1.07 at `Fast`. The output
+bytes are the same for every photograph.
+
 ## Earlier runs
 
 2026-11-23, main 49f2864 (old bench, 24 streams, 100 frames, `.yuv` written by av1-rs only):
