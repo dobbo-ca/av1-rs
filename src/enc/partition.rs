@@ -270,12 +270,14 @@ fn candidates(
             PARTITION_VERT_4,
             PARTITION_SPLIT,
         ],
-        (true, true) => &[
+        (true, true) if speed == Speed::Slow => &[
             PARTITION_NONE,
             PARTITION_HORZ,
             PARTITION_VERT,
             PARTITION_SPLIT,
         ],
+        // `Default` and `Fast` try no rectangular partition inside the frame.
+        (true, true) => &[PARTITION_NONE, PARTITION_SPLIT],
         (false, true) => &[PARTITION_HORZ, PARTITION_SPLIT],
         (true, false) => &[PARTITION_VERT, PARTITION_SPLIT],
         (false, false) => &[PARTITION_SPLIT],
@@ -535,7 +537,8 @@ mod tests {
     /// (`Default`) or 16 (`Fast`), except the one forced partition when nothing else fits; the
     /// syntax allows each candidate there; `Slow` alone tries the A, B and 4-way partitions.
     /// The expected counts pin each rule: inside the frame a 64x64 has 10 candidates at
-    /// `Slow`, 4 at `Default` and `Fast`; a 16x16 has 10, 4 and 1; an 8x8 has 4, 1 and 1.
+    /// `Slow`, 2 (no rectangle) at `Default` and `Fast`; a 16x16 has 10, 2 and 1; an 8x8 has 4, 1
+    /// and 1.
     #[test]
     fn candidates_follow_speed() {
         let side = |b: usize| BLOCK_WIDTH[b].min(BLOCK_HEIGHT[b]);
@@ -569,9 +572,16 @@ mod tests {
                             (Speed::Slow, _) => 10,
                             (Speed::Default, BLOCK_8X8) | (Speed::Fast, BLOCK_8X8) => 1,
                             (Speed::Fast, BLOCK_16X16) => 1,
-                            _ => 4,
+                            _ => 2,
                         };
                         assert_eq!(n, want, "{speed:?} {b}: {parts:?}");
+                        if speed != Speed::Slow {
+                            assert!(
+                                !parts.contains(&PARTITION_HORZ)
+                                    && !parts.contains(&PARTITION_VERT),
+                                "{speed:?} {b}: {parts:?}"
+                            );
+                        }
                         // Every single candidate inside the frame is NONE, forced or not.
                         if n == 1 {
                             assert_eq!(parts, &[PARTITION_NONE], "{speed:?} {b}");
