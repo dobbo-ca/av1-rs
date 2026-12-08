@@ -924,12 +924,12 @@ fn fnv1a(b: &[u8]) -> u64 {
 #[test]
 fn same_bytes_every_cpu() {
     const WANT: [u64; 6] = [
-        0x5d47_e161_ee9b_51c0,
-        0x7d6c_3e33_3345_f006,
-        0x5c40_176d_c773_11a9,
-        0xd3b8_1262_20fb_bd78,
-        0x9257_9ec1_40d8_f654,
-        0xc00a_e4f8_bc06_2b24,
+        0xbd5f_a572_53bc_db9b,
+        0x4bff_bcd7_ef60_aa0e,
+        0x32e4_52ec_aa31_1811,
+        0xa2a2_4d18_2209_2bdc,
+        0xe98e_215d_0453_0c84,
+        0x7e02_95d6_bc35_4b56,
     ];
     let mut got = Vec::new();
     for layout in LAYOUTS {

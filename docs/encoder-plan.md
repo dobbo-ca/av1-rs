@@ -360,9 +360,10 @@ As built (deviations and choices the text above leaves open):
 - The speeds as block sides: `Default` tries NONE, HORZ, VERT, SPLIT and keeps every block side
   at 8 or more (so an 8x8 is not split, and HORZ / VERT reach 16x8 and 8x16); `Fast` keeps sides
   of 16 or more; `Slow` allows sides of 4 (down to 4x4) and adds the A, B and 4-way partitions
-  from 16x16 up. (Since PR #100 `Default` and `Fast` try only NONE and SPLIT inside the frame;
-  see the last bullet of Task 11.) At the frame edge only what the syntax allows is tried (HORZ or SPLIT, VERT or
-  SPLIT, or the implied SPLIT); where no candidate fits the speed, the forced one is taken.
+  from 16x16 up. (Since PR #100 `Fast` tries only NONE and SPLIT inside the frame, and
+  `Default` tries HORZ and VERT only where `rect_gate` lets them; see the last bullet of Task
+  11.) At the frame edge only what the syntax allows is tried (HORZ or SPLIT, VERT or SPLIT, or
+  the implied SPLIT); where no candidate fits the speed, the forced one is taken.
 - The luma mode is searched at the largest transform with `DCT_DCT` (as in Task 7), then the
   transform depth (0 to 2, with the `tx_depth` symbol cost) and, per luma transform block in
   coding order, the type, for that mode only: not a joint search of mode, size and type.
@@ -720,6 +721,18 @@ As built, Step 1 (deviations and choices the text above leaves open):
   48068683479 against 57be71a, same runner per job, median of 5 photographs at 12 MP:
   `Default` 1.08 to 1.09 times faster (x86_64 EPYC 7763 131 s to 121 s with 1 thread, Xeon
   6975P-C 43 s to 39 s with 4), `Fast` 1.04 to 1.06.
+- Gated rectangular partitions: `Fast` tries only NONE and SPLIT inside the frame. `Default`
+  tries NONE, then SPLIT, then HORZ and VERT only where `rect_gate` lets them: SPLIT costs at
+  most 50% more than NONE (`RECT_MARGIN` 500 per mille) and each quarter of the split is one
+  NONE block (`RECT_LEAF`). Ties keep the old order NONE, HORZ, VERT, SPLIT; with the gate
+  always open the hashes equal those before. A sweep of the gate (margin 0, 10%, 25%, 50%; with
+  and without the quarter test) against 57be71a gave the bytes against aomenc at the same
+  score; this point moved them by +0.3% (8-bit 4:2:0, 0.955 to 0.958), -0.7% (8-bit 4:4:4),
+  +0.6% (10-bit 4:2:0, 10 images) and +0.4% (10-bit 4:4:4), and every gate passes with the
+  tightest p5 80.90 (10-bit 4:4:4). Without HORZ / VERT at `Default` the bytes were 1.4% to
+  2.9% larger. A/B run 48082216761 against 57be71a, median of 5 photographs at 12 MP:
+  `Default` 1.38 to 1.44 times faster (x86_64 EPYC 7763 131 s to 91 s with 1 thread, Xeon
+  6975P-C 42 s to 29 s with 4); A/B run 48066701729, `Fast` 1.73 to 2.05.
 
 ### Task 12: Fuzz target and docs
 

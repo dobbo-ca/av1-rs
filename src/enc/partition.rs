@@ -354,9 +354,9 @@ fn rect_gate(none: u64, split: u64, leaf: bool) -> bool {
 }
 
 /// See [`rect_gate`].
-const RECT_MARGIN: u64 = 0;
+const RECT_MARGIN: u64 = 500;
 /// See [`rect_gate`].
-const RECT_LEAF: bool = false;
+const RECT_LEAF: bool = true;
 
 /// What a trial changes in the area of a block, saved so that it can be put back: the mode
 /// info arrays of the frame state the context derivations read, the above and left
