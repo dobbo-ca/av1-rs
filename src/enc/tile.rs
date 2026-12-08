@@ -843,6 +843,16 @@ impl<'a> TileEncoder<'a> {
             .enumerate()
         {
             let y = start_y + i;
+            let n = w.min(pw.saturating_sub(start_x));
+            let (p0, s0) = (y * fp.stride + start_x, y * src_stride + start_x);
+            if let (Some(p), Some(s), Some(row)) =
+                (fp.px.get(p0..p0 + n), src.get(s0..s0 + n), row.get_mut(..n))
+            {
+                for ((r, &p), &s) in row.iter_mut().zip(p).zip(s) {
+                    *r = i32::from(s) - i32::from(p);
+                }
+                continue;
+            }
             for (j, r) in row.iter_mut().take(pw.saturating_sub(start_x)).enumerate() {
                 let x = start_x + j;
                 let pred = fp.px.get(y * fp.stride + x).copied().unwrap_or(0);
