@@ -8,11 +8,11 @@
 //! back and coded from that list. Ties go to the earlier partition (`PARTITION_NONE` first,
 //! `PARTITION_SPLIT` last), so the search is deterministic.
 //!
-//! The partitions tried depend on `Speed`: `Default` keeps every block side at 8 or more (from
-//! 64x64 down to 8x8, with `PARTITION_HORZ` and `PARTITION_VERT` down to 16x8 and 8x16),
-//! `Fast` at 16 or more, and `Slow` adds the 4-sample sides (down to 4x4) and
-//! `PARTITION_HORZ_A` / `_B`, `PARTITION_VERT_A` / `_B`, `PARTITION_HORZ_4` and
-//! `PARTITION_VERT_4`. At the frame edge the syntax allows only the split, or the split and
+//! The partitions tried depend on `Speed`: `Default` keeps every block side at 8 or more (the
+//! squares from 64x64 down to 8x8: `PARTITION_NONE` and `PARTITION_SPLIT` only inside the
+//! frame), `Fast` at 16 or more, and `Slow` adds `PARTITION_HORZ` and `PARTITION_VERT`, the
+//! 4-sample sides (down to 4x4) and `PARTITION_HORZ_A` / `_B`, `PARTITION_VERT_A` / `_B`,
+//! `PARTITION_HORZ_4` and `PARTITION_VERT_4`. At the frame edge the syntax allows only the split, or the split and
 //! the one partition whose first half is inside (spec 5.11.4).
 
 use super::Speed;
