@@ -63,6 +63,8 @@ struct ResidScratch {
     resid: [i32; 64 * 64],
     coefs: [i32; QUANT_LEN],
     quant: [i32; QUANT_LEN],
+    /// The intermediate rows of `forward`.
+    mid: [[i64; 64]; 32],
 }
 
 /// The state of the encode of one tile.
@@ -214,6 +216,7 @@ impl<'a> TileEncoder<'a> {
                 resid: [0; 64 * 64],
                 coefs: [0; QUANT_LEN],
                 quant: [0; QUANT_LEN],
+                mid: [[0; 64]; 32],
             }),
             mi_row_start,
             mi_row_end,
@@ -853,7 +856,7 @@ impl<'a> TileEncoder<'a> {
             tx_type,
         );
         coefs.fill(0);
-        forward(tx_type, tx_sz, bit_depth, resid, coefs);
+        forward(tx_type, tx_sz, bit_depth, resid, coefs, &mut rd.mid);
         quant.fill(0);
         let eob = quantize(
             coefs,

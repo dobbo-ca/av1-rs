@@ -228,17 +228,21 @@ fn fwd_dct(t: &mut [i64; 64], n: u32) {
             bt(t, 32 + i, 63 - i, 63 - 4 * brev(4, i), false);
         }
     }
-    // `dct_permute` is an involution: its own transpose.
-    let copy = *t;
+    // `dct_permute` is an involution: its own transpose, applied in place by swapping each pair
+    // once.
     for i in 0..(1i32 << n) {
-        t[(i & 63) as usize] = copy[(brev(n, i) & 63) as usize];
+        let j = brev(n, i);
+        if i < j {
+            t.swap((i & 63) as usize, (j & 63) as usize);
+        }
     }
 }
 
 /// Transpose of `transform::adst_in_permute` (`t[ i ] = copy[ idx( i ) ]`), `n` is 3 or 4.
 fn adst_in_permute_t(t: &mut [i64; 64], n: u32) {
     let n0 = 1usize << n;
-    let copy = *t;
+    let mut copy = [0i64; 16];
+    copy.copy_from_slice(&t[..16]);
     for (i, &v) in copy.iter().enumerate().take(n0) {
         let idx = if i & 1 == 1 { i - 1 } else { n0 - i - 1 };
         t[idx & 63] = v;
@@ -249,7 +253,8 @@ fn adst_in_permute_t(t: &mut [i64; 64], n: u32) {
 /// 3 or 4.
 fn adst_out_permute_t(t: &mut [i64; 64], n: u32) {
     let n0 = 1usize << n;
-    let copy = *t;
+    let mut copy = [0i64; 16];
+    copy.copy_from_slice(&t[..16]);
     for (i, &v) in copy.iter().enumerate().take(n0) {
         let a = (i >> 3) & 1;
         let b = ((i >> 2) & 1) ^ ((i >> 3) & 1);
@@ -368,7 +373,17 @@ fn fwd_1d(t: &mut [i64; 64], kind: Kind, n: u32) {
 /// rotation preserves the norm and each Hadamard level grows it by `sqrt( 2 )`, so the column
 /// pass stays below `2^34` and the row pass below `2^40`, with rotation sums below `2^53`: all
 /// in `i64`, and `|y| + den / 2` fits `u64`.
-pub(crate) fn forward(tx_type: usize, tx_sz: usize, bit_depth: u8, src: &[i32], out: &mut [i32]) {
+///
+/// `mid` is scratch, kept by the caller across calls: the column pass writes the part the row
+/// pass reads (`th` rows of `w` values), so it needs no zeroing.
+pub(crate) fn forward(
+    tx_type: usize,
+    tx_sz: usize,
+    bit_depth: u8,
+    src: &[i32],
+    out: &mut [i32],
+    mid: &mut [[i64; 64]; 32],
+) {
     let Some(p) = Plan::new(tx_sz, tx_type, false, u32::from(bit_depth), 1, 1) else {
         return;
     };
@@ -388,7 +403,6 @@ pub(crate) fn forward(tx_type: usize, tx_sz: usize, bit_depth: u8, src: &[i32], 
         return;
     }
     // The column pass: mid[ k ] = (M_h^T r)[ k ] * 2^FRAC for the coded rows k.
-    let mut mid = [[0i64; 64]; 32];
     let mut t = [0i64; 64];
     for j in 0..w {
         for (v, row) in t.iter_mut().zip(src.chunks_exact(w).take(h)) {
@@ -417,11 +431,10 @@ pub(crate) fn forward(tx_type: usize, tx_sz: usize, bit_depth: u8, src: &[i32], 
         (1 << (shift - 1), shift)
     };
     let lim = 1i64 << (7 + bit_depth);
-    // The row pass on the coded rows, keeping the coded `tw` outputs, then the scale.
-    for (m, ok) in mid.iter().zip(out.chunks_exact_mut(tw)).take(th) {
-        let mut t = *m;
-        fwd_1d(&mut t, p.row_kind, p.log2_w);
-        for (o, &y) in ok.iter_mut().zip(&t) {
+    // The row pass, in place on the coded rows, keeping the coded `tw` outputs, then the scale.
+    for (m, ok) in mid.iter_mut().zip(out.chunks_exact_mut(tw)).take(th) {
+        fwd_1d(m, p.row_kind, p.log2_w);
+        for (o, &y) in ok.iter_mut().zip(m.iter()) {
             let a = (y.unsigned_abs() + half) >> pow;
             let q = (if p.rect { a / 2896 } else { a }) as i64;
             let d = if y < 0 { -q } else { q };
@@ -519,10 +532,12 @@ mod tests {
     /// pattern that maximises one coefficient (DC, the last coded one and random ones), and on
     /// random residuals from a fixed seed: small ones (rounding halves) and uniform ones over the
     /// whole range. Every coded position is compared (`got` starts as a sentinel), so this also
-    /// checks that `forward` writes the whole coded region.
+    /// checks that `forward` writes the whole coded region. One `mid` scratch, never cleared,
+    /// serves every call, as in the encoder.
     #[test]
     fn forward_close_to_reference() {
         let mut rng = XorShift(0x5eed_fdc7);
+        let mut mid = [[0x5555i64; 64]; 32];
         let (mut exact, mut total) = (0usize, 0usize);
         for tx_sz in 0..TX_SIZES_ALL {
             let (w, h) = (TX_WIDTH[tx_sz], TX_HEIGHT[tx_sz]);
@@ -561,7 +576,7 @@ mod tests {
                         }
                         let mut got = vec![0x5555; tw * th];
                         let mut want = got.clone();
-                        forward(tx_type, tx_sz, bd, &src, &mut got);
+                        forward(tx_type, tx_sz, bd, &src, &mut got, &mut mid);
                         reference::forward(tx_type, tx_sz, bd, &src, &mut want);
                         for (i, (&got, &want)) in got.iter().zip(&want).enumerate() {
                             assert!(
@@ -587,7 +602,14 @@ mod tests {
     #[test]
     fn forward_skips_non_intra_kinds() {
         let mut out = [0x5555; 1024];
-        forward(ADST_ADST, TX_32X32, 8, &[0; 1024], &mut out);
+        forward(
+            ADST_ADST,
+            TX_32X32,
+            8,
+            &[0; 1024],
+            &mut out,
+            &mut [[0; 64]; 32],
+        );
         assert!(out.iter().all(|&v| v == 0x5555));
     }
 
@@ -620,6 +642,7 @@ mod tests {
     #[test]
     fn forward_inverse_round_trip() {
         let mut rng = XorShift(0xf0d7);
+        let mut mid = [[0x5555i64; 64]; 32];
         for tx_sz in 0..TX_SIZES_ALL {
             let (w, h) = (TX_WIDTH[tx_sz], TX_HEIGHT[tx_sz]);
             let (tw, th) = (w.min(32), h.min(32));
@@ -644,7 +667,7 @@ mod tests {
                     };
                     let resid: Vec<i32> = src.iter().zip(&pred).map(|(s, p)| s - p).collect();
                     let mut coefs = vec![0i32; tw * th];
-                    forward(tx_type, tx_sz, bd as u8, &resid, &mut coefs);
+                    forward(tx_type, tx_sz, bd as u8, &resid, &mut coefs, &mut mid);
                     let mut quant = vec![0i32; tw * th];
                     quantize(&coefs, &mut quant, 1, 1, tx_sz, get_scan(tx_sz, tx_type));
                     let mut px: Vec<u16> = pred.iter().map(|&v| v as u16).collect();
