@@ -922,17 +922,19 @@ impl<'a> TileEncoder<'a> {
             tx_sz,
             tx_type,
         );
-        coefs.fill(0);
-        forward(tx_type, tx_sz, bit_depth, resid, coefs, &mut rd.mid);
-        quant.fill(0);
-        let eob = quantize(
-            coefs,
-            quant,
-            p.dc_q,
-            p.ac_q,
-            tx_sz,
-            get_scan(tx_sz, tx_type),
-        );
+        // `forward` writes all of `coefs` unless it refuses the size or type (then it writes
+        // nothing and the levels are all 0).
+        if !forward(tx_type, tx_sz, bit_depth, resid, coefs, &mut rd.mid) {
+            coefs.fill(0);
+        }
+        // `quantize` writes every position of a scan, and a scan of `n` entries is a
+        // permutation of `0..n`; only a scan of another length (the 16x4 fallback of
+        // `get_scan` for a 1D type the size has no table for) leaves levels to clear.
+        let scan = get_scan(tx_sz, tx_type);
+        if scan.len() != n {
+            quant.fill(0);
+        }
+        let eob = quantize(coefs, quant, p.dc_q, p.ac_q, tx_sz, scan);
 
         let (x4, y4, w4, h4) = (start_x >> 2, start_y >> 2, w >> 2, h >> 2);
         let max_x4 = self.fs.mi_cols >> sub_x;
@@ -995,13 +997,31 @@ impl<'a> TileEncoder<'a> {
         }
         let fp = &self.fs.curr_frame[plane];
         let mut sse = 0u64;
+        let cols = w.min(pw.saturating_sub(start_x));
         for y in start_y..(start_y + h).min(ph) {
-            for x in start_x..(start_x + w).min(pw) {
-                let r = fp.px.get(y * fp.stride + x).copied().unwrap_or(0);
-                let s = src.get(y * src_stride + x).copied().unwrap_or(r);
-                let d = u64::from(r.abs_diff(s));
-                sse = sse.saturating_add(d * d);
-            }
+            let (p0, s0) = (y * fp.stride + start_x, y * src_stride + start_x);
+            // A row is at most 64 samples of `d < 2^12`, so its sum stays below `2^30`: no
+            // overflow within a row, and the sum over rows saturates.
+            let row = if let (Some(r), Some(s)) = (fp.px.get(p0..p0 + cols), src.get(s0..s0 + cols))
+            {
+                r.iter()
+                    .zip(s)
+                    .map(|(&r, &s)| {
+                        let d = u64::from(r.abs_diff(s));
+                        d * d
+                    })
+                    .sum::<u64>()
+            } else {
+                let mut row = 0u64;
+                for x in start_x..start_x + cols {
+                    let r = fp.px.get(y * fp.stride + x).copied().unwrap_or(0);
+                    let s = src.get(y * src_stride + x).copied().unwrap_or(r);
+                    let d = u64::from(r.abs_diff(s));
+                    row = row.saturating_add(d * d);
+                }
+                row
+            };
+            sse = sse.saturating_add(row);
         }
         Ok((sse, rate))
     }

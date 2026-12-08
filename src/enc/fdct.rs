@@ -376,6 +376,9 @@ fn fwd_1d(t: &mut [i64; 64], kind: Kind, n: u32) {
 ///
 /// `mid` is scratch, kept by the caller across calls: the column pass writes the part the row
 /// pass reads (`th` rows of `w` values), so it needs no zeroing.
+///
+/// Returns whether it wrote: when true it wrote every value of `out[ ..tw * th ]`; when false
+/// (the cases of the first paragraph) `out` is untouched.
 pub(crate) fn forward(
     tx_type: usize,
     tx_sz: usize,
@@ -383,9 +386,9 @@ pub(crate) fn forward(
     src: &[i32],
     out: &mut [i32],
     mid: &mut [[i64; 64]; 32],
-) {
+) -> bool {
     let Some(p) = Plan::new(tx_sz, tx_type, false, u32::from(bit_depth), 1, 1) else {
-        return;
+        return false;
     };
     let (w, h) = (p.w(), p.h());
     let (tw, th) = (w.min(32), h.min(32));
@@ -400,7 +403,7 @@ pub(crate) fn forward(
         || src.len() < w * h
         || out.len() < tw * th
     {
-        return;
+        return false;
     }
     // The column pass: mid[ k ] = (M_h^T r)[ k ] * 2^FRAC for the coded rows k.
     let mut t = [0i64; 64];
@@ -441,6 +444,7 @@ pub(crate) fn forward(
             *o = d.clamp(-lim, lim - 1) as i32;
         }
     }
+    true
 }
 
 #[cfg(test)]
