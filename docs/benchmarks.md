@@ -650,6 +650,28 @@ smaller for every photograph: by 0.26% to 0.63% at `Default` and 0.35% to 0.88% 
 of the x86_64 `Default` 1-thread job gave 1.25 (Xeon 6975P-C) and 1.28 (EPYC 9V74, 174 s to
 136 s).
 
+### Faster SATD
+
+A/B run 48052457776 (dispatch, PR #99, commit d0973fd, `base` 7f11bc7, `speeds` default,fast):
+`rdo::satd` transforms each tile as rows of `[i32; N]` with fixed-length butterflies, and
+`load_residual` subtracts whole rows; the SATD values and the output bytes are the same. Each
+job encodes every photograph with both builds on the same runner, the order alternating; median
+over the 5 photographs, seconds per image:
+
+| arch | speed | threads | CPU | base | this | base / this |
+|---|---|---|---|---|---|---|
+| x86_64 | Default | 1 | EPYC 7763 | 167 s | 131 s | 1.28 |
+| x86_64 | Default | 4 | EPYC 9V74 | 79 s | 57 s | 1.38 |
+| x86_64 | Fast | 1 | Xeon Platinum 8370C | 65 s | 43 s | 1.53 |
+| x86_64 | Fast | 4 | Xeon 6975P-C | 22 s | 15 s | 1.49 |
+| aarch64 | Default | 1 | Neoverse-N2 | 113 s | 86 s | 1.31 |
+| aarch64 | Default | 4 | Neoverse-N2 | 32 s | 25 s | 1.28 |
+| aarch64 | Fast | 1 | Neoverse-N2 | 43 s | 29 s | 1.48 |
+| aarch64 | Fast | 4 | Neoverse-V3 | 11 s | 7 s | 1.46 |
+
+Per photograph the ratio is 1.25 to 1.45 at `Default` and 1.43 to 1.61 at `Fast`. The output
+bytes are the same for every photograph.
+
 ## Earlier runs
 
 2026-11-23, main 49f2864 (old bench, 24 streams, 100 frames, `.yuv` written by av1-rs only):
