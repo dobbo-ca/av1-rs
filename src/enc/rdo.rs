@@ -26,9 +26,89 @@ pub(crate) fn rd_cost(sse: u64, rate: u32, lambda: u64) -> u64 {
         .saturating_add(lambda.saturating_mul(u64::from(rate)))
 }
 
+/// The SATD of the `w` x `h` residual `r` (rows packed; `w` and `h` multiples of 4): the sum of
+/// the absolute values of the 2-D Walsh-Hadamard transform of each 8x8 tile, or of each 4x4
+/// tile when a side is 4, with the 4x4 sums doubled, so both are 8 times the sum over the
+/// orthonormal transform. Missing samples count as 0.
+pub(crate) fn satd(r: &[i32], w: usize, h: usize) -> u64 {
+    let n = if w.min(h) >= 8 { 8 } else { 4 };
+    let mut sum = 0u64;
+    for ty in (0..h).step_by(n) {
+        for tx in (0..w).step_by(n) {
+            let mut t = [0i32; 64];
+            for i in 0..n {
+                for j in 0..n {
+                    t[i * n + j] = r.get((ty + i) * w + tx + j).copied().unwrap_or(0);
+                }
+            }
+            for i in 0..n {
+                hadamard(&mut t, i * n, 1, n);
+            }
+            for j in 0..n {
+                hadamard(&mut t, j, n, n);
+            }
+            let s: u64 = t[..n * n].iter().map(|v| u64::from(v.unsigned_abs())).sum();
+            sum = sum.saturating_add(if n == 4 { 2 * s } else { s });
+        }
+    }
+    sum
+}
+
+/// The unnormalized Walsh-Hadamard transform, in place, of the `n` values of `t` at `start`,
+/// `start + stride`, ...
+fn hadamard(t: &mut [i32; 64], start: usize, stride: usize, n: usize) {
+    let mut len = 1;
+    while len < n {
+        for i in (0..n).filter(|i| i & len == 0) {
+            let (a, b) = (start + i * stride, start + (i + len) * stride);
+            let (x, y) = (t[a], t[b]);
+            t[a] = x + y;
+            t[b] = x - y;
+        }
+        len *= 2;
+    }
+}
+
+/// The score that ranks the mode candidates before their RD trials: `satd` from [`satd`] plus
+/// `sqrt( lambda ) / 2` per bit of `rate` (1/512 bit; `lambda` from [`lambda`], in SSE per bit
+/// times 256), the usual SATD-domain multiplier, both scaled by 2^18. Saturates.
+pub(crate) fn satd_cost(satd: u64, rate: u32, lambda: u64) -> u64 {
+    satd.saturating_mul(1 << 15).saturating_add(
+        lambda
+            .saturating_mul(256)
+            .isqrt()
+            .saturating_mul(u64::from(rate)),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn satd_units() {
+        // A flat tile has only its DC term: 8x8 of c gives 64 c; 4x4 gives 16 c, doubled.
+        assert_eq!(satd(&[-3; 64], 8, 8), 192);
+        assert_eq!(satd(&[5; 16], 4, 4), 160);
+        assert_eq!(satd(&[0; 64], 8, 8), 0);
+        // An impulse spreads over every coefficient with magnitude 1.
+        let mut imp = [0i32; 64];
+        imp[19] = 1;
+        assert_eq!(satd(&imp, 8, 8), 64);
+        // A 16x8 block is the sum of its two 8x8 tiles.
+        let r: Vec<i32> = (0..128).map(|i| (i * 37 % 23) - 11).collect();
+        let half = |x0: usize| -> Vec<i32> {
+            (0..8)
+                .flat_map(|y| r[y * 16 + x0..y * 16 + x0 + 8].to_vec())
+                .collect()
+        };
+        assert_eq!(satd(&r, 16, 8), satd(&half(0), 8, 8) + satd(&half(8), 8, 8));
+        // 4x16: 4x4 tiles.
+        assert_eq!(satd(&[1; 64], 4, 16), 4 * 32);
+        // At lambda 1024 (4 SSE per bit, sqrt 2), one bit weighs 1 orthonormal SATD unit:
+        // 8 (8 times 1) against 512.
+        assert_eq!(satd_cost(8, 0, 1024), satd_cost(0, 512, 1024));
+    }
 
     #[test]
     fn lambda_grows_with_q() {

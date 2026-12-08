@@ -623,7 +623,32 @@ photographs, seconds per image:
 | aarch64 | Fast | 4 | Neoverse-N2 | 20 s | 19 s | 1.05 |
 
 Per photograph the ratio is 1.05 to 1.13 at `Default` and 1.02 to 1.07 at `Fast`. The output
-bytes are the same for every photograph.
+bytes are the same for every photograph. A rerun of the x86_64 `Default` 1-thread job (attempt
+2) ran on an EPYC 7763: 239 s to 219 s, 1.09.
+
+### SATD mode ranking
+
+A/B run 48004030953 (dispatch, PR #98, commit 787269e, `base` 3bd3999, `speeds` default,fast):
+at `Default` and `Fast` the mode candidates are ranked by the SATD of their prediction plus
+their mode rate, and only the best 6 or 3 get the full RD trial (`Slow` unchanged). Each job
+encodes every photograph with both builds on the same runner, the order alternating; median
+over the 5 photographs, seconds per image:
+
+| arch | speed | threads | CPU | base | this | base / this |
+|---|---|---|---|---|---|---|
+| x86_64 | Default | 1 | Xeon 6975P-C | 169 s | 135 s | 1.25 |
+| x86_64 | Default | 4 | EPYC 9V74 | 75 s | 61 s | 1.23 |
+| x86_64 | Fast | 1 | EPYC 9V74 | 77 s | 52 s | 1.47 |
+| x86_64 | Fast | 4 | Xeon 6975P-C | 32 s | 22 s | 1.44 |
+| aarch64 | Default | 1 | Neoverse-N2 | 150 s | 113 s | 1.33 |
+| aarch64 | Default | 4 | Neoverse-N2 | 41 s | 32 s | 1.31 |
+| aarch64 | Fast | 1 | Neoverse-V3 | 51 s | 35 s | 1.45 |
+| aarch64 | Fast | 4 | Neoverse-N2 | 19 s | 13 s | 1.47 |
+
+Per photograph the ratio is 1.16 to 1.36 at `Default` and 1.31 to 1.51 at `Fast`. The output is
+smaller for every photograph: by 0.26% to 0.63% at `Default` and 0.35% to 0.88% at `Fast`. Reruns
+of the x86_64 `Default` 1-thread job gave 1.25 (Xeon 6975P-C) and 1.28 (EPYC 9V74, 174 s to
+136 s).
 
 ## Earlier runs
 

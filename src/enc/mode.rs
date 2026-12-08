@@ -4,13 +4,14 @@
 //! and the one of least `D + lambda * R` (`crate::enc::rdo`) wins. Ties go to the earlier
 //! candidate, so the search is deterministic. Luma is searched first and its winner is left
 //! in `CurrFrame`, because chroma from luma (CFL) predicts from it. The luma and chroma
-//! searches are exhaustive at `Speed::Slow`; at `Default` and `Fast` they try every mode at
-//! angle delta 0 and the other deltas of only the best 2 or 1 directional modes
+//! searches are exhaustive at `Speed::Slow`; at `Default` and `Fast` they consider every mode
+//! at angle delta 0 and the other deltas of only the best 2 or 1 directional modes, ranked by
+//! the SATD of their prediction (`rdo::satd_cost`), and run the full trial on the best 6 or 3
 //! (`staged_search`).
 
 use super::Speed;
 use super::cost::symbol_cost;
-use super::rdo::rd_cost;
+use super::rdo::{rd_cost, satd_cost};
 use super::tile::TileEncoder;
 use crate::consts::*;
 use crate::ctx;
@@ -98,64 +99,101 @@ pub(crate) fn cfl_symbols(alpha_u: i32, alpha_v: i32) -> (usize, [Option<(usize,
     )
 }
 
-/// Runs `trial` (one full RD trial of a candidate, returning its cost) on the candidates of a
-/// block of size `mi_size` that `speed` tries. `Speed::Slow` (and `fixed`) tries every
-/// candidate, in the order of `candidates` (61 from 8x8 up). `Default` and `Fast` search in two
-/// stages: the 13 modes at angle delta 0, then the six non-zero deltas of the 2 (`Default`) or
-/// 1 (`Fast`) directional modes of least stage-1 cost, ties to the lower mode: 25 and 19 trials
-/// for sizes that code an angle delta (`BLOCK_8X8` and up in enum order, so 4x16 and 16x4 too),
-/// 13 for 4x4, 4x8 and 8x4. Every trial is costed in full; the caller keeps the least.
+/// The number of candidates that get a full RD trial after the ranking at `speed`; None: no
+/// ranking, every candidate tried gets one.
+fn kept(speed: Speed) -> Option<usize> {
+    match speed {
+        Speed::Slow => None,
+        Speed::Default => Some(6),
+        Speed::Fast => Some(3),
+    }
+}
+
+/// Runs `eval` on the candidates of a block of size `mi_size` that `speed` tries:
+/// `eval( m, true )` is one full RD trial of `m`, `eval( m, false )` only its ranking score
+/// (`rdo::satd_cost`); each returns its cost. `Speed::Slow` (and `fixed`) tries every
+/// candidate in full, in the order of `candidates` (61 from 8x8 up). `Default` and `Fast` search
+/// in two stages: the 13 modes at angle delta 0, then the six non-zero deltas of the 2
+/// (`Default`) or 1 (`Fast`) directional modes of least stage-1 cost, ties to the lower mode:
+/// 25 and 19 candidates for sizes that code an angle delta (`BLOCK_8X8` and up in enum order, so
+/// 4x16 and 16x4 too), 13 for 4x4, 4x8 and 8x4. Without `keep` each is a full trial. With
+/// `keep` they are scored instead (`DC_PRED` is not, it counts as 0), and then the `keep` of
+/// least score, ties to the earlier, get a full trial in that order, `DC_PRED` first. Every
+/// score comes before every full trial. The caller keeps the least full cost.
 fn staged_search(
     mi_size: usize,
     fixed: bool,
     speed: Speed,
-    mut trial: impl FnMut(PlaneMode) -> Result<u64, Error>,
+    keep: Option<usize>,
+    mut eval: impl FnMut(PlaneMode, bool) -> Result<u64, Error>,
 ) -> Result<(), Error> {
     // The number of directional modes whose non-zero angle deltas are tried; None: every
-    // candidate, in the order of `candidates`.
+    // candidate in full, in the order of `candidates`.
     let refine = match speed {
         Speed::Slow => None,
         Speed::Default => Some(2),
         Speed::Fast => Some(1),
     };
-    match refine {
-        Some(k) if !fixed => {
-            let mut dir = [(u64::MAX, DC_PRED); DIRECTIONAL_MODES];
-            let mut n = 0;
-            for m in candidates(mi_size, false).filter(|m| m.angle_delta == 0) {
-                let cost = trial(m)?;
-                if has_angle_delta(mi_size, m.mode)
-                    && let Some(d) = dir.get_mut(n)
-                {
-                    *d = (cost, m.mode);
-                    n += 1;
-                }
-            }
-            // Cheapest first; the modes are distinct, so ties go to the lower mode.
-            dir.sort_unstable();
-            let a = MAX_ANGLE_DELTA as i32;
-            for &(_, mode) in dir.iter().take(n.min(k)) {
-                for angle_delta in (-a..=a).filter(|&d| d != 0) {
-                    trial(PlaneMode {
-                        mode,
-                        angle_delta,
-                        cfl_alpha: 0,
-                    })?;
-                }
-            }
+    let Some(k) = refine.filter(|_| !fixed) else {
+        for m in candidates(mi_size, fixed) {
+            eval(m, true)?;
         }
-        _ => {
-            for m in candidates(mi_size, fixed) {
-                trial(m)?;
-            }
+        return Ok(());
+    };
+    let full = keep.is_none();
+    // The candidates and their costs (scores with `keep`), in the order they were evaluated.
+    let mut pool = [(0u64, DC); INTRA_MODES + 2 * 2 * MAX_ANGLE_DELTA];
+    let mut np = 0;
+    let mut run = |m: PlaneMode| -> Result<u64, Error> {
+        let cost = if !full && m.mode == DC_PRED {
+            0
+        } else {
+            eval(m, full)?
+        };
+        if let Some(p) = pool.get_mut(np) {
+            *p = (cost, m);
+            np += 1;
+        }
+        Ok(cost)
+    };
+    let mut dir = [(u64::MAX, DC_PRED); DIRECTIONAL_MODES];
+    let mut n = 0;
+    for m in candidates(mi_size, false).filter(|m| m.angle_delta == 0) {
+        let cost = run(m)?;
+        if has_angle_delta(mi_size, m.mode)
+            && let Some(d) = dir.get_mut(n)
+        {
+            *d = (cost, m.mode);
+            n += 1;
+        }
+    }
+    // Cheapest first; the modes are distinct, so ties go to the lower mode.
+    dir.sort_unstable();
+    let a = MAX_ANGLE_DELTA as i32;
+    for &(_, mode) in dir.iter().take(n.min(k)) {
+        for angle_delta in (-a..=a).filter(|&d| d != 0) {
+            run(PlaneMode {
+                mode,
+                angle_delta,
+                cfl_alpha: 0,
+            })?;
+        }
+    }
+    if let Some(keep) = keep {
+        // Least score first, ties to the earlier (a stable sort).
+        let pool = pool.get_mut(..np).unwrap_or_default();
+        pool.sort_by_key(|&(cost, _)| cost);
+        for &(_, m) in pool.iter().take(keep) {
+            eval(m, true)?;
         }
     }
     Ok(())
 }
 
 /// Searches `YMode` and `AngleDeltaY` of the current block of `te` and leaves the winner's
-/// luma reconstruction in `CurrFrame`. The candidates tried at each speed (61, 25 or 19 from
-/// 8x8 up, 13 below) are those of `staged_search`; the least cost over all of them wins.
+/// luma reconstruction in `CurrFrame`. The candidates and the full trials at each speed are
+/// those of `staged_search` (61 full trials at `Slow` from 8x8 up; 6 and 3 of 25 and 19 ranked
+/// at `Default` and `Fast`); the least full cost wins.
 ///
 /// # Errors
 /// `AllocLimit` / `OutOfMemory`, `Invalid` from the transform block path.
@@ -167,9 +205,16 @@ pub(crate) fn search_luma(te: &mut TileEncoder<'_>) -> Result<PlaneMode, Error> 
     let (mi_size, fixed, speed) = (te.mi_size, te.fixed_modes, te.speed);
     let mut best = (u64::MAX, DC);
     let mut last = None;
-    // One full RD trial of `m`; returns its cost.
-    staged_search(mi_size, fixed, speed, |m| {
+    // One full RD trial of `m`, or its score; returns its cost. Luma is one transform block
+    // here (the search runs at the largest transform size).
+    staged_search(mi_size, fixed, speed, kept(speed), |m, full| {
         let rate = y_cost[m.mode].saturating_add(mode_angle_cost(&angle_cost, mi_size, m));
+        if !full {
+            let score = satd_cost(te.pred_satd(0, m)?, rate, te.lambda);
+            #[cfg(test)]
+            tests::record_score(m, score);
+            return Ok(score);
+        }
         let (sse, r) = te.plane_pass(0, m, false, true)?;
         let cost = rd_cost(sse, rate.saturating_add(r), te.lambda);
         if cost < best.0 {
@@ -192,10 +237,13 @@ pub(crate) fn search_luma(te: &mut TileEncoder<'_>) -> Result<PlaneMode, Error> 
 /// luma mode is `y_mode` and whose luma reconstruction is in `CurrFrame`. Returns the
 /// prediction of U and of V (the same mode, each with its own alpha).
 ///
-/// The `UVMode` and `AngleDeltaUV` candidates tried are those of `staged_search` for the luma
-/// block size, which decides whether `AngleDeltaUV` is coded: 61, 25 or 19 (`Slow`, `Default`,
-/// `Fast`) from 8x8 up, 13 below. Then `UV_CFL_PRED` is tried at every speed when CFL is
-/// allowed and its alphas are not both 0. Each trial runs U and V; the least cost wins.
+/// The `UVMode` and `AngleDeltaUV` candidates are those of `staged_search` for the luma block
+/// size, which decides whether `AngleDeltaUV` is coded: 61, 25 or 19 (`Slow`, `Default`,
+/// `Fast`) from 8x8 up, 13 below. At `Default` and `Fast` they are ranked by the SATD of U plus
+/// V and the best 6 or 3 get the full trial, where each chroma plane is one transform block;
+/// the 4:4:4 blocks with a side of 64 try all of them in full. Then `UV_CFL_PRED` is tried in
+/// full at every speed when CFL is allowed and its alphas are not both 0. Each full trial runs U
+/// and V; the least cost wins.
 ///
 /// # Errors
 /// `AllocLimit` / `OutOfMemory`, `Invalid` from the transform block path.
@@ -214,10 +262,24 @@ pub(crate) fn search_chroma(
     });
     let angle_cost = angle_costs(te);
     let (mi_size, fixed, speed) = (te.mi_size, te.fixed_modes, te.speed);
+    // The candidates are ranked only where each chroma plane is one transform block (all but
+    // the 4:4:4 blocks with a side of 64, whose later transform blocks predict from the
+    // reconstruction of the earlier).
+    let plane_sz = SUBSAMPLED_SIZE[mi_size][ssx][ssy];
+    let one_tx = BLOCK_WIDTH
+        .get(plane_sz)
+        .zip(BLOCK_HEIGHT.get(plane_sz))
+        .is_some_and(|(&w, &h)| w.max(h) <= 32);
+    let keep = if one_tx { kept(speed) } else { None };
     let mut best = (u64::MAX, [DC; 2]);
-    staged_search(mi_size, fixed, speed, |m| {
+    staged_search(mi_size, fixed, speed, keep, |m, full| {
         let rate = uv_cost[m.mode].saturating_add(mode_angle_cost(&angle_cost, mi_size, m));
-        try_chroma(te, [m; 2], rate, &mut best)
+        if full {
+            try_chroma(te, [m; 2], rate, &mut best)
+        } else {
+            let satd = te.pred_satd(1, m)?.saturating_add(te.pred_satd(2, m)?);
+            Ok(satd_cost(satd, rate, te.lambda))
+        }
     })?;
     if cfl && !te.fixed_modes {
         let (alpha_u, alpha_v) = (cfl_alpha(te, 1), cfl_alpha(te, 2));
@@ -334,6 +396,13 @@ mod tests {
         static TRIALS: RefCell<Vec<(PlaneMode, u64)>> = const { RefCell::new(Vec::new()) };
         /// The chroma RD trials of `search_chroma` (the U mode), in order, with their costs.
         static CHROMA: RefCell<Vec<(PlaneMode, u64)>> = const { RefCell::new(Vec::new()) };
+        /// The luma ranking scores of `search_luma`, in order.
+        static SCORES: RefCell<Vec<(PlaneMode, u64)>> = const { RefCell::new(Vec::new()) };
+    }
+
+    /// Records one luma ranking score.
+    pub(super) fn record_score(m: PlaneMode, score: u64) {
+        SCORES.with(|t| t.borrow_mut().push((m, score)));
     }
 
     /// Records one luma RD trial.
@@ -346,41 +415,46 @@ mod tests {
         CHROMA.with(|t| t.borrow_mut().push((m, cost)));
     }
 
-    /// The number of chroma trials per speed: one 32x32 4:4:4 block (`fixed_partition`: the
-    /// 64x64 superblock is split at the frame edge, its one inside quarter is not) where CFL is
-    /// allowed and angle deltas are coded. The chroma follows the luma, so the CFL alphas are
-    /// not 0 and `UV_CFL_PRED` is tried last.
+    /// The number of chroma full trials per speed, on one 4:4:4 block (`fixed_partition`).
+    /// A 32x32 frame gives one 32x32 block (the 64x64 superblock is split at the frame edge, its
+    /// one inside quarter is not) where CFL is allowed and angle deltas are coded: each chroma
+    /// plane is one transform block, so `Default` and `Fast` rank the candidates and try the
+    /// best 6 or 3 in full. The chroma follows the luma, so the CFL alphas are not 0 and
+    /// `UV_CFL_PRED` is tried last. A 64x64 frame gives one 64x64 block, whose chroma is four
+    /// 32x32 transform blocks: no ranking, and no CFL (the block is above 32x32).
     #[test]
     fn chroma_trials_follow_speed() {
         use crate::enc::{EncodeOptions, Image, Layout, Speed};
         use crate::{ColorInfo, Limits};
-        let (w, h) = (32u32, 32u32);
-        let y: Vec<u16> = (0..w * h)
-            .map(|i| 20 + ((3 * (i % w) + 2 * (i / w)) % 200) as u16)
-            .collect();
-        let c: Vec<u16> = y.iter().map(|&v| v / 2 + 40).collect();
-        let img = Image {
-            width: w,
-            height: h,
-            bit_depth: 8,
-            layout: Layout::Yuv444,
-            planes: [&y[..], &c[..], &c[..]],
-            strides: [w as usize; 3],
-            color: ColorInfo {
-                color_primaries: 2,
-                transfer_characteristics: 2,
-                matrix_coefficients: 2,
-                color_range: false,
-                chroma_sample_position: 0,
-            },
-        };
         let cancel = std::sync::atomic::AtomicBool::new(false);
-        for (speed, f, want) in [
-            (Speed::Slow, false, 62),
-            (Speed::Default, false, 26),
-            (Speed::Fast, false, 20),
-            (Speed::Default, true, 1),
+        // (frame size, speed, fixed, full trials)
+        for (size, speed, f, want) in [
+            (32u32, Speed::Slow, false, 62),
+            (32, Speed::Default, false, 7),
+            (32, Speed::Fast, false, 4),
+            (32, Speed::Default, true, 1),
+            (64, Speed::Default, false, 25),
+            (64, Speed::Fast, false, 19),
         ] {
+            let y: Vec<u16> = (0..size * size)
+                .map(|i| 20 + ((3 * (i % size) + 2 * (i / size)) % 200) as u16)
+                .collect();
+            let c: Vec<u16> = y.iter().map(|&v| v / 2 + 40).collect();
+            let img = Image {
+                width: size,
+                height: size,
+                bit_depth: 8,
+                layout: Layout::Yuv444,
+                planes: [&y[..], &c[..], &c[..]],
+                strides: [size as usize; 3],
+                color: ColorInfo {
+                    color_primaries: 2,
+                    transfer_characteristics: 2,
+                    matrix_coefficients: 2,
+                    color_range: false,
+                    chroma_sample_position: 0,
+                },
+            };
             let hooks = crate::enc::api::DebugHooks {
                 fixed_partition: true,
                 fixed_modes: f,
@@ -394,7 +468,7 @@ mod tests {
             crate::enc::api::encode_frame(&img, &opts, &Limits::default(), &cancel, &hooks)
                 .unwrap();
             let t = CHROMA.with(|t| t.take());
-            assert_eq!(t.len(), want, "{speed:?} fixed {f}");
+            assert_eq!(t.len(), want, "{size} {speed:?} fixed {f}");
             if f {
                 continue;
             }
@@ -404,12 +478,14 @@ mod tests {
                 .filter(|(_, (m, _))| m.mode == UV_CFL_PRED)
                 .map(|(i, _)| i)
                 .collect();
-            assert_eq!(cfl, [t.len() - 1], "{speed:?}: CFL once, last");
-            // Stage 2 refines the k directional modes of least stage-1 cost, cheapest first.
+            let want_cfl: &[usize] = if size == 32 { &[t.len() - 1] } else { &[] };
+            assert_eq!(cfl, want_cfl, "{size} {speed:?}: CFL once, last");
+            // Without ranking (64x64), stage 2 refines the k directional modes of least
+            // stage-1 cost, cheapest first.
             let k = match speed {
-                Speed::Default => 2,
-                Speed::Fast => 1,
-                Speed::Slow => continue,
+                Speed::Default if size == 64 => 2,
+                Speed::Fast if size == 64 => 1,
+                _ => continue,
             };
             let mut stage1: Vec<(u64, usize)> = t
                 .iter()
@@ -424,7 +500,7 @@ mod tests {
                 .map(|(m, _)| m.mode)
                 .collect();
             refined.dedup();
-            assert_eq!(refined, best, "{speed:?}");
+            assert_eq!(refined, best, "{size} {speed:?}");
         }
     }
 
@@ -456,11 +532,12 @@ mod tests {
             },
         };
         let cancel = std::sync::atomic::AtomicBool::new(false);
-        for (speed, f, want) in [
-            (Speed::Slow, false, 61),
-            (Speed::Default, false, 25),
-            (Speed::Fast, false, 19),
-            (Speed::Default, true, 1),
+        // (speed, fixed, full trials, scores)
+        for (speed, f, want, scored) in [
+            (Speed::Slow, false, 61, 0),
+            (Speed::Default, false, 6, 24),
+            (Speed::Fast, false, 3, 18),
+            (Speed::Default, true, 1, 0),
         ] {
             let hooks = crate::enc::api::DebugHooks {
                 fixed_partition: true,
@@ -472,30 +549,40 @@ mod tests {
                 ..Default::default()
             };
             TRIALS.with(|t| t.borrow_mut().clear());
+            SCORES.with(|t| t.borrow_mut().clear());
             crate::enc::api::encode_frame(&img, &opts, &Limits::default(), &cancel, &hooks)
                 .unwrap();
             let t = TRIALS.with(|t| t.take());
+            let s = SCORES.with(|t| t.take());
             assert_eq!(t.len(), want, "{speed:?} fixed {f}");
-            // Stage 2 refines the k directional modes of least stage-1 cost, cheapest first.
+            assert_eq!(s.len(), scored, "{speed:?} fixed {f}");
             let k = match speed {
                 Speed::Default if !f => 2,
                 Speed::Fast => 1,
                 _ => continue,
             };
-            let mut stage1: Vec<(u64, usize)> = t
+            // Stage 2 refines the k directional modes of least stage-1 score, cheapest first.
+            let mut stage1: Vec<(u64, usize)> = s
                 .iter()
                 .filter(|(m, _)| m.angle_delta == 0 && is_directional(m.mode))
                 .map(|&(m, c)| (c, m.mode))
                 .collect();
             stage1.sort_unstable();
             let best: Vec<usize> = stage1.iter().take(k).map(|&(_, m)| m).collect();
-            let mut refined: Vec<usize> = t
+            let mut refined: Vec<usize> = s
                 .iter()
                 .filter(|(m, _)| m.angle_delta != 0)
                 .map(|(m, _)| m.mode)
                 .collect();
             refined.dedup();
             assert_eq!(refined, best, "{speed:?}");
+            // The full trials: DC_PRED, then the candidates of least score, ties to the earlier.
+            let mut ranked = s.clone();
+            ranked.sort_by_key(|&(_, c)| c);
+            let mut full = vec![DC];
+            full.extend(ranked.iter().take(want - 1).map(|&(m, _)| m));
+            let tried: Vec<PlaneMode> = t.iter().map(|&(m, _)| m).collect();
+            assert_eq!(tried, full, "{speed:?}");
         }
     }
 
