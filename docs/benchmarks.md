@@ -672,6 +672,28 @@ over the 5 photographs, seconds per image:
 Per photograph the ratio is 1.25 to 1.45 at `Default` and 1.43 to 1.61 at `Fast`. The output
 bytes are the same for every photograph.
 
+### Transform type search reuse
+
+A/B run 48068683479 (dispatch, PR #101, commit c05ee2c, `base` 57be71a, `speeds` default,fast):
+the transform type search keeps the winner's reconstruction and contexts, so the block is not
+coded a second time, and `search_luma` skips its last pass when `search_tx` codes the block
+again. The output bytes are the same. Each job encodes every photograph with both builds on the
+same runner, the order alternating; median over the 5 photographs, seconds per image:
+
+| arch | speed | threads | CPU | base | this | base / this |
+|---|---|---|---|---|---|---|
+| x86_64 | Default | 1 | EPYC 7763 | 131 s | 121 s | 1.08 |
+| x86_64 | Default | 4 | Xeon 6975P-C | 43 s | 39 s | 1.09 |
+| x86_64 | Fast | 1 | Xeon 6975P-C | 34 s | 32 s | 1.06 |
+| x86_64 | Fast | 4 | EPYC 7763 | 20 s | 19 s | 1.04 |
+| aarch64 | Default | 1 | Neoverse-V3 | 65 s | 60 s | 1.08 |
+| aarch64 | Default | 4 | Neoverse-N2 | 25 s | 23 s | 1.09 |
+| aarch64 | Fast | 1 | Neoverse-V3 | 22 s | 21 s | 1.05 |
+| aarch64 | Fast | 4 | Neoverse-N2 | 9.2 s | 8.9 s | 1.04 |
+
+Per photograph the ratio is 1.07 to 1.09 at `Default` and 1.03 to 1.06 at `Fast`. The output
+bytes are the same for every photograph.
+
 ## Earlier runs
 
 2026-11-23, main 49f2864 (old bench, 24 streams, 100 frames, `.yuv` written by av1-rs only):

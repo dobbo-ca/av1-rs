@@ -99,7 +99,10 @@ pub(crate) fn search_tx(
 /// The luma transform type of the transform block of size `tx_sz` at (`start_x`, `start_y`),
 /// whose prediction is in `CurrFrame`: each candidate is transformed, quantized, costed and
 /// reconstructed, then the prediction and the above / left contexts it changed are put back.
-/// `intra_dir` is `YMode`.
+/// `intra_dir` is `YMode`. Returns `None` when the set has only `DCT_DCT` (nothing is run).
+/// Otherwise the winner's reconstruction and contexts are left in place, as one more
+/// `code_residual` call without `write` would leave them, and the result is the winner's type,
+/// squared error and rate, so the caller does not run that call again.
 ///
 /// # Errors
 /// `AllocLimit` / `OutOfMemory`, `Invalid` from the transform block path.
@@ -109,11 +112,11 @@ pub(crate) fn search_type(
     start_y: usize,
     tx_sz: usize,
     intra_dir: usize,
-) -> Result<usize, Error> {
+) -> Result<Option<(usize, u64, u32)>, Error> {
     let tx_set = ctx::get_tx_set(tx_sz, false, te.fh.reduced_tx_set);
     let types = type_candidates(te.speed, tx_set);
     if types.len() < 2 {
-        return Ok(DCT_DCT);
+        return Ok(None);
     }
     // A set other than DCT only is at most 16x16 (get_tx_set), so 4 context entries a side.
     let (w, h) = (TX_WIDTH[tx_sz].min(16), TX_HEIGHT[tx_sz].min(16));
@@ -127,19 +130,30 @@ pub(crate) fn search_type(
     for ((s, v), (i, n)) in saved.iter_mut().zip(ctx_arrays(te)).zip(spans) {
         copy_rect(s, (0, 4), v, (i, 4), (n, 1));
     }
-    let mut best = (u64::MAX, DCT_DCT);
+    // The best candidate so far: its cost, result, reconstruction and contexts after the call.
+    let mut best = (u64::MAX, (DCT_DCT, 0u64, 0u32));
+    let mut best_px = [0u16; 256];
+    let mut best_ctx = [[0u8; 4]; 4];
     for &t in types {
         let (sse, rate) = te.code_residual(0, start_x, start_y, tx_sz, t, intra_dir, false)?;
         let cost = rd_cost(sse, rate, te.lambda);
         if cost < best.0 {
-            best = (cost, t);
+            best = (cost, (t, sse, rate));
+            copy_rect(&mut best_px, (0, w), &te.fs.curr_frame[0].px, at, (w, h));
+            for ((s, v), (i, n)) in best_ctx.iter_mut().zip(ctx_arrays(te)).zip(spans) {
+                copy_rect(s, (0, 4), v, (i, 4), (n, 1));
+            }
         }
         copy_rect(&mut te.fs.curr_frame[0].px, at, &pred, (0, w), (w, h));
         for ((v, s), (i, n)) in ctx_arrays(te).zip(&saved).zip(spans) {
             copy_rect(v, (i, 4), s, (0, 4), (n, 1));
         }
     }
-    Ok(best.1)
+    copy_rect(&mut te.fs.curr_frame[0].px, at, &best_px, (0, w), (w, h));
+    for ((v, s), (i, n)) in ctx_arrays(te).zip(&best_ctx).zip(spans) {
+        copy_rect(v, (i, 4), s, (0, 4), (n, 1));
+    }
+    Ok(Some(best.1))
 }
 
 /// The luma `AboveLevelContext`, `AboveDcContext`, `LeftLevelContext` and `LeftDcContext` of
