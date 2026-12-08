@@ -191,7 +191,8 @@ fn staged_search(
 }
 
 /// Searches `YMode` and `AngleDeltaY` of the current block of `te` and leaves the winner's
-/// luma reconstruction in `CurrFrame`. The candidates and the full trials at each speed are
+/// luma reconstruction in `CurrFrame` (only with `fixed_modes` or in tests: otherwise
+/// `search_tx` rewrites it next). The candidates and the full trials at each speed are
 /// those of `staged_search` (61 full trials at `Slow` from 8x8 up; 6 and 3 of 25 and 19 ranked
 /// at `Default` and `Fast`); the least full cost wins.
 ///
@@ -227,7 +228,10 @@ pub(crate) fn search_luma(te: &mut TileEncoder<'_>) -> Result<PlaneMode, Error> 
     })?;
     #[cfg(test)]
     tests::record_luma(te, best.1);
-    if cfg!(test) || last != Some(best.1) {
+    // Without `fixed_modes` `search_tx` follows at once: its first trial predicts and
+    // reconstructs every luma transform block again, and nothing reads the luma reconstruction
+    // before it, so the pass that puts the winner back is skipped.
+    if cfg!(test) || (te.fixed_modes && last != Some(best.1)) {
         te.plane_pass(0, best.1, false, true)?;
     }
     Ok(best.1)

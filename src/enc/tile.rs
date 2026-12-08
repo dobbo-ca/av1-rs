@@ -644,10 +644,15 @@ impl<'a> TileEncoder<'a> {
             self.max_luma_w = start_x + TX_WIDTH[tx_sz];
             self.max_luma_h = start_y + TX_HEIGHT[tx_sz];
         }
+        // A searched type (with `search_tx_types`, so `write` is off) comes with the winner's
+        // result, and its reconstruction and contexts are already in place.
+        let mut searched = None;
         let luma_tx_type = if plane > 0 {
             DCT_DCT
         } else if self.search_tx_types {
-            let t = txfm::search_type(self, start_x, start_y, tx_sz, m.mode)?;
+            let found = txfm::search_type(self, start_x, start_y, tx_sz, m.mode)?;
+            let t = found.map_or(DCT_DCT, |(t, _, _)| t);
+            searched = found.map(|(_, sse, rate)| (sse, rate));
             if let Some(v) = self.tx_types.get_mut(k) {
                 *v = t as u8;
             }
@@ -655,21 +660,25 @@ impl<'a> TileEncoder<'a> {
         } else {
             self.tx_types.get(k).map_or(DCT_DCT, |&t| usize::from(t))
         };
-        let tx_type = ctx::compute_tx_type(
-            self.fs,
-            plane,
-            tx_sz,
-            start_x >> 2,
-            start_y >> 2,
-            luma_tx_type,
-            self.mi_row,
-            self.mi_col,
-            m.mode,
-            false,
-            false,
-            self.fh.reduced_tx_set,
-        );
-        let r = self.code_residual(plane, start_x, start_y, tx_sz, tx_type, m.mode, write)?;
+        let r = if let Some(r) = searched {
+            r
+        } else {
+            let tx_type = ctx::compute_tx_type(
+                self.fs,
+                plane,
+                tx_sz,
+                start_x >> 2,
+                start_y >> 2,
+                luma_tx_type,
+                self.mi_row,
+                self.mi_col,
+                m.mode,
+                false,
+                false,
+                self.fh.reduced_tx_set,
+            );
+            self.code_residual(plane, start_x, start_y, tx_sz, tx_type, m.mode, write)?
+        };
         // `LoopfilterTxSizes`, as the decoder's `transform_block` stores it (a trial writes it
         // too; the coded blocks write the superblock's area again).
         let mi_cols = self.fs.mi_cols;
