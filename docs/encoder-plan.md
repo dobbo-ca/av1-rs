@@ -681,6 +681,13 @@ As built, Step 1 (deviations and choices the text above leaves open):
   at 12 MP: `Default` 1.27 to 1.30 times faster (x86_64 EPYC 7763 310 s to 239 s with 1 thread,
   139 s to 107 s with 4; aarch64 Neoverse-N2 215 s to 166 s and 58 s to 45 s), `Fast` 1.42 to
   1.47 times (x86_64 Xeon 6975P-C 111 s to 76 s with 1 thread).
+- Forward transform scratch (same bytes): `fdct::forward` takes its 32 x 64 intermediate rows
+  from `ResidScratch` (16 KB more per tile, in the ledger) instead of zeroing them on every
+  call, runs the row pass in place, applies the DCT output permutation (an involution) by swaps
+  and copies only the 16-entry prefix in the ADST permutations. The forward tests share one
+  never-cleared scratch across all calls. A/B run 47982544279 against 789671c, same runner per
+  job, median of 5 photographs at 12 MP: `Default` 1.06 to 1.10 times faster (x86_64 EPYC 7763
+  107 s to 97 s with 4 threads; Xeon 6975P-C 179 s to 169 s with 1), `Fast` 1.04 to 1.06.
 
 ### Task 12: Fuzz target and docs
 
