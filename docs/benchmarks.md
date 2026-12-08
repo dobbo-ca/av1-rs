@@ -694,6 +694,27 @@ same runner, the order alternating; median over the 5 photographs, seconds per i
 Per photograph the ratio is 1.07 to 1.09 at `Default` and 1.03 to 1.06 at `Fast`. The output
 bytes are the same for every photograph.
 
+### Gated rectangular partitions
+
+A/B run 48082216761 (dispatch, PR #100 gate point, `base` 57be71a, `speeds` default) and A/B
+run 48066701729 (the same `Fast` code, `speeds` fast): `Fast` tries no HORZ / VERT inside the
+frame, and `Default` tries them only where `rect_gate` lets them. The output bytes change (see
+the plan, Task 11). Each job encodes every photograph with both builds on the same runner, the
+order alternating; median over the 5 photographs, seconds per image:
+
+| arch | speed | threads | CPU | base | this | base / this |
+|---|---|---|---|---|---|---|
+| x86_64 | Default | 1 | EPYC 7763 | 131 s | 91 s | 1.44 |
+| x86_64 | Default | 4 | Xeon 6975P-C | 42 s | 29 s | 1.43 |
+| x86_64 | Fast | 1 | Xeon 6975P-C | 34 s | 17 s | 2.05 |
+| x86_64 | Fast | 4 | EPYC 9V74 | 16 s | 8.4 s | 1.88 |
+| aarch64 | Default | 1 | Neoverse-N2 | 86 s | 61 s | 1.42 |
+| aarch64 | Default | 4 | Neoverse-N2 | 25 s | 18 s | 1.38 |
+| aarch64 | Fast | 1 | Neoverse-N2 | 29 s | 14 s | 2.05 |
+| aarch64 | Fast | 4 | Neoverse-N2 | 9.3 s | 5.4 s | 1.73 |
+
+Per photograph the ratio is 1.30 to 1.49 at `Default` and 1.70 to 2.08 at `Fast`.
+
 ## Earlier runs
 
 2026-11-23, main 49f2864 (old bench, 24 streams, 100 frames, `.yuv` written by av1-rs only):
