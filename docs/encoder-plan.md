@@ -739,6 +739,16 @@ As built, Step 1 (deviations and choices the text above leaves open):
   SSE sums whole row slices. A/B run 48086902532 against 51d8e32, same runner per job, median
   of 5 photographs at 12 MP: `Default` 1.005 to 1.018 times faster (x86_64 Xeon 6975P-C 92.8 s
   to 92.4 s with 1 thread, 39.2 s to 38.5 s with 4), `Fast` 1.014 to 1.025.
+- Interim target met at 49615ac (2026-12-08): 120 s with 1 thread and 40 s with 4 threads on the
+  x86_64 EPYC 7763 runner (12 MP, `Speed::Default`). A/B run 48119519882 against 51d8e32:
+  - 4 threads, measured on an EPYC 7763: 53.7 s to 37.4 s.
+  - 1 thread, an estimate: no attempt of the job ran on an EPYC 7763. The ratio was 1.42 to 1.44
+    on four runs: Xeon Platinum 8370C 120.9 s to 84.8 s, Xeon 6975P-C 92.9 s to 64.5 s (twice),
+    EPYC 9V45 76.4 s to 53.8 s. The measured EPYC 7763 time of the base chain is 121 s (after
+    PR #101, run 48068683479), so 49615ac is about 84 to 85 s there; the slowest CPU measured
+    (Xeon 8370C, 84.8 s) is 35 s under the target. A later bench run replaces the estimate with
+    the EPYC 7763 number when one runs on that CPU.
+  The goal of 10 s / 3 s stays.
 
 ### Task 12: Fuzz target and docs
 
