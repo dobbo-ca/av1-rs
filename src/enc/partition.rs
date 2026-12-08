@@ -5,8 +5,9 @@
 //! frame state, the contexts and `CurrFrame` as the coded blocks will, so the next block of the
 //! trial sees them, and a [`Snapshot`] puts them back before the next partition is tried. The
 //! decisions go to a list in coding order ([`Step`]); after the search the superblock is put
-//! back and coded from that list. Ties go to the earlier partition (`PARTITION_NONE` first,
-//! `PARTITION_SPLIT` last), so the search is deterministic.
+//! back and coded from that list. Ties go to the earlier partition in the list order
+//! (`PARTITION_NONE` first, `PARTITION_SPLIT` last; the gated `Default` search tries SPLIT
+//! second but still ranks it last), so the search is deterministic.
 //!
 //! The partitions tried depend on `Speed`: `Default` keeps every block side at 8 or more (from
 //! 64x64 down to 8x8, with `PARTITION_HORZ` and `PARTITION_VERT` down to 16x8 and 8x16, tried
