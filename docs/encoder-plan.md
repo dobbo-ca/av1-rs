@@ -360,7 +360,8 @@ As built (deviations and choices the text above leaves open):
 - The speeds as block sides: `Default` tries NONE, HORZ, VERT, SPLIT and keeps every block side
   at 8 or more (so an 8x8 is not split, and HORZ / VERT reach 16x8 and 8x16); `Fast` keeps sides
   of 16 or more; `Slow` allows sides of 4 (down to 4x4) and adds the A, B and 4-way partitions
-  from 16x16 up. At the frame edge only what the syntax allows is tried (HORZ or SPLIT, VERT or
+  from 16x16 up. (Since PR #100 `Default` and `Fast` try only NONE and SPLIT inside the frame;
+  see the last bullet of Task 11.) At the frame edge only what the syntax allows is tried (HORZ or SPLIT, VERT or
   SPLIT, or the implied SPLIT); where no candidate fits the speed, the forced one is taken.
 - The luma mode is searched at the largest transform with `DCT_DCT` (as in Task 7), then the
   transform depth (0 to 2, with the `tx_depth` symbol cost) and, per luma transform block in

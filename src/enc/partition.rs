@@ -8,12 +8,13 @@
 //! back and coded from that list. Ties go to the earlier partition (`PARTITION_NONE` first,
 //! `PARTITION_SPLIT` last), so the search is deterministic.
 //!
-//! The partitions tried depend on `Speed`: `Default` keeps every block side at 8 or more (the
-//! squares from 64x64 down to 8x8: `PARTITION_NONE` and `PARTITION_SPLIT` only inside the
-//! frame), `Fast` at 16 or more, and `Slow` adds `PARTITION_HORZ` and `PARTITION_VERT`, the
-//! 4-sample sides (down to 4x4) and `PARTITION_HORZ_A` / `_B`, `PARTITION_VERT_A` / `_B`,
-//! `PARTITION_HORZ_4` and `PARTITION_VERT_4`. At the frame edge the syntax allows only the split, or the split and
-//! the one partition whose first half is inside (spec 5.11.4).
+//! The partitions tried depend on `Speed`: `Default` keeps every block side at 8 or more (from
+//! 64x64 down to 8x8, with `PARTITION_HORZ` and `PARTITION_VERT` down to 16x8 and 8x16, tried
+//! inside the frame only where the costs of `PARTITION_NONE` and `PARTITION_SPLIT` say they can
+//! win: `rect_gate`), `Fast` at 16 or more with no rectangle inside the frame, and `Slow` adds
+//! the 4-sample sides (down to 4x4) and `PARTITION_HORZ_A` / `_B`, `PARTITION_VERT_A` / `_B`,
+//! `PARTITION_HORZ_4` and `PARTITION_VERT_4`. At the frame edge the syntax allows only the
+//! split, or the split and the one partition whose first half is inside (spec 5.11.4).
 
 use super::Speed;
 use super::mode::PlaneMode;
@@ -85,28 +86,53 @@ fn search(te: &mut TileEncoder<'_>, r: usize, c: usize, b_size: usize) -> Result
     let half = NUM_4X4_BLOCKS_WIDE[b_size] >> 1;
     let has_rows = r + half < te.fs.mi_rows;
     let has_cols = c + half < te.fs.mi_cols;
-    let (parts, n) = candidates(te.speed, te.fixed_partition, b_size, has_rows, has_cols);
+    let (parts, n, gated) = candidates(te.speed, te.fixed_partition, b_size, has_rows, has_cols);
     let snap = (n > 1).then(|| Snapshot::take(te, r, c, b_size));
     let start = te.n_steps;
-    let mut best = (u64::MAX, 0);
+    // (cost, rank, index tried): the least cost wins, ties to the lower rank. The rank is the
+    // place in the order NONE, HORZ, VERT, SPLIT (the partition values) for the gated list,
+    // which tries SPLIT second, else the place in the list.
+    let mut best = (u64::MAX, 0, 0);
+    // The costs of NONE and SPLIT, and whether every quarter of the split is one block.
+    let (mut none_cost, mut split_cost, mut leaf) = (0, 0, false);
+    let mut last = 0;
     for (i, &p) in parts.iter().take(n).enumerate() {
+        if gated && i == 2 && !rect_gate(none_cost, split_cost, leaf) {
+            break;
+        }
         if let (true, Some(s)) = (i > 0, &snap) {
             s.restore(te);
         }
         let mark = te.n_steps;
         let cost = try_partition(te, r, c, b_size, p)?;
-        if cost < best.0 || i == 0 {
+        last = i;
+        let rank = if gated { p } else { i };
+        match (gated, i) {
+            (true, 0) => none_cost = cost,
+            (true, 1) => {
+                split_cost = cost;
+                // SPLIT, then per quarter its partition (NONE) and its block.
+                leaf = te.n_steps - mark == 9
+                    && te.steps.get(mark + 1..te.n_steps).is_some_and(|s| {
+                        s.iter()
+                            .step_by(2)
+                            .all(|s| matches!(s, Step::Partition(PARTITION_NONE)))
+                    });
+            }
+            _ => {}
+        }
+        if i == 0 || (cost, rank) < (best.0, best.1) {
             // The new best moves to where the old one began.
             if let Some(s) = te.steps.get_mut(start..te.n_steps) {
                 s.rotate_left(mark - start);
             }
             te.n_steps -= mark - start;
-            best = (cost, i);
+            best = (cost, rank, i);
         } else {
             te.n_steps = mark;
         }
     }
-    if let (true, Some(s)) = (best.1 + 1 != n, &snap) {
+    if let (true, Some(s)) = (best.2 != last, &snap) {
         s.restore(te);
         let mut at = start;
         code(te, r, c, b_size, &mut at, false)?;
@@ -238,10 +264,10 @@ fn candidates(
     b_size: usize,
     has_rows: bool,
     has_cols: bool,
-) -> ([usize; 10], usize) {
+) -> ([usize; 10], usize, bool) {
     let mut out = [PARTITION_NONE; 10];
     if b_size < BLOCK_8X8 {
-        return (out, 1);
+        return (out, 1, false);
     }
     let forced = if has_rows && has_cols {
         PARTITION_NONE
@@ -250,7 +276,7 @@ fn candidates(
     };
     if fixed {
         out[0] = forced;
-        return (out, 1);
+        return (out, 1, false);
     }
     let (min, ext) = match speed {
         Speed::Slow => (4, b_size >= BLOCK_16X16),
@@ -276,7 +302,14 @@ fn candidates(
             PARTITION_VERT,
             PARTITION_SPLIT,
         ],
-        // `Default` and `Fast` try no rectangular partition inside the frame.
+        // `Default` tries SPLIT second, then HORZ and VERT only where `rect_gate` lets them.
+        (true, true) if speed == Speed::Default => &[
+            PARTITION_NONE,
+            PARTITION_SPLIT,
+            PARTITION_HORZ,
+            PARTITION_VERT,
+        ],
+        // `Fast` tries no rectangular partition inside the frame.
         (true, true) => &[PARTITION_NONE, PARTITION_SPLIT],
         (false, true) => &[PARTITION_HORZ, PARTITION_SPLIT],
         (true, false) => &[PARTITION_VERT, PARTITION_SPLIT],
@@ -306,8 +339,24 @@ fn candidates(
         out[0] = forced;
         n = 1;
     }
-    (out, n)
+    // Only `Default` inside the frame keeps all four of NONE, SPLIT, HORZ and VERT.
+    (out, n, speed == Speed::Default && n == 4)
 }
+
+/// Whether the gated `Default` search tries HORZ and VERT, from the costs of NONE and SPLIT
+/// and whether each quarter of the split is one block (`leaf`): only where SPLIT costs at most
+/// `RECT_MARGIN` per mille more than NONE, and with `RECT_LEAF` only where the quarters are
+/// leaves (a rectangle covers two quarters with one block, which detail inside a quarter rules
+/// out).
+fn rect_gate(none: u64, split: u64, leaf: bool) -> bool {
+    (!RECT_LEAF || leaf)
+        && u128::from(split) * 1000 <= u128::from(none) * (1000 + u128::from(RECT_MARGIN))
+}
+
+/// See [`rect_gate`].
+const RECT_MARGIN: u64 = 0;
+/// See [`rect_gate`].
+const RECT_LEAF: bool = false;
 
 /// What a trial changes in the area of a block, saved so that it can be put back: the mode
 /// info arrays of the frame state the context derivations read, the above and left
@@ -537,8 +586,8 @@ mod tests {
     /// (`Default`) or 16 (`Fast`), except the one forced partition when nothing else fits; the
     /// syntax allows each candidate there; `Slow` alone tries the A, B and 4-way partitions.
     /// The expected counts pin each rule: inside the frame a 64x64 has 10 candidates at
-    /// `Slow`, 2 (no rectangle) at `Default` and `Fast`; a 16x16 has 10, 2 and 1; an 8x8 has 4, 1
-    /// and 1.
+    /// `Slow`, 4 at `Default` (HORZ and VERT gated) and 2 at `Fast`; a 16x16 has 10, 4 and 1;
+    /// an 8x8 has 4, 1 and 1.
     #[test]
     fn candidates_follow_speed() {
         let side = |b: usize| BLOCK_WIDTH[b].min(BLOCK_HEIGHT[b]);
@@ -546,7 +595,7 @@ mod tests {
         for (speed, min) in [(Speed::Slow, 4), (Speed::Default, 8), (Speed::Fast, 16)] {
             for b in [BLOCK_8X8, BLOCK_16X16, BLOCK_32X32, BLOCK_64X64] {
                 for (has_rows, has_cols) in [(true, true), (false, true), (true, false)] {
-                    let (parts, n) = super::candidates(speed, false, b, has_rows, has_cols);
+                    let (parts, n, gated) = super::candidates(speed, false, b, has_rows, has_cols);
                     let parts = &parts[..n];
                     let allowed: &[usize] = match (has_rows, has_cols) {
                         (true, true) if b == BLOCK_8X8 => &[0, 1, 2, 3],
@@ -572,10 +621,26 @@ mod tests {
                             (Speed::Slow, _) => 10,
                             (Speed::Default, BLOCK_8X8) | (Speed::Fast, BLOCK_8X8) => 1,
                             (Speed::Fast, BLOCK_16X16) => 1,
+                            (Speed::Default, _) => 4,
                             _ => 2,
                         };
                         assert_eq!(n, want, "{speed:?} {b}: {parts:?}");
-                        if speed != Speed::Slow {
+                        assert_eq!(gated, speed == Speed::Default && n == 4, "{speed:?} {b}");
+                        // `Default` tries SPLIT second (HORZ and VERT behind the gate); `Fast`
+                        // tries no rectangle.
+                        if gated {
+                            assert_eq!(
+                                parts,
+                                &[
+                                    PARTITION_NONE,
+                                    PARTITION_SPLIT,
+                                    PARTITION_HORZ,
+                                    PARTITION_VERT
+                                ],
+                                "{b}"
+                            );
+                        }
+                        if speed == Speed::Fast {
                             assert!(
                                 !parts.contains(&PARTITION_HORZ)
                                     && !parts.contains(&PARTITION_VERT),
@@ -603,7 +668,7 @@ mod tests {
             }
         }
         assert!(checked > 60, "{checked}");
-        let (parts, n) = super::candidates(Speed::Slow, true, BLOCK_64X64, false, true);
+        let (parts, n, _) = super::candidates(Speed::Slow, true, BLOCK_64X64, false, true);
         assert_eq!(&parts[..n], &[PARTITION_SPLIT]);
     }
 }
