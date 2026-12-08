@@ -733,6 +733,12 @@ As built, Step 1 (deviations and choices the text above leaves open):
   2.9% larger. A/B run 48082216761 against 57be71a, median of 5 photographs at 12 MP:
   `Default` 1.38 to 1.44 times faster (x86_64 EPYC 7763 131 s to 91 s with 1 thread, Xeon
   6975P-C 42 s to 29 s with 4); A/B run 48066701729, `Fast` 1.73 to 2.05.
+- Quantizer fast path (same bytes): `quantize` skips the division where the level is 0 (the
+  dead zone), the coefficient buffer is zero-filled only when `forward` refuses the size or
+  type, the quantized buffer only when the scan does not cover the block, and the reconstruction
+  SSE sums whole row slices. A/B run 48086902532 against 51d8e32, same runner per job, median
+  of 5 photographs at 12 MP: `Default` 1.005 to 1.018 times faster (x86_64 Xeon 6975P-C 92.8 s
+  to 92.4 s with 1 thread, 39.2 s to 38.5 s with 4), `Fast` 1.014 to 1.025.
 
 ### Task 12: Fuzz target and docs
 

@@ -715,6 +715,28 @@ order alternating; median over the 5 photographs, seconds per image:
 
 Per photograph the ratio is 1.30 to 1.49 at `Default` and 1.70 to 2.08 at `Fast`.
 
+### Quantizer fast path
+
+A/B run 48086902532 (dispatch, PR #102, `base` 51d8e32, `speeds` default,fast): `quantize`
+skips the division for coefficients inside the dead zone, the zero fills that `forward` and a
+full scan overwrite are gone, and the reconstruction SSE works on whole rows. The output bytes are the
+same. Each job encodes every photograph with both builds on the same runner, the order
+alternating; median over the 5 photographs, seconds per image:
+
+| arch | speed | threads | CPU | base | this | base / this |
+|---|---|---|---|---|---|---|
+| x86_64 | Default | 1 | Xeon 6975P-C | 92.8 s | 92.4 s | 1.005 |
+| x86_64 | Default | 4 | Xeon 6975P-C | 39.2 s | 38.5 s | 1.018 |
+| x86_64 | Fast | 1 | EPYC 9V74 | 34.0 s | 33.4 s | 1.018 |
+| x86_64 | Fast | 4 | EPYC 7763 | 19.4 s | 18.9 s | 1.025 |
+| aarch64 | Default | 1 | Neoverse-N2 | 79.1 s | 77.9 s | 1.016 |
+| aarch64 | Default | 4 | Neoverse-N2 | 22.7 s | 22.5 s | 1.009 |
+| aarch64 | Fast | 1 | Neoverse-N2 | 27.5 s | 26.8 s | 1.025 |
+| aarch64 | Fast | 4 | Neoverse-N2 | 8.9 s | 8.7 s | 1.014 |
+
+Per photograph the ratio is 0.98 to 1.05 at `Default` and 1.00 to 1.05 at `Fast`: a gain of
+about 1% to 2%, near the noise of one photograph.
+
 ## Earlier runs
 
 2026-11-23, main 49f2864 (old bench, 24 streams, 100 frames, `.yuv` written by av1-rs only):
