@@ -10,7 +10,8 @@
 #         Then the encoder (perf only): av1-encbench-prof (examples/encbench.rs, the same
 #         build flags) at Speed::Default (ENC_SPEED) with one thread on /enc-bench, with call graphs;
 #         enc.children.txt (inclusive), enc.symbol.txt, enc.srcfile.txt (self time),
-#         enc.srcfile.callers.txt, enc.dwarf.txt, enc.bench.txt (its timings), in
+#         enc.srcfile.callers.txt, enc.srcline.txt (self by source line), enc.dwarf.txt,
+#         enc.bench.txt (its timings), in
 #         summary.md too.
 #   enc-prep: the encoder bench's photographs (bench-lib.sh enc_photos) into <dir>.
 set -u
@@ -133,6 +134,7 @@ if [ -n "$PERF" ]; then
   $PERF report -i $W/enc.data --stdio --no-children --sort symbol --percent-limit 0.2 -g none > "$REP/enc.symbol.txt" 2>/dev/null
   $PERF report -i $W/enc.data --stdio --no-children --sort srcfile --percent-limit 0.3 -g none > "$REP/enc.srcfile.txt" 2> "$REP/enc.srcfile.err"
   $PERF report -i $W/enc.data --stdio --no-children --sort srcfile --percent-limit 1 -g graph,0.5,callee,function > "$REP/enc.srcfile.callers.txt" 2>/dev/null
+  $PERF report -i $W/enc.data --stdio --no-children --sort srcline --percent-limit 0.1 -g none > "$REP/enc.srcline.txt" 2> "$REP/enc.srcline.err"
   $PERF record -q --all-user -F 99 --call-graph dwarf,16384 -o $W/enccg.data -- timeout 300 av1-encbench-prof /enc-bench "$S" 1 >/dev/null 2>&1
   $PERF report -i $W/enccg.data --stdio --no-children --sort symbol -g graph,0.5,callee,function --percent-limit 0.3 > "$REP/enc.dwarf.txt" 2> "$REP/enc.dwarf.err"
   {
@@ -152,6 +154,10 @@ if [ -n "$PERF" ]; then
     echo
     echo '```'
     grep -v '^#' "$REP/enc.srcfile.txt" | grep -v '^$' | head -n 25
+    echo '```'
+    echo
+    echo '```'
+    grep -v '^#' "$REP/enc.srcline.txt" | grep -v '^$' | head -n 60
     echo '```'
     echo
     if grep -q '^# Samples:' "$REP/enc.dwarf.txt"; then
