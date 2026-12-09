@@ -118,7 +118,7 @@ Modules (`src/enc/`):
 | `headers.rs` | sequence header, frame header (KEY_FRAME, reduced still header) |
 | `symbol.rs` | range encoder (spec 8.2 inverse, libaom `od_ec_enc` shape), CDF adaptation shared with `crate::symbol::adapt_cdf` |
 | `cost.rs` | symbol costs in 1/512 bit from the current CDFs |
-| `fdct.rs` | forward transforms for the intra sets: DCT 4..64, ADST 4..16, identity 4..16 |
+| `fdct.rs` | forward transforms for the intra sets: DCT 4..64, ADST 4..16, identity 4..16, in `i32` (the scalar tier and oracle of `simd::ftx`; the module doc has the shifts, range and error bound) |
 | `quantize.rs` | quantization with rounding offsets; later trellis (RDOQ) |
 | `rdo.rs` | lambda from qindex, RD cost `D + lambda * R` in integers |
 | `partition.rs`, `mode.rs`, `txfm.rs` | the searches |
@@ -234,8 +234,8 @@ catch it.
 Target for `Speed::Default` on a GitHub-hosted `ubuntu-24.04` x86_64 runner: a 12 MP 8-bit 4:2:0
 photograph in at most 10 s with 1 thread and at most 3 s with 4 threads. `enc-bench.yml`
 measures it on push to `main` and reports libaom (`aomenc --allintra`) at a matched SSIMULACRA2
-as information. The target is revised once after the first measurement. SIMD (forward transforms,
-SSE/SAD, intra prediction is already in the decoder) comes after the quality gate holds.
+as information. The target is revised once after the first measurement. SIMD (the forward transform has `simd::ftx`;
+SSE/SAD next; intra prediction is already in the decoder) comes after the quality gate holds.
 
 ## Left to the plan
 

@@ -78,6 +78,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "simd_ftx"
+path = "fuzz_targets/simd_ftx.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "simd_threads"
 path = "fuzz_targets/simd_threads.rs"
 test = false

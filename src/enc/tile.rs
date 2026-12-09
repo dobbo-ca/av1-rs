@@ -15,7 +15,7 @@
 use super::blocks::Records;
 use super::coefw::{CoefCtx, coeff_cost, write_coeffs};
 use super::cost::symbol_cost;
-use super::fdct::forward;
+use super::fdct;
 use super::mode::{self, PlaneMode};
 use super::partition::{self, BlockDec, MAX_STEPS, Step};
 use super::quantize::quantize;
@@ -63,8 +63,8 @@ struct ResidScratch {
     resid: [i32; 64 * 64],
     coefs: [i32; QUANT_LEN],
     quant: [i32; QUANT_LEN],
-    /// The intermediate rows of `forward`.
-    mid: [[i64; 64]; 32],
+    /// The intermediate columns of the forward transform (`simd::ftx`).
+    mid: [i32; fdct::MID_LEN],
 }
 
 /// The state of the encode of one tile.
@@ -223,7 +223,7 @@ impl<'a> TileEncoder<'a> {
                 resid: [0; 64 * 64],
                 coefs: [0; QUANT_LEN],
                 quant: [0; QUANT_LEN],
-                mid: [[0; 64]; 32],
+                mid: [0; fdct::MID_LEN],
             }),
             mi_row_start,
             mi_row_end,
@@ -1041,9 +1041,10 @@ impl<'a> TileEncoder<'a> {
             tx_sz,
             tx_type,
         );
-        // `forward` writes all of `coefs` unless it refuses the size or type (then it writes
+        // `ftx::forward` writes all of `coefs` unless it refuses the size or type (then it writes
         // nothing and the levels are all 0).
-        if !forward(tx_type, tx_sz, bit_depth, resid, coefs, &mut rd.mid) {
+        let simd = crate::simd::best();
+        if !crate::simd::ftx::forward(simd, tx_type, tx_sz, bit_depth, resid, coefs, &mut rd.mid) {
             coefs.fill(0);
         }
         // `quantize` writes every position of a scan, and a scan of `n` entries is a
@@ -1102,7 +1103,6 @@ impl<'a> TileEncoder<'a> {
         set_ctx(&mut self.left_dc_context[plane], y4, h4, dc_category);
         if eob > 0 {
             let fp = &mut self.fs.curr_frame[plane];
-            let simd = crate::simd::best();
             reconstruct(
                 &mut fp.px,
                 fp.stride,

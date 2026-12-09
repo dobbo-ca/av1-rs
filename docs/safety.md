@@ -67,6 +67,7 @@ Production code passes `simd::best()`; tests loop over `simd::available()`.
 | `cdef` | `cdef::cdef_direction`, `cdef::cdef_filter` | `direction` (7.15.2, one 8x8 luma block), `filter` (7.15.3, one 8x8, 4x4, 4x8 or 8x4 block), 8/10/12-bit. The filter copies the block and a 2-sample border into a padded 16-bit block with the sentinel `0x8000` for unavailable taps (dav1d's design, see NOTICE), so the kernel has no per-tap check. The dispatch takes the oracle for a block whose premises do not hold (block not fully inside `MiRows` x `MiCols`, a sample of 4096 or more, strengths above 255, a plane too short); decoded frames always meet them (`MiRows` and `MiCols` are even, samples fit the bit depth) | AVX2 (16 lanes), NEON (8 lanes); AVX-512 runs the AVX2 kernels |
 | `ipred` | `src/predict.rs` | Paeth; Smooth, Smooth_V, Smooth_H; directional zone 1 without upsampling; intra edge filter; palette (rows of 8); CFL alpha step | AVX2 (8 x i32), NEON (4 x i32); AVX-512 runs the AVX2 kernels |
 | `itx` | `transform::inverse_transform_add` | 2D inverse transform + add/clip into the samples: DCT 4..64, ADST 4/8/16, identity 4..32, flips, rect scaling, row/column shifts and clamps | AVX2 (8 x i32), NEON (4 x i32); AVX-512 runs the AVX2 kernel (the 16-lane kernel was dropped, see below) |
+| `ftx` | `enc::fdct::forward` | 2D forward transform of the encoder: DCT 4..64, ADST 4/8/16, identity 4/8/16, every intra size (square, 2:1, 4:1), 8/10/12-bit residuals; column pass on 8 columns, row pass on 8 coded rows, the scale shared with the oracle (`fdct::finish`) | AVX2 (8 x i32); scalar `i32` on aarch64 (no NEON kernel); AVX-512 runs the AVX2 kernel |
 | `entropy` | `symbol::search`, `symbol::adapt_cdf` | `adapt_cdf`: the CDF update of `read_symbol` for 5 to 16 symbols (`read_cdf` adapts rows of up to 4 symbols inline), after the scalar `symbol::search` (`decode_symbol`) | AVX2, NEON; AVX-512 runs the AVX2 kernel (at most 16 lanes of `u16`, nothing for wider vectors to do) |
 
 Tiers not written:
@@ -105,6 +106,18 @@ has the bounds). The lossless Walsh-Hadamard transform stays scalar on every tie
 blocks only). The DC-only DCT_DCT fast path (`transform::dc_only`, used by `recon`) is scalar
 and tier-independent. The 1D transforms of all tiers come from one macro (`itx_kernels!`) over
 per-tier vector primitives, written from the spec code (not ported from dav1d).
+
+`ftx` notes: the forward transform is `i32` throughout (the residual enters as `r << (18 - log2H)`,
+one `Round2` by `log2W - 1` between the passes, one scale at the end), and every rotation is
+computed exactly: the scalar tier takes the `i64` product and narrows with `as i32`, the AVX2
+kernel splits each input into `hi * 4096 + lo` like `itx` at 12 bit, so the wrapped result is
+equal for every `i32` input. Hadamard steps are wrapping adds on both tiers. The scale and clamp
+of each output (`fdct::finish`) are shared code. The tiers are therefore bit-identical, and so is
+the encoder output on every CPU; against the exactly rounded transform the value is within 1
+(analytical worst case 0.032 of an output unit, `src/enc/fdct.rs` has the bounds and the test
+`forward_close_to_reference` checks it on every tier). `ftx::forward` checks the slice lengths
+and the (type, size) pair in safe code (`fdct::plan`) before a kernel runs. AVX-512 is not
+written (the Avx512 tier runs the AVX2 kernel); an A/B can follow.
 
 - `threads` (speed round S): not a SIMD kernel family. It runs the frame wrapup (loop filter,
   CDEF, superres, loop restoration) in parallel bands (docs/threading.md); no tier is written

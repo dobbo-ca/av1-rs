@@ -8,7 +8,7 @@ mod bitwriter;
 mod blocks;
 mod coefw;
 mod cost;
-mod fdct;
+pub(crate) mod fdct;
 mod filters;
 mod headers;
 mod mode;
