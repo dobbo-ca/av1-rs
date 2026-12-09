@@ -8,6 +8,16 @@ on:
       simd:
         description: AV1_SIMD tier to profile (empty = best available)
         default: ''
+      enc_speed:
+        description: 'Encoder speed to profile (default, quick, fast, slow)'
+        default: default
+      enc_only:
+        description: Profile the encoder only (skip the decoder classes)
+        type: boolean
+        default: false
+      cpu:
+        description: 'grep -E pattern the CPU model must match, else the job stops before the build (for example 9V74|9V45); empty = any'
+        default: ''
 permissions:
   contents: read
 concurrency:
@@ -25,12 +35,17 @@ jobs:
       - name: CPU
         env:
           AV1_SIMD: ${{ inputs.simd }}
+          CPU: ${{ inputs.cpu }}
         run: |
           model=$(lscpu | sed -n 's/^Model name: *//p')
           feats=$(grep -ow 'avx512[a-z_0-9]*' /proc/cpuinfo | sort -u | tr '\n' ' ')
           echo "CPU: $model, $(nproc) vCPU; AVX-512: ${feats:-none}; AV1_SIMD=${AV1_SIMD:-best}" | tee -a "$GITHUB_STEP_SUMMARY"
           if [ "$AV1_SIMD" = avx512 ] && ! grep -qw avx512f /proc/cpuinfo; then
             echo '::error title=No AVX-512::simd=avx512, but this runner has no AVX-512; dispatch again.'
+            exit 1
+          fi
+          if [ -n "$CPU" ] && ! echo "$model" | grep -qE "$CPU"; then
+            echo "::error title=Wrong CPU::cpu=$CPU, but this runner is $model; dispatch again."
             exit 1
           fi
       - name: Free disk
@@ -50,8 +65,10 @@ jobs:
       # to callgrind when perf cannot record here either.
       - env:
           AV1_SIMD: ${{ inputs.simd }}
+          ENC_SPEED: ${{ inputs.enc_speed }}
+          ENC_ONLY: ${{ inputs.enc_only && '1' || '' }}
         run: |
-          docker create --privileged --name prof -e AV1_SIMD av1-profile:local sh tests/parity/profile.sh run /report
+          docker create --privileged --name prof -e AV1_SIMD -e ENC_SPEED -e ENC_ONLY av1-profile:local sh tests/parity/profile.sh run /report
           docker start -a prof
           docker cp prof:/report prof-out
       - if: always()
