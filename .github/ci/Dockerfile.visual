@@ -1,0 +1,80 @@
+# Visual comparison job (visual.yml, throwaway branch visual-cmp-5d1a). CI only, never merged.
+# The workflow prepares trees/<label>/ (main, v3, v4, v5, fast: one source tree each, with the
+# timed single-thread examples/encq.rs) and trees/refs.txt; each tree builds `encq` in its own
+# stage (BuildKit runs them side by side). The last stage runs .github/ci/visual.sh on the
+# corpus; its report (pkg/, summary.md, status) is the build output (target visual-report).
+FROM rust:1.99.1-bookworm AS b-main
+ENV CARGO_BUILD_JOBS=2
+WORKDIR /src
+COPY trees/main .
+RUN --mount=type=cache,id=av1-rs-target-visual-main,sharing=locked,target=/src/target \
+    find src examples -name '*.rs' -exec touch {} + \
+    && CARGO_NET_GIT_FETCH_WITH_CLI=true cargo build --locked --release --example encq && cp target/release/examples/encq /encq
+
+FROM rust:1.99.1-bookworm AS b-v3
+ENV CARGO_BUILD_JOBS=2
+WORKDIR /src
+COPY trees/v3 .
+RUN --mount=type=cache,id=av1-rs-target-visual-v3,sharing=locked,target=/src/target \
+    find src examples -name '*.rs' -exec touch {} + \
+    && CARGO_NET_GIT_FETCH_WITH_CLI=true cargo build --locked --release --example encq && cp target/release/examples/encq /encq
+
+FROM rust:1.99.1-bookworm AS b-v4
+ENV CARGO_BUILD_JOBS=2
+WORKDIR /src
+COPY trees/v4 .
+RUN --mount=type=cache,id=av1-rs-target-visual-v4,sharing=locked,target=/src/target \
+    find src examples -name '*.rs' -exec touch {} + \
+    && CARGO_NET_GIT_FETCH_WITH_CLI=true cargo build --locked --release --example encq && cp target/release/examples/encq /encq
+
+FROM rust:1.99.1-bookworm AS b-v5
+ENV CARGO_BUILD_JOBS=2
+WORKDIR /src
+COPY trees/v5 .
+RUN --mount=type=cache,id=av1-rs-target-visual-v5,sharing=locked,target=/src/target \
+    find src examples -name '*.rs' -exec touch {} + \
+    && CARGO_NET_GIT_FETCH_WITH_CLI=true cargo build --locked --release --example encq && cp target/release/examples/encq /encq
+
+FROM rust:1.99.1-bookworm AS b-fast
+ENV CARGO_BUILD_JOBS=2
+WORKDIR /src
+COPY trees/fast .
+RUN --mount=type=cache,id=av1-rs-target-visual-fast,sharing=locked,target=/src/target \
+    find src examples -name '*.rs' -exec touch {} + \
+    && CARGO_NET_GIT_FETCH_WITH_CLI=true cargo build --locked --release --example encq && cp target/release/examples/encq /encq
+
+# ssimulacra2 from libjxl v0.11.2: the same stage as .github/ci/Dockerfile (same score tool).
+FROM debian:bookworm AS ssimulacra2
+RUN apt-get update && apt-get install -y --no-install-recommends build-essential cmake git ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+RUN git clone -q --depth 1 --branch v0.11.2 https://github.com/libjxl/libjxl.git /libjxl \
+    && test "$(git -C /libjxl rev-parse HEAD)" = 332feb17d17311c748445f7ee75c4fb55cc38530 \
+    && git -C /libjxl submodule update -q --init third_party/highway third_party/brotli third_party/skcms
+RUN --network=none cmake -S /libjxl -B /b -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF -DBUILD_TESTING=OFF \
+       -DJPEGXL_ENABLE_DEVTOOLS=ON -DJPEGXL_ENABLE_JPEGLI=OFF -DJPEGXL_ENABLE_SJPEG=OFF -DJPEGXL_ENABLE_OPENEXR=OFF \
+       -DJPEGXL_ENABLE_BENCHMARK=OFF -DJPEGXL_ENABLE_EXAMPLES=OFF -DJPEGXL_ENABLE_MANPAGES=OFF \
+       -DJPEGXL_ENABLE_DOXYGEN=OFF -DJPEGXL_ENABLE_JNI=OFF -DJPEGXL_ENABLE_TCMALLOC=OFF \
+       -DJPEGXL_ENABLE_TRANSCODE_JPEG=OFF -DJPEGXL_BUNDLE_LIBPNG=OFF -DJPEGXL_ENABLE_SKCMS=ON \
+    && cmake --build /b --target ssimulacra2 -j"$(nproc)" && cp /b/tools/ssimulacra2 /usr/local/bin/ssimulacra2
+
+# dav1d 1.0.0 (bookworm), as the quality job's `oracles` stage; numpy and Pillow for the images.
+FROM debian:bookworm AS visual
+RUN apt-get update && apt-get install -y --no-install-recommends dav1d curl ca-certificates python3 python3-numpy python3-pil \
+    && rm -rf /var/lib/apt/lists/*
+COPY --from=ssimulacra2 /usr/local/bin/ssimulacra2 /usr/local/bin/ssimulacra2
+COPY --from=b-main /encq /usr/local/bin/encq-main
+COPY --from=b-v3 /encq /usr/local/bin/encq-v3
+COPY --from=b-v4 /encq /usr/local/bin/encq-v4
+COPY --from=b-v5 /encq /usr/local/bin/encq-v5
+COPY --from=b-fast /encq /usr/local/bin/encq-fast
+COPY tests/parity/fetch.sh tests/parity/enc-corpus.txt trees/refs.txt .github/ci/visual.sh .github/ci/visual.py /v/
+# VISUAL_RUN changes per run, so a cache hit does not reuse an old timing. The scratch dir is
+# removed in the same RUN, so it never reaches the layer.
+ARG VISUAL_RUN=0
+RUN --mount=type=cache,id=av1-rs-data,target=/data,sharing=locked \
+    echo "run $VISUAL_RUN" && sh /v/fetch.sh /v/enc-corpus.txt /data \
+    && mkdir -p /report && { bash /v/visual.sh /data /report; echo $? > /report/status; } \
+    && rm -rf /work-v
+
+FROM scratch AS visual-report
+COPY --from=visual /report /
