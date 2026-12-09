@@ -28,11 +28,11 @@ const MAX_DEPTH: usize = 2;
 /// ones only matter where more than `DCT_DCT` is tried (not at `Fast`).
 ///
 /// With `TYPE_ZERO_EXIT`, `search_type` stops after `DCT_DCT` when that left no non-zero level.
-const TYPE_ZERO_EXIT: bool = false;
+const TYPE_ZERO_EXIT: bool = true;
 
 /// With `DEPTH_EXIT`, `search_tx` stops going deeper once a depth `>= 1` is not the best so
 /// far, or costs more than `(1000 - DEPTH_MARGIN) / 1000` of the best before it.
-const DEPTH_EXIT: bool = false;
+const DEPTH_EXIT: bool = true;
 /// See `DEPTH_EXIT`: per mille a deeper depth has to gain to go on.
 const DEPTH_MARGIN: u64 = 0;
 
