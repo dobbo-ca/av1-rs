@@ -31,7 +31,7 @@ use crate::ctx::ctx_run;
 use crate::error::Error;
 use crate::frame::{Charged, FrameState};
 use crate::header::FrameHeader;
-use crate::predict::{IntraEdges, IntraParams, predict_cfl, predict_intra};
+use crate::predict::{IntraEdges, IntraParams, predict_cfl, predict_intra_simd};
 use crate::recon::{ItxScratch, reconstruct};
 use crate::scan::get_scan;
 use crate::seq::SequenceHeader;
@@ -65,6 +65,8 @@ struct ResidScratch {
     quant: [i32; QUANT_LEN],
     /// The intermediate columns of the forward transform (`simd::ftx`).
     mid: [i32; fdct::MID_LEN],
+    /// The padded levels of the coefficient syntax (`coefw`), whose used part it clears.
+    levels: [u8; ctx::LEVELS_LEN],
 }
 
 /// The state of the encode of one tile.
@@ -224,6 +226,7 @@ impl<'a> TileEncoder<'a> {
                 coefs: [0; QUANT_LEN],
                 quant: [0; QUANT_LEN],
                 mid: [0; fdct::MID_LEN],
+                levels: [0; ctx::LEVELS_LEN],
             }),
             mi_row_start,
             mi_row_end,
@@ -875,7 +878,16 @@ impl<'a> TileEncoder<'a> {
             bit_depth,
         };
         let fp = &mut self.fs.curr_frame[plane];
-        predict_intra(&mut fp.px, fp.stride, start_x, start_y, edges, &params);
+        predict_intra_simd(
+            crate::simd::best(),
+            &mut fp.px,
+            fp.stride,
+            start_x,
+            start_y,
+            edges,
+            &params,
+            &mut self.itx.edges,
+        );
         if is_cfl {
             let (luma, chroma) = self.fs.curr_frame.split_at_mut(1);
             let (luma, chroma) = (&luma[0], &mut chroma[plane - 1]);
@@ -1032,6 +1044,7 @@ impl<'a> TileEncoder<'a> {
             return Err(Error::Invalid("transform block above 64x64"));
         };
 
+        let levels = &mut rd.levels;
         let fh = self.fh;
         let bit_depth = self.seq.bit_depth;
         let qindex = i32::from(fh.base_q_idx);
@@ -1082,7 +1095,16 @@ impl<'a> TileEncoder<'a> {
             qindex: fh.get_qindex(true, 0, qindex),
             intra_dir,
         };
-        let (rate, mut word) = coeff_cost(&mut self.cdf, &cc, quant, eob, tx_sz, tx_type, plane);
+        let (rate, mut word) = coeff_cost(
+            &mut self.cdf,
+            &cc,
+            quant,
+            eob,
+            tx_sz,
+            tx_type,
+            plane,
+            levels,
+        );
         if write {
             let n = eob.saturating_mul(LEVEL_SYMBOLS).saturating_add(16);
             let ledger = std::sync::Arc::clone(&self.fs.ledger);
@@ -1098,6 +1120,7 @@ impl<'a> TileEncoder<'a> {
                 tx_sz,
                 tx_type,
                 plane,
+                levels,
             )?;
         }
         let (cul_level, dc_category) = (word & 63, word >> 6);

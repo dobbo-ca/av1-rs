@@ -80,6 +80,10 @@ fn round2_signed(x: i32, n: u32) -> i32 {
 /// the columns up to the written block, that `have_above` implies `y > 0`, `have_left`
 /// implies `x > 0`, `mode` is below 13, `log2w` / `log2h` are in 2..=6 and `bit_depth` is
 /// 8, 10 or 12.
+///
+/// A convenience for the tests: the decoder and the encoder call [`predict_intra_simd`] with a
+/// scratch of their own, so no edge array is cleared per prediction.
+#[cfg(test)]
 pub(crate) fn predict_intra(
     px: &mut [u16],
     stride: usize,
@@ -100,7 +104,7 @@ pub(crate) fn predict_intra(
     );
 }
 
-/// [`predict_intra`] with the kernels of the tier `simd` (`Simd::scalar()` is the oracle).
+/// `predict_intra` with the kernels of the tier `simd` (`Simd::scalar()` is the oracle).
 ///
 /// `edges` is the scratch for `AboveRow` and `LeftCol`, kept by the caller and not cleared
 /// between uses: only the entries the mode reads are built (`na` and `nl` below), and no
@@ -1011,6 +1015,56 @@ mod tests {
                         p.use_filter_intra = true;
                         p.filter_intra_mode = (delta + 3) as usize % 5;
                         predict_intra(&mut px, stride, 64, 64, e, &p);
+                    }
+                }
+            }
+        }
+    }
+
+    /// One edge scratch kept over a run of blocks of every mode, size, angle, filter and edge
+    /// availability (the encoder's use) predicts what a fresh zeroed scratch does.
+    #[test]
+    fn reused_edge_scratch_matches_fresh() {
+        let stride = 160;
+        let mut src = vec![0u16; stride * 160];
+        for (k, v) in src.iter_mut().enumerate() {
+            *v = (k * 13 % 255) as u16;
+        }
+        let mut shared: [Edge; 2] = [[-12_345; EDGE_LEN]; 2];
+        let mut n = 0usize;
+        for mode in 0..13 {
+            for delta in [-3, 0, 3] {
+                for (log2w, log2h) in [(2, 2), (3, 2), (2, 4), (4, 4), (5, 3), (6, 6), (3, 5)] {
+                    for avail in 0..16 {
+                        n += 1;
+                        let e = IntraEdges {
+                            have_left: avail & 1 != 0,
+                            have_above: avail & 2 != 0,
+                            have_above_right: avail & 4 != 0,
+                            have_below_left: avail & 8 != 0,
+                        };
+                        let mut p = params(mode, log2w);
+                        p.log2h = log2h;
+                        p.angle_delta = delta;
+                        p.enable_intra_edge_filter = !n.is_multiple_of(3);
+                        p.smooth_neighbor = n.is_multiple_of(2);
+                        p.use_filter_intra = mode == DC_PRED && n.is_multiple_of(2);
+                        p.filter_intra_mode = n % 5;
+                        p.bit_depth = [8, 10, 12][n % 3];
+                        p.max_x = 159;
+                        p.max_y = 159;
+                        let (x, y) = if n.is_multiple_of(4) {
+                            (80, 32)
+                        } else {
+                            (64, 64)
+                        };
+                        let mut want = src.clone();
+                        let mut fresh: [Edge; 2] = [[0; EDGE_LEN]; 2];
+                        let simd = crate::simd::best();
+                        predict_intra_simd(simd, &mut want, stride, x, y, e, &p, &mut fresh);
+                        let mut got = src.clone();
+                        predict_intra_simd(simd, &mut got, stride, x, y, e, &p, &mut shared);
+                        assert!(got == want, "mode {mode} delta {delta} {e:?} {p:?}");
                     }
                 }
             }
