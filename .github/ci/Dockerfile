@@ -9,7 +9,7 @@ WORKDIR /src
 COPY tests/fuzz/Cargo.toml tests/fuzz/Cargo.lock tests/fuzz/
 COPY Cargo.toml Cargo.lock ./
 RUN mkdir -p src examples tests/fuzz/fuzz_targets && touch src/lib.rs tests/encode.rs examples/encx.rs examples/encq.rs examples/encbench.rs \
-    && for t in probe decode frames_threads avif simd_lf simd_grain simd_lr simd_cdef simd_ipred simd_itx simd_threads simd_entropy simd_alloc; do touch tests/fuzz/fuzz_targets/$t.rs; done
+    && for t in probe decode frames_threads avif simd_lf simd_grain simd_lr simd_cdef simd_ipred simd_itx simd_ftx simd_threads simd_entropy simd_alloc; do touch tests/fuzz/fuzz_targets/$t.rs; done
 RUN CARGO_NET_GIT_FETCH_WITH_CLI=true cargo fetch --locked \
     && CARGO_NET_GIT_FETCH_WITH_CLI=true cargo fetch --locked --manifest-path tests/fuzz/Cargo.toml \
     && rm -rf src examples tests/encode.rs tests/fuzz/fuzz_targets

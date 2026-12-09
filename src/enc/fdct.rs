@@ -12,45 +12,68 @@
 //! `D = M_h^T r M_w * 2^( rowShift + 4 ) / ( ( h / 2 ) ( w / 2 ) rect )`: a column pass, then a
 //! row pass on the coded rows only, then one rounding of the scale.
 //!
-//! Precision: the residual enters the passes as `r << FRAC`, in `i64`. Each transposed rotation
-//! rounds like the inverse's (`Round2( x, 12 )`, half an ulp of `2^-FRAC`), so the scale stays
-//! `2^FRAC` through both passes; Hadamard steps and permutations are exact. The accumulated
-//! rounding stays below 0.01 of one output unit for every size, so the result is within 1 of the
-//! exactly rounded `D` (the test `forward_close_to_reference` checks this against the matrix
-//! product of the measured inverse bases).
+//! Precision: everything is `i32`. The residual enters the column pass as `r << a`,
+//! `a = 18 - log2H`; the column output is rounded once by `b = log2W - 1` (`Round2`) into `mid`;
+//! the row pass runs on `mid`; the scale of the row output is `2^F`, `F = a - b = 19 - log2W -
+//! log2H`, so `D = y * 2^( rowShift - 13 ) / rect` (`finish`). Each transposed rotation computes
+//! `( c x + s y + 2048 ) >> 12` exactly (the `i64` result narrowed to `i32`; the AVX2 kernel
+//! gets the same by splitting `x` as `4096 hi + lo`, see `crate::simd::ftx`), Hadamard steps are
+//! wrapping adds, so the scalar and the vector tiers are equal for every `i32` input.
+//!
+//! Range, for a residual clamped to `±2^12` (every bit depth): a rotation multiplies the norm by
+//! at most 1.00012 (`c^2 + s^2 <= 1.00024 * 4096^2` in the table), and every node of a 1D pass of
+//! length N is at most `N / sqrt( 2 )` times the input (the Hadamard levels of each kernel
+//! combine disjoint pairs: `sqrt( N ) * sqrt( 2 )^( n - 1 )` for the ADSTs, the same for the DCT
+//! by recursion; ADST4 2.67, identity 1.41, 2, 2.83). So the column pass stays below `2^29.51`,
+//! the mid values below `2^( 29.51 - b )` and the row pass below `2^30.01`. The bound holds at
+//! every node, Hadamard outputs included, and `2^30.01 < 2^31`, so no step can wrap.
+//!
+//! Error against the exactly rounded `D` (the test `forward_close_to_reference` checks this
+//! against the matrix product of the measured inverse bases): each pass accumulates at most
+//! 0.5, 1.21, 2.92, 7.05, 17.0 units of the pass scale for the DCT of length 4 to 64 (rotation
+//! `e' = 1.414 e + 0.5`, Hadamard `e' = e1 + e2`; ADST and identity are smaller), which gives
+//! `|E_D| <= kappa 2^( rowShift - 13 ) ( sqrt( 2 ) R_H + W / ( 2 sqrt( 2 ) ) + R_W )` with
+//! `kappa = sqrt( 2 )` for 2:1 sizes: at most 0.0003 (4x4), 0.0062 (16x16), 0.0138 (32x32), 0.0214
+//! (64x16) and 0.0311 (64x64) of an output unit. So the output is `round( D + E )` with
+//! `|E| < 0.032`: within 1 of the exact value, and different from it only where `D` is within
+//! `0.032` of a half.
 
 use crate::transform::{
     Kind, Plan, SINPI_1_9, SINPI_2_9, SINPI_3_9, SINPI_4_9, brev, cos128, sin128,
 };
 
-/// Fraction bits of the forward passes: the residual enters as `r << FRAC`.
-const FRAC: u32 = 16;
+/// Stride of `mid`: `mid[ j * MID_STRIDE + k ]` is column `j < w`, coded row `k < Min( 32, h )`
+/// (column-major, so a vector row pass loads 8 coded rows with one load).
+pub(crate) const MID_STRIDE: usize = 32;
+pub(crate) const MID_LEN: usize = 64 * MID_STRIDE;
 
 /// Transpose of `transform::b`: the pair the inverse wrote (swapped back if `flip`) is rotated
-/// by `-angle`, then rounded like the inverse (`Round2( x, 12 )`). Indices are masked to `0..64`.
-fn bt(t: &mut [i64; 64], a: i32, b: i32, angle: i32, flip: bool) {
+/// by `-angle`, then rounded like the inverse (`Round2( x, 12 )`), exactly, narrowed to `i32`.
+/// Indices are masked to `0..64`.
+fn bt(t: &mut [i32; 64], a: i32, b: i32, angle: i32, flip: bool) {
     let (a, b) = ((a & 63) as usize, (b & 63) as usize);
     let (c, s) = (i64::from(cos128(angle)), i64::from(sin128(angle)));
-    let (u, v) = (t[a], t[b]);
+    let (u, v) = (i64::from(t[a]), i64::from(t[b]));
     let (x, y) = if flip { (v, u) } else { (u, v) };
-    t[a] = (c * x + s * y + 2048) >> 12;
-    t[b] = (c * y - s * x + 2048) >> 12;
+    t[a] = ((c * x + s * y + 2048) >> 12) as i32;
+    t[b] = ((c * y - s * x + 2048) >> 12) as i32;
 }
 
 /// Transpose of `transform::h`: `[[1, 1], [1, -1]]` is symmetric, so it is the same step,
-/// without the clamp. Indices are masked to `0..64`.
-fn ht(t: &mut [i64; 64], a: i32, b: i32, flip: bool) {
+/// without the clamp (wrapping, which the range above never reaches). Indices are masked to
+/// `0..64`.
+fn ht(t: &mut [i32; 64], a: i32, b: i32, flip: bool) {
     let (a, b) = if flip { (b, a) } else { (a, b) };
     let (a, b) = ((a & 63) as usize, (b & 63) as usize);
     let (x, y) = (t[a], t[b]);
-    t[a] = x + y;
-    t[b] = x - y;
+    t[a] = x.wrapping_add(y);
+    t[b] = x.wrapping_sub(y);
 }
 
 /// Transpose of `transform::inverse_dct` of length `1 << n`, `2 <= n <= 6`: its blocks in
 /// reverse order. The outputs are in natural frequency order. The last layer of each 64-point
 /// sub-transform could compute only its even outputs; left out for simplicity.
-fn fwd_dct(t: &mut [i64; 64], n: u32) {
+fn fwd_dct(t: &mut [i32; 64], n: u32) {
     if n == 6 {
         for i in 0..32 {
             ht(t, i, 63 - i, false);
@@ -239,9 +262,9 @@ fn fwd_dct(t: &mut [i64; 64], n: u32) {
 }
 
 /// Transpose of `transform::adst_in_permute` (`t[ i ] = copy[ idx( i ) ]`), `n` is 3 or 4.
-fn adst_in_permute_t(t: &mut [i64; 64], n: u32) {
+fn adst_in_permute_t(t: &mut [i32; 64], n: u32) {
     let n0 = 1usize << n;
-    let mut copy = [0i64; 16];
+    let mut copy = [0i32; 16];
     copy.copy_from_slice(&t[..16]);
     for (i, &v) in copy.iter().enumerate().take(n0) {
         let idx = if i & 1 == 1 { i - 1 } else { n0 - i - 1 };
@@ -251,9 +274,9 @@ fn adst_in_permute_t(t: &mut [i64; 64], n: u32) {
 
 /// Transpose of `transform::adst_out_permute` (`t[ i ] = sign( i ) copy[ idx( i ) ]`), `n` is
 /// 3 or 4.
-fn adst_out_permute_t(t: &mut [i64; 64], n: u32) {
+fn adst_out_permute_t(t: &mut [i32; 64], n: u32) {
     let n0 = 1usize << n;
-    let mut copy = [0i64; 16];
+    let mut copy = [0i32; 16];
     copy.copy_from_slice(&t[..16]);
     for (i, &v) in copy.iter().enumerate().take(n0) {
         let a = (i >> 3) & 1;
@@ -261,14 +284,14 @@ fn adst_out_permute_t(t: &mut [i64; 64], n: u32) {
         let c = ((i >> 1) & 1) ^ ((i >> 2) & 1);
         let d = (i & 1) ^ ((i >> 1) & 1);
         let idx = ((d << 3) | (c << 2) | (b << 1) | a) >> (4 - n);
-        t[idx & 63] = if i & 1 == 1 { -v } else { v };
+        t[idx & 63] = if i & 1 == 1 { v.wrapping_neg() } else { v };
     }
 }
 
 /// Transpose of `transform::inverse_adst4`, whose matrix (with `S1 + S2 = S4`) has the rows
 /// `[S1, S3, S4, S2]`, `[S2, S3, -S1, -S4]`, `[S3, 0, -S3, S3]`, `[S4, -S3, S2, -S1]`.
-fn fwd_adst4(t: &mut [i64; 64]) {
-    let [x0, x1, x2, x3] = [t[0], t[1], t[2], t[3]];
+fn fwd_adst4(t: &mut [i32; 64]) {
+    let [x0, x1, x2, x3] = [t[0], t[1], t[2], t[3]].map(i64::from);
     let (s1, s2, s3, s4) = (SINPI_1_9, SINPI_2_9, SINPI_3_9, SINPI_4_9);
     let y = [
         s1 * x0 + s2 * x1 + s3 * x2 + s4 * x3,
@@ -277,12 +300,12 @@ fn fwd_adst4(t: &mut [i64; 64]) {
         s2 * x0 - s4 * x1 + s3 * x2 - s1 * x3,
     ];
     for (v, y) in t.iter_mut().zip(y) {
-        *v = (y + 2048) >> 12;
+        *v = ((y + 2048) >> 12) as i32;
     }
 }
 
 /// Transpose of `transform::inverse_adst8`.
-fn fwd_adst8(t: &mut [i64; 64]) {
+fn fwd_adst8(t: &mut [i32; 64]) {
     adst_out_permute_t(t, 3);
     for i in 0..2 {
         bt(t, 2 + 4 * i, 3 + 4 * i, 32, true);
@@ -305,7 +328,7 @@ fn fwd_adst8(t: &mut [i64; 64]) {
 }
 
 /// Transpose of `transform::inverse_adst16`.
-fn fwd_adst16(t: &mut [i64; 64]) {
+fn fwd_adst16(t: &mut [i32; 64]) {
     adst_out_permute_t(t, 4);
     for i in 0..4 {
         bt(t, 2 + 4 * i, 3 + 4 * i, 32, true);
@@ -340,7 +363,7 @@ fn fwd_adst16(t: &mut [i64; 64]) {
 
 /// The forward 1D transform `kind` of length `1 << n` (the transpose of the decoder's), for the
 /// pairs of the intra sets; any other pair leaves `t` unchanged.
-fn fwd_1d(t: &mut [i64; 64], kind: Kind, n: u32) {
+fn fwd_1d(t: &mut [i32; 64], kind: Kind, n: u32) {
     match (kind, n) {
         (Kind::Dct, 2..=6) => fwd_dct(t, n),
         (Kind::Adst, 2) => fwd_adst4(t),
@@ -350,9 +373,9 @@ fn fwd_1d(t: &mut [i64; 64], kind: Kind, n: u32) {
         (Kind::Identity, 2..=4) => {
             for v in t.iter_mut().take(1 << n) {
                 *v = match n {
-                    2 => (*v * 5793 + 2048) >> 12,
-                    3 => *v * 2,
-                    _ => (*v * 11586 + 2048) >> 12,
+                    2 => ((i64::from(*v) * 5793 + 2048) >> 12) as i32,
+                    3 => v.wrapping_add(*v),
+                    _ => ((i64::from(*v) * 11586 + 2048) >> 12) as i32,
                 };
             }
         }
@@ -360,91 +383,105 @@ fn fwd_1d(t: &mut [i64; 64], kind: Kind, n: u32) {
     }
 }
 
-/// The forward transform `tx_type` of size `tx_sz` of the residual `src` (`w` x `h`, rows
-/// packed): writes the `Dequant` values whose decoder inverse is `src`, within rounding, to
-/// `out[ i * tw + j ]` (`tw = Min( 32, w )`, the layout of `Quant[ ]`), for the coded
-/// `Min( 32, h )` x `tw` (a 64-point transform keeps its 32 lowest frequencies, as the
-/// bitstream codes). Each value is clamped to the dequantizer range of `bit_depth`. `tx_type`
-/// must not flip (no intra type does). Writes nothing for an invalid size, type or bit depth, a
-/// type no intra set has at this size (ADST or identity longer than 16) or a slice too short.
-///
-/// `src` must be a residual of `bit_depth`, `|r| < 2^bit_depth <= 2^12` (it is clamped to
-/// `±2^12`, which keeps the bounds below). The passes enter at `2^( 12 + FRAC )` = `2^28`; each
-/// rotation preserves the norm and each Hadamard level grows it by `sqrt( 2 )`, so the column
-/// pass stays below `2^34` and the row pass below `2^40`, with rotation sums below `2^53`: all
-/// in `i64`, and `|y| + den / 2` fits `u64`.
-///
-/// `mid` is scratch, kept by the caller across calls: the column pass writes the part the row
-/// pass reads (`th` rows of `w` values), so it needs no zeroing.
-///
-/// Returns whether it wrote: when true it wrote every value of `out[ ..tw * th ]`; when false
-/// (the cases of the first paragraph) `out` is untouched.
-pub(crate) fn forward(
+/// The plan of the forward transform `tx_type` of size `tx_sz` for residuals of `bit_depth`, or
+/// `None` for an invalid size, type or bit depth, a flipped (FLIPADST) type, an ADST or identity
+/// longer than 16 (no intra set has one; set membership is not checked) or slices too short (`src_len < w * h`,
+/// `out_len < tw * th`).
+pub(crate) fn plan(
     tx_type: usize,
     tx_sz: usize,
     bit_depth: u8,
-    src: &[i32],
-    out: &mut [i32],
-    mid: &mut [[i64; 64]; 32],
-) -> bool {
-    let Some(p) = Plan::new(tx_sz, tx_type, false, u32::from(bit_depth), 1, 1) else {
-        return false;
-    };
+    src_len: usize,
+    out_len: usize,
+) -> Option<Plan> {
+    let p = Plan::new(tx_sz, tx_type, false, u32::from(bit_depth), 1, 1)?;
     let (w, h) = (p.w(), p.h());
-    let (tw, th) = (w.min(32), h.min(32));
     let intra = |k: Kind, n: u32| {
         matches!(
             (k, n),
             (Kind::Dct, 2..=6) | (Kind::Adst | Kind::Identity, 2..=4)
         )
     };
-    if !intra(p.row_kind, p.log2_w)
+    if p.flip_ud
+        || p.flip_lr
+        || !intra(p.row_kind, p.log2_w)
         || !intra(p.col_kind, p.log2_h)
-        || src.len() < w * h
-        || out.len() < tw * th
+        || src_len < w * h
+        || out_len < w.min(32) * h.min(32)
     {
-        return false;
+        return None;
     }
-    // The column pass: mid[ k ] = (M_h^T r)[ k ] * 2^FRAC for the coded rows k.
-    let mut t = [0i64; 64];
+    Some(p)
+}
+
+/// The shift of the residual into the column pass, `18 - log2H`.
+pub(crate) fn col_shift(p: &Plan) -> u32 {
+    18u32.saturating_sub(p.log2_h)
+}
+
+/// The `Round2` shift of the column output into `mid`, `log2W - 1`.
+pub(crate) fn mid_shift(p: &Plan) -> u32 {
+    p.log2_w.saturating_sub(1)
+}
+
+/// The scale and clamp of one row pass output `y` (scale `2^F`, see the module doc): `D = y *
+/// 2^( rowShift - 13 )`, or `y * 2^( rowShift - 1 ) / 2896` for 2:1 sizes (the inverse of
+/// `rect`), rounded to the nearest, halves away from zero, then clamped to the dequantizer
+/// range of the bit depth. A shift by `pow`, then for 2:1 a division by the constant 2896
+/// (`floor( a / ( m 2^pow ) ) = floor( floor( a / 2^pow ) / m )`); `|y| + half` fits `u32` for
+/// every `i32`. Both tiers call this, so the scale is the same bit for bit.
+pub(crate) fn finish(p: &Plan, y: i32) -> i32 {
+    let (half, pow): (u32, u32) = if p.rect {
+        let pow = 1u32.saturating_sub(p.row_shift);
+        (1448 << pow, pow)
+    } else {
+        let pow = 13u32.saturating_sub(p.row_shift);
+        (1 << pow.saturating_sub(1), pow)
+    };
+    let a = (y.unsigned_abs() + half) >> pow;
+    let q = i64::from(if p.rect { a / 2896 } else { a });
+    let d = if y < 0 { -q } else { q };
+    let lim = 1i64 << (7 + p.bit_depth);
+    d.clamp(-lim, lim - 1) as i32
+}
+
+/// The forward transform of the residual `src` (`w` x `h`, rows packed) for a plan of [`plan`]
+/// (which has checked the slice lengths): writes the `Dequant` values whose decoder inverse is
+/// `src`, within rounding, to `out[ i * tw + j ]` (`tw = Min( 32, w )`, the layout of
+/// `Quant[ ]`), for the coded `Min( 32, h )` x `tw` (a 64-point transform keeps its 32 lowest
+/// frequencies, as the bitstream codes). Each value is clamped to the dequantizer range of the
+/// bit depth. `src` is clamped to `±2^12` on entry (the range of the module doc); the plan
+/// never flips (no intra type does).
+///
+/// `mid` is scratch, kept by the caller across calls: the column pass writes the part the row
+/// pass reads (`th` rows of `w` values), so it needs no zeroing.
+pub(crate) fn forward(p: &Plan, src: &[i32], out: &mut [i32], mid: &mut [i32; MID_LEN]) {
+    let (w, h) = (p.w(), p.h());
+    let (tw, th) = (w.min(32), h.min(32));
+    let (a, b) = (col_shift(p), mid_shift(p));
+    // The column pass: mid[ j ][ k ] = (M_h^T r)[ k ] * 2^a, rounded by `b`, for the coded rows k.
+    let mut t = [0i32; 64];
     for j in 0..w {
         for (v, row) in t.iter_mut().zip(src.chunks_exact(w).take(h)) {
-            *v = i64::from(row.get(j).copied().unwrap_or(0).clamp(-4096, 4096)) << FRAC;
+            *v = row.get(j).copied().unwrap_or(0).clamp(-4096, 4096) << a;
         }
         fwd_1d(&mut t, p.col_kind, p.log2_h);
-        for (m, &v) in mid.iter_mut().zip(&t).take(th) {
-            if let Some(d) = m.get_mut(j) {
-                *d = v;
+        for (k, &v) in t.iter().enumerate().take(th) {
+            if let Some(m) = mid.get_mut(j * MID_STRIDE + k) {
+                *m = v.wrapping_add((1 << b) >> 1) >> b;
             }
         }
     }
-    // The scale: `D = y * f * 2^( rowShift + 4 ) / ( 2896 * 2^( FRAC + log2W + log2H - 2 ) )`,
-    // `f` = 2896, or 4096 for 2:1 sizes (the inverse of `rect`), rounded to the nearest, halves
-    // away from zero. Numerator and denominator share the factor `G` = 2896 *
-    // 2^( rowShift + 4 ), or 2^( rowShift + 16 ) for 2:1, which leaves the even divisor
-    // `den` = 2^( 10 + log2W + log2H - rowShift ), or 2896 * 2^( log2W + log2H - rowShift - 2 )
-    // for 2:1 (the exponents are at least 3: rowShift <= 2). For an even `den`,
-    // `( |y| G + G den / 2 ) / ( G den )` = `( |y| + den / 2 ) / den` (floors). It is a shift by
-    // `pow` (`floor( a / ( m 2^pow ) ) = floor( floor( a / 2^pow ) / m )`), then for 2:1 a
-    // division by the constant 2896, so no `u64` division by a runtime divisor per coefficient.
-    let shift = FRAC - 6 + p.log2_w + p.log2_h - p.row_shift;
-    let (half, pow): (u64, u32) = if p.rect {
-        (2896 << (shift - 13), shift - 12)
-    } else {
-        (1 << (shift - 1), shift)
-    };
-    let lim = 1i64 << (7 + bit_depth);
-    // The row pass, in place on the coded rows, keeping the coded `tw` outputs, then the scale.
-    for (m, ok) in mid.iter_mut().zip(out.chunks_exact_mut(tw)).take(th) {
-        fwd_1d(m, p.row_kind, p.log2_w);
-        for (o, &y) in ok.iter_mut().zip(m.iter()) {
-            let a = (y.unsigned_abs() + half) >> pow;
-            let q = (if p.rect { a / 2896 } else { a }) as i64;
-            let d = if y < 0 { -q } else { q };
-            *o = d.clamp(-lim, lim - 1) as i32;
+    // The row pass on the coded rows, keeping the coded `tw` outputs, then the scale.
+    for (k, ok) in out.chunks_exact_mut(tw).take(th).enumerate() {
+        for (j, v) in t.iter_mut().enumerate().take(w) {
+            *v = mid.get(j * MID_STRIDE + k).copied().unwrap_or(0);
+        }
+        fwd_1d(&mut t, p.row_kind, p.log2_w);
+        for (o, &y) in ok.iter_mut().zip(&t) {
+            *o = finish(p, y);
         }
     }
-    true
 }
 
 #[cfg(test)]
@@ -455,6 +492,7 @@ mod tests {
     use crate::enc::quantize::quantize;
     use crate::recon::{ItxScratch, ReconParams, reconstruct};
     use crate::scan::get_scan;
+    use crate::simd::ftx;
     use crate::symbol::XorShift;
     use crate::tables::{TX_HEIGHT, TX_WIDTH};
 
@@ -541,7 +579,7 @@ mod tests {
     #[test]
     fn forward_close_to_reference() {
         let mut rng = XorShift(0x5eed_fdc7);
-        let mut mid = [[0x5555i64; 64]; 32];
+        let mut mid = [0x5555_5555i32; MID_LEN];
         let (mut exact, mut total) = (0usize, 0usize);
         for tx_sz in 0..TX_SIZES_ALL {
             let (w, h) = (TX_WIDTH[tx_sz], TX_HEIGHT[tx_sz]);
@@ -578,18 +616,23 @@ mod tests {
                                 _ => (rng.next_u32() % (2 * max as u32 + 1)) as i32 - max,
                             };
                         }
-                        let mut got = vec![0x5555; tw * th];
-                        let mut want = got.clone();
-                        forward(tx_type, tx_sz, bd, &src, &mut got, &mut mid);
+                        let mut want = vec![0x5555; tw * th];
                         reference::forward(tx_type, tx_sz, bd, &src, &mut want);
-                        for (i, (&got, &want)) in got.iter().zip(&want).enumerate() {
-                            assert!(
-                                (got - want).abs() <= 1,
-                                "tx_sz {tx_sz} type {tx_type} bd {bd} case {case} pos {i}: \
-                                 {got} vs {want}"
-                            );
-                            exact += usize::from(got == want);
-                            total += 1;
+                        for simd in crate::simd::available() {
+                            let mut got = vec![0x5555; tw * th];
+                            let ok =
+                                ftx::forward(simd, tx_type, tx_sz, bd, &src, &mut got, &mut mid);
+                            assert!(ok, "tx_sz {tx_sz} type {tx_type}");
+                            for (i, (&got, &want)) in got.iter().zip(&want).enumerate() {
+                                assert!(
+                                    (got - want).abs() <= 1,
+                                    "{:?} tx_sz {tx_sz} type {tx_type} bd {bd} case {case} pos \
+                                     {i}: {got} vs {want}",
+                                    simd.tier()
+                                );
+                                exact += usize::from(got == want);
+                                total += 1;
+                            }
                         }
                     }
                 }
@@ -606,15 +649,29 @@ mod tests {
     #[test]
     fn forward_skips_non_intra_kinds() {
         let mut out = [0x5555; 1024];
-        forward(
+        let ok = ftx::forward(
+            crate::simd::best(),
             ADST_ADST,
             TX_32X32,
             8,
             &[0; 1024],
             &mut out,
-            &mut [[0; 64]; 32],
+            &mut [0; MID_LEN],
         );
-        assert!(out.iter().all(|&v| v == 0x5555));
+        assert!(!ok && out.iter().all(|&v| v == 0x5555));
+        for simd in crate::simd::available() {
+            let mut out = [0x5555; 64];
+            let ok = ftx::forward(
+                simd,
+                FLIPADST_DCT,
+                TX_8X8,
+                8,
+                &[1; 64],
+                &mut out,
+                &mut [0; MID_LEN],
+            );
+            assert!(!ok && out.iter().all(|&v| v == 0x5555));
+        }
     }
 
     /// The types an intra block of size `tx_sz` can take.
@@ -646,7 +703,7 @@ mod tests {
     #[test]
     fn forward_inverse_round_trip() {
         let mut rng = XorShift(0xf0d7);
-        let mut mid = [[0x5555i64; 64]; 32];
+        let mut mid = [0x5555_5555i32; MID_LEN];
         for tx_sz in 0..TX_SIZES_ALL {
             let (w, h) = (TX_WIDTH[tx_sz], TX_HEIGHT[tx_sz]);
             let (tw, th) = (w.min(32), h.min(32));
@@ -671,7 +728,8 @@ mod tests {
                     };
                     let resid: Vec<i32> = src.iter().zip(&pred).map(|(s, p)| s - p).collect();
                     let mut coefs = vec![0i32; tw * th];
-                    forward(tx_type, tx_sz, bd as u8, &resid, &mut coefs, &mut mid);
+                    let simd = crate::simd::best();
+                    ftx::forward(simd, tx_type, tx_sz, bd as u8, &resid, &mut coefs, &mut mid);
                     let mut quant = vec![0i32; tw * th];
                     quantize(&coefs, &mut quant, 1, 1, tx_sz, get_scan(tx_sz, tx_type));
                     let mut px: Vec<u16> = pred.iter().map(|&v| v as u16).collect();

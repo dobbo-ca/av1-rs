@@ -1,0 +1,173 @@
+//! Kernel family `ftx`: the 2D forward transforms of the encoder (DCT 4..64, ADST and identity
+//! 4..16, `enc::fdct`). The scalar oracle is `enc::fdct::forward`, which `aarch64` also runs.
+//!
+//! The AVX2 kernel runs 8 1D transforms at once, one per `i32` lane: the column pass takes 8
+//! columns of the residual, the row pass 8 coded rows of `mid` (column-major, so one load), and
+//! each 1D transform is the scalar flow graph step by step on vectors. Everything is exact:
+//! - A rotation is `( c x + s y + 2048 ) >> 12` narrowed to `i32`. Splitting each input as
+//!   `x = 4096 * hi + lo` (`hi = x >> 12`, `0 <= lo < 4096`) gives `sum c * hi + ( ( sum c * lo
+//!   + 2048 ) >> 12 )`; the low sum is below `11586 * 4095 + 2048 < 2^26`, and the high sum
+//!   wraps mod `2^32` in `vpmulld`/`vpaddd` exactly like the scalar `i64` sum narrowed with
+//!   `as i32`. So the two are equal for every `i32` input, not only the range of `enc::fdct`.
+//! - Hadamard steps are wrapping adds and subtracts on both tiers; the entry clamp and shift, the
+//!   `Round2` into `mid` and the scale (`fdct::finish`, shared code) are the same integer
+//!   operations.
+//!
+//! So the output is bit-identical on every tier, for any `mid` contents (the lanes that read
+//! stale `mid` entries are never stored). The dispatch checks the slice lengths in safe code
+//! (`fdct::plan`) before any kernel runs.
+
+use crate::enc::fdct;
+use crate::simd::Simd;
+#[cfg(target_arch = "x86_64")]
+use crate::simd::Tier;
+
+#[cfg(target_arch = "x86_64")]
+mod avx2;
+
+/// `fdct::forward` on the tier `simd`, after `fdct::plan`: returns false and leaves `out`
+/// untouched for an invalid size, type or bit depth, a flipped type, an ADST or identity longer
+/// than 16 or slices too short; otherwise writes every value of `out[ ..tw * th ]` and returns true.
+#[allow(unsafe_code)]
+pub(crate) fn forward(
+    simd: Simd,
+    tx_type: usize,
+    tx_sz: usize,
+    bit_depth: u8,
+    src: &[i32],
+    out: &mut [i32],
+    mid: &mut [i32; fdct::MID_LEN],
+) -> bool {
+    let Some(p) = fdct::plan(tx_type, tx_sz, bit_depth, src.len(), out.len()) else {
+        return false;
+    };
+    #[cfg(target_arch = "x86_64")]
+    if matches!(simd.tier(), Tier::Avx2 | Tier::Avx512) {
+        // SAFETY: `simd` is a detected tier (only `simd::available`/`best` make one), and
+        // AVX-512 implies AVX2 (the kernel's feature).
+        unsafe { avx2::forward(&p, src, out, mid) }
+        return true;
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = simd;
+    fdct::forward(&p, src, out, mid);
+    true
+}
+
+/// Checks every available tier against the scalar oracle on one block (tests and the fuzz
+/// target): the residual comes from `next` shaped by `mode` (0 small, 1 uniform within
+/// `±( 2^bd - 1 )`, 2 the extremes `±( 2^bd - 1 )`, 3 out of range values including `i32::MIN`
+/// and `i32::MAX`, 4 a checkerboard of the extremes). `mid` starts as garbage, one fill for the
+/// oracle and another for the tiers; `out` has 3 sentinel values past the block. The bool result and `out` must be equal.
+#[cfg(any(test, feature = "fuzzing"))]
+pub(crate) fn check(
+    tx_sz: usize,
+    tx_type: usize,
+    bd: u8,
+    mode: u32,
+    next: &mut dyn FnMut() -> u32,
+) {
+    use crate::tables::{TX_HEIGHT, TX_WIDTH};
+
+    let (Some(&w), Some(&h)) = (TX_WIDTH.get(tx_sz), TX_HEIGHT.get(tx_sz)) else {
+        return;
+    };
+    let max = (1i32 << bd.clamp(8, 12)) - 1;
+    let wild = [i32::MIN, i32::MAX, 5000, -5000, 4097, -4097, 0, 1];
+    let src: Vec<i32> = (0..w * h)
+        .map(|i| {
+            let r = next();
+            match mode {
+                0 => (r % 7) as i32 - 3,
+                1 => (r % (2 * max as u32 + 1)) as i32 - max,
+                2 => {
+                    if r & 1 == 0 {
+                        max
+                    } else {
+                        -max
+                    }
+                }
+                3 => wild[r as usize % wild.len()],
+                _ => {
+                    if (i / w + i % w).is_multiple_of(2) {
+                        max
+                    } else {
+                        -max
+                    }
+                }
+            }
+        })
+        .collect();
+    let len = w.min(32) * h.min(32) + 3;
+    let mut want = vec![0x5555; len];
+    let mut mid = [0x5a5a_5a5a; fdct::MID_LEN];
+    let want_ok = forward(
+        Simd::scalar(),
+        tx_type,
+        tx_sz,
+        bd,
+        &src,
+        &mut want,
+        &mut mid,
+    );
+    for simd in crate::simd::available() {
+        let mut got = vec![0x5555; len];
+        let mut mid = [i32::MIN; fdct::MID_LEN];
+        let ok = forward(simd, tx_type, tx_sz, bd, &src, &mut got, &mut mid);
+        assert_eq!(
+            (ok, got),
+            (want_ok, want.clone()),
+            "{:?} tx_sz {tx_sz} type {tx_type} bd {bd} mode {mode}",
+            simd.tier()
+        );
+    }
+}
+
+/// [`check`] with every parameter taken from `next`.
+#[cfg(any(test, feature = "fuzzing"))]
+pub(crate) fn check_random(next: &mut dyn FnMut() -> u32) {
+    let tx_sz = next() as usize % 19;
+    let tx_type = next() as usize % 16;
+    let bd = [8, 10, 12][next() as usize % 3];
+    let mode = next() % 5;
+    check(tx_sz, tx_type, bd, mode, next);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn xorshift(seed: u32) -> impl FnMut() -> u32 {
+        let mut s = seed;
+        move || {
+            s ^= s << 13;
+            s ^= s >> 17;
+            s ^= s << 5;
+            s
+        }
+    }
+
+    #[test]
+    fn random_blocks_match_scalar() {
+        let mut next = xorshift(0x1234_5678);
+        for _ in 0..1500 {
+            check_random(&mut next);
+        }
+    }
+
+    /// Every size, type (the rejected ones return false and leave `out` untouched on every
+    /// tier), bit depth and residual mode.
+    #[test]
+    fn every_size_type_and_depth() {
+        let mut next = xorshift(99);
+        for tx_sz in 0..19 {
+            for tx_type in 0..16 {
+                for bd in [8, 10, 12] {
+                    for mode in 0..5 {
+                        check(tx_sz, tx_type, bd, mode, &mut next);
+                    }
+                }
+            }
+        }
+    }
+}
