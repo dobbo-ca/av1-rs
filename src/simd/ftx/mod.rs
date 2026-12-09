@@ -26,8 +26,8 @@ use crate::simd::Tier;
 mod avx2;
 
 /// `fdct::forward` on the tier `simd`, after `fdct::plan`: returns false and leaves `out`
-/// untouched for an invalid size, type or bit depth, a type no intra set has at this size or
-/// slices too short; otherwise writes every value of `out[ ..tw * th ]` and returns true.
+/// untouched for an invalid size, type or bit depth, a flipped type, an ADST or identity longer
+/// than 16 or slices too short; otherwise writes every value of `out[ ..tw * th ]` and returns true.
 #[allow(unsafe_code)]
 pub(crate) fn forward(
     simd: Simd,
@@ -57,8 +57,8 @@ pub(crate) fn forward(
 /// Checks every available tier against the scalar oracle on one block (tests and the fuzz
 /// target): the residual comes from `next` shaped by `mode` (0 small, 1 uniform within
 /// `±( 2^bd - 1 )`, 2 the extremes `±( 2^bd - 1 )`, 3 out of range values including `i32::MIN`
-/// and `i32::MAX`, 4 a checkerboard of the extremes). `mid` starts as garbage that differs per
-/// tier; `out` has 3 sentinel values past the block. The bool result and `out` must be equal.
+/// and `i32::MAX`, 4 a checkerboard of the extremes). `mid` starts as garbage, one fill for the
+/// oracle and another for the tiers; `out` has 3 sentinel values past the block. The bool result and `out` must be equal.
 #[cfg(any(test, feature = "fuzzing"))]
 pub(crate) fn check(
     tx_sz: usize,
@@ -155,7 +155,7 @@ mod tests {
         }
     }
 
-    /// Every size, type (the non-intra ones return false and leave `out` untouched on every
+    /// Every size, type (the rejected ones return false and leave `out` untouched on every
     /// tier), bit depth and residual mode.
     #[test]
     fn every_size_type_and_depth() {

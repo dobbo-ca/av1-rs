@@ -25,8 +25,8 @@
 //! length N is at most `N / sqrt( 2 )` times the input (the Hadamard levels of each kernel
 //! combine disjoint pairs: `sqrt( N ) * sqrt( 2 )^( n - 1 )` for the ADSTs, the same for the DCT
 //! by recursion; ADST4 2.67, identity 1.41, 2, 2.83). So the column pass stays below `2^29.51`,
-//! the mid values below `2^( 29.51 - b )` and the row pass below `2^30.01`: half of the `i32`
-//! range, so no sum can wrap.
+//! the mid values below `2^( 29.51 - b )` and the row pass below `2^30.01`. The bound holds at
+//! every node, Hadamard outputs included, and `2^30.01 < 2^31`, so no step can wrap.
 //!
 //! Error against the exactly rounded `D` (the test `forward_close_to_reference` checks this
 //! against the matrix product of the measured inverse bases): each pass accumulates at most
@@ -384,8 +384,8 @@ fn fwd_1d(t: &mut [i32; 64], kind: Kind, n: u32) {
 }
 
 /// The plan of the forward transform `tx_type` of size `tx_sz` for residuals of `bit_depth`, or
-/// `None` for an invalid size, type or bit depth, a flipped (FLIPADST) type, a type no intra set
-/// has at this size (ADST or identity longer than 16) or slices too short (`src_len < w * h`,
+/// `None` for an invalid size, type or bit depth, a flipped (FLIPADST) type, an ADST or identity
+/// longer than 16 (no intra set has one; set membership is not checked) or slices too short (`src_len < w * h`,
 /// `out_len < tw * th`).
 pub(crate) fn plan(
     tx_type: usize,
@@ -659,6 +659,19 @@ mod tests {
             &mut [0; MID_LEN],
         );
         assert!(!ok && out.iter().all(|&v| v == 0x5555));
+        for simd in crate::simd::available() {
+            let mut out = [0x5555; 64];
+            let ok = ftx::forward(
+                simd,
+                FLIPADST_DCT,
+                TX_8X8,
+                8,
+                &[1; 64],
+                &mut out,
+                &mut [0; MID_LEN],
+            );
+            assert!(!ok && out.iter().all(|&v| v == 0x5555));
+        }
     }
 
     /// The types an intra block of size `tx_sz` can take.
