@@ -39,7 +39,7 @@ impl Recip {
 /// `crate::enc::fdct::forward`) of a transform block of size `tx_sz` with the quantizers
 /// `dc_q` (position 0) and `ac_q`, so that `Dequant` of each level is near its value:
 /// `level = ( |c| << dqShift + offset ) / q` (0 in the dead zone `|c| << dqShift < q -
-/// offset`), the division done by [`Recip`]: `|c| << dqShift < 2^33` and `offset < q < 2^31`.
+/// offset`), the division done by [`Recip`]: `|c| << dqShift <= 2^33` and `offset < q < 2^31`.
 /// Writes every position of `scan` in `out` and returns `eob`, one past the scan index of the
 /// last nonzero level (0 when all are zero). Positions outside `coefs` or `out` are skipped.
 pub(crate) fn quantize(
@@ -77,7 +77,7 @@ pub(crate) fn quantize(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::consts::{TX_4X4, TX_32X32};
+    use crate::consts::{TX_4X4, TX_32X32, TX_64X64};
     use crate::scan::get_scan;
 
     /// The reciprocal equals the division at both sides of every step, near the top of the
@@ -142,9 +142,22 @@ mod tests {
             s ^= s << 5;
             s
         };
-        for tx_sz in [TX_4X4, TX_32X32] {
+        // dqShift 0, 1 and 2.
+        for tx_sz in [TX_4X4, TX_32X32, TX_64X64] {
             let scan = get_scan(tx_sz, 0);
             let n = scan.len();
+            let check = |coefs: &[i32], dc_q: i32, ac_q: i32| {
+                let (mut got, mut want) = (vec![7; n], vec![7; n]);
+                let e = quantize(coefs, &mut got, dc_q, ac_q, tx_sz, scan);
+                assert_eq!(e, reference(coefs, &mut want, dc_q, ac_q, tx_sz, scan));
+                assert_eq!(got, want, "tx_sz {tx_sz} dc_q {dc_q} ac_q {ac_q}");
+            };
+            let edges: Vec<i32> = (0..n)
+                .map(|i| [i32::MIN, i32::MAX, -1, 0, 1][i % 5])
+                .collect();
+            for (dc_q, ac_q) in [(0, -7), (1, 1), (i32::MAX, 29_247), (i32::MIN, 1)] {
+                check(&edges, dc_q, ac_q);
+            }
             for round in 0..400 {
                 let (dc_q, ac_q) = ((next() % 30_000) as i32 - 2, (next() % 30_000) as i32 - 2);
                 let coefs: Vec<i32> = (0..n)
@@ -154,10 +167,7 @@ mod tests {
                         _ => next() as i32,
                     })
                     .collect();
-                let (mut got, mut want) = (vec![7; n], vec![7; n]);
-                let e = quantize(&coefs, &mut got, dc_q, ac_q, tx_sz, scan);
-                assert_eq!(e, reference(&coefs, &mut want, dc_q, ac_q, tx_sz, scan));
-                assert_eq!(got, want);
+                check(&coefs, dc_q, ac_q);
             }
         }
     }
