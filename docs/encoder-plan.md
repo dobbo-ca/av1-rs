@@ -820,8 +820,9 @@ photographs at `Default`, base / this.
 |---|---|---|---|
 | AVX-512 forward transform (`simd::ftx`, 16 lanes, blocks with both sides >= 16) | #110, dfa54a0 | Xeon 6975P 1.028 to 1.039 (1 and 4 threads), EPYC 9V74 1.030 (4 threads), EPYC 7763 1.001 / 1.002 (no AVX-512) | unchanged |
 | AVX2 SATD (`simd::satd`, i16 lanes) | #113, 765e98c | Xeon 8573C 1.088 (1 thread), Xeon 6975P 1.087 (4 threads); `Quick`: EPYC 9V74 1.165 (1 thread), Xeon 6975P 1.111 (4 threads) | unchanged |
+| `fdct::finish` on vectors inside the `simd::ftx` kernels | #114, d3e3519 | EPYC 9V45 1.066 (1 thread, 35.76 s to 33.53 s), Xeon 8573C 1.058 (4 threads) | 1.002 / 1.004 |
 
-Running total at `Default` on x86_64, multiplying the steps: about 1.12 times faster than
+Running total at `Default` on x86_64, multiplying the steps: about 1.19 times faster than
 6cbdd50.
 
 ### Task 12: Fuzz target and docs
