@@ -137,6 +137,8 @@ if [ -n "$PERF" ]; then
   $PERF report -i $W/enc.data --stdio --no-children --sort srcline --percent-limit 0.1 -g none > "$REP/enc.srcline.txt" 2> "$REP/enc.srcline.err"
   $PERF record -q --all-user -F 99 --call-graph dwarf,16384 -o $W/enccg.data -- timeout 300 av1-encbench-prof /enc-bench "$S" 1 >/dev/null 2>&1
   $PERF report -i $W/enccg.data --stdio --no-children --sort symbol -g graph,0.5,callee,function --percent-limit 0.3 > "$REP/enc.dwarf.txt" 2> "$REP/enc.dwarf.err"
+  # Who calls memmove/memset in the encoder (the same DWARF record): enc.memcallers.txt.
+  $PERF report -i $W/enccg.data --stdio --no-children -S __memmove_avx512_unaligned_erms,__memset_avx512_unaligned_erms,__memmove_avx_unaligned_erms,__memset_avx2_unaligned_erms -g graph,0.5,callee,function --percent-limit 0.3 > "$REP/enc.memcallers.txt" 2> "$REP/enc.memcallers.err"
   {
     echo "### encoder: encbench, speed $S, 1 thread (199 Hz, call graphs)"
     echo
@@ -158,6 +160,10 @@ if [ -n "$PERF" ]; then
     echo
     echo '```'
     grep -v '^#' "$REP/enc.srcline.txt" | grep -v '^$' | head -n 60
+    echo '```'
+    echo
+    echo '```'
+    grep -v '^#' "$REP/enc.memcallers.txt" | grep -v '^$' | head -n 80
     echo '```'
     echo
     if grep -q '^# Samples:' "$REP/enc.dwarf.txt"; then
