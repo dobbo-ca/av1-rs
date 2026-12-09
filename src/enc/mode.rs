@@ -12,7 +12,7 @@
 use super::Speed;
 use super::cost::symbol_cost;
 use super::rdo::{rd_cost, satd_cost};
-use super::tile::TileEncoder;
+use super::tile::{Done, TileEncoder};
 use crate::consts::*;
 use crate::ctx;
 use crate::error::Error;
@@ -254,7 +254,7 @@ pub(crate) fn search_luma(te: &mut TileEncoder<'_>) -> Result<PlaneMode, Error> 
 pub(crate) fn search_chroma(
     te: &mut TileEncoder<'_>,
     y_mode: usize,
-) -> Result<([PlaneMode; 2], Option<(u64, u32)>), Error> {
+) -> Result<([PlaneMode; 2], Done), Error> {
     let (ssx, ssy) = (te.fs.subsampling_x, te.fs.subsampling_y);
     let cfl = ctx::cfl_allowed(false, te.mi_size, ssx, ssy);
     let uv_cost: [u32; UV_INTRA_MODES_CFL_ALLOWED] = std::array::from_fn(|m| {
@@ -321,12 +321,7 @@ fn try_chroma(
     if cost < best.0 {
         best.0 = cost;
         best.1 = ms;
-        let w = best.2.get_or_insert_with(|| ChromaWin {
-            res: (0, 0),
-            ctx: [[[0; 16]; 4]; 2],
-            px: [[0; 4096]; 2],
-            last: true,
-        });
+        let w = best.2.get_or_insert_with(ChromaWin::empty);
         w.res = (su.saturating_add(sv), ru.saturating_add(rv));
         w.ctx = [ctx_u, te.trial_ctx];
         let [pu, pv] = &mut w.px;
@@ -354,16 +349,25 @@ struct ChromaWin {
     last: bool,
 }
 
+impl ChromaWin {
+    /// An empty slot, filled by the first winner.
+    fn empty() -> Self {
+        Self {
+            res: (0, 0),
+            ctx: [[[0; 16]; 4]; 2],
+            px: [[0; 4096]; 2],
+            last: true,
+        }
+    }
+}
+
 /// Leaves the winning chroma trial's state in place and returns its modes and result. Coding
 /// the winner again (`plane_pass`, no trial) would rebuild exactly this: the CDFs do not change
 /// without `write`, the samples are the winner's (CFL reads only the luma, which no chroma
 /// trial changes), the contexts and `BlockDecoded` are `keep_trial`'s, and the (sse, rate) are
 /// the trial's (a chroma type follows the mode). `None` (no trial had a finite cost): the
 /// caller codes the passes.
-fn finish_chroma(
-    te: &mut TileEncoder<'_>,
-    (_, modes, win): ChromaBest,
-) -> ([PlaneMode; 2], Option<(u64, u32)>) {
+fn finish_chroma(te: &mut TileEncoder<'_>, (_, modes, win): ChromaBest) -> ([PlaneMode; 2], Done) {
     let Some(w) = win else {
         return (modes, None);
     };

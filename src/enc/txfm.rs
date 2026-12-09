@@ -10,7 +10,7 @@ use super::Speed;
 use super::cost::symbol_cost;
 use super::mode::PlaneMode;
 use super::rdo::rd_cost;
-use super::tile::{TileEncoder, copy_rect};
+use super::tile::{Done, TileEncoder, copy_rect};
 use crate::consts::*;
 use crate::ctx;
 use crate::error::Error;
@@ -22,6 +22,13 @@ pub(crate) const MAX_TX_BLOCKS: usize = 16;
 
 /// The deepest `tx_depth` the syntax codes (`MAX_TX_DEPTH` of spec 5.11.15).
 const MAX_DEPTH: usize = 2;
+
+/// What `search_tx` picks: the depth, the type of each transform block, and the result of the
+/// winning luma pass.
+type TxChoice = (usize, [u8; MAX_TX_BLOCKS], Done);
+
+/// A winning depth's (squared error, rate) and its context entries after the trial.
+type Won = ((u64, u32), [[u8; 16]; 4]);
 
 /// The transform size of luma at `tx_depth` `depth` for a block of size `mi_size` (the split
 /// loop of `read_tx_size( )`, spec 5.11.15).
@@ -53,10 +60,7 @@ fn type_candidates(speed: Speed, tx_set: usize) -> &'static [usize] {
 ///
 /// # Errors
 /// `AllocLimit` / `OutOfMemory`, `Invalid` from the transform block path.
-pub(crate) fn search_tx(
-    te: &mut TileEncoder<'_>,
-    y: PlaneMode,
-) -> Result<(usize, [u8; MAX_TX_BLOCKS], Option<(u64, u32)>), Error> {
+pub(crate) fn search_tx(te: &mut TileEncoder<'_>, y: PlaneMode) -> Result<TxChoice, Error> {
     let dct = [DCT_DCT as u8; MAX_TX_BLOCKS];
     if te.fixed_modes {
         return Ok((0, dct, None));
@@ -82,7 +86,7 @@ pub(crate) fn search_tx(
     let mut best = (u64::MAX, 0, dct);
     // The winner's (squared error, rate) and context entries after its trial, its samples and
     // `MaxLumaW` / `MaxLumaH`, saved before the next depth overwrites them.
-    let mut won: Option<((u64, u32), [[u8; 16]; 4])> = None;
+    let mut won: Option<Won> = None;
     let mut px = [0u16; 4096];
     let mut saved_max = None;
     te.search_tx_types = true;

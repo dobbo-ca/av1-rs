@@ -68,6 +68,10 @@ struct ResidScratch {
 }
 
 /// The state of the encode of one tile.
+/// The (squared error, rate) of a plane pass that a search already ran, so the caller does not
+/// code it again; `None` when it has to.
+pub(crate) type Done = Option<(u64, u32)>;
+
 pub(crate) struct TileEncoder<'a> {
     pub enc: SymbolEncoder,
     /// The tile's working copy of the CDFs.
