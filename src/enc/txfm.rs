@@ -23,6 +23,11 @@ pub(crate) const MAX_TX_BLOCKS: usize = 16;
 /// The deepest `tx_depth` the syntax codes (`MAX_TX_DEPTH` of spec 5.11.15).
 const MAX_DEPTH: usize = 2;
 
+/// The early exit of the depth search (not at `Fast`, not for a one-plane image such as an
+/// alpha plane): a depth `>= 1` that is not the best so far, or costs more than
+/// `(1000 - DEPTH_MARGIN) / 1000` of the best before it, is the last one tried.
+const DEPTH_MARGIN: u64 = 20;
+
 /// What `search_tx` picks: the depth, the type of each transform block, and the result of the
 /// winning luma pass.
 type TxChoice = (usize, [u8; MAX_TX_BLOCKS], Done);
@@ -90,6 +95,9 @@ pub(crate) fn search_tx(te: &mut TileEncoder<'_>, y: PlaneMode) -> Result<TxChoi
     let mut px = [0u16; 4096];
     let mut saved_max = None;
     te.search_tx_types = true;
+    let early = te.speed != Speed::Fast && te.fs.num_planes > 1;
+    // The last depth tried: its trial's state is the live one.
+    let mut last = 0;
     for (depth, &dc) in depth_cost.iter().enumerate().take(max_depth + 1) {
         if best.1 + 1 == depth && won.is_some() {
             te.save_px(0, &mut px);
@@ -98,9 +106,20 @@ pub(crate) fn search_tx(te: &mut TileEncoder<'_>, y: PlaneMode) -> Result<TxChoi
         te.tx_size = tx_size_at(te.mi_size, depth);
         let (sse, rate) = te.plane_pass(0, y, false, true)?;
         let cost = rd_cost(sse, rate.saturating_add(dc), te.lambda);
+        let prev = best.0;
+        last = depth;
         if cost < best.0 {
             best = (cost, depth, te.tx_types);
             won = Some(((sse, rate), te.trial_ctx));
+        }
+        if early
+            && depth >= 1
+            && (best.1 != depth
+                || u128::from(cost).saturating_mul(1000)
+                    > u128::from(prev)
+                        .saturating_mul(u128::from(1000u64.saturating_sub(DEPTH_MARGIN))))
+        {
+            break;
         }
     }
     te.search_tx_types = false;
@@ -111,13 +130,13 @@ pub(crate) fn search_tx(te: &mut TileEncoder<'_>, y: PlaneMode) -> Result<TxChoi
     // (sse, rate) (the CDFs do not change without `write`, and a plane 0 type is the luma
     // type), and its contexts and `BlockDecoded` (`keep_trial`). `LoopfilterTxSizes` is
     // rewritten by the write pass before anything reads it.
-    let kept = match (won, best.1 == max_depth, saved_max) {
+    let kept = match (won, best.1 == last, saved_max) {
         (Some(w), true, _) => Some((w, None)),
         (Some(w), false, Some(m)) => Some((w, Some(m))),
         _ => None,
     };
     let Some((((sse, rate), post), max_luma)) = kept else {
-        if best.1 != max_depth {
+        if best.1 != last {
             te.plane_pass(0, y, false, true)?;
         }
         return Ok((best.1, best.2, None));

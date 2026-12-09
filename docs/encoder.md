@@ -145,7 +145,8 @@ catch it.
   1 MP; never above the level's MaxTiles and MaxTileCols (Annex A). Threads take whole tiles.
 - **Tools in v1:** 64x64 superblocks; all partitions down to 8x8 (4x4 at the slowest speed); DC,
   V, H, the 6 directional modes with angle deltas, SMOOTH (3), PAETH; CFL; transform sizes from
-  the block size down by RD (depth up to 2); the transform types of the intra set that
+  the block size down by RD (depth up to 2; above `Fast`, except for a one-plane image, the
+  search stops at a deeper depth that does not gain at least 2% on the depth before it); the transform types of the intra set that
   `get_tx_set` (spec 5.11.48) gives for each size (TX_SET_INTRA_1, TX_SET_INTRA_2, or DCT only
   when the size squared up is 32 or more; flipADST is never an intra type; reduced_tx_set off); one base qindex, delta-q for chroma from a table; deblocking and CDEF with
   searched strengths. Loop restoration, RDOQ, palette, filter intra and quantizer matrices come
