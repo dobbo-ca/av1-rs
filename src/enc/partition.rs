@@ -427,17 +427,17 @@ const BREAKOUT_MBPP: u64 = 64;
 /// With `SPLIT_TX0_EXIT`, a gated block of size at most `SPLIT_TX0_MAX` whose NONE kept
 /// `tx_depth` 0 is not split (nor tried as HORZ or VERT), if also every condition below that
 /// is on holds.
-const SPLIT_TX0_EXIT: bool = false;
+const SPLIT_TX0_EXIT: bool = true;
 /// See `SPLIT_TX0_EXIT`.
 const SPLIT_TX0_MAX: usize = BLOCK_16X16;
 /// With a nonzero `TX0_COST_MBPP`, `SPLIT_TX0_EXIT` also needs the cost of NONE to be at most
 /// this many thousandths of a bit per luma sample (as `BREAKOUT_MBPP`). 0 is off.
-const TX0_COST_MBPP: u64 = 0;
+const TX0_COST_MBPP: u64 = 256;
 /// With `TX0_ZERO_LUMA`, `SPLIT_TX0_EXIT` also needs NONE to have left no nonzero luma level.
 const TX0_ZERO_LUMA: bool = false;
 /// With `TX0_PARENT_NONE`, `SPLIT_TX0_EXIT` also needs the NONE of the parent block (the one
 /// whose SPLIT searches this block) to have kept `tx_depth` 0; a superblock has no parent.
-const TX0_PARENT_NONE: bool = false;
+const TX0_PARENT_NONE: bool = true;
 
 /// Whether the luma of the block NONE just coded at column `c` left no nonzero level. Only for a
 /// block with `tx_depth` 0 (the search is at most 16x16 there), which has one luma transform
