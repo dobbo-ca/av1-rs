@@ -261,6 +261,20 @@ pub fn ftx(data: &[u8]) {
     crate::simd::ftx::check_random(&mut next);
 }
 
+/// Kernel family `satd`: one residual block (size, bit depth, shape, samples within the bit
+/// depth) built from the bytes, every tier against scalar. Bytes past the end read as zero.
+pub fn satd(data: &[u8]) {
+    let mut bytes = data.iter().copied();
+    let mut next = move || {
+        let mut v = 0u32;
+        for _ in 0..4 {
+            v = (v << 8) | u32::from(bytes.next().unwrap_or(0));
+        }
+        v
+    };
+    crate::simd::satd::check_random(&mut next);
+}
+
 /// Kernel family `itx`: one block (size, type, bit depth, coded region, coefficients within
 /// the dequantizer clamp, samples) built from the bytes, every tier against scalar. Bytes past
 /// the end read as zero.

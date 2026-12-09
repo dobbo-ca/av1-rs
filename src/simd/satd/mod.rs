@@ -1,0 +1,188 @@
+//! Kernel family `satd`: the SATD of the encoder's mode ranking (`enc::rdo::satd`), which
+//! `aarch64` also runs as scalar.
+//!
+//! The AVX2 kernel works in 16-bit lanes, which is exact for residuals of at most 10 bits:
+//! - The caller guarantees `|r| < 2^bd` (`load_residual`: the source and the clipped
+//!   prediction are both in `[0, 2^bd)`), so with `bd <= 10`, `|r| <= 1023` and `vpackssdw`
+//!   narrows `i32` to `i16` without saturating. The dispatch sends `bd > 10` to the oracle; it
+//!   does not look at the values, so a residual outside that range gives an unspecified (but
+//!   memory safe) sum on the AVX2 tier.
+//! - Each of the 6 stages of the 8x8 2D Hadamard at most doubles the magnitude, so after 5
+//!   stages `|v| <= 1023 * 32 = 32736` fits `i16`. The 6th would reach 65472, so it is not
+//!   computed: `|a + b| + |a - b| = 2 * max( |a|, |b| )`. A 4x4 tile peaks at `1023 * 16`.
+//! - The sums run in `i32` lanes (`vpmaddwd` against ones): a block of at most 64 x 64 sums to
+//!   less than `2^28`. Integer sums do not depend on the order, so the result equals the
+//!   oracle's.
+//!
+//! The dispatch checks the block shape and `r.len() >= w * h` in safe code; anything else
+//! (including a block the oracle zero-pads) takes the oracle.
+
+use crate::enc::rdo;
+use crate::simd::Simd;
+#[cfg(target_arch = "x86_64")]
+use crate::simd::Tier;
+
+#[cfg(target_arch = "x86_64")]
+mod avx2;
+
+/// Whether the AVX2 kernel takes the `w` x `h` block `r`: sides at most 64, tiles that fit
+/// (multiples of 8 when both sides are at least 8, else multiples of 4) and `r` long enough.
+#[cfg(target_arch = "x86_64")]
+fn fits(r: &[i32], w: usize, h: usize) -> bool {
+    let tile = if w.min(h) >= 8 { 8 } else { 4 };
+    w.min(h) >= 4
+        && w <= 64
+        && h <= 64
+        && w.is_multiple_of(tile)
+        && h.is_multiple_of(tile)
+        && w.checked_mul(h).is_some_and(|n| n <= r.len())
+}
+
+/// `rdo::satd` of the `w` x `h` residual `r` on the tier `simd`, for residuals of `bd` bits
+/// (`|r| < 2^bd`, the caller's guarantee; see the module doc).
+#[allow(unsafe_code)]
+pub(crate) fn satd(simd: Simd, r: &[i32], w: usize, h: usize, bd: u8) -> u64 {
+    #[cfg(target_arch = "x86_64")]
+    if matches!(simd.tier(), Tier::Avx2 | Tier::Avx512) && bd <= 10 && fits(r, w, h) {
+        // SAFETY: `simd` is a detected tier (only `simd::available`/`best` make one), which
+        // guarantees AVX2 (the kernel's feature); AVX-512 implies AVX2.
+        return unsafe { avx2::satd(r, w, h) };
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = (simd, bd);
+    rdo::satd(r, w, h)
+}
+
+/// Checks every available tier against the scalar oracle on one `w` x `h` block (tests and the
+/// fuzz target): the residual comes from `next` shaped by `mode` (0 small, 1 uniform within
+/// `±( 2^bd - 1 )`, 2 the extremes `±( 2^bd - 1 )`, 3 a checkerboard of the extremes, 4 one
+/// Walsh pattern of the extremes), always within the contract of [`satd`]. A fifth of the
+/// blocks give the tiers a slice one sample short.
+#[cfg(any(test, feature = "fuzzing"))]
+pub(crate) fn check(w: usize, h: usize, bd: u8, mode: u32, next: &mut dyn FnMut() -> u32) {
+    let max = (1i32 << bd.clamp(8, 12)) - 1;
+    let (p, q) = (next(), next());
+    let r: Vec<i32> = (0..w * h)
+        .map(|i| {
+            let (y, x) = (i / w, i % w);
+            let v = next();
+            let sign = |neg: bool| if neg { -max } else { max };
+            match mode {
+                0 => (v % 7) as i32 - 3,
+                1 => (v % (2 * max as u32 + 1)) as i32 - max,
+                2 => sign(v & 1 == 0),
+                3 => sign((y + x).is_multiple_of(2)),
+                _ => sign(((y as u32 & p).count_ones() + (x as u32 & q).count_ones()) & 1 == 1),
+            }
+        })
+        .collect();
+    let short = next() % 5 == 0;
+    let r = if short {
+        &r[..r.len().saturating_sub(1)]
+    } else {
+        &r[..]
+    };
+    let want = rdo::satd(r, w, h);
+    for simd in crate::simd::available() {
+        assert_eq!(
+            satd(simd, r, w, h, bd),
+            want,
+            "{:?} {w}x{h} bd {bd} mode {mode} short {short}",
+            simd.tier()
+        );
+    }
+}
+
+/// [`check`] with every parameter taken from `next`.
+#[cfg(any(test, feature = "fuzzing"))]
+pub(crate) fn check_random(next: &mut dyn FnMut() -> u32) {
+    let sides = [4, 8, 16, 32, 64];
+    let w = sides[next() as usize % sides.len()];
+    let h = sides[next() as usize % sides.len()];
+    let bd = [8, 10, 12][next() as usize % 3];
+    let mode = next() % 5;
+    check(w, h, bd, mode, next);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn xorshift(seed: u32) -> impl FnMut() -> u32 {
+        let mut s = seed;
+        move || {
+            s ^= s << 13;
+            s ^= s >> 17;
+            s ^= s << 5;
+            s
+        }
+    }
+
+    #[test]
+    fn random_blocks_match_scalar() {
+        let mut next = xorshift(0x2468_ace1);
+        for _ in 0..1500 {
+            check_random(&mut next);
+        }
+    }
+
+    /// Every size pair (squares, 2:1, 4:1 and beyond), bit depth and residual mode.
+    #[test]
+    fn every_size_and_depth() {
+        let mut next = xorshift(77);
+        for w in [4, 8, 16, 32, 64] {
+            for h in [4, 8, 16, 32, 64] {
+                for bd in [8, 10, 12] {
+                    for mode in 0..5 {
+                        for _ in 0..4 {
+                            check(w, h, bd, mode, &mut next);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// A flat 10-bit block puts the whole `1023 * 64` in one coefficient, the largest value of
+    /// the 6th stage, on every tier; a 64x64 block is the largest sum.
+    #[test]
+    fn flat_extremes() {
+        for simd in crate::simd::available() {
+            for v in [1023, -1023] {
+                assert_eq!(satd(simd, &[v; 64], 8, 8, 10), 65472, "{:?}", simd.tier());
+                assert_eq!(
+                    satd(simd, &[v; 16], 4, 4, 10),
+                    2 * 16368,
+                    "{:?}",
+                    simd.tier()
+                );
+                let big = [v; 64 * 64];
+                assert_eq!(
+                    satd(simd, &big, 64, 64, 10),
+                    rdo::satd(&big, 64, 64),
+                    "{:?}",
+                    simd.tier()
+                );
+            }
+        }
+    }
+
+    /// Shapes the kernel does not take (not a multiple of the tile, too long, too short a
+    /// slice) give the oracle's value on every tier.
+    #[test]
+    fn odd_shapes_take_the_oracle() {
+        let r: Vec<i32> = (0..128 * 128).map(|i| (i * 7 % 33) - 16).collect();
+        for simd in crate::simd::available() {
+            for (w, h, len) in [
+                (12, 12, 144),
+                (8, 12, 96),
+                (128, 4, 512),
+                (16, 16, 200),
+                (8, 8, 10),
+            ] {
+                let s = &r[..len];
+                assert_eq!(satd(simd, s, w, h, 8), rdo::satd(s, w, h), "{w}x{h} {len}");
+            }
+        }
+    }
+}

@@ -14,7 +14,7 @@ mod headers;
 mod mode;
 mod partition;
 mod quantize;
-mod rdo;
+pub(crate) mod rdo;
 mod symbol;
 mod tile;
 mod txfm;
