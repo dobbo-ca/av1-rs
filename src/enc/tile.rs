@@ -13,7 +13,9 @@
 //! block codes `all_zero`).
 
 use super::blocks::Records;
-use super::coefw::{CoefCtx, CostTab, coeff_cost, write_coeffs};
+use super::coefw::{
+    CoefCtx, CostTab, RDOQ_LAMBDA_SIXTEENTHS, RDOQ_SEARCH, coeff_cost, quantize_rd, write_coeffs,
+};
 use super::cost::symbol_cost;
 use super::fdct;
 use super::mode::{self, PlaneMode};
@@ -324,10 +326,10 @@ impl<'a> TileEncoder<'a> {
                 );
                 self.cdef_pending = true;
                 // The CDFs only adapt in the write pass, so the search of this superblock sees
-                // them as they are now; the replay pass does not search.
-                if self.replay.is_none() {
-                    self.rd.tab.build(&self.cdf);
-                }
+                // them as they are now. The replay pass does not search but RDOQ reads the table
+                // when it writes, so it is built there too: `cdef_idx` is a literal, so the
+                // CDFs at the start of each superblock are those of pass 1 and so is the table.
+                self.rd.tab.build(&self.cdf);
                 partition::encode_superblock(&mut self, r, c)?;
             }
             hook(sb_rows.fetch_add(1, Ordering::Relaxed).saturating_add(1));
@@ -1072,14 +1074,13 @@ impl<'a> TileEncoder<'a> {
         if !crate::simd::ftx::forward(simd, tx_type, tx_sz, bit_depth, resid, coefs, &mut rd.mid) {
             coefs.fill(0);
         }
-        // `quantize` writes every position of a scan, and a scan of `n` entries is a
-        // permutation of `0..n`; only a scan of another length (the 16x4 fallback of
-        // `get_scan` for a 1D type the size has no table for) leaves levels to clear.
+        // `quantize` (and `quantize_rd`) writes every position of a scan, and a scan of `n`
+        // entries is a permutation of `0..n`; only a scan of another length (the 16x4 fallback
+        // of `get_scan` for a 1D type the size has no table for) leaves levels to clear.
         let scan = get_scan(tx_sz, tx_type);
         if scan.len() != n {
             quant.fill(0);
         }
-        let eob = quantize(coefs, quant, p.dc_q, p.ac_q, tx_sz, scan);
 
         let (x4, y4, w4, h4) = (start_x >> 2, start_y >> 2, w >> 2, h >> 2);
         let max_x4 = self.fs.mi_cols >> sub_x;
@@ -1103,17 +1104,43 @@ impl<'a> TileEncoder<'a> {
             qindex: fh.get_qindex(true, 0, qindex),
             intra_dir,
         };
-        let (rate, mut word) = coeff_cost(
-            (!write).then_some(&rd.tab),
-            &mut self.cdf,
-            &cc,
-            quant,
-            eob,
-            tx_sz,
-            tx_type,
-            plane,
-            levels,
-        );
+        // RDOQ in the calls that write (and, with `RDOQ_SEARCH`, in the search at `Slow` and
+        // `Default`), kept only where it costs less than the dead zone.
+        let rdoq = write || (RDOQ_SEARCH && matches!(self.speed, Speed::Slow | Speed::Default));
+        let (eob, kept) = if rdoq {
+            let lambda = self.lambda.saturating_mul(RDOQ_LAMBDA_SIXTEENTHS) / 16;
+            let (eob, kept) = quantize_rd(
+                &rd.tab,
+                &mut self.cdf,
+                &cc,
+                coefs,
+                quant,
+                p.dc_q,
+                p.ac_q,
+                tx_sz,
+                tx_type,
+                plane,
+                lambda,
+                levels,
+            );
+            (eob, Some(kept))
+        } else {
+            (quantize(coefs, quant, p.dc_q, p.ac_q, tx_sz, scan), None)
+        };
+        let (rate, mut word) = match kept {
+            Some(kept) if !write => kept,
+            _ => coeff_cost(
+                (!write).then_some(&rd.tab),
+                &mut self.cdf,
+                &cc,
+                quant,
+                eob,
+                tx_sz,
+                tx_type,
+                plane,
+                levels,
+            ),
+        };
         if write {
             let n = eob.saturating_mul(LEVEL_SYMBOLS).saturating_add(16);
             let ledger = std::sync::Arc::clone(&self.fs.ledger);

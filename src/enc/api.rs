@@ -397,6 +397,8 @@ pub(crate) fn encode_frame(
             let mut te = TileEncoder::new(row, col, &frame_cdf, &mut fs, &fh, &seq, img)?;
             te.steps = std::mem::take(&mut out.3.list);
             te.replay = Some(0);
+            // As in pass 1, so whatever the write path reads of the speed matches.
+            te.speed = opts.speed;
             let (bytes, charged, _, _) = te.encode_tile(cancel, None, None, &sb_rows)?;
             ledger.release(out.1);
             (out.0, out.1) = (bytes, charged);

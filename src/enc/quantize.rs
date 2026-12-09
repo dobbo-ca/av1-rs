@@ -47,6 +47,38 @@ pub(crate) fn quantize(
     eob
 }
 
+/// The error of the level magnitude `k` for `a = |c| << dqShift` at the quantizer `q`, in the
+/// domain of `a`: `a` minus the `Dequant` of `k` (flat matrix) shifted back up. The clamp of
+/// `Dequant` to `2^( 7 + BitDepth )` is left out.
+pub(crate) fn dq_err(a: i64, q: i64, k: u32, shift: u32) -> u64 {
+    let dq = (i64::from(k).saturating_mul(q) & 0xFF_FFFF) >> shift << shift;
+    a.abs_diff(dq)
+}
+
+/// The squared error of the levels `out` against the values `coefs` (as [`quantize`] takes
+/// them) over the positions of `scan`, in the domain of `|c| << dqShift`. The squared error of
+/// the reconstruction in samples is about 1/64 of it for every transform size (the scale of the
+/// inverse transform, see `crate::enc::fdct`). Positions outside `coefs` or `out` are skipped.
+pub(crate) fn tdist(
+    coefs: &[i32],
+    out: &[i32],
+    dc_q: i32,
+    ac_q: i32,
+    tx_sz: usize,
+    scan: &[u16],
+) -> u64 {
+    let shift = dq_shift(tx_sz);
+    scan.iter().fold(0u64, |sum, &pos| {
+        let pos = usize::from(pos);
+        let (Some(&v), Some(&k)) = (coefs.get(pos), out.get(pos)) else {
+            return sum;
+        };
+        let q = i64::from(if pos == 0 { dc_q } else { ac_q }).max(1);
+        let e = dq_err(i64::from(v).abs() << shift, q, k.unsigned_abs(), shift);
+        sum.saturating_add(e.saturating_mul(e))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
