@@ -38,8 +38,8 @@ impl Recip {
 /// Quantizes the `Dequant`-domain values `coefs` (layout of `Quant[ ]`, see
 /// `crate::enc::fdct::forward`) of a transform block of size `tx_sz` with the quantizers
 /// `dc_q` (position 0) and `ac_q`, so that `Dequant` of each level is near its value:
-/// `level = ( |c| << dqShift + offset ) / q` (0 in the dead zone `|c| << dqShift < q -
-/// offset`), the division done by [`Recip`]: `|c| << dqShift <= 2^33` and `offset < q < 2^31`.
+/// `level = ( |c| << dqShift + offset ) / q`, which is 0 (no division) when
+/// `|c| << dqShift < q - offset`, the division done by [`Recip`]: `|c| << dqShift <= 2^33` and `offset < q < 2^31`.
 /// Writes every position of `scan` in `out` and returns `eob`, one past the scan index of the
 /// last nonzero level (0 when all are zero). Positions outside `coefs` or `out` are skipped.
 pub(crate) fn quantize(
@@ -51,10 +51,10 @@ pub(crate) fn quantize(
     scan: &[u16],
 ) -> usize {
     let shift = dq_shift(tx_sz);
-    // ( offset, reciprocal ) of `dc_q` and `ac_q`.
+    // ( offset, quantizer, reciprocal ) of `dc_q` and `ac_q`.
     let rq = |q: i32| {
         let q = i64::from(q).max(1);
-        ((q * ROUND_INTRA_Q8) >> 8, Recip::new(q.unsigned_abs()))
+        ((q * ROUND_INTRA_Q8) >> 8, q, Recip::new(q.unsigned_abs()))
     };
     let (dc, ac) = (rq(dc_q), rq(ac_q));
     let mut eob = 0;
@@ -63,8 +63,13 @@ pub(crate) fn quantize(
         let (Some(&v), Some(o)) = (coefs.get(pos), out.get_mut(pos)) else {
             continue;
         };
-        let (off, r) = if pos == 0 { dc } else { ac };
+        let (off, q, r) = if pos == 0 { dc } else { ac };
         let a = i64::from(v).abs() << shift;
+        // Most levels are 0: the dead zone `a + off < q` needs no multiply.
+        if a < q - off {
+            *o = 0;
+            continue;
+        }
         let level = r.div((a + off).unsigned_abs()) as i64;
         *o = (if v < 0 { -level } else { level }) as i32;
         if level != 0 {
