@@ -1046,14 +1046,18 @@ mod tests {
                         let mut p = params(mode, log2w);
                         p.log2h = log2h;
                         p.angle_delta = delta;
-                        p.enable_intra_edge_filter = n % 3 != 0;
-                        p.smooth_neighbor = n % 2 == 0;
-                        p.use_filter_intra = mode == DC_PRED && n % 2 == 0;
+                        p.enable_intra_edge_filter = !n.is_multiple_of(3);
+                        p.smooth_neighbor = n.is_multiple_of(2);
+                        p.use_filter_intra = mode == DC_PRED && n.is_multiple_of(2);
                         p.filter_intra_mode = n % 5;
                         p.bit_depth = [8, 10, 12][n % 3];
                         p.max_x = 159;
                         p.max_y = 159;
-                        let (x, y) = if n % 4 == 0 { (80, 32) } else { (64, 64) };
+                        let (x, y) = if n.is_multiple_of(4) {
+                            (80, 32)
+                        } else {
+                            (64, 64)
+                        };
                         let mut want = src.clone();
                         let mut fresh: [Edge; 2] = [[0; EDGE_LEN]; 2];
                         let simd = crate::simd::best();
