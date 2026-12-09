@@ -43,7 +43,8 @@ use crate::transform::{
 };
 
 /// Stride of `mid`: `mid[ j * MID_STRIDE + k ]` is column `j < w`, coded row `k < Min( 32, h )`
-/// (column-major, so a vector row pass loads 8 coded rows with one load).
+/// (column-major, so a vector row pass loads 8 or 16 coded rows with one
+/// load; keep it a multiple of 16).
 pub(crate) const MID_STRIDE: usize = 32;
 pub(crate) const MID_LEN: usize = 64 * MID_STRIDE;
 

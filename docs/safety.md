@@ -50,8 +50,8 @@ bit for bit. CI checks this five ways:
 
 - `src/simd/<family>/mod.rs`: the dispatch fn(s), `pub(crate) fn <kernel>(simd: Simd, ...)`,
   with the bounds checks in safe code before the match, and the cross-tier tests.
-- `src/simd/<family>/{avx2,neon}.rs`: the kernels, no `unsafe`. No family has an `avx512.rs`:
-  the Avx512 tier runs the AVX2 kernels (an AVX-512 kernel only where wider vectors win).
+- `src/simd/<family>/{avx2,neon}.rs`: the kernels, no `unsafe`. A family has an `avx512.rs`
+  only where wider vectors win (cdef, lf, ftx); otherwise the Avx512 tier runs the AVX2 kernels.
 - The scalar oracle stays where it was (`src/cdef.rs`, `src/transform.rs`, ...); the scalar
   arm of the dispatch calls it.
 
@@ -67,7 +67,7 @@ Production code passes `simd::best()`; tests loop over `simd::available()`.
 | `cdef` | `cdef::cdef_direction`, `cdef::cdef_filter` | `direction` (7.15.2, one 8x8 luma block), `filter` (7.15.3, one 8x8, 4x4, 4x8 or 8x4 block), 8/10/12-bit. The filter copies the block and a 2-sample border into a padded 16-bit block with the sentinel `0x8000` for unavailable taps (dav1d's design, see NOTICE), so the kernel has no per-tap check. The dispatch takes the oracle for a block whose premises do not hold (block not fully inside `MiRows` x `MiCols`, a sample of 4096 or more, strengths above 255, a plane too short); decoded frames always meet them (`MiRows` and `MiCols` are even, samples fit the bit depth) | AVX2 (16 lanes), NEON (8 lanes); AVX-512 runs the AVX2 kernels |
 | `ipred` | `src/predict.rs` | Paeth; Smooth, Smooth_V, Smooth_H; directional zone 1 without upsampling; intra edge filter; palette (rows of 8); CFL alpha step | AVX2 (8 x i32), NEON (4 x i32); AVX-512 runs the AVX2 kernels |
 | `itx` | `transform::inverse_transform_add` | 2D inverse transform + add/clip into the samples: DCT 4..64, ADST 4/8/16, identity 4..32, flips, rect scaling, row/column shifts and clamps | AVX2 (8 x i32), NEON (4 x i32); AVX-512 runs the AVX2 kernel (the 16-lane kernel was dropped, see below) |
-| `ftx` | `enc::fdct::forward` | 2D forward transform of the encoder: DCT 4..64, ADST 4/8/16, identity 4/8/16, every intra size (square, 2:1, 4:1), 8/10/12-bit residuals; column pass on 8 columns, row pass on 8 coded rows, the scale shared with the oracle (`fdct::finish`) | AVX2 (8 x i32); scalar `i32` on aarch64 (no NEON kernel); AVX-512 runs the AVX2 kernel |
+| `ftx` | `enc::fdct::forward` | 2D forward transform of the encoder: DCT 4..64, ADST 4/8/16, identity 4/8/16, every intra size (square, 2:1, 4:1), 8/10/12-bit residuals; column pass on 8 (AVX-512: 16) columns, row pass on 8 (16) coded rows, the scale shared with the oracle (`fdct::finish`) | AVX2 (8 x i32), AVX-512 (16 x i32, blocks with both sides >= 16; narrower blocks run the AVX2 kernel); scalar `i32` on aarch64 (no NEON kernel) |
 | `entropy` | `symbol::search`, `symbol::adapt_cdf` | `adapt_cdf`: the CDF update of `read_symbol` for 5 to 16 symbols (`read_cdf` adapts rows of up to 4 symbols inline), after the scalar `symbol::search` (`decode_symbol`) | AVX2, NEON; AVX-512 runs the AVX2 kernel (at most 16 lanes of `u16`, nothing for wider vectors to do) |
 
 Tiers not written:
@@ -116,8 +116,9 @@ of each output (`fdct::finish`) are shared code. The tiers are therefore bit-ide
 the encoder output on every CPU; against the exactly rounded transform the value is within 1
 (analytical worst case 0.032 of an output unit, `src/enc/fdct.rs` has the bounds and the test
 `forward_close_to_reference` checks it on every tier). `ftx::forward` checks the slice lengths
-and the (type, size) pair in safe code (`fdct::plan`) before a kernel runs. AVX-512 is not
-written (the Avx512 tier runs the AVX2 kernel); an A/B can follow.
+and the (type, size) pair in safe code (`fdct::plan`) before a kernel runs. The AVX-512
+kernel (`ftx/avx512.rs`, 16 lanes) takes blocks with both sides >= 16 and is the same code at
+twice the width, so the argument above holds unchanged; narrower blocks run the AVX2 kernel.
 
 - `threads` (speed round S): not a SIMD kernel family. It runs the frame wrapup (loop filter,
   CDEF, superres, loop restoration) in parallel bands (docs/threading.md); no tier is written

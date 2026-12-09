@@ -3,7 +3,9 @@
 //!
 //! The AVX2 kernel runs 8 1D transforms at once, one per `i32` lane: the column pass takes 8
 //! columns of the residual, the row pass 8 coded rows of `mid` (column-major, so one load), and
-//! each 1D transform is the scalar flow graph step by step on vectors. Everything is exact:
+//! each 1D transform is the scalar flow graph step by step on vectors. The AVX-512 kernel is the
+//! same at 16 lanes, for blocks with both sides at least 16; the Avx512 tier runs the AVX2 kernel
+//! on the narrower blocks. Everything is exact:
 //! - A rotation is `( c x + s y + 2048 ) >> 12` narrowed to `i32`. Splitting each input as
 //!   `x = 4096 * hi + lo` (`hi = x >> 12`, `0 <= lo < 4096`) gives `sum c * hi + ( ( sum c * lo
 //!   + 2048 ) >> 12 )`; the low sum is below `11586 * 4095 + 2048 < 2^26`, and the high sum
@@ -24,6 +26,8 @@ use crate::simd::Tier;
 
 #[cfg(target_arch = "x86_64")]
 mod avx2;
+#[cfg(target_arch = "x86_64")]
+mod avx512;
 
 /// `fdct::forward` on the tier `simd`, after `fdct::plan`: returns false and leaves `out`
 /// untouched for an invalid size, type or bit depth, a flipped type, an ADST or identity longer
@@ -43,9 +47,14 @@ pub(crate) fn forward(
     };
     #[cfg(target_arch = "x86_64")]
     if matches!(simd.tier(), Tier::Avx2 | Tier::Avx512) {
-        // SAFETY: `simd` is a detected tier (only `simd::available`/`best` make one), and
-        // AVX-512 implies AVX2 (the kernel's feature).
-        unsafe { avx2::forward(&p, src, out, mid) }
+        if simd.tier() == Tier::Avx512 && p.w() >= 16 && p.h() >= 16 {
+            // SAFETY: `simd` is a detected tier (only `simd::available`/`best` make one), and
+            // the Avx512 tier guarantees AVX-512F (the kernel's feature).
+            unsafe { avx512::forward(&p, src, out, mid) }
+        } else {
+            // SAFETY: as above; AVX-512 implies AVX2 (the kernel's feature).
+            unsafe { avx2::forward(&p, src, out, mid) }
+        }
         return true;
     }
     #[cfg(not(target_arch = "x86_64"))]
