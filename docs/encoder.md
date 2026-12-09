@@ -161,6 +161,9 @@ catch it.
   modes at angle delta 0, then the non-zero deltas of the best 2 (`Default`) or 1 (`Fast`)
   directional modes. CFL is tried at every speed wherever it is allowed and its alphas are
   not both 0.
+- **Partition early exits.** At `Default` and `Slow` (not `Fast`) a partition trial stops once
+  its cost so far cannot win, which does not change the result. At `Default` only (the gated
+  search), a colour block whose whole-block cost is low per sample skips every other partition.
 
 ## Verification
 
