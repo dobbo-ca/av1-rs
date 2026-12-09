@@ -292,7 +292,7 @@ RUN --mount=type=cache,id=av1-rs-target-bench,sharing=locked,target=/src/target 
     && cargo build --locked --release --example encbench --example encq \
     && cp target/release/examples/encbench /usr/local/bin/av1-encbench && cp target/release/examples/encq /usr/local/bin/av1-encq \
     && if [ -f ab-base/Cargo.toml ]; then \
-         cp examples/encbench.rs ab-base/examples/encbench.rs \
+         { ! grep -q 'Quick,' ab-base/src/enc/api.rs || cp examples/encbench.rs ab-base/examples/encbench.rs; } \
          && find ab-base/src ab-base/examples -name '*.rs' -exec touch {} + \
          && cargo build --locked --release --example encbench --manifest-path ab-base/Cargo.toml --target-dir target/ab-base \
          && cp target/ab-base/release/examples/encbench /usr/local/bin/av1-encbench-base \

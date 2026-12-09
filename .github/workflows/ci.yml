@@ -253,8 +253,8 @@ jobs:
           build-args: ENCQ_SPEED=quick
           push: false
           outputs: type=local,dest=quality-out
-          cache-from: type=gha,scope=av1-rs-quality-quick
-          cache-to: type=gha,mode=max,scope=av1-rs-quality-quick
+          # Reads the `quality` job's layers (the same up to ENCQ_SPEED); no export of its own.
+          cache-from: type=gha,scope=av1-rs-quality
       - if: always()
         run: '[ ! -f quality-out/summary.md ] || cat quality-out/summary.md >> "$GITHUB_STEP_SUMMARY"'
       - if: always()
