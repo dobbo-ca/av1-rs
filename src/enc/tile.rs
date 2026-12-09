@@ -103,6 +103,10 @@ pub(crate) struct TileEncoder<'a> {
     /// The luma transform blocks search their type (`crate::enc::txfm::search_type`) and store
     /// it in `tx_types`, instead of reading it from there.
     pub search_tx_types: bool,
+    /// A wrapping count of the coded luma and chroma transform blocks with a non-zero level
+    /// (`eob > 0`), bumped by [`TileEncoder::code_residual`]. Only differences around a call
+    /// are meaningful (`crate::enc::txfm::search_type` and `search_tx`).
+    pub(crate) nz: u32,
 
     /// `AboveLevelContext[ plane ][ x4 ]`, as in `crate::tile::TileDecoder`.
     pub above_level_context: [Vec<u8>; 3],
@@ -233,6 +237,7 @@ impl<'a> TileEncoder<'a> {
             tx_size: TX_4X4,
             tx_types: [DCT_DCT as u8; MAX_TX_BLOCKS],
             search_tx_types: false,
+            nz: 0,
             above_level_context,
             above_dc_context,
             left_level_context,
@@ -982,6 +987,7 @@ impl<'a> TileEncoder<'a> {
         set_ctx(&mut self.left_level_context[plane], y4, h4, cul_level);
         set_ctx(&mut self.left_dc_context[plane], y4, h4, dc_category);
         if eob > 0 {
+            self.nz = self.nz.wrapping_add(1);
             let fp = &mut self.fs.curr_frame[plane];
             let simd = crate::simd::best();
             reconstruct(

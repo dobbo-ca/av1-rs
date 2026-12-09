@@ -23,6 +23,31 @@ pub(crate) const MAX_TX_BLOCKS: usize = 16;
 /// The deepest `tx_depth` the syntax codes (`MAX_TX_DEPTH` of spec 5.11.15).
 const MAX_DEPTH: usize = 2;
 
+/// Early exits of the transform search, all off. The depth ones (`DEPTH_EXIT`,
+/// `ZERO_DEPTH_EXIT`) apply at `Default` and `Slow` only, so `Fast` stays as it is; the type
+/// ones only matter where more than `DCT_DCT` is tried (not at `Fast`).
+///
+/// With `TYPE_ZERO_EXIT`, `search_type` stops after `DCT_DCT` when that left no non-zero level.
+const TYPE_ZERO_EXIT: bool = false;
+
+/// With `TYPE_RD_BOUND`, `search_type` would skip a type whose lower bound of the cost is at
+/// least the best so far. Not implemented (a no-op): with distortion >= 0 the only bound on the
+/// rate that holds for every outcome of the type is that of an all-zero block, the `all_zero`
+/// symbol, which is no more than what `DCT_DCT` pays, so it never skips anything; and it needs
+/// the `all_zero` context that only `code_residual` computes.
+#[allow(dead_code)]
+const TYPE_RD_BOUND: bool = false;
+
+/// With `DEPTH_EXIT`, `search_tx` stops going deeper once a depth `>= 1` is not the best so
+/// far, or costs more than `(1000 - DEPTH_MARGIN) / 1000` of the best before it.
+const DEPTH_EXIT: bool = false;
+/// See `DEPTH_EXIT`: per mille a deeper depth has to gain to go on.
+const DEPTH_MARGIN: u64 = 0;
+
+/// With `ZERO_DEPTH_EXIT`, `search_tx` does not try deeper depths when depth 0 left no
+/// non-zero level in any luma transform block.
+const ZERO_DEPTH_EXIT: bool = false;
+
 /// The transform size of luma at `tx_depth` `depth` for a block of size `mi_size` (the split
 /// loop of `read_tx_size( )`, spec 5.11.15).
 pub(crate) fn tx_size_at(mi_size: usize, depth: usize) -> usize {
@@ -79,18 +104,38 @@ pub(crate) fn search_tx(
     // An error leaves the flag set, but it also ends the encode.
     let mut best = (u64::MAX, 0, dct);
     te.search_tx_types = true;
+    let early = te.speed != Speed::Fast;
+    let mut last = 0;
     for (depth, &dc) in depth_cost.iter().enumerate().take(max_depth + 1) {
         te.tx_size = tx_size_at(te.mi_size, depth);
+        let nz = te.nz;
         let (sse, rate) = te.plane_pass(0, y, false, true)?;
         let cost = rd_cost(sse, rate.saturating_add(dc), te.lambda);
+        let prev = best.0;
+        last = depth;
         if cost < best.0 {
             best = (cost, depth, te.tx_types);
+        }
+        if early {
+            if ZERO_DEPTH_EXIT && depth == 0 && te.nz == nz {
+                break;
+            }
+            // A depth that did not win, or won by less than `DEPTH_MARGIN` per mille, is the
+            // last one tried.
+            if DEPTH_EXIT
+                && depth >= 1
+                && (best.1 != depth
+                    || u128::from(cost) * 1000
+                        > u128::from(prev) * u128::from(1000u64.saturating_sub(DEPTH_MARGIN)))
+            {
+                break;
+            }
         }
     }
     te.search_tx_types = false;
     te.tx_size = tx_size_at(te.mi_size, best.1);
     te.tx_types = best.2;
-    if best.1 != max_depth {
+    if best.1 != last {
         te.plane_pass(0, y, false, true)?;
     }
     Ok((best.1, best.2))
@@ -134,11 +179,17 @@ pub(crate) fn search_type(
     let mut best = (u64::MAX, (DCT_DCT, 0u64, 0u32));
     let mut best_px = [0u16; 256];
     let mut best_ctx = [[0u8; 4]; 4];
+    // `te.nz` before the search, and the winner's own count of it (all the other trials are
+    // undone, so only the winner's blocks count for `search_tx`).
+    let (nz0, mut best_nz) = (te.nz, 0u32);
     for &t in types {
+        let before = te.nz;
         let (sse, rate) = te.code_residual(0, start_x, start_y, tx_sz, t, intra_dir, false)?;
+        let nz = te.nz.wrapping_sub(before);
         let cost = rd_cost(sse, rate, te.lambda);
         if cost < best.0 {
             best = (cost, (t, sse, rate));
+            best_nz = nz;
             copy_rect(&mut best_px, (0, w), &te.fs.curr_frame[0].px, at, (w, h));
             for ((s, v), (i, n)) in best_ctx.iter_mut().zip(ctx_arrays(te)).zip(spans) {
                 copy_rect(s, (0, 4), v, (i, 4), (n, 1));
@@ -148,7 +199,12 @@ pub(crate) fn search_type(
         for ((v, s), (i, n)) in ctx_arrays(te).zip(&saved).zip(spans) {
             copy_rect(v, (i, 4), s, (0, 4), (n, 1));
         }
+        // The first type is `DCT_DCT`: when it left no level, the others are not tried.
+        if TYPE_ZERO_EXIT && t == DCT_DCT && nz == 0 {
+            break;
+        }
     }
+    te.nz = nz0.wrapping_add(best_nz);
     copy_rect(&mut te.fs.curr_frame[0].px, at, &best_px, (0, w), (w, h));
     for ((v, s), (i, n)) in ctx_arrays(te).zip(&best_ctx).zip(spans) {
         copy_rect(v, (i, 4), s, (0, 4), (n, 1));
