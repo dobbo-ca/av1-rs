@@ -8,7 +8,7 @@
 #         all.annotate.<n>.txt and all.noinline.annotate.<n>.txt (instructions of the hottest
 #         functions), summary.md.
 #         Then the encoder (perf only): av1-encbench-prof (examples/encbench.rs, the same
-#         build flags) at Speed::Default with one thread on /enc-bench, with call graphs;
+#         build flags) at Speed::Default (ENC_SPEED) with one thread on /enc-bench, with call graphs;
 #         enc.children.txt (inclusive), enc.symbol.txt, enc.srcfile.txt (self time),
 #         enc.srcfile.callers.txt, enc.dwarf.txt, enc.bench.txt (its timings), in
 #         summary.md too.
@@ -40,7 +40,8 @@ done
   echo "## av1-rs profile (1 thread, scalar unless AV1_SIMD says otherwise)"
   echo
 } > "$REP/summary.md"
-for c in all $CLASSES; do
+DEC="all $CLASSES"; [ -n "${ENC_ONLY:-}" ] && DEC=
+for c in $DEC; do
   d=$B/$c; [ $c = all ] && d=$W/all
   if [ -n "$PERF" ]; then
     $PERF record -q --all-user -F 1999 -g -o $W/$c.data -- sh -c "for i in 1 2 3 4 5; do av1-oracle-prof --null --threads 1 $d $W/o; done" >/dev/null 2>&1
@@ -125,16 +126,17 @@ done
 # unwinding, cut off after 300 seconds (the first photograph only): enc.dwarf.txt (all symbols,
 # with the inlined frames under each). The summary says if that record holds no samples.
 # callgrind would take days.
+S=${ENC_SPEED:-default}
 if [ -n "$PERF" ]; then
-  $PERF record -q --all-user -F 199 -g -o $W/enc.data -- av1-encbench-prof /enc-bench default 1 > "$REP/enc.bench.txt" 2>&1
+  $PERF record -q --all-user -F 199 -g -o $W/enc.data -- av1-encbench-prof /enc-bench "$S" 1 > "$REP/enc.bench.txt" 2>&1
   $PERF report -i $W/enc.data --stdio --children --sort symbol --percent-limit 0.5 -g none > "$REP/enc.children.txt" 2>/dev/null
   $PERF report -i $W/enc.data --stdio --no-children --sort symbol --percent-limit 0.2 -g none > "$REP/enc.symbol.txt" 2>/dev/null
   $PERF report -i $W/enc.data --stdio --no-children --sort srcfile --percent-limit 0.3 -g none > "$REP/enc.srcfile.txt" 2> "$REP/enc.srcfile.err"
   $PERF report -i $W/enc.data --stdio --no-children --sort srcfile --percent-limit 1 -g graph,0.5,callee,function > "$REP/enc.srcfile.callers.txt" 2>/dev/null
-  $PERF record -q --all-user -F 99 --call-graph dwarf,16384 -o $W/enccg.data -- timeout 300 av1-encbench-prof /enc-bench default 1 >/dev/null 2>&1
+  $PERF record -q --all-user -F 99 --call-graph dwarf,16384 -o $W/enccg.data -- timeout 300 av1-encbench-prof /enc-bench "$S" 1 >/dev/null 2>&1
   $PERF report -i $W/enccg.data --stdio --no-children --sort symbol -g graph,0.5,callee,function --percent-limit 0.3 > "$REP/enc.dwarf.txt" 2> "$REP/enc.dwarf.err"
   {
-    echo "### encoder: encbench, Speed::Default, 1 thread (199 Hz, call graphs)"
+    echo "### encoder: encbench, speed $S, 1 thread (199 Hz, call graphs)"
     echo
     echo '```'
     cat "$REP/enc.bench.txt"
