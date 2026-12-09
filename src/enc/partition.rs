@@ -69,7 +69,7 @@ pub(crate) fn encode_superblock(te: &mut TileEncoder<'_>, r: usize, c: usize) ->
     }
     let snap = Snapshot::take(te, r, c, BLOCK_64X64);
     te.n_steps = 0;
-    search(te, r, c, BLOCK_64X64)?;
+    search(te, r, c, BLOCK_64X64, false)?;
     snap.restore(te);
     let mut at = 0;
     code(te, r, c, BLOCK_64X64, &mut at, true)?;
@@ -79,8 +79,15 @@ pub(crate) fn encode_superblock(te: &mut TileEncoder<'_>, r: usize, c: usize) ->
 
 /// Searches the partition of the block of size `b_size` at (`r`, `c`): appends the decisions of
 /// the best partition to the list, leaves the state as that partition codes it and returns its
-/// RD cost (0 for a block outside the frame, which the syntax skips).
-fn search(te: &mut TileEncoder<'_>, r: usize, c: usize, b_size: usize) -> Result<u64, Error> {
+/// RD cost (0 for a block outside the frame, which the syntax skips). `parent_none` is whether
+/// the NONE of the block this one is a quarter of kept `tx_depth` 0 (false for a superblock).
+fn search(
+    te: &mut TileEncoder<'_>,
+    r: usize,
+    c: usize,
+    b_size: usize,
+    parent_none: bool,
+) -> Result<u64, Error> {
     if r >= te.fs.mi_rows || c >= te.fs.mi_cols {
         return Ok(0);
     }
@@ -97,11 +104,30 @@ fn search(te: &mut TileEncoder<'_>, r: usize, c: usize, b_size: usize) -> Result
     // The costs of NONE and SPLIT, and whether every quarter of the split is one block.
     let (mut none_cost, mut split_cost, mut leaf) = (0, 0, false);
     let mut last = 0;
+    // Whether the block of NONE kept `tx_depth` 0 (gated search only).
+    let mut none_tx0 = false;
     // The state the best partition left, taken once a later trial is about to overwrite it.
     let mut win: Option<Snapshot> = None;
     for (i, &p) in parts.iter().take(n).enumerate() {
         if gated && i == 2 && !rect_gate(none_cost, split_cost, leaf) {
             break;
+        }
+        if gated && i == 1 && te.fs.num_planes > 1 {
+            let px = (NUM_4X4_BLOCKS_WIDE[b_size] * NUM_4X4_BLOCKS_WIDE[b_size] * 16) as u128;
+            let lam = u128::from(te.lambda) * 512 * px;
+            if u128::from(none_cost) * 1000 <= lam * u128::from(BREAKOUT_MBPP) {
+                break;
+            }
+            if SPLIT_TX0_EXIT
+                && b_size <= SPLIT_TX0_MAX
+                && none_tx0
+                && (TX0_COST_MBPP == 0
+                    || u128::from(none_cost) * 1000 <= lam * u128::from(TX0_COST_MBPP))
+                && (!TX0_ZERO_LUMA || none_luma_zero(te, c))
+                && (!TX0_PARENT_NONE || parent_none)
+            {
+                break;
+            }
         }
         if let (true, Some(s)) = (i > 0, &snap) {
             // The current best is about to be overwritten by this trial: keep its state.
@@ -111,11 +137,28 @@ fn search(te: &mut TileEncoder<'_>, r: usize, c: usize, b_size: usize) -> Result
             s.restore(te);
         }
         let mark = te.n_steps;
-        let cost = try_partition(te, r, c, b_size, p)?;
-        last = i;
         let rank = if gated { p } else { i };
+        let limit = if i > 0 && te.speed != Speed::Fast {
+            if gated && i == 1 {
+                // SPLIT: above this it loses to NONE and closes `rect_gate`.
+                u64::try_from(u128::from(none_cost) * (1000 + u128::from(RECT_MARGIN)) / 1000)
+                    .unwrap_or(u64::MAX)
+            } else if rank > best.1 {
+                best.0.saturating_sub(1)
+            } else {
+                best.0
+            }
+        } else {
+            u64::MAX
+        };
+        let cost = try_partition(te, r, c, b_size, p, limit, none_tx0)?;
+        last = i;
         match (gated, i) {
-            (true, 0) => none_cost = cost,
+            (true, 0) => {
+                none_cost = cost;
+                none_tx0 =
+                    matches!(te.steps.get(mark + 1), Some(Step::Block(d)) if d.tx_depth == 0);
+            }
             (true, 1) => {
                 split_cost = cost;
                 // SPLIT, then per quarter its partition (NONE) and its block.
@@ -151,26 +194,32 @@ fn search(te: &mut TileEncoder<'_>, r: usize, c: usize, b_size: usize) -> Result
 
 /// Tries partition `p` of the block at (`r`, `c`): its blocks are searched and costed (a split
 /// searches each quarter), the decisions appended. Returns the RD cost with the partition
-/// symbol.
+/// symbol. Stops between its blocks, returning the partial cost, once that is above `limit`.
+/// `none_tx0` is passed on to the searches of a split's quarters (`search`'s `parent_none`).
 fn try_partition(
     te: &mut TileEncoder<'_>,
     r: usize,
     c: usize,
     b_size: usize,
     p: usize,
+    limit: u64,
+    none_tx0: bool,
 ) -> Result<u64, Error> {
     push(te, Step::Partition(p))?;
     let mut cost = rd_cost(0, partition_symbol(te, r, c, b_size, p, false), te.lambda);
     let (blocks, n) = ctx::partition_blocks(p, r, c, b_size, te.fs.mi_rows, te.fs.mi_cols);
     for &(br, bc, bs) in blocks.iter().take(n) {
         let b = if p == PARTITION_SPLIT {
-            search(te, br, bc, bs)?
+            search(te, br, bc, bs, none_tx0)?
         } else {
             let (b, dec) = te.code_block(br, bc, bs, None, false)?;
             push(te, Step::Block(dec))?;
             b
         };
         cost = cost.saturating_add(b);
+        if cost > limit {
+            break;
+        }
     }
     Ok(cost)
 }
@@ -366,6 +415,37 @@ fn rect_gate(none: u64, split: u64, leaf: bool) -> bool {
 const RECT_MARGIN: u64 = 500;
 /// See [`rect_gate`].
 const RECT_LEAF: bool = true;
+
+/// A trial stops between its blocks once its cost so far cannot win (nor, for the gated SPLIT,
+/// open `rect_gate`): exact, the chosen partitions do not change. At `Default` and `Slow`, not
+/// at `Fast`.
+///
+/// A gated block whose NONE costs at most `BREAKOUT_MBPP` thousandths of a bit (rate plus
+/// distortion over lambda) per luma sample tries nothing else (not for a one-plane image).
+const BREAKOUT_MBPP: u64 = 64;
+
+/// With `SPLIT_TX0_EXIT`, a gated block of size at most `SPLIT_TX0_MAX` whose NONE kept
+/// `tx_depth` 0 is not split (nor tried as HORZ or VERT), if also every condition below that
+/// is on holds.
+const SPLIT_TX0_EXIT: bool = false;
+/// See `SPLIT_TX0_EXIT`.
+const SPLIT_TX0_MAX: usize = BLOCK_16X16;
+/// With a nonzero `TX0_COST_MBPP`, `SPLIT_TX0_EXIT` also needs the cost of NONE to be at most
+/// this many thousandths of a bit per luma sample (as `BREAKOUT_MBPP`). 0 is off.
+const TX0_COST_MBPP: u64 = 0;
+/// With `TX0_ZERO_LUMA`, `SPLIT_TX0_EXIT` also needs NONE to have left no nonzero luma level.
+const TX0_ZERO_LUMA: bool = false;
+/// With `TX0_PARENT_NONE`, `SPLIT_TX0_EXIT` also needs the NONE of the parent block (the one
+/// whose SPLIT searches this block) to have kept `tx_depth` 0; a superblock has no parent.
+const TX0_PARENT_NONE: bool = false;
+
+/// Whether the luma of the block NONE just coded at column `c` left no nonzero level. Only for a
+/// block with `tx_depth` 0 (the search is at most 16x16 there), which has one luma transform
+/// block: its `cul_level` (the sum of its levels, 0 when its `eob` is 0, else at least 1) is
+/// left in the above level context at the block's first column.
+fn none_luma_zero(te: &TileEncoder<'_>, c: usize) -> bool {
+    te.above_level_context[0].get(c).is_some_and(|&v| v == 0)
+}
 
 /// What a trial changes in the area of a block, saved so that it can be put back: the mode
 /// info arrays of the frame state the context derivations read, the above and left
