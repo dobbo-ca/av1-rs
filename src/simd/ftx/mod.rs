@@ -11,9 +11,19 @@
 //!   + 2048 ) >> 12 )`; the low sum is below `11586 * 4095 + 2048 < 2^26`, and the high sum
 //!   wraps mod `2^32` in `vpmulld`/`vpaddd` exactly like the scalar `i64` sum narrowed with
 //!   `as i32`. So the two are equal for every `i32` input, not only the range of `enc::fdct`.
-//! - Hadamard steps are wrapping adds and subtracts on both tiers; the entry clamp and shift, the
-//!   `Round2` into `mid` and the scale (`fdct::finish`, shared code) are the same integer
-//!   operations.
+//! - Hadamard steps are wrapping adds and subtracts on both tiers; the entry clamp and shift and
+//!   the `Round2` into `mid` are the same integer operations.
+//! - The scale (`fdct::finish`, the scalar oracle) runs in the kernels on the lanes of the row
+//!   pass before the store. `a = ( |y| + half ) >> pow` is an unsigned lane op (`|y| + half <
+//!   2^32` for every `i32`; `abs` of `i32::MIN` reads as `2^31`). `a` is then capped with an
+//!   unsigned min at `lim` (`lim = 2^( 7 + bd )`), or for 2:1 sizes at `lim * 2896 < 2^31`, which
+//!   leaves `min( floor( a / 2896 ), lim )` after the division. The division is `floor( floor( a
+//!   / 16 ) / 181 ) = ( ( a >> 4 ) * 379665618 ) >> 36` (`2896 = 16 * 181`, `379665618 * 181 =
+//!   2^36 + 122`, so it is exact for `a >> 4 < 2^28`, see `fdct::DIV181_MAGIC`), a 32 x 32 -> 64
+//!   bit multiply on the even and the odd lanes. The sign is applied by xor and subtract (`y =
+//!   0` gives `q = 0`, as in the scalar code), and the clamp is `min( d, lim - 1 )`: the
+//!   negative end `-lim` is already held by the cap. So the lanes equal `fdct::finish` for every
+//!   `i32`, which the tests check on each tier.
 //!
 //! So the output is bit-identical on every tier, for any `mid` contents (the lanes that read
 //! stale `mid` entries are never stored). The dispatch checks the slice lengths in safe code
@@ -153,6 +163,65 @@ mod tests {
             s ^= s >> 17;
             s ^= s << 5;
             s
+        }
+    }
+
+    /// The lane `finish` of each vector tier equals `fdct::finish` on the edges of every plan
+    /// kind (rect or not, row shift 0..=2, bit depth 8, 10, 12) and on random `i32`.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    #[allow(unsafe_code)]
+    fn vector_finish_matches_scalar() {
+        let mut next = xorshift(0x0bad_cafe);
+        for tx_sz in 0..19 {
+            for bd in [8u8, 10, 12] {
+                let Some(p) = fdct::plan(0, tx_sz, bd, 64 * 64, 32 * 32) else {
+                    continue;
+                };
+                let (half, pow) = fdct::finish_consts(&p);
+                let lim = 1i64 << (7 + bd);
+                let mut ys = vec![0, 1, -1, i32::MIN, i32::MIN + 1, i32::MAX, i32::MAX - 1];
+                for unit in [1i64, 2896] {
+                    for k in [0, 1, 2, 3, 4, 5, lim - 1, lim, lim + 1, lim + 2, 1 << 20] {
+                        let base = (unit * k) << pow;
+                        for c in [base, base - i64::from(half)] {
+                            for d in -3..=3 {
+                                for s in [c + d, -(c + d)] {
+                                    ys.push(s.clamp(i32::MIN.into(), i32::MAX.into()) as i32);
+                                }
+                            }
+                        }
+                    }
+                }
+                ys.extend((0..4096).map(|_| next() as i32));
+                for simd in crate::simd::available() {
+                    for c in ys.chunks(16) {
+                        let mut y = [0i32; 16];
+                        y[..c.len()].copy_from_slice(c);
+                        let want = y.map(|v| fdct::finish(&p, v));
+                        let tag = format!("{:?} tx_sz {tx_sz} bd {bd} {y:?}", simd.tier());
+                        match simd.tier() {
+                            Tier::Avx2 => {
+                                let (lo, hi) = y.split_at(8);
+                                // SAFETY: the tier is detected, so AVX2 is available.
+                                let (a, b) = unsafe {
+                                    (
+                                        avx2::finish8(&p, lo.try_into().unwrap()),
+                                        avx2::finish8(&p, hi.try_into().unwrap()),
+                                    )
+                                };
+                                assert_eq!([a, b].concat(), want, "{tag}");
+                            }
+                            Tier::Avx512 => {
+                                // SAFETY: the tier is detected, so AVX-512F is available.
+                                let got = unsafe { avx512::finish16(&p, &y) };
+                                assert_eq!(got, want, "{tag}");
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
         }
     }
 
