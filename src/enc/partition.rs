@@ -97,11 +97,17 @@ fn search(te: &mut TileEncoder<'_>, r: usize, c: usize, b_size: usize) -> Result
     // The costs of NONE and SPLIT, and whether every quarter of the split is one block.
     let (mut none_cost, mut split_cost, mut leaf) = (0, 0, false);
     let mut last = 0;
+    // The state the best partition left, taken once a later trial is about to overwrite it.
+    let mut win: Option<Snapshot> = None;
     for (i, &p) in parts.iter().take(n).enumerate() {
         if gated && i == 2 && !rect_gate(none_cost, split_cost, leaf) {
             break;
         }
         if let (true, Some(s)) = (i > 0, &snap) {
+            // The current best is about to be overwritten by this trial: keep its state.
+            if best.2 + 1 == i {
+                win = Some(Snapshot::take(te, r, c, b_size));
+            }
             s.restore(te);
         }
         let mark = te.n_steps;
@@ -133,10 +139,12 @@ fn search(te: &mut TileEncoder<'_>, r: usize, c: usize, b_size: usize) -> Result
             te.n_steps = mark;
         }
     }
-    if let (true, Some(s)) = (best.2 != last, &snap) {
-        s.restore(te);
-        let mut at = start;
-        code(te, r, c, b_size, &mut at, false)?;
+    // Coding the winner again from the snapshot would rebuild what its trial left: with the
+    // CDFs frozen (no `write`) it is a function of the same inputs. The snapshot covers all of
+    // that state (mode info, contexts, `BlockDecoded`, samples). `LoopfilterTxSizes` is not
+    // read before the write pass rewrites it, and `steps` and the records are only read here.
+    if let (true, Some(w)) = (best.2 != last, &win) {
+        w.restore(te);
     }
     Ok(best.0)
 }

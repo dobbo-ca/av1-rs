@@ -10,7 +10,7 @@ use super::Speed;
 use super::cost::symbol_cost;
 use super::mode::PlaneMode;
 use super::rdo::rd_cost;
-use super::tile::{TileEncoder, copy_rect};
+use super::tile::{Done, TileEncoder, copy_rect};
 use crate::consts::*;
 use crate::ctx;
 use crate::error::Error;
@@ -22,6 +22,13 @@ pub(crate) const MAX_TX_BLOCKS: usize = 16;
 
 /// The deepest `tx_depth` the syntax codes (`MAX_TX_DEPTH` of spec 5.11.15).
 const MAX_DEPTH: usize = 2;
+
+/// What `search_tx` picks: the depth, the type of each transform block, and the result of the
+/// winning luma pass.
+type TxChoice = (usize, [u8; MAX_TX_BLOCKS], Done);
+
+/// A winning depth's (squared error, rate) and its context entries after the trial.
+type Won = ((u64, u32), [[u8; 16]; 4]);
 
 /// The transform size of luma at `tx_depth` `depth` for a block of size `mi_size` (the split
 /// loop of `read_tx_size( )`, spec 5.11.15).
@@ -45,19 +52,18 @@ fn type_candidates(speed: Speed, tx_set: usize) -> &'static [usize] {
 
 /// Searches the luma transform size and types of the current block of `te` for the luma mode
 /// `y`, and leaves the winner's luma reconstruction in `CurrFrame` (chroma from luma predicts
-/// from it). Returns `tx_depth` and the type of each luma transform block in coding order.
+/// from it). Returns `tx_depth`, the type of each luma transform block in coding order and the
+/// winner's (squared error, rate) when its contexts and `BlockDecoded` were left as a coded
+/// luma pass leaves them (`None`: they were not, and the caller codes the pass).
 /// With `DebugHooks::fixed_modes` nothing is searched: depth 0 and `DCT_DCT`, whose
 /// reconstruction the mode search left.
 ///
 /// # Errors
 /// `AllocLimit` / `OutOfMemory`, `Invalid` from the transform block path.
-pub(crate) fn search_tx(
-    te: &mut TileEncoder<'_>,
-    y: PlaneMode,
-) -> Result<(usize, [u8; MAX_TX_BLOCKS]), Error> {
+pub(crate) fn search_tx(te: &mut TileEncoder<'_>, y: PlaneMode) -> Result<TxChoice, Error> {
     let dct = [DCT_DCT as u8; MAX_TX_BLOCKS];
     if te.fixed_modes {
-        return Ok((0, dct));
+        return Ok((0, dct, None));
     }
     let coded = te.mi_size > BLOCK_4X4 && te.fh.tx_mode == TX_MODE_SELECT;
     let max_depth = if coded {
@@ -78,22 +84,51 @@ pub(crate) fn search_tx(
     }
     // An error leaves the flag set, but it also ends the encode.
     let mut best = (u64::MAX, 0, dct);
+    // The winner's (squared error, rate) and context entries after its trial, its samples and
+    // `MaxLumaW` / `MaxLumaH`, saved before the next depth overwrites them.
+    let mut won: Option<Won> = None;
+    let mut px = [0u16; 4096];
+    let mut saved_max = None;
     te.search_tx_types = true;
     for (depth, &dc) in depth_cost.iter().enumerate().take(max_depth + 1) {
+        if best.1 + 1 == depth && won.is_some() {
+            te.save_px(0, &mut px);
+            saved_max = Some((te.max_luma_w, te.max_luma_h));
+        }
         te.tx_size = tx_size_at(te.mi_size, depth);
         let (sse, rate) = te.plane_pass(0, y, false, true)?;
         let cost = rd_cost(sse, rate.saturating_add(dc), te.lambda);
         if cost < best.0 {
             best = (cost, depth, te.tx_types);
+            won = Some(((sse, rate), te.trial_ctx));
         }
     }
     te.search_tx_types = false;
     te.tx_size = tx_size_at(te.mi_size, best.1);
     te.tx_types = best.2;
-    if best.1 != max_depth {
-        te.plane_pass(0, y, false, true)?;
+    // Coding the winner again (`plane_pass`, no trial) would rebuild what its trial left: the
+    // same samples and `MaxLumaW` / `MaxLumaH` (a copy of what was saved above), the same
+    // (sse, rate) (the CDFs do not change without `write`, and a plane 0 type is the luma
+    // type), and its contexts and `BlockDecoded` (`keep_trial`). `LoopfilterTxSizes` is
+    // rewritten by the write pass before anything reads it.
+    let kept = match (won, best.1 == max_depth, saved_max) {
+        (Some(w), true, _) => Some((w, None)),
+        (Some(w), false, Some(m)) => Some((w, Some(m))),
+        _ => None,
+    };
+    let Some((((sse, rate), post), max_luma)) = kept else {
+        if best.1 != max_depth {
+            te.plane_pass(0, y, false, true)?;
+        }
+        return Ok((best.1, best.2, None));
+    };
+    if let Some((w, h)) = max_luma {
+        te.load_px(0, &px);
+        te.max_luma_w = w;
+        te.max_luma_h = h;
     }
-    Ok((best.1, best.2))
+    te.keep_trial(0, &post);
+    Ok((best.1, best.2, Some((sse, rate))))
 }
 
 /// The luma transform type of the transform block of size `tx_sz` at (`start_x`, `start_y`),
