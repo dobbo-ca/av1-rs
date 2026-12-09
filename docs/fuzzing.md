@@ -17,6 +17,7 @@ its temporal units. Seeds: the parity corpus (`run.sh seeds`).
 | `simd_ipred` | `av1::fuzzing::ipred`: intra prediction, palette, CFL and the intra edge filter on every SIMD tier against scalar (first byte picks the kernel) |
 | `simd_itx` | `av1::fuzzing::itx`: one inverse transform + add block (size, type, bit depth, coded region, coefficients, samples) on every tier against scalar |
 | `simd_ftx` | `av1::fuzzing::ftx`: one forward transform block (size, type, bit depth, residual of any value) on every tier against scalar |
+| `simd_satd` | `av1::fuzzing::satd`: one residual block (size, bit depth, samples within the bit depth, sometimes a slice one sample short) on every tier against scalar |
 | `simd_threads` | `av1::fuzzing::threads`: the threaded frame wrapup on a frame built from the input (format, bit depth, superres, filter parameters, mode info, samples) with 1, 2 and 3 threads; the outputs must be equal |
 | `simd_entropy` | `av1::fuzzing::entropy`: the symbol reader against the spec's bit by bit reader on every tier, and the CDF adaptation of every tier against scalar |
 | `simd_alloc` | `av1::fuzzing::alloc`: a `Decoder` that reuses its buffers and gets its frames back with `recycle`, against one that keeps no frame state (family `alloc` has no SIMD tiers) |

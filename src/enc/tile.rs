@@ -19,7 +19,7 @@ use super::fdct;
 use super::mode::{self, PlaneMode};
 use super::partition::{self, BlockDec, MAX_STEPS, Step};
 use super::quantize::quantize;
-use super::rdo::{self, lambda, rd_cost};
+use super::rdo::{lambda, rd_cost};
 use super::symbol::SymbolEncoder;
 use super::txfm::{self, MAX_TX_BLOCKS};
 use super::{Image, Speed};
@@ -917,7 +917,8 @@ impl<'a> TileEncoder<'a> {
 
     /// The ranking score of `m` for `plane` of the current block, whose `plane` must be one
     /// transform block: its prediction into `CurrFrame` (as the first transform block of a
-    /// trial predicts it), then [`rdo::satd`] of the source minus it. Changes no context.
+    /// trial predicts it), then [`crate::simd::satd::satd`] of the source minus it. Changes no
+    /// context.
     ///
     /// # Errors
     /// `Invalid` for a transform block above 64x64.
@@ -931,10 +932,13 @@ impl<'a> TileEncoder<'a> {
         self.predict(plane, x, y, tx_sz, false, false, m);
         let (w, h) = (TX_WIDTH[tx_sz], TX_HEIGHT[tx_sz]);
         self.load_residual(plane, x, y, w, h)?;
-        Ok(rdo::satd(
+        // `load_residual`: the source and the clipped prediction are in `[0, 2^bit_depth)`.
+        Ok(crate::simd::satd::satd(
+            crate::simd::best(),
             self.rd.resid.get(..w * h).unwrap_or_default(),
             w,
             h,
+            self.seq.bit_depth,
         ))
     }
 
