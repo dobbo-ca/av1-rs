@@ -76,7 +76,7 @@ pub(crate) fn check(w: usize, h: usize, bd: u8, mode: u32, next: &mut dyn FnMut(
             }
         })
         .collect();
-    let short = next() % 5 == 0;
+    let short = next().is_multiple_of(5);
     let r = if short {
         &r[..r.len().saturating_sub(1)]
     } else {

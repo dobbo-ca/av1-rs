@@ -241,7 +241,7 @@ catch it.
 Target for `Speed::Default` on a GitHub-hosted `ubuntu-24.04` x86_64 runner: a 12 MP 8-bit 4:2:0
 photograph in at most 10 s with 1 thread and at most 3 s with 4 threads. `enc-bench.yml`
 measures it on push to `main` and reports libaom (`aomenc --allintra`) at a matched SSIMULACRA2
-as information. The target is revised once after the first measurement. SIMD (the forward transform has `simd::ftx`;
+as information. The target is revised once after the first measurement. SIMD (the forward transform has `simd::ftx`, the SATD `simd::satd`;
 SSE/SAD next; intra prediction is already in the decoder) comes after the quality gate holds.
 
 ## Left to the plan
