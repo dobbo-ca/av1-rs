@@ -13,7 +13,7 @@
 //! block codes `all_zero`).
 
 use super::blocks::Records;
-use super::coefw::{CoefCtx, coeff_cost, write_coeffs};
+use super::coefw::{CoefCtx, CostTab, coeff_cost, write_coeffs};
 use super::cost::symbol_cost;
 use super::fdct;
 use super::mode::{self, PlaneMode};
@@ -67,6 +67,8 @@ struct ResidScratch {
     mid: [i32; fdct::MID_LEN],
     /// The padded levels of the coefficient syntax (`coefw`), whose used part it clears.
     levels: [u8; ctx::LEVELS_LEN],
+    /// The costs of the level symbols for the CDFs of the superblock being searched.
+    tab: CostTab,
 }
 
 /// The state of the encode of one tile.
@@ -227,6 +229,7 @@ impl<'a> TileEncoder<'a> {
                 quant: [0; QUANT_LEN],
                 mid: [0; fdct::MID_LEN],
                 levels: [0; ctx::LEVELS_LEN],
+                tab: CostTab::ZERO,
             }),
             mi_row_start,
             mi_row_end,
@@ -320,6 +323,11 @@ impl<'a> TileEncoder<'a> {
                     self.mi_col_end,
                 );
                 self.cdef_pending = true;
+                // The CDFs only adapt in the write pass, so the search of this superblock sees
+                // them as they are now; the replay pass does not search.
+                if self.replay.is_none() {
+                    self.rd.tab.build(&self.cdf);
+                }
                 partition::encode_superblock(&mut self, r, c)?;
             }
             hook(sb_rows.fetch_add(1, Ordering::Relaxed).saturating_add(1));
@@ -1096,6 +1104,7 @@ impl<'a> TileEncoder<'a> {
             intra_dir,
         };
         let (rate, mut word) = coeff_cost(
+            (!write).then_some(&rd.tab),
             &mut self.cdf,
             &cc,
             quant,
