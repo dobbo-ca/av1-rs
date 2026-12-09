@@ -1,11 +1,12 @@
 //! Kernel family `ftx`: the 2D forward transforms of the encoder (DCT 4..64, ADST and identity
-//! 4..16, `enc::fdct`). The scalar oracle is `enc::fdct::forward`, which `aarch64` also runs.
+//! 4..16, `enc::fdct`). The scalar oracle is `enc::fdct::forward`.
 //!
 //! The AVX2 kernel runs 8 1D transforms at once, one per `i32` lane: the column pass takes 8
 //! columns of the residual, the row pass 8 coded rows of `mid` (column-major, so one load), and
 //! each 1D transform is the scalar flow graph step by step on vectors. The AVX-512 kernel is the
 //! same at 16 lanes, for blocks with both sides at least 16; the Avx512 tier runs the AVX2 kernel
-//! on the narrower blocks. Everything is exact:
+//! on the narrower blocks. The NEON kernel is the same at 4 lanes (`vmulq_s32` and `vaddq_s32`
+//! wrap like `vpmulld`/`vpaddd`). Everything is exact:
 //! - A rotation is `( c x + s y + 2048 ) >> 12` narrowed to `i32`. Splitting each input as
 //!   `x = 4096 * hi + lo` (`hi = x >> 12`, `0 <= lo < 4096`) gives `sum c * hi + ( ( sum c * lo
 //!   + 2048 ) >> 12 )`; the low sum is below `11586 * 4095 + 2048 < 2^26`, and the high sum
@@ -24,6 +25,8 @@
 //!   0` gives `q = 0`, as in the scalar code), and the clamp is `min( d, lim - 1 )`: the
 //!   negative end `-lim` is already held by the cap. So the lanes equal `fdct::finish` for every
 //!   `i32`, which the tests check on each tier.
+//! - The NEON kernel stores the row pass and runs the scalar `fdct::finish` on each kept
+//!   coefficient, so its scale is the oracle itself.
 //!
 //! So the output is bit-identical on every tier, for any `mid` contents (the lanes that read
 //! stale `mid` entries are never stored). The dispatch checks the slice lengths in safe code
@@ -31,13 +34,15 @@
 
 use crate::enc::fdct;
 use crate::simd::Simd;
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 use crate::simd::Tier;
 
 #[cfg(target_arch = "x86_64")]
 mod avx2;
 #[cfg(target_arch = "x86_64")]
 mod avx512;
+#[cfg(target_arch = "aarch64")]
+mod neon;
 
 /// `fdct::forward` on the tier `simd`, after `fdct::plan`: returns false and leaves `out`
 /// untouched for an invalid size, type or bit depth, a flipped type, an ADST or identity longer
@@ -67,7 +72,14 @@ pub(crate) fn forward(
         }
         return true;
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(target_arch = "aarch64")]
+    if simd.tier() == Tier::Neon {
+        // SAFETY: `simd` is a detected tier (only `simd::available`/`best` make one), so NEON
+        // is present (the kernel's feature).
+        unsafe { neon::forward(&p, src, out, mid) }
+        return true;
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     let _ = simd;
     fdct::forward(&p, src, out, mid);
     true
