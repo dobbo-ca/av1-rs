@@ -3,8 +3,8 @@
 //! AVX-512F instructions only.
 //!
 //! A pass needs 16 independent 1D transforms: the column pass 16 columns, the row pass 16 coded
-//! rows of `mid`. So the kernel takes only blocks with `w >= 16` and `h >= 16` (16x16 up to
-//! 64x64, 16x32, 16x64 and their transposes), where both sides are multiples of 16 and no pass
+//! rows of `mid`. So the kernel takes only blocks with `w >= 16` and `h >= 16` (both sides
+//! in {16, 32, 64}: 16x16, 32x32, 64x64, 16x32, 16x64, 32x64 and their transposes), where both sides are multiples of 16 and no pass
 //! has a partial vector. Narrower blocks go to the AVX2 kernel in the dispatch.
 
 use crate::enc::fdct::{self, MID_LEN, MID_STRIDE};
