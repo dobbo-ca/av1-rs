@@ -425,23 +425,23 @@ const RECT_LEAF: bool = true;
 ///
 /// With `PARTIAL_EXIT`, a trial stops between its blocks once its cost so far cannot win (nor,
 /// for the gated SPLIT, open `rect_gate`). It is exact: the chosen partitions do not change.
-const PARTIAL_EXIT: bool = false;
+const PARTIAL_EXIT: bool = true;
 
 /// With `NONE_BREAKOUT`, a gated block whose NONE costs at most `BREAKOUT_MBPP` thousandths of
 /// a bit (rate plus distortion over lambda) per luma sample tries nothing else.
-const NONE_BREAKOUT: bool = false;
+const NONE_BREAKOUT: bool = true;
 /// See `NONE_BREAKOUT`.
 const BREAKOUT_MBPP: u64 = 32;
 
 /// With `SPLIT_TX0_EXIT`, a gated block of size at most `SPLIT_TX0_MAX` whose NONE kept
 /// `tx_depth` 0 is not split (nor tried as HORZ or VERT).
-const SPLIT_TX0_EXIT: bool = false;
+const SPLIT_TX0_EXIT: bool = true;
 /// See `SPLIT_TX0_EXIT`.
 const SPLIT_TX0_MAX: usize = BLOCK_16X16;
 
 /// With `RECT_MODE_PRUNE`, the gated search skips HORZ when the luma mode of NONE is `V_PRED`,
 /// `D67_PRED` or `D113_PRED`, and VERT when it is `H_PRED`, `D157_PRED` or `D203_PRED`.
-const RECT_MODE_PRUNE: bool = false;
+const RECT_MODE_PRUNE: bool = true;
 
 /// What a trial changes in the area of a block, saved so that it can be put back: the mode
 /// info arrays of the frame state the context derivations read, the above and left
