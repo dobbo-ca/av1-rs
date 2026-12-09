@@ -32,9 +32,10 @@ const TYPE_ZERO_EXIT: bool = false;
 
 /// With `DEPTH_EXIT`, `search_tx` stops going deeper once a depth `>= 1` is not the best so
 /// far, or costs more than `(1000 - DEPTH_MARGIN) / 1000` of the best before it.
-const DEPTH_EXIT: bool = false;
+/// Not for a one-plane (`Mono`) image, the alpha plane.
+const DEPTH_EXIT: bool = true;
 /// See `DEPTH_EXIT`: per mille a deeper depth has to gain to go on.
-const DEPTH_MARGIN: u64 = 0;
+const DEPTH_MARGIN: u64 = 20;
 
 /// With `ZERO_DEPTH_EXIT`, `search_tx` does not try deeper depths when depth 0 left no
 /// non-zero level in any luma transform block.
@@ -115,6 +116,7 @@ pub(crate) fn search_tx(
             // A depth that did not win, or won by less than `DEPTH_MARGIN` per mille, is the
             // last one tried.
             if DEPTH_EXIT
+                && te.fs.num_planes > 1
                 && depth >= 1
                 && (best.1 != depth
                     || u128::from(cost).saturating_mul(1000)
