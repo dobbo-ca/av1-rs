@@ -756,7 +756,8 @@ As built, Step 1 (deviations and choices the text above leaves open):
 - Sweeps are judged by one rule: every row of bytes against aomenc at the same score within
   +0.5% of the base, the mean change near 0, every gate passes, and no group's p5 below the
   tightest p5 of the base (80.90, 10-bit 4:4:4; alpha 45.41 / 45.49). The fastest variant that
-  passes is taken; a gain within run-to-run noise (about 1%) is not worth a switch. The rejected variants below are recorded so that they are not tried again.
+  passes is taken; a gain within run-to-run noise (about 1%) is not worth a switch. The
+  rejected variants below are recorded so that they are not tried again.
 - Transform search exits (sweep against f51911f, #105 merged): stopping the type search after
   `DCT_DCT` when it left no non-zero level cost +0.3% to +0.7% bytes (8-bit 4:2:0 +0.73%) for
   about 1% speed. A depth exit (stop at a depth that is not the best or gains less than a
