@@ -784,6 +784,18 @@ As built, Step 1 (deviations and choices the text above leaves open):
     only when NONE left no non-zero luma level, or with both the parent test and the 256 cost
     test: at most 0.7% faster than the breakout alone (within noise), and the 256 and
     zero-luma forms add +0.7% / +0.8% on one row.
+- A precision or rounding change gives noise in both directions, so it is judged by its own
+  rule, not the sweep rule above: every gate passes, each group's p5 within 0.05 of the base
+  (dB for alpha, score for SSIMULACRA2), every row of bytes against aomenc within +0.3%, and
+  the module doc proves the range bound and the error bound against the exact transform.
+- Forward transform in `i32` with an AVX2 kernel (`simd::ftx`, bit-identical to the scalar
+  tier; the bounds are in the `enc::fdct` module doc). Against 0a93c4a: 8-bit 4:4:4 bytes
+  against aomenc 0.954 to 0.955, the other rows unchanged; p5 8-bit 4:2:0 81.07 to 81.05,
+  10-bit 4:2:0 81.59 to 81.58, alpha 45.41 to 45.39 (8-bit) and 45.49 to 45.50 (10-bit). A/B
+  run 48235795441: x86_64 1.117 times faster (Xeon 6975P 55.3 s to 49.5 s with 1 thread) and
+  1.133 times faster (EPYC 9V74 24.5 s to 21.7 s with 4 threads). arm64 runs the scalar tier
+  and is 4% to 6% slower (Neoverse N2 with 4 threads, V3 with 1 thread); a NEON kernel is a
+  later step.
 
 ### Task 12: Fuzz target and docs
 
