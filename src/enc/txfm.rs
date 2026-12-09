@@ -30,14 +30,6 @@ const MAX_DEPTH: usize = 2;
 /// With `TYPE_ZERO_EXIT`, `search_type` stops after `DCT_DCT` when that left no non-zero level.
 const TYPE_ZERO_EXIT: bool = false;
 
-/// With `TYPE_RD_BOUND`, `search_type` would skip a type whose lower bound of the cost is at
-/// least the best so far. Not implemented (a no-op): with distortion >= 0 the only bound on the
-/// rate that holds for every outcome of the type is that of an all-zero block, the `all_zero`
-/// symbol, which is no more than what `DCT_DCT` pays, so it never skips anything; and it needs
-/// the `all_zero` context that only `code_residual` computes.
-#[allow(dead_code)]
-const TYPE_RD_BOUND: bool = false;
-
 /// With `DEPTH_EXIT`, `search_tx` stops going deeper once a depth `>= 1` is not the best so
 /// far, or costs more than `(1000 - DEPTH_MARGIN) / 1000` of the best before it.
 const DEPTH_EXIT: bool = false;
@@ -125,8 +117,9 @@ pub(crate) fn search_tx(
             if DEPTH_EXIT
                 && depth >= 1
                 && (best.1 != depth
-                    || u128::from(cost) * 1000
-                        > u128::from(prev) * u128::from(1000u64.saturating_sub(DEPTH_MARGIN)))
+                    || u128::from(cost).saturating_mul(1000)
+                        > u128::from(prev)
+                            .saturating_mul(u128::from(1000u64.saturating_sub(DEPTH_MARGIN))))
             {
                 break;
             }
