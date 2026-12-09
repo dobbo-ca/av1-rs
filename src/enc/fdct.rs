@@ -18,7 +18,10 @@
 //! log2H`, so `D = y * 2^( rowShift - 13 ) / rect` (`finish`). Each transposed rotation computes
 //! `( c x + s y + 2048 ) >> 12` exactly (the `i64` result narrowed to `i32`; the AVX2 kernel
 //! gets the same by splitting `x` as `4096 hi + lo`, see `crate::simd::ftx`), Hadamard steps are
-//! wrapping adds, so the scalar and the vector tiers are equal for every `i32` input.
+//! wrapping adds, so the scalar and the vector tiers are equal for every `i32` input. `finish` is
+//! the scalar oracle of the last scale: the vector kernels run it on lanes before the store (the
+//! division by 2896 as a multiply by `DIV181_MAGIC`, exact for the capped quotient), so the
+//! output is the same for every `i32` row output, see `crate::simd::ftx`.
 //!
 //! Range, for a residual clamped to `±2^12` (every bit depth): a rotation multiplies the norm by
 //! at most 1.00012 (`c^2 + s^2 <= 1.00024 * 4096^2` in the table), and every node of a 1D pass of
@@ -425,20 +428,36 @@ pub(crate) fn mid_shift(p: &Plan) -> u32 {
     p.log2_w.saturating_sub(1)
 }
 
-/// The scale and clamp of one row pass output `y` (scale `2^F`, see the module doc): `D = y *
-/// 2^( rowShift - 13 )`, or `y * 2^( rowShift - 1 ) / 2896` for 2:1 sizes (the inverse of
-/// `rect`), rounded to the nearest, halves away from zero, then clamped to the dequantizer
-/// range of the bit depth. A shift by `pow`, then for 2:1 a division by the constant 2896
-/// (`floor( a / ( m 2^pow ) ) = floor( floor( a / 2^pow ) / m )`); `|y| + half` fits `u32` for
-/// every `i32`. Both tiers call this, so the scale is the same bit for bit.
-pub(crate) fn finish(p: &Plan, y: i32) -> i32 {
-    let (half, pow): (u32, u32) = if p.rect {
+/// The constants of [`finish`] for `p`: the rounding term `half` and the shift `pow` applied to
+/// `|y|`. The vector kernels (`crate::simd::ftx`) read the same pair, so they cannot drift.
+pub(crate) fn finish_consts(p: &Plan) -> (u32, u32) {
+    if p.rect {
         let pow = 1u32.saturating_sub(p.row_shift);
         (1448 << pow, pow)
     } else {
         let pow = 13u32.saturating_sub(p.row_shift);
         (1 << pow.saturating_sub(1), pow)
-    };
+    }
+}
+
+/// `ceil( 2^36 / 181 )`: for `x < 2^28`, `floor( x * DIV181_MAGIC / 2^36 ) = floor( x / 181 )`
+/// (`DIV181_MAGIC * 181 = 2^36 + 122` and `122 x < 2^36`, so the error of the product is below
+/// `1 / 181`). With `2896 = 16 * 181`, `floor( a / 2896 ) = floor( floor( a / 16 ) / 181 )`, so the
+/// kernels divide by 2896 with one 32 x 32 -> 64 bit multiply per lane, after clamping `a` to
+/// `lim * 2896 < 2^31` (`floor( min( a, lim * 2896 ) / 2896 ) = min( floor( a / 2896 ), lim )`,
+/// and `lim * 2896 / 16 < 2^28`).
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+pub(crate) const DIV181_MAGIC: u32 = 379_665_618;
+
+/// The scale and clamp of one row pass output `y` (scale `2^F`, see the module doc): `D = y *
+/// 2^( rowShift - 13 )`, or `y * 2^( rowShift - 1 ) / 2896` for 2:1 sizes (the inverse of
+/// `rect`), rounded to the nearest, halves away from zero, then clamped to the dequantizer
+/// range of the bit depth. A shift by `pow`, then for 2:1 a division by the constant 2896
+/// (`floor( a / ( m 2^pow ) ) = floor( floor( a / 2^pow ) / m )`); `|y| + half` fits `u32` for
+/// every `i32`. This is the oracle: the vector kernels run the same steps on lanes before the
+/// store (`crate::simd::ftx`), and the cross-tier tests pin them to it for every `i32`.
+pub(crate) fn finish(p: &Plan, y: i32) -> i32 {
+    let (half, pow) = finish_consts(p);
     let a = (y.unsigned_abs() + half) >> pow;
     let q = i64::from(if p.rect { a / 2896 } else { a });
     let d = if y < 0 { -q } else { q };
@@ -496,6 +515,16 @@ mod tests {
     use crate::simd::ftx;
     use crate::symbol::XorShift;
     use crate::tables::{TX_HEIGHT, TX_WIDTH};
+
+    /// The magic division of `DIV181_MAGIC` against `/` for every `x < 2^28` (slow: run with
+    /// `--ignored`).
+    #[test]
+    #[ignore]
+    fn div181_magic_exact() {
+        for x in 0..1u64 << 28 {
+            assert_eq!((x * u64::from(DIV181_MAGIC)) >> 36, x / 181, "{x}");
+        }
+    }
 
     /// The matrix forward the butterflies replaced, measured at `2^24` so its own basis
     /// rounding stays far below one output unit: both bases are measured on every call (column

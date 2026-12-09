@@ -436,6 +436,72 @@ fn fwd_1d<const N: usize>(t: &mut [V; N], kind: Kind, n: u32) {
     }
 }
 
+/// `fdct::finish` on lanes (see there and `fdct::DIV181_MAGIC` for why the steps are exact):
+/// the constants of one plan, built once per block.
+struct Fin {
+    half: V,
+    pow: __m128i,
+    /// The unsigned cap of `a`: `lim`, or `lim * 2896` for 2:1 sizes (before the division).
+    cap: V,
+    /// `lim - 1`, the positive end of the final clamp.
+    max: V,
+    rect: bool,
+}
+
+impl Fin {
+    #[inline]
+    #[target_feature(enable = "avx512f")]
+    fn new(p: &Plan) -> Self {
+        let (half, pow) = fdct::finish_consts(p);
+        let lim = 1i32 << (7 + p.bit_depth);
+        Fin {
+            half: vsplat(half as i32),
+            pow: _mm_cvtsi32_si128(pow as i32),
+            cap: vsplat(if p.rect { lim * 2896 } else { lim }),
+            max: vsplat(lim - 1),
+            rect: p.rect,
+        }
+    }
+
+    /// `fdct::finish( p, y )` of every lane of `y`, for every `i32`.
+    #[inline]
+    #[target_feature(enable = "avx512f")]
+    fn apply(&self, y: V) -> V {
+        let sign = vsra(y, 31);
+        // `|y| + half` is below `2^32`: `abs` of `i32::MIN` reads as `2^31` unsigned.
+        let a = _mm512_srl_epi32(_mm512_add_epi32(_mm512_abs_epi32(y), self.half), self.pow);
+        let a = _mm512_min_epu32(a, self.cap);
+        let q = if self.rect {
+            // `floor( floor( a / 16 ) / 181 )` by the magic product, on the even and the odd
+            // lanes (64-bit products); `a >> 4 < 2^28` after the cap.
+            let x = _mm512_srli_epi32::<4>(a);
+            let m = vsplat(fdct::DIV181_MAGIC as i32);
+            let even = _mm512_srli_epi64::<36>(_mm512_mul_epu32(x, m));
+            let odd = _mm512_mul_epu32(_mm512_srli_epi64::<32>(x), m);
+            let odd = _mm512_and_si512(
+                _mm512_srli_epi64::<4>(odd),
+                _mm512_set1_epi64(-(1i64 << 32)),
+            );
+            _mm512_or_si512(even, odd)
+        } else {
+            a
+        };
+        // Negate where `y < 0`, then the positive end of the clamp (`q <= lim`, so the
+        // negative end holds).
+        let d = vsub(_mm512_xor_si512(q, sign), sign);
+        vmin(d, self.max)
+    }
+}
+
+/// `Fin::apply` of `L` values, for the tests.
+#[cfg(test)]
+#[target_feature(enable = "avx512f")]
+pub(super) fn finish16(p: &Plan, y: &[i32; L]) -> [i32; L] {
+    let mut o = [0; L];
+    vstore(&mut o, Fin::new(p).apply(vload(y)));
+    o
+}
+
 /// `fdct::forward` for a plan from `fdct::plan` (so `src` and `out` are long enough) with
 /// `w >= 16` and `h >= 16` (the dispatch checks this; see the module doc).
 #[target_feature(enable = "avx512f")]
@@ -458,6 +524,7 @@ fn run<const N: usize>(p: &Plan, src: &[i32], out: &mut [i32], mid: &mut [i32; M
     let mut t = [zero; N];
     let (lo, hi) = (vsplat(-4096), vsplat(4096));
     let half = vsplat((1i32 << b) >> 1);
+    let fin = Fin::new(p);
 
     // Column pass, lanes = columns j0..j0 + L. `w` is a multiple of `L`, so every chunk is full.
     let mut j0 = 0;
@@ -498,10 +565,10 @@ fn run<const N: usize>(p: &Plan, src: &[i32], out: &mut [i32], mid: &mut [i32; M
         fwd_1d(&mut t, p.row_kind, p.log2_w);
         for (l, &v) in t.iter().enumerate().take(tw) {
             let mut lanes = [0i32; L];
-            vstore(&mut lanes, v);
+            vstore(&mut lanes, fin.apply(v));
             for (i, &y) in lanes.iter().enumerate() {
                 if let Some(o) = out.get_mut((k0 + i) * tw + l) {
-                    *o = fdct::finish(p, y);
+                    *o = y;
                 }
             }
         }
