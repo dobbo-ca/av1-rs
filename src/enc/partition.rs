@@ -425,7 +425,7 @@ const RECT_LEAF: bool = true;
 ///
 /// With `PARTIAL_EXIT`, a trial stops between its blocks once its cost so far cannot win (nor,
 /// for the gated SPLIT, open `rect_gate`). It is exact: the chosen partitions do not change.
-const PARTIAL_EXIT: bool = false;
+const PARTIAL_EXIT: bool = true;
 
 /// With `NONE_BREAKOUT`, a gated block whose NONE costs at most `BREAKOUT_MBPP` thousandths of
 /// a bit (rate plus distortion over lambda) per luma sample tries nothing else.
