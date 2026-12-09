@@ -810,6 +810,20 @@ As built, Step 1 (deviations and choices the text above leaves open):
   threads (Xeon 6975P 21.2 s to 14.3 s), 1.37 to 1.49 on arm64; photograph bytes -2.3% to
   +0.5%.
 
+#### Speed after the Zen profile (running total)
+
+Each step is bit-identical (same bytes on every photograph) and kept only when the enc-bench
+A/B against the main before it is more than 1% faster on x86_64. Times are the median of 5
+photographs at `Default`, base / this.
+
+| Step | PR, merge | x86_64 | arm64 |
+|---|---|---|---|
+| AVX-512 forward transform (`simd::ftx`, 16 lanes, blocks with both sides >= 16) | #110, dfa54a0 | Xeon 6975P 1.028 to 1.039 (1 and 4 threads), EPYC 9V74 1.030 (4 threads), EPYC 7763 1.001 / 1.002 (no AVX-512) | unchanged |
+| AVX2 SATD (`simd::satd`, i16 lanes) | #113, 765e98c | Xeon 8573C 1.088 (1 thread), Xeon 6975P 1.087 (4 threads); `Quick`: EPYC 9V74 1.165 (1 thread), Xeon 6975P 1.111 (4 threads) | unchanged |
+
+Running total at `Default` on x86_64, multiplying the steps: about 1.12 times faster than
+6cbdd50.
+
 ### Task 12: Fuzz target and docs
 
 **Files:** Create `tests/fuzz/fuzz_targets/encode.rs` (image from fuzz bytes, up to 256x256,
