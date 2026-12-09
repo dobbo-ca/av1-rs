@@ -823,10 +823,15 @@ for the median of 5 photographs at `Default`; "a / b" pairs are 1 thread / 4 thr
 | AVX2 SATD (`simd::satd`, i16 lanes) | #113, 765e98c | Xeon 8573C 1.088 (1 thread), Xeon 6975P 1.087 (4 threads); `Quick`: EPYC 9V74 1.165 (1 thread), Xeon 6975P 1.111 (4 threads) | unchanged |
 | `fdct::finish` on vectors inside the `simd::ftx` kernels | #114, d3e3519 | EPYC 9V45 1.066 (1 thread, 35.76 s to 33.53 s), Xeon 8573C 1.058 (4 threads) | Neoverse N2 1.002 / V3 1.004 |
 | Reused scratch: coefficient levels cleared only over the used rows, intra edges not zeroed per call | #115, 74d921f | EPYC 9V74 1.026 (4 threads), Xeon 6975P 1.004 (1 thread) | Neoverse N2 1.008 / 1.007 |
+| Per-superblock cost table for the coefficient level symbols in the search | #117, 8a56557 | EPYC 7763 1.082 (1 thread, 53.19 s to 49.18 s), Xeon 8573C 1.057 (4 threads); `Quick`: Xeon 6975P 1.071 (1 thread), EPYC 9V74 1.052 (4 threads) | Neoverse N2 1.053 / 1.041; `Quick` N2 1.049 / V3 1.037 |
 
-Running total at `Default` on x86_64: the product of the steps is about 1.17 (lowest value per
-step) to 1.24 (highest value per step) times faster than 6cbdd50, without the EPYC 7763 rows of #110 (no AVX-512). The steps were measured on
-different CPUs and not stacked in one run, so this is an estimate, not a measurement.
+Running total, measured in one stacked A/B (run 48412931262: 8a56557 against 6cbdd50, the
+same runner for both builds, bytes identical on every photograph):
+
+| Speed | x86_64 1 thread | x86_64 4 threads | arm64 1 thread | arm64 4 threads |
+|---|---|---|---|---|
+| `Default` | EPYC 7763 1.286 (63.01 s to 49.02 s) | EPYC 9V74 1.239 (21.77 s to 17.58 s) | Neoverse N2 1.058 | Neoverse N2 1.050 |
+| `Quick` | Xeon 8370C 1.101 (39.91 s to 36.25 s) | Xeon 6975P 1.311 (14.08 s to 10.75 s) | Neoverse V3 1.045 | Neoverse N2 1.035 |
 
 ### Task 12: Fuzz target and docs
 
