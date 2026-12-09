@@ -130,9 +130,14 @@ pub(crate) fn reconstruct_region(
     let Some(d) = Dequant::new(p) else {
         return;
     };
+    // The region of `scratch.dq` is 0 here (see `transform_dq`) and `coef(0, _)` is 0, so only
+    // the nonzero levels are written.
     for i in 0..rows {
         for j in 0..cols {
-            scratch.dq[j * DQ_STRIDE + i] = d.coef(quant[i * tw + j], i * tw + j);
+            let q = quant[i * tw + j];
+            if q != 0 {
+                scratch.dq[j * DQ_STRIDE + i] = d.coef(q, i * tw + j);
+            }
         }
     }
     transform_dq(px, stride, x, y, p, (rows, cols), scratch, simd);
