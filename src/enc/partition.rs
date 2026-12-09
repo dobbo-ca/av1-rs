@@ -97,25 +97,73 @@ fn search(te: &mut TileEncoder<'_>, r: usize, c: usize, b_size: usize) -> Result
     // The costs of NONE and SPLIT, and whether every quarter of the split is one block.
     let (mut none_cost, mut split_cost, mut leaf) = (0, 0, false);
     let mut last = 0;
+    // The decisions of the block of NONE (gated search only).
+    let mut none_dec: Option<BlockDec> = None;
     // The state the best partition left, taken once a later trial is about to overwrite it.
     let mut win: Option<Snapshot> = None;
     for (i, &p) in parts.iter().take(n).enumerate() {
         if gated && i == 2 && !rect_gate(none_cost, split_cost, leaf) {
             break;
         }
+        if NONE_BREAKOUT && gated && i == 1 && te.fs.num_planes > 1 {
+            let px = (NUM_4X4_BLOCKS_WIDE[b_size] * NUM_4X4_BLOCKS_WIDE[b_size] * 16) as u128;
+            if u128::from(none_cost) * 1000
+                <= u128::from(te.lambda) * 512 * px * u128::from(BREAKOUT_MBPP)
+            {
+                break;
+            }
+        }
+        if SPLIT_TX0_EXIT
+            && gated
+            && i == 1
+            && b_size <= SPLIT_TX0_MAX
+            && te.fs.num_planes > 1
+            && none_dec.is_some_and(|d| d.tx_depth == 0)
+        {
+            break;
+        }
+        if RECT_MODE_PRUNE
+            && gated
+            && i >= 2
+            && te.fs.num_planes > 1
+            && let Some(d) = none_dec
+            && ((p == PARTITION_HORZ && matches!(d.y.mode, V_PRED | D67_PRED | D113_PRED))
+                || (p == PARTITION_VERT && matches!(d.y.mode, H_PRED | D157_PRED | D203_PRED)))
+        {
+            continue;
+        }
         if let (true, Some(s)) = (i > 0, &snap) {
             // The current best is about to be overwritten by this trial: keep its state.
-            if best.2 + 1 == i {
+            if best.2 == last {
                 win = Some(Snapshot::take(te, r, c, b_size));
             }
             s.restore(te);
         }
         let mark = te.n_steps;
-        let cost = try_partition(te, r, c, b_size, p)?;
-        last = i;
         let rank = if gated { p } else { i };
+        let limit = if PARTIAL_EXIT && i > 0 && te.speed != Speed::Fast {
+            if gated && i == 1 {
+                // SPLIT: above this it loses to NONE and closes `rect_gate`.
+                u64::try_from(u128::from(none_cost) * (1000 + u128::from(RECT_MARGIN)) / 1000)
+                    .unwrap_or(u64::MAX)
+            } else if rank > best.1 {
+                best.0.saturating_sub(1)
+            } else {
+                best.0
+            }
+        } else {
+            u64::MAX
+        };
+        let cost = try_partition(te, r, c, b_size, p, limit)?;
+        last = i;
         match (gated, i) {
-            (true, 0) => none_cost = cost,
+            (true, 0) => {
+                none_cost = cost;
+                none_dec = match te.steps.get(mark + 1) {
+                    Some(Step::Block(d)) => Some(*d),
+                    _ => None,
+                };
+            }
             (true, 1) => {
                 split_cost = cost;
                 // SPLIT, then per quarter its partition (NONE) and its block.
@@ -151,13 +199,14 @@ fn search(te: &mut TileEncoder<'_>, r: usize, c: usize, b_size: usize) -> Result
 
 /// Tries partition `p` of the block at (`r`, `c`): its blocks are searched and costed (a split
 /// searches each quarter), the decisions appended. Returns the RD cost with the partition
-/// symbol.
+/// symbol. Stops between its blocks, returning the partial cost, once that is above `limit`.
 fn try_partition(
     te: &mut TileEncoder<'_>,
     r: usize,
     c: usize,
     b_size: usize,
     p: usize,
+    limit: u64,
 ) -> Result<u64, Error> {
     push(te, Step::Partition(p))?;
     let mut cost = rd_cost(0, partition_symbol(te, r, c, b_size, p, false), te.lambda);
@@ -171,6 +220,9 @@ fn try_partition(
             b
         };
         cost = cost.saturating_add(b);
+        if cost > limit {
+            break;
+        }
     }
     Ok(cost)
 }
@@ -366,6 +418,30 @@ fn rect_gate(none: u64, split: u64, leaf: bool) -> bool {
 const RECT_MARGIN: u64 = 500;
 /// See [`rect_gate`].
 const RECT_LEAF: bool = true;
+
+/// Early exits of the partition search, all off. `PARTIAL_EXIT` applies at `Default` and `Slow`
+/// (not `Fast`); the others only to the gated `Default` search and never to a one-plane
+/// (`Mono`) image, the alpha plane.
+///
+/// With `PARTIAL_EXIT`, a trial stops between its blocks once its cost so far cannot win (nor,
+/// for the gated SPLIT, open `rect_gate`). It is exact: the chosen partitions do not change.
+const PARTIAL_EXIT: bool = false;
+
+/// With `NONE_BREAKOUT`, a gated block whose NONE costs at most `BREAKOUT_MBPP` thousandths of
+/// a bit (rate plus distortion over lambda) per luma sample tries nothing else.
+const NONE_BREAKOUT: bool = false;
+/// See `NONE_BREAKOUT`.
+const BREAKOUT_MBPP: u64 = 32;
+
+/// With `SPLIT_TX0_EXIT`, a gated block of size at most `SPLIT_TX0_MAX` whose NONE kept
+/// `tx_depth` 0 is not split (nor tried as HORZ or VERT).
+const SPLIT_TX0_EXIT: bool = false;
+/// See `SPLIT_TX0_EXIT`.
+const SPLIT_TX0_MAX: usize = BLOCK_16X16;
+
+/// With `RECT_MODE_PRUNE`, the gated search skips HORZ when the luma mode of NONE is `V_PRED`,
+/// `D67_PRED` or `D113_PRED`, and VERT when it is `H_PRED`, `D157_PRED` or `D203_PRED`.
+const RECT_MODE_PRUNE: bool = false;
 
 /// What a trial changes in the area of a block, saved so that it can be put back: the mode
 /// info arrays of the frame state the context derivations read, the above and left

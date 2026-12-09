@@ -160,6 +160,12 @@ catch it.
   modes at angle delta 0, then the non-zero deltas of the best 2 (`Default`) or 1 (`Fast`)
   directional modes. CFL is tried at every speed wherever it is allowed and its alphas are
   not both 0.
+- **Partition early exits.** The partition search has four switches in `partition.rs`, all off,
+  so they do not change the output. `PARTIAL_EXIT` stops a trial once its cost so far cannot
+  win (exact, not at `Fast`). `NONE_BREAKOUT` skips every other partition of a block whose
+  whole-block cost is low per sample; `SPLIT_TX0_EXIT` skips them for a small block that kept
+  its largest transform; `RECT_MODE_PRUNE` skips the rectangle along the direction of the
+  whole-block luma mode. The last three apply to the `Default` search only, never to alpha.
 
 ## Verification
 
