@@ -122,7 +122,7 @@ Modules (`src/enc/`):
 | `quantize.rs` | quantization with rounding offsets; later trellis (RDOQ) |
 | `rdo.rs` | lambda from qindex, RD cost `D + lambda * R` in integers |
 | `partition.rs`, `mode.rs`, `txfm.rs` | the searches |
-| `coefw.rs` | coefficient syntax writer (inverse of `crate::coef`) |
+| `coefw.rs` | coefficient syntax writer (inverse of `crate::coef`), and the rate of a block; the search reads the level symbol costs from a table built once per superblock from the frozen CDFs (`CostTab`), the write pass uses live `symbol_cost` |
 | `filters.rs` | deblock level and CDEF strength searches |
 
 Outside `src/enc/`: `src/ctx.rs` holds the context derivations moved out of the decoder's
