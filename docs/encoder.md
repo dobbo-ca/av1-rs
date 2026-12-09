@@ -155,15 +155,22 @@ catch it.
   is the lowest-rate setting whose SSIMULACRA2 on the corpus is >= 80 at the 5th percentile
   (not the mean), so most images pass with margin. The `Mono` table is set so that the same
   default `quality` gives alpha PSNR >= 45 dB at the 5th percentile.
-- **Speed presets:** `Speed::Slow`, `Default`, `Fast`. They change search depth only (partition
+- **Speed presets:** `Speed::Slow`, `Default`, `Quick`, `Fast`. `Quick` is `Default`'s search
+  plus two exits of the gated partition search, for colour images only: a block of at most
+  16x16 whose `PARTITION_NONE` kept `tx_depth` 0 is not split (nor tried as HORZ or VERT), and
+  HORZ is skipped after a NONE with a vertical-ish luma mode (`V_PRED`, `D67_PRED`,
+  `D113_PRED`), VERT after a horizontal-ish one (`H_PRED`, `D157_PRED`, `D203_PRED`). About 1.3x
+  to 1.5x faster than `Default` for about 1% to 3% more bytes at the same quality; meant for a
+  quick first encode that a `Default` encode later replaces. They change search depth only (partition
   depth, modes tried, tx types tried), never the bitstream format. The luma and chroma mode
-  searches try every mode and angle delta at `Slow`; at `Default` and `Fast` they try the 13
-  modes at angle delta 0, then the non-zero deltas of the best 2 (`Default`) or 1 (`Fast`)
+  searches try every mode and angle delta at `Slow`; at `Default`, `Quick` and `Fast` they try
+  the 13 modes at angle delta 0, then the non-zero deltas of the best 2 (`Default`, `Quick`) or
+  1 (`Fast`)
   directional modes. CFL is tried at every speed wherever it is allowed and its alphas are
   not both 0.
-- **Partition early exits.** At `Default` and `Slow` (not `Fast`) a partition trial stops once
-  its cost so far cannot win, which does not change the result. At `Default` only (the gated
-  search), a colour block whose whole-block cost is low per sample skips every other partition.
+- **Partition early exits.** At `Default`, `Quick` and `Slow` (not `Fast`) a partition trial stops once
+  its cost so far cannot win, which does not change the result. At `Default` and `Quick` only (the
+  gated search), a colour block whose whole-block cost is low per sample skips every other partition.
 
 ## Verification
 

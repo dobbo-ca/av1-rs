@@ -53,6 +53,11 @@ pub enum Speed {
     Slow,
     #[default]
     Default,
+    /// About 1.3x to 1.5x faster than `Default` for about 1% to 3% more bytes at the same
+    /// quality: `Default`'s search with two more early exits in the partition search. Meant for
+    /// a quick first encode that a `Default` encode later replaces. The exits apply to colour
+    /// images only: for `Layout::Mono` it is the same as `Default`.
+    Quick,
     Fast,
 }
 

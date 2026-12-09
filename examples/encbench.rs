@@ -2,7 +2,7 @@
 //! docs/benchmarks.md). Standard library only.
 //!
 //! ```text
-//! encbench <y4m-dir> <slow|default|fast> <threads> [<obu-dir>]
+//! encbench <y4m-dir> <slow|default|quick|fast> <threads> [<obu-dir>]
 //! ```
 //!
 //! Encodes every `.y4m` file of `<y4m-dir>` (one frame, 8-bit 4:2:0, as `encq toyuv` writes
@@ -158,8 +158,9 @@ fn run(dir: &str, speed: &str, threads: &str, out: Option<&str>) -> Result<(), S
     let (speed, timed) = match speed {
         "slow" => (Speed::Slow, SLOW_PHOTOS),
         "default" => (Speed::Default, usize::MAX),
+        "quick" => (Speed::Quick, usize::MAX),
         "fast" => (Speed::Fast, usize::MAX),
-        _ => return Err(format!("speed {speed}: slow, default or fast")),
+        _ => return Err(format!("speed {speed}: slow, default, quick or fast")),
     };
     let threads: usize = threads.parse().map_err(|_| format!("threads {threads}"))?;
     let mut paths: Vec<_> = std::fs::read_dir(dir)
@@ -235,7 +236,7 @@ fn main() {
         [dir, speed, threads] => run(dir, speed, threads, None),
         [dir, speed, threads, out] => run(dir, speed, threads, Some(out)),
         _ => {
-            eprintln!("usage: encbench <y4m-dir> <slow|default|fast> <threads> [<obu-dir>]");
+            eprintln!("usage: encbench <y4m-dir> <slow|default|quick|fast> <threads> [<obu-dir>]");
             std::process::exit(2);
         }
     };

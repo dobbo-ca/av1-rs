@@ -97,6 +97,8 @@ fn search(te: &mut TileEncoder<'_>, r: usize, c: usize, b_size: usize) -> Result
     // The costs of NONE and SPLIT, and whether every quarter of the split is one block.
     let (mut none_cost, mut split_cost, mut leaf) = (0, 0, false);
     let mut last = 0;
+    // The decisions of the block of NONE (gated search only).
+    let mut none_dec: Option<BlockDec> = None;
     // The state the best partition left, taken once a later trial is about to overwrite it.
     let mut win: Option<Snapshot> = None;
     for (i, &p) in parts.iter().take(n).enumerate() {
@@ -112,9 +114,25 @@ fn search(te: &mut TileEncoder<'_>, r: usize, c: usize, b_size: usize) -> Result
                 break;
             }
         }
+        if te.speed == Speed::Quick && gated && te.fs.num_planes > 1 {
+            // `Quick` only: a block of at most 16x16 whose NONE kept `tx_depth` 0 is not split
+            // (nor tried as HORZ or VERT).
+            if i == 1 && b_size <= BLOCK_16X16 && none_dec.is_some_and(|d| d.tx_depth == 0) {
+                break;
+            }
+            // `Quick` only: no HORZ after a NONE of a vertical-ish luma mode, no VERT after a
+            // horizontal-ish one.
+            if i >= 2
+                && let Some(d) = none_dec
+                && ((p == PARTITION_HORZ && matches!(d.y.mode, V_PRED | D67_PRED | D113_PRED))
+                    || (p == PARTITION_VERT && matches!(d.y.mode, H_PRED | D157_PRED | D203_PRED)))
+            {
+                continue;
+            }
+        }
         if let (true, Some(s)) = (i > 0, &snap) {
             // The current best is about to be overwritten by this trial: keep its state.
-            if best.2 + 1 == i {
+            if best.2 == last {
                 win = Some(Snapshot::take(te, r, c, b_size));
             }
             s.restore(te);
@@ -138,7 +156,13 @@ fn search(te: &mut TileEncoder<'_>, r: usize, c: usize, b_size: usize) -> Result
         let cost = try_partition(te, r, c, b_size, p, limit)?;
         last = i;
         match (gated, i) {
-            (true, 0) => none_cost = cost,
+            (true, 0) => {
+                none_cost = cost;
+                none_dec = match te.steps.get(mark + 1) {
+                    Some(Step::Block(d)) => Some(*d),
+                    _ => None,
+                };
+            }
             (true, 1) => {
                 split_cost = cost;
                 // SPLIT, then per quarter its partition (NONE) and its block.
@@ -316,7 +340,7 @@ fn candidates(
     }
     let (min, ext) = match speed {
         Speed::Slow => (4, b_size >= BLOCK_16X16),
-        Speed::Default => (8, false),
+        Speed::Default | Speed::Quick => (8, false),
         Speed::Fast => (16, false),
     };
     let all: &[usize] = match (has_rows, has_cols) {
@@ -339,7 +363,7 @@ fn candidates(
             PARTITION_SPLIT,
         ],
         // `Default` tries SPLIT second, then HORZ and VERT only where `rect_gate` lets them.
-        (true, true) if speed == Speed::Default => &[
+        (true, true) if matches!(speed, Speed::Default | Speed::Quick) => &[
             PARTITION_NONE,
             PARTITION_SPLIT,
             PARTITION_HORZ,
@@ -376,7 +400,11 @@ fn candidates(
         n = 1;
     }
     // Only `Default` inside the frame keeps all four of NONE, SPLIT, HORZ and VERT.
-    (out, n, speed == Speed::Default && n == 4)
+    (
+        out,
+        n,
+        matches!(speed, Speed::Default | Speed::Quick) && n == 4,
+    )
 }
 
 /// Whether the gated `Default` search tries HORZ and VERT, from the costs of NONE and SPLIT
@@ -600,7 +628,7 @@ mod tests {
                 100
             }
         };
-        for speed in [Speed::Slow, Speed::Default, Speed::Fast] {
+        for speed in [Speed::Slow, Speed::Default, Speed::Quick, Speed::Fast] {
             let s = mi_sizes(flat, speed, false);
             let n = s.iter().filter(|&&b| usize::from(b) == BLOCK_64X64).count();
             assert_eq!(n, 256, "flat, {speed:?}: {s:?}");
@@ -633,7 +661,12 @@ mod tests {
     fn candidates_follow_speed() {
         let side = |b: usize| BLOCK_WIDTH[b].min(BLOCK_HEIGHT[b]);
         let mut checked = 0;
-        for (speed, min) in [(Speed::Slow, 4), (Speed::Default, 8), (Speed::Fast, 16)] {
+        for (speed, min) in [
+            (Speed::Slow, 4),
+            (Speed::Default, 8),
+            (Speed::Quick, 8),
+            (Speed::Fast, 16),
+        ] {
             for b in [BLOCK_8X8, BLOCK_16X16, BLOCK_32X32, BLOCK_64X64] {
                 for (has_rows, has_cols) in [(true, true), (false, true), (true, false)] {
                     let (parts, n, gated) = super::candidates(speed, false, b, has_rows, has_cols);
@@ -660,13 +693,18 @@ mod tests {
                         let want = match (speed, b) {
                             (Speed::Slow, BLOCK_8X8) => 4,
                             (Speed::Slow, _) => 10,
-                            (Speed::Default, BLOCK_8X8) | (Speed::Fast, BLOCK_8X8) => 1,
+                            (Speed::Default | Speed::Quick, BLOCK_8X8)
+                            | (Speed::Fast, BLOCK_8X8) => 1,
                             (Speed::Fast, BLOCK_16X16) => 1,
-                            (Speed::Default, _) => 4,
+                            (Speed::Default | Speed::Quick, _) => 4,
                             _ => 2,
                         };
                         assert_eq!(n, want, "{speed:?} {b}: {parts:?}");
-                        assert_eq!(gated, speed == Speed::Default && n == 4, "{speed:?} {b}");
+                        assert_eq!(
+                            gated,
+                            matches!(speed, Speed::Default | Speed::Quick) && n == 4,
+                            "{speed:?} {b}"
+                        );
                         // `Default` tries SPLIT second (HORZ and VERT behind the gate); `Fast`
                         // tries no rectangle.
                         if gated {

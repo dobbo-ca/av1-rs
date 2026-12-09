@@ -16,6 +16,9 @@
 # or MIN16 16-bit photographs (plus the 3 masks for alpha) are scored at the default quality,
 # or at the default quality the 5th percentile SSIMULACRA2 is below 80 for a bit depth and
 # layout or the 5th percentile alpha PSNR is below 45 dB for a bit depth.
+# ENCQ_SPEED (slow, default, quick or fast; encq reads it, default `default`) sets the speed of
+# every encode of ours. At any speed but `default` the aomenc sweep and the comparison of bytes
+# against aomenc are skipped; the gates are the same.
 # Percentiles are nearest-rank: p5 is the ceil(n / 20)-th lowest, the median the
 # ceil(n / 2)-th. Jobs run on every CPU (xargs -P).
 set -u
@@ -26,6 +29,7 @@ MIN8=30
 MIN16=10
 W=/work-q
 export ENCQ_CROP=$CROP
+SPEED=${ENCQ_SPEED:-default}
 
 # One job (run by xargs): prints one result line, or a line starting with FAIL.
 if [ "${1:-}" = job ]; then
@@ -128,14 +132,17 @@ for q in $QS; do
     for bd in 8 10; do echo "mono $W/mask-$k-$bd.luma.yuv mask-$k-$bd $bd $q" >> "$W/jobs.mono"; done
   done
 done
-for cq in $CQS; do
-  for l in 420 444; do awk -v l=$l -v cq="$cq" '{ print "aom", $1, $2, l, cq }' "$W/images" >> "$W/jobs.aom"; done
-done
+: > "$W/jobs.aom"
+if [ "$SPEED" = default ]; then
+  for cq in $CQS; do
+    for l in 420 444; do awk -v l=$l -v cq="$cq" '{ print "aom", $1, $2, l, cq }' "$W/images" >> "$W/jobs.aom"; done
+  done
+fi
 run "$W/jobs.ours"
 t2=$(date +%s)
 run "$W/jobs.mono"
 t3=$(date +%s)
-run "$W/jobs.aom"
+[ -s "$W/jobs.aom" ] && run "$W/jobs.aom"
 t4=$(date +%s)
 cp "$W/results" "$REP/results.txt"
 awk -v d="$DQ" '($1 == "ours" || $1 == "mono") && $4 == d { $4 = "default"; print }' "$W/results" > "$W/default"
@@ -191,7 +198,7 @@ grep '^FAIL' "$W/results" > "$W/failed"
   echo "## Encoder quality (tests/parity/enc-quality.sh)"
   echo
   echo "$n8 8-bit and $n16 16-bit photographs (the 16-bit ones encoded at 10 bit), each cut to its central ${CROP}x${CROP};"
-  echo "\`Speed::Default\`, default quality $DQ. SSIMULACRA2 after dav1d and the inverse BT.601 matrix;"
+  echo "speed \`$SPEED\`, default quality $DQ. SSIMULACRA2 after dav1d and the inverse BT.601 matrix;"
   echo "alpha: PSNR of the Mono decode (3 masks plus the luma of each photograph). Bits per pixel: all bytes over all pixels."
   echo "Time on $J CPUs: preparation $((t1 - t0)) s, our colour encodes $((t2 - t1)) s ($(wc -l < "$W/jobs.ours") jobs), alpha $((t3 - t2)) s ($(wc -l < "$W/jobs.mono")), aomenc $((t4 - t3)) s ($(wc -l < "$W/jobs.aom"))."
   echo

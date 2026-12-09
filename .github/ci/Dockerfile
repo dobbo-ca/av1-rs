@@ -154,6 +154,7 @@ COPY . .
 RUN --mount=type=cache,id=av1-rs-target-quality,sharing=locked,target=/src/target \
     find src examples tests -name '*.rs' -exec touch {} + \
     && cargo build --locked --release --example encq && cp target/release/examples/encq /usr/local/bin/av1-encq
+ARG ENCQ_SPEED=default
 RUN --mount=type=cache,id=av1-rs-data,target=/data,sharing=locked \
     sh tests/parity/fetch.sh tests/parity/enc-corpus.txt /data \
     && mkdir -p /report && { sh tests/parity/enc-quality.sh /usr/local/bin/av1-encq tests/parity/enc-corpus.txt /data /report; echo $? > /report/status; } \
@@ -291,7 +292,7 @@ RUN --mount=type=cache,id=av1-rs-target-bench,sharing=locked,target=/src/target 
     && cargo build --locked --release --example encbench --example encq \
     && cp target/release/examples/encbench /usr/local/bin/av1-encbench && cp target/release/examples/encq /usr/local/bin/av1-encq \
     && if [ -f ab-base/Cargo.toml ]; then \
-         cp examples/encbench.rs ab-base/examples/encbench.rs \
+         { ! grep -q 'Quick,' ab-base/src/enc/api.rs || cp examples/encbench.rs ab-base/examples/encbench.rs; } \
          && find ab-base/src ab-base/examples -name '*.rs' -exec touch {} + \
          && cargo build --locked --release --example encbench --manifest-path ab-base/Cargo.toml --target-dir target/ab-base \
          && cp target/ab-base/release/examples/encbench /usr/local/bin/av1-encbench-base \
@@ -299,6 +300,7 @@ RUN --mount=type=cache,id=av1-rs-target-bench,sharing=locked,target=/src/target 
 ARG BENCH_RUN=0
 ARG ENC_SPEED=default
 ARG ENC_THREADS=1
+ARG ENC_BASE_SPEED=
 RUN --mount=type=cache,id=av1-rs-data,target=/data,sharing=locked \
     echo "run $BENCH_RUN" && grep -v ' enc/16/' tests/parity/enc-corpus.txt > /enc8.txt && sh tests/parity/fetch.sh /enc8.txt /data \
     && mkdir -p /report && { sh tests/parity/bench.sh /report enc "$ENC_SPEED" "$ENC_THREADS"; echo $? > /report/status; }

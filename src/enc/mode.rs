@@ -104,7 +104,7 @@ pub(crate) fn cfl_symbols(alpha_u: i32, alpha_v: i32) -> (usize, [Option<(usize,
 fn kept(speed: Speed) -> Option<usize> {
     match speed {
         Speed::Slow => None,
-        Speed::Default => Some(6),
+        Speed::Default | Speed::Quick => Some(6),
         Speed::Fast => Some(3),
     }
 }
@@ -131,7 +131,7 @@ fn staged_search(
     // candidate in full, in the order of `candidates`.
     let refine = match speed {
         Speed::Slow => None,
-        Speed::Default => Some(2),
+        Speed::Default | Speed::Quick => Some(2),
         Speed::Fast => Some(1),
     };
     let Some(k) = refine.filter(|_| !fixed) else {

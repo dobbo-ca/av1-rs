@@ -49,7 +49,7 @@ fn type_candidates(speed: Speed, tx_set: usize) -> &'static [usize] {
     const SET2: [usize; 5] = [DCT_DCT, ADST_DCT, DCT_ADST, ADST_ADST, IDTX];
     match (speed, tx_set) {
         (Speed::Fast, _) | (_, TX_SET_DCTONLY) => &[DCT_DCT],
-        (Speed::Default, _) => &SET1[..4],
+        (Speed::Default | Speed::Quick, _) => &SET1[..4],
         (Speed::Slow, TX_SET_INTRA_1) => &SET1,
         (Speed::Slow, _) => &SET2,
     }

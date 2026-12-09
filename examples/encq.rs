@@ -18,13 +18,14 @@
 //! alpha is ignored. With `ENCQ_CROP=<n>` in the environment every PNG is cut to its central
 //! `n` x `n` (or less where the image is smaller). The conversion is Y'CbCr BT.601, full range,
 //! with chroma averaged over 2x2 for 4:2:0, and the encode signals that (CICP 1, 13, 6, full
-//! range). `encode` and `encode-mono` use the default `EncodeOptions` (so `Speed::Default`)
+//! range). `encode` and `encode-mono` use the default `EncodeOptions`, with the speed of
+//! `ENCQ_SPEED` in the environment (`slow`, `default`, `quick` or `fast`; `default` when unset),
 //! with the given quality and print `quality <n>`; `default` is
 //! `EncodeOptions::default().quality`. `refppm` prints the width, height and maximum sample
 //! value (255 or 65535) it wrote, `psnr` the PSNR in dB with peak `(1 << bit_depth) - 1` (100
 //! for equal planes).
 
-use av1::{ColorInfo, EncodeOptions, Image, Layout, Limits, encode};
+use av1::{ColorInfo, EncodeOptions, Image, Layout, Limits, Speed, encode};
 use std::sync::atomic::AtomicBool;
 
 /// The colour description written for every encode: BT.709 primaries, sRGB transfer, BT.601
@@ -240,8 +241,16 @@ fn encode_planes(
         strides,
         color: COLOR,
     };
+    let speed = match std::env::var("ENCQ_SPEED").as_deref() {
+        Err(_) | Ok("default") => Speed::Default,
+        Ok("slow") => Speed::Slow,
+        Ok("quick") => Speed::Quick,
+        Ok("fast") => Speed::Fast,
+        Ok(s) => panic!("ENCQ_SPEED {s}: slow, default, quick or fast"),
+    };
     let opts = EncodeOptions {
         quality,
+        speed,
         ..EncodeOptions::default()
     };
     let enc = encode(&img, &opts, &Limits::default(), &AtomicBool::new(false)).expect("encode");

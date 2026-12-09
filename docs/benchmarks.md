@@ -423,9 +423,11 @@ warning in the summary. aomenc's time is the whole process (startup, Y4M read, `
 ours the `encode` call only. Each job fetches the `enc/8` photographs into its own builder
 (about 30 minutes; no cache export).
 
-A dispatch can take `speeds` (comma separated, empty = all three) and `base` (a commit or
-branch). With `base`, each job also builds `encbench` of that ref (with this commit's
-`examples/encbench.rs`) and encodes each photograph with the base build and then with this one
+A dispatch can take `speeds` (comma separated from `default`, `quick`, `fast` and `slow`; empty
+= `default`, `fast` and `slow`), `base` (a commit or branch) and `base_speed` (the speed of the
+base build; empty = the same speed; for example `default` with `speeds` `quick`). With `base`,
+each job also builds `encbench` of that ref (with this commit's `examples/encbench.rs` when the
+base has `Speed::Quick`, else the base's own) and encodes each photograph with the base build and then with this one
 (`ENCBENCH_ONE`: one photograph, no synthetic image), so the runner's CPU type and drift cancel;
 the summary gives both times per photograph, their medians and base / this. No aomenc then.
 

@@ -5,8 +5,11 @@ on:
       base:
         description: A branch, tag or full commit SHA to time against this one on the same runner (A/B, photo by photo; no aomenc)
         default: ''
+      base_speed:
+        description: 'The speed of the base build in an A/B (for example default, to time quick against it); empty = the same speed'
+        default: ''
       speeds:
-        description: 'Speeds to run, comma separated (default,fast,slow); empty = all three'
+        description: 'Speeds to run, comma separated (default,quick,fast,slow); empty = default, fast and slow'
         default: ''
   push: { branches: [main] }
 permissions:
@@ -64,6 +67,7 @@ jobs:
             BENCH_RUN=${{ github.run_id }}
             ENC_SPEED=${{ matrix.speed }}
             ENC_THREADS=${{ matrix.threads }}
+            ENC_BASE_SPEED=${{ inputs.base_speed }}
           cache-from: |
             type=gha,scope=${{ matrix.arch == 'arm64' && 'av1-rs-bench-arm64' || 'av1-rs-bench' }}
             type=gha,scope=av1-rs-quality

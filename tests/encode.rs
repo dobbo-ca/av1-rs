@@ -242,7 +242,7 @@ fn rd_cost_partition() {
 #[test]
 fn round_trip_speeds() {
     let mut x = 0x2545_f491_4f6c_dd1du64;
-    for speed in [Speed::Slow, Speed::Default, Speed::Fast] {
+    for speed in [Speed::Slow, Speed::Default, Speed::Quick, Speed::Fast] {
         let opts = EncodeOptions {
             speed,
             ..EncodeOptions::default()
@@ -264,7 +264,7 @@ fn round_trip_speeds() {
         (20 + x / 2 + y / 2 + p * 10 + t * 4) as u16
     });
     let img = image(96, 72, 8, Layout::Yuv420, &planes);
-    let bytes: Vec<Vec<u8>> = [Speed::Slow, Speed::Default, Speed::Fast]
+    let bytes: Vec<Vec<u8>> = [Speed::Slow, Speed::Default, Speed::Quick, Speed::Fast]
         .into_iter()
         .map(|speed| {
             let opts = EncodeOptions {
@@ -277,9 +277,9 @@ fn round_trip_speeds() {
                 .obus
         })
         .collect();
-    assert_eq!(bytes.len(), 3);
+    assert_eq!(bytes.len(), 4);
     assert_ne!(bytes[0], bytes[1], "Slow and Default");
-    assert_ne!(bytes[2], bytes[1], "Fast and Default");
+    assert_ne!(bytes[3], bytes[1], "Fast and Default");
 }
 
 /// `EncodeOptions::speed` reaches the partition search. Both encodes use

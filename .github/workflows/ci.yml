@@ -10,8 +10,9 @@ jobs:
   # docker-container driver) on GitHub-hosted runners: ubuntu-24.04 for x86_64, ubuntu-24.04-arm
   # for aarch64. The layers are saved to the Actions cache, one scope per job. isobmff-rs is
   # public, so the build needs no token.
-  # A PR runs `test` (the required check) and `arm64`; parity, parity-arm64, enc-oracle and quality run on main and on
-  # workflow_dispatch. avx512-sde (no Docker) runs on every event.
+  # A PR runs `test` (the required check) and `arm64`; parity, parity-arm64, enc-oracle, quality
+  # and quality-quick run on main and on workflow_dispatch. avx512-sde (no Docker) runs on every
+  # event.
   test:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
@@ -227,6 +228,39 @@ jobs:
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: quality
+          path: quality-out
+          if-no-files-found: ignore
+      - if: always()
+        run: exit "$(cat quality-out/status)"
+
+  # The same gate at `Speed::Quick` (ENCQ_SPEED=quick): the same floors, no aomenc sweep and no
+  # bytes comparison. Not a required check; it fails on a floor miss.
+  quality-quick:
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { lfs: false }
+      - name: Free disk
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc && df -h /
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          file: .github/ci/Dockerfile
+          target: quality-report
+          build-args: ENCQ_SPEED=quick
+          push: false
+          outputs: type=local,dest=quality-out
+          # Reads the `quality` job's layers (the same up to ENCQ_SPEED); no export of its own.
+          cache-from: type=gha,scope=av1-rs-quality
+      - if: always()
+        run: '[ ! -f quality-out/summary.md ] || cat quality-out/summary.md >> "$GITHUB_STEP_SUMMARY"'
+      - if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: quality-quick
           path: quality-out
           if-no-files-found: ignore
       - if: always()
