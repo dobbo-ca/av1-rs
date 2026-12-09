@@ -796,6 +796,14 @@ As built, Step 1 (deviations and choices the text above leaves open):
   1.133 times faster (EPYC 9V74 24.5 s to 21.7 s with 4 threads). arm64 runs the scalar tier
   and is 4% to 6% slower (Neoverse N2 with 4 threads, V3 with 1 thread); a NEON kernel is a
   later step.
+- `Speed::Quick`: the rejected "not splitting a 16x16 whose NONE kept `tx_depth` 0, with a
+  mode-based HORZ / VERT prune as well" variant (1.37 to 1.49 times faster, +1.0% to +2.7%
+  bytes, p5 80.62) is offered as a preset, which trades bytes for speed. It is judged by the
+  floors only (SSIMULACRA2 p5 at least 80 per colour group, alpha PSNR p5 at least 45 dB), not
+  by the bytes rule above. It is `Default`'s search with those two partition exits (gated
+  search, colour images only; the SPLIT_TX0 exit for blocks up to 16x16, the mode prune at
+  every gated size).
+  Quick on 9184b40: <filled after CI>
 
 ### Task 12: Fuzz target and docs
 

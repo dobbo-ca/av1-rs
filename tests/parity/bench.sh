@@ -6,7 +6,7 @@
 # On aarch64: dav1d (with its NEON asm and with --cpumask none) and av1-rs with AV1_SIMD=scalar
 # and with NEON, no aomdec and no v4 build.
 #
-# bench.sh <report-dir> enc <slow|default|fast> <threads>: the encoder instead (enc-bench.yml).
+# bench.sh <report-dir> enc <slow|default|quick|fast> <threads>: the encoder instead (enc-bench.yml).
 # examples/encbench.rs at that speed and thread count on the photographs of `enc_photos`
 # (bench-lib.sh; the first 3 of them at `slow`) and its synthetic 12 MP image, one encode each.
 # At `default` also aomenc (--allintra --cpu-used=6, the same thread count) at a matched
@@ -46,7 +46,8 @@ if [ "${2:-}" = enc ]; then
       for w in $order; do
         [ "$w" = this ] && w=
         rm -rf $E/one; mkdir $E/one; ln -s "$y" $E/one/
-        ENCBENCH_ONE=1 av1-encbench$w $E/one "$SPEED" "$T" > $E/one.txt || echo "encbench$w failed on $y" >> "$REP/failures.txt"
+        s=$SPEED; [ -n "$w" ] && s=${ENC_BASE_SPEED:-$SPEED}
+        ENCBENCH_ONE=1 av1-encbench$w $E/one "$s" "$T" > $E/one.txt || echo "encbench$w failed on $y" >> "$REP/failures.txt"
         echo "encbench$w: $(grep '^photo ' $E/one.txt)"
         grep '^photo ' $E/one.txt >> "$E/ab$([ -n "$w" ] && echo -base)"
       done
@@ -56,7 +57,7 @@ if [ "${2:-}" = enc ]; then
     {
       echo "## av1-rs encoder A/B (information only)"
       echo
-      echo "$ARCH, ${CPU:-unknown CPU}, $NT vCPU (nproc). Speed $SPEED, $T thread(s). Base $(cat /ab-base.rev) against this commit, same runner, each photograph encoded by both builds, the order alternating."
+      echo "$ARCH, ${CPU:-unknown CPU}, $NT vCPU (nproc). Speed $SPEED (base at ${ENC_BASE_SPEED:-$SPEED}), $T thread(s). Base $(cat /ab-base.rev) against this commit, same runner, each photograph encoded by both builds, the order alternating."
       echo
       echo "| photograph | base s | this s | base / this | base bytes | this bytes |"
       echo "|---|---|---|---|---|---|"

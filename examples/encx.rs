@@ -16,11 +16,11 @@
 //! image, the structured images of the RD test, the mixed images of the filter tests, small
 //! images in multi-tile layouts (columns, rows and both, set by
 //! `DebugHooks::tile_layout_log2`) and one wider than 4096 (two tile columns).
-//! Each is encoded at every `Speed`: `Default` under its own name, `Slow` and `Fast` with the
-//! suffix `_slow` and `_fast`; a 1280x1024 photo-like image (two tile rows from its size) at
-//! `Fast` only. Prints the number of images written, then how many have a nonzero loop filter
-//! level, `cdef_bits` above 0 and more than one tile; exits with status 1 if any of the three
-//! is 0.
+//! Each is encoded at every `Speed`: `Default` under its own name, `Slow`, `Quick` and `Fast`
+//! with the suffix `_slow`, `_quick` and `_fast`; a 1280x1024 photo-like image (two tile rows
+//! from its size) at `Fast` only. Prints the number of images written, then how many have a
+//! nonzero loop filter level, `cdef_bits` above 0 and more than one tile; exits with status 1
+//! if any of the three is 0.
 
 use av1::fuzzing::{DebugHooks, encode_debug};
 use av1::{ColorInfo, EncodeOptions, Image, Layout, Limits, Speed};
@@ -152,6 +152,7 @@ fn main() {
     for (speed, suffix) in [
         (Speed::Default, ""),
         (Speed::Slow, "_slow"),
+        (Speed::Quick, "_quick"),
         (Speed::Fast, "_fast"),
     ] {
         out.2 = speed;

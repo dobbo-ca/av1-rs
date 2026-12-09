@@ -82,6 +82,9 @@ default the 5th percentile SSIMULACRA2 is below 80 for 8 or 10 bit, 4:2:0 or 4:4
 percentile alpha PSNR is below 45 dB for 8 or 10 bit. Percentiles are nearest-rank (p5 is the
 `ceil(n / 20)`-th lowest).
 
+`quality-quick` runs the same script with `ENCQ_SPEED=quick` (built with the Dockerfile ARG): the
+same gates, no aomenc sweep, and `-` in the bytes column.
+
 | Set | Files | Licence |
 |---|---|---|
 | Wikimedia Commons photographs (`tests/parity/enc-corpus.txt`) | 32 8-bit PNG (encoded at 8 bit; nine of 11 to 13 MP, three greyscale), 10 16-bit PNG (encoded at 10 bit) | 28 CC0-1.0, 14 public domain, per file with its Commons page |
