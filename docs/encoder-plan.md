@@ -749,6 +749,36 @@ As built, Step 1 (deviations and choices the text above leaves open):
     (Xeon 8370C, 84.8 s) is 35 s under the target. A later bench run replaces the estimate with
     the EPYC 7763 number when one runs on that CPU.
   The goal of 10 s / 3 s stays.
+- Winner restore (#104, same bytes): the search keeps a copy of the winning trial (contexts,
+  samples, `MaxLumaW` / `MaxLumaH`) and restores it instead of coding the winner again. A/B run
+  48200607899 against f51911f: `Default` 1.054 to 1.069 times faster (EPYC 7763 37.2 s to
+  35.1 s with 4 threads).
+- Sweeps are judged by one rule: every row of bytes against aomenc at the same score within
+  +0.5% of the base, the mean change near 0, every gate passes, and no group's p5 below the
+  tightest p5 of the base (80.90, 10-bit 4:4:4; alpha 45.41 / 45.49). The fastest variant that
+  passes is taken. The rejected variants below are recorded so that they are not tried again.
+- Transform search exits (sweep against f51911f, #105 merged): stopping the type search after
+  `DCT_DCT` when it left no non-zero level cost +0.3% to +0.7% bytes (8-bit 4:2:0 +0.73%) for
+  about 1% speed. A depth exit (stop at a depth that is not the best or gains less than a
+  margin over the depth before it) gave 6% to 11% but, with the type exit and on the alpha
+  plane, lowered the 10-bit 4:4:4 p5 to 80.82..80.88 and the alpha p5 to 45.35..45.37
+  (margins 0, 2%, 5%; also with a "no deeper depth when depth 0 left no non-zero level" exit).
+  Taken: the depth exit alone with a 2% margin, not at `Fast` and not for a one-plane image
+  (#105): bytes -0.71% to +0.31% (mean -0.05%), p5 unchanged at 80.90, alpha unchanged; A/B run
+  48215602355 against 7e11bd3: 1.070 to 1.079 times faster.
+- Partition search exits (sweep against 7e11bd3, #106 merged): the exact partial-cost exit
+  alone gave no speed (losers rarely pass the bound before their last block). The low-cost
+  breakout (NONE at most 64 thousandths of a bit per luma sample, rate plus distortion over
+  lambda) with it was taken (#106): quality table unchanged; A/B run 48221404692 against
+  93f3765: 1.012 to 1.022 times faster (EPYC 7763 72.7 s to 71.2 s with 1 thread). Rejected:
+  - not splitting a 16x16 whose NONE kept `tx_depth` 0: 1.29 to 1.43 times faster, but +1.5% to
+    +2.7% bytes on every row and 10-bit 4:4:4 p5 80.72 (with a mode-based HORZ / VERT prune as
+    well: 1.37 to 1.49, +1.0% to +2.7%, p5 80.62);
+  - the same, only when the parent's NONE also kept `tx_depth` 0: 1.18 to 1.28 times faster,
+    +0.9% to +1.5% on three rows, p5 80.84;
+  - the same, only when NONE's cost is at most 128 or 256 thousandths of a bit per sample, or
+    only when NONE left no non-zero luma level: at most 0.7% faster than the breakout alone,
+    and the 256 and zero-luma forms add +0.7% / +0.8% on one row.
 
 ### Task 12: Fuzz target and docs
 
