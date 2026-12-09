@@ -254,7 +254,7 @@ pub(crate) fn search_luma(te: &mut TileEncoder<'_>) -> Result<PlaneMode, Error> 
 pub(crate) fn search_chroma(
     te: &mut TileEncoder<'_>,
     y_mode: usize,
-) -> Result<[PlaneMode; 2], Error> {
+) -> Result<([PlaneMode; 2], Option<(u64, u32)>), Error> {
     let (ssx, ssy) = (te.fs.subsampling_x, te.fs.subsampling_y);
     let cfl = ctx::cfl_allowed(false, te.mi_size, ssx, ssy);
     let uv_cost: [u32; UV_INTRA_MODES_CFL_ALLOWED] = std::array::from_fn(|m| {
@@ -275,7 +275,7 @@ pub(crate) fn search_chroma(
         .zip(BLOCK_HEIGHT.get(plane_sz))
         .is_some_and(|(&w, &h)| w.max(h) <= 32);
     let keep = if one_tx { kept(speed) } else { None };
-    let mut best = (u64::MAX, [DC; 2]);
+    let mut best: ChromaBest = (u64::MAX, [DC; 2], None);
     staged_search(mi_size, fixed, speed, keep, |m, full| {
         let rate = uv_cost[m.mode].saturating_add(mode_angle_cost(&angle_cost, mi_size, m));
         if full {
@@ -302,7 +302,7 @@ pub(crate) fn search_chroma(
             try_chroma(te, [m(alpha_u), m(alpha_v)], rate, &mut best)?;
         }
     }
-    Ok(best.1)
+    Ok(finish_chroma(te, best))
 }
 
 /// Runs the chroma candidate `ms` (U, V) whose mode symbols cost `rate`, makes it `best` if
@@ -311,18 +311,69 @@ fn try_chroma(
     te: &mut TileEncoder<'_>,
     ms: [PlaneMode; 2],
     rate: u32,
-    best: &mut (u64, [PlaneMode; 2]),
+    best: &mut ChromaBest,
 ) -> Result<u64, Error> {
     let (su, ru) = te.plane_pass(1, ms[0], false, true)?;
+    let ctx_u = te.trial_ctx;
     let (sv, rv) = te.plane_pass(2, ms[1], false, true)?;
     let rate = rate.saturating_add(ru).saturating_add(rv);
     let cost = rd_cost(su.saturating_add(sv), rate, te.lambda);
     if cost < best.0 {
-        *best = (cost, ms);
+        best.0 = cost;
+        best.1 = ms;
+        let w = best.2.get_or_insert_with(|| ChromaWin {
+            res: (0, 0),
+            ctx: [[[0; 16]; 4]; 2],
+            px: [[0; 4096]; 2],
+            last: true,
+        });
+        w.res = (su.saturating_add(sv), ru.saturating_add(rv));
+        w.ctx = [ctx_u, te.trial_ctx];
+        let [pu, pv] = &mut w.px;
+        te.save_px(1, pu);
+        te.save_px(2, pv);
+        w.last = true;
+    } else if let Some(w) = &mut best.2 {
+        w.last = false;
     }
     #[cfg(test)]
     tests::record_chroma(ms[0], cost);
     Ok(cost)
+}
+
+/// The least RD cost of the chroma trials, its modes and the state its trial left.
+type ChromaBest = (u64, [PlaneMode; 2], Option<ChromaWin>);
+
+/// What the winning chroma trial left: its (squared error, rate) of U + V, the context entries
+/// of U and V after it (`TileEncoder::trial_ctx`), their samples, and whether it was the last
+/// trial run (so the samples are still in place).
+struct ChromaWin {
+    res: (u64, u32),
+    ctx: [[[u8; 16]; 4]; 2],
+    px: [[u16; 4096]; 2],
+    last: bool,
+}
+
+/// Leaves the winning chroma trial's state in place and returns its modes and result. Coding
+/// the winner again (`plane_pass`, no trial) would rebuild exactly this: the CDFs do not change
+/// without `write`, the samples are the winner's (CFL reads only the luma, which no chroma
+/// trial changes), the contexts and `BlockDecoded` are `keep_trial`'s, and the (sse, rate) are
+/// the trial's (a chroma type follows the mode). `None` (no trial had a finite cost): the
+/// caller codes the passes.
+fn finish_chroma(
+    te: &mut TileEncoder<'_>,
+    (_, modes, win): ChromaBest,
+) -> ([PlaneMode; 2], Option<(u64, u32)>) {
+    let Some(w) = win else {
+        return (modes, None);
+    };
+    if !w.last {
+        te.load_px(1, &w.px[0]);
+        te.load_px(2, &w.px[1]);
+    }
+    te.keep_trial(1, &w.ctx[0]);
+    te.keep_trial(2, &w.ctx[1]);
+    (modes, Some(w.res))
 }
 
 /// The costs of every `angle_delta` symbol of every directional mode, from the current CDFs.

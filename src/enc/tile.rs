@@ -115,8 +115,11 @@ pub(crate) struct TileEncoder<'a> {
     /// `BlockDecoded` of the current superblock (`crate::ctx`).
     pub block_decoded: ctx::BlockDecoded,
     /// `MaxLumaW` and `MaxLumaH` (spec 5.11.35) of the current block, for CFL.
-    max_luma_w: usize,
-    max_luma_h: usize,
+    pub max_luma_w: usize,
+    pub max_luma_h: usize,
+    /// The above / left context entries over the block that the last trial `plane_pass` left
+    /// before it put them back (`keep_trial` writes them again).
+    pub trial_ctx: [[u8; 16]; 4],
 
     /// The multiplier of the RD search (`crate::enc::rdo::lambda`).
     pub lambda: u64,
@@ -240,6 +243,7 @@ impl<'a> TileEncoder<'a> {
             block_decoded: [[[false; ctx::BD]; ctx::BD]; 3],
             max_luma_w: 0,
             max_luma_h: 0,
+            trial_ctx: [[0; 16]; 4],
             lambda: lambda(fh.base_q_idx, seq.bit_depth),
             fixed_modes: false,
             fixed_partition: false,
@@ -383,24 +387,29 @@ impl<'a> TileEncoder<'a> {
 
         // The decisions: the luma mode at the largest transform size with DCT_DCT, then the
         // luma transform size and types for it, then the chroma modes.
-        let dec = match dec {
-            Some(d) => d,
+        // `done`: the (squared error, rate) of luma and of U + V when the search left the
+        // winner's state in place, so the pass below need not code it again.
+        let (dec, done) = match dec {
+            Some(d) => (d, (None, None)),
             None => {
                 self.tx_size = MAX_TX_SIZE_RECT[sub_size];
                 self.tx_types = [DCT_DCT as u8; MAX_TX_BLOCKS];
                 let y = mode::search_luma(self)?;
-                let (tx_depth, tx_types) = txfm::search_tx(self, y)?;
-                let uv = if self.has_chroma {
+                let (tx_depth, tx_types, done_y) = txfm::search_tx(self, y)?;
+                let (uv, done_uv) = if self.has_chroma {
                     mode::search_chroma(self, y.mode)?
                 } else {
-                    [mode::DC; 2]
+                    ([mode::DC; 2], None)
                 };
-                BlockDec {
-                    y,
-                    uv,
-                    tx_depth,
-                    tx_types,
-                }
+                (
+                    BlockDec {
+                        y,
+                        uv,
+                        tx_depth,
+                        tx_types,
+                    },
+                    (done_y, done_uv),
+                )
             }
         };
         let (y, uv) = (dec.y, dec.uv);
@@ -492,7 +501,18 @@ impl<'a> TileEncoder<'a> {
             .enumerate()
             .take(if self.has_chroma { 3 } else { 1 })
         {
-            let (s, bits) = self.plane_pass(plane, m, write, false)?;
+            // A searched block (`write` off) has the winner's reconstruction, contexts and
+            // `BlockDecoded` in place and its result in `done`: with the CDFs frozen, this
+            // pass would rebuild exactly that. U + V come as one result, taken at U.
+            let left = match plane {
+                0 => done.0,
+                1 => done.1,
+                _ => done.1.map(|_| (0, 0)),
+            };
+            let (s, bits) = match left {
+                Some(r) => r,
+                None => self.plane_pass(plane, m, write, false)?,
+            };
             sse = sse.saturating_add(s);
             rate = rate.saturating_add(bits);
         }
@@ -583,6 +603,16 @@ impl<'a> TileEncoder<'a> {
             }
         }
         if trial {
+            let post = [
+                &self.above_level_context[plane],
+                &self.above_dc_context[plane],
+                &self.left_level_context[plane],
+                &self.left_dc_context[plane],
+            ];
+            for ((v, s), (start, n)) in post.into_iter().zip(&mut self.trial_ctx).zip(spans) {
+                let src = v.get(start..(start + n).min(v.len())).unwrap_or_default();
+                s[..src.len()].copy_from_slice(src);
+            }
             let arrays = [
                 &mut self.above_level_context[plane],
                 &mut self.above_dc_context[plane],
@@ -610,6 +640,91 @@ impl<'a> TileEncoder<'a> {
             }
         }
         Ok((sse, rate))
+    }
+
+    /// Leaves the state a non-trial `plane_pass` of `plane` (with `write` off) would leave after
+    /// a trial of it: the context entries `post` (a `trial_ctx` the trial left) and
+    /// `BlockDecoded` set for the transform blocks `transform_block` does not skip. The trial
+    /// put both back; with the CDFs frozen the pass would rebuild exactly these. Samples and
+    /// `LoopfilterTxSizes` are not touched (see `save_px`).
+    pub(crate) fn keep_trial(&mut self, plane: usize, post: &[[u8; 16]; 4]) {
+        let (sub_x, sub_y) = self.plane_subsampling(plane);
+        let tx_sz = ctx::get_tx_size(self.mi_size, plane, self.tx_size, sub_x, sub_y);
+        let step_x = TX_WIDTH[tx_sz] >> 2;
+        let step_y = TX_HEIGHT[tx_sz] >> 2;
+        let plane_sz = SUBSAMPLED_SIZE[self.mi_size][sub_x][sub_y];
+        let num4x4_w = NUM_4X4_BLOCKS_WIDE[plane_sz];
+        let num4x4_h = NUM_4X4_BLOCKS_HIGH[plane_sz];
+        let base_x = (self.mi_col >> sub_x) * MI_SIZE;
+        let base_y = (self.mi_row >> sub_y) * MI_SIZE;
+        let spans = [
+            (base_x >> 2, num4x4_w.min(16)),
+            (base_x >> 2, num4x4_w.min(16)),
+            (base_y >> 2, num4x4_h.min(16)),
+            (base_y >> 2, num4x4_h.min(16)),
+        ];
+        let arrays = [
+            &mut self.above_level_context[plane],
+            &mut self.above_dc_context[plane],
+            &mut self.left_level_context[plane],
+            &mut self.left_dc_context[plane],
+        ];
+        for ((v, s), (start, n)) in arrays.into_iter().zip(post).zip(spans) {
+            let end = (start + n).min(v.len());
+            if let Some(dst) = v.get_mut(start..end) {
+                dst.copy_from_slice(&s[..dst.len()]);
+            }
+        }
+        let max_x = (self.fs.mi_cols * MI_SIZE) >> sub_x;
+        let max_y = (self.fs.mi_rows * MI_SIZE) >> sub_y;
+        for y in (0..num4x4_h).step_by(step_y) {
+            for x in (0..num4x4_w).step_by(step_x) {
+                // The test of `transform_block`: a block outside the frame is skipped.
+                if base_x + 4 * x >= max_x || base_y + 4 * y >= max_y {
+                    continue;
+                }
+                let sb = ctx::sub_block_mi(
+                    base_x + 4 * x,
+                    base_y + 4 * y,
+                    sub_x,
+                    sub_y,
+                    self.seq.use_128x128_superblock,
+                );
+                ctx::set_tx_block_decoded(&mut self.block_decoded, plane, sb, tx_sz, true);
+            }
+        }
+    }
+
+    /// The (start, stride), width and rows of the samples of `plane` over the current block's
+    /// area, inside the plane's buffer (`plane_pass` writes only there).
+    fn block_px_area(&self, plane: usize) -> ((usize, usize), usize, usize) {
+        let (sub_x, sub_y) = self.plane_subsampling(plane);
+        let Some(p) = self.fs.curr_frame.get(plane) else {
+            return ((0, 0), 0, 0);
+        };
+        let plane_sz = SUBSAMPLED_SIZE[self.mi_size][sub_x][sub_y];
+        let x0 = (self.mi_col >> sub_x) * MI_SIZE;
+        let y0 = (self.mi_row >> sub_y) * MI_SIZE;
+        let w = (NUM_4X4_BLOCKS_WIDE[plane_sz].min(16) * 4).min(p.stride.saturating_sub(x0));
+        let rows = (NUM_4X4_BLOCKS_HIGH[plane_sz].min(16) * 4)
+            .min((p.px.len() / p.stride.max(1)).saturating_sub(y0));
+        ((y0 * p.stride + x0, p.stride), w, rows)
+    }
+
+    /// Copies the samples of `plane` over the current block's area (at most 64x64) into `buf`.
+    pub(crate) fn save_px(&self, plane: usize, buf: &mut [u16; 4096]) {
+        let (at, w, rows) = self.block_px_area(plane);
+        if let Some(p) = self.fs.curr_frame.get(plane) {
+            copy_rect(buf, (0, w), &p.px, at, (w, rows));
+        }
+    }
+
+    /// Puts back what `save_px` copied.
+    pub(crate) fn load_px(&mut self, plane: usize, buf: &[u16; 4096]) {
+        let (at, w, rows) = self.block_px_area(plane);
+        if let Some(p) = self.fs.curr_frame.get_mut(plane) {
+            copy_rect(&mut p.px, at, buf, (0, w), (w, rows));
+        }
     }
 
     /// Spec 5.11.35 `transform_block( plane, baseX, baseY, txSz, x, y )`: the prediction `m`
