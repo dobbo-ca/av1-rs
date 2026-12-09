@@ -1,15 +1,12 @@
 """Image and table work of the visual comparison job (visual.sh; CI only, throwaway branch).
 
-  visual.py case <case-dir> <out-dir>         the PNGs and case.json of one case of part A
-  visual.py thumbs <full.ppm> <name> <dir>    the 256/512/1024 px thumbnails of one photograph
-  visual.py thumbstats <tsv> <md> <cpu> <nproc>
+  visual.py case <case-dir> <out-dir>         the PNGs and case.json of one case
   visual.py merge <work-dir> <pkg-dir> <refs.txt> <summary.md>
 
 No metadata is read or written: every image comes from a PPM that `encq refppm` wrote.
 """
 import hashlib
 import json
-import math
 import os
 import re
 import sys
@@ -192,70 +189,6 @@ def do_case(c, out):
     json.dump(case, open(f"{c}/case.json", "w"), indent=1)
 
 
-def thumbs(ppm, name, out):
-    a, mx = read_ppm(ppm)
-    h, w = a.shape[:2]
-    long_side = max(w, h)
-    planes = [a[:, :, k].astype(np.float32) for k in range(3)]
-    for size in (256, 512, 1024):
-        if long_side < size:
-            print(f"skip {name} {size}: image is {w}x{h}", file=sys.stderr)
-            continue
-        f = size / long_side
-        ev = lambda x: max(2, 2 * round(x / 2))
-        tw, th = (size, ev(h * f)) if w >= h else (ev(w * f), size)
-        chans = [np.clip(np.rint(np.asarray(Image.fromarray(p).resize((tw, th), LANCZOS)) * (255.0 / mx)), 0, 255).astype(np.uint8)
-                 for p in planes]
-        Image.fromarray(np.stack(chans, -1)).save(f"{out}/{name}.{size}.png", compress_level=1)
-        print(name, size, tw, th)
-
-
-def rank(v, num, den):
-    """Nearest rank: the ceil(n * num / den)-th lowest."""
-    v = sorted(v)
-    return v[max(1, math.ceil(len(v) * num / den)) - 1]
-
-
-def thumbstats(tsv, md, cpu, nproc):
-    rows = [l.rstrip("\n").split("\t") for l in open(tsv)][1:]
-    R = {}
-    for p, size, sp, q, w, h, b, ms, sc in rows:
-        R.setdefault((int(size), int(q), sp), {})[p] = (int(w) * int(h), int(b), float(ms), float(sc))
-    o = [f"# Thumbnail tiers (part B)", "",
-         f"CPU: {cpu}; nproc: {nproc}.", "",
-         "Photographs: every image of tests/parity/enc-corpus.txt, the FULL image (not the crop) downscaled with Lanczos "
-         "(Pillow, per channel in float; 16-bit sources scaled to 8 bit after the filter) to a long side of 256, 512 and "
-         "1024 px (even dimensions, no upscaling), encoded as 8-bit 4:2:0 at quality 85 and 70 by main `Speed::Default` "
-         "and main with `Speed::Fast`. Threads: 1 (`Limits { max_threads: 1 }` in the CI copy of examples/encq.rs, which "
-         "times only the `encode()` call, not the PNG read or the conversion). ms = the minimum of 3 runs, run serially. "
-         "Score: SSIMULACRA2 of the dav1d decode vs the thumbnail itself. Medians and percentiles are nearest-rank.", "",
-         "| size | quality | speed | n | median ms | total ms | median bytes | bits/px | p5 score | median score |",
-         "|---|---|---|---|---|---|---|---|---|---|"]
-    for (size, q, sp), d in sorted(R.items()):
-        v = list(d.values())
-        o.append(f"| {size} | {q} | {sp} | {len(v)} | {rank([x[2] for x in v], 1, 2):.1f} | {sum(x[2] for x in v):.0f} | "
-                 f"{rank([x[1] for x in v], 1, 2)} | {8 * sum(x[1] for x in v) / sum(x[0] for x in v):.3f} | "
-                 f"{rank([x[3] for x in v], 5, 100):.2f} | {rank([x[3] for x in v], 1, 2):.2f} |")
-    o += ["", "### Fast / Default (the images present in both)", "",
-          "| size | quality | n | time: total | time: median of per-image ratios | bytes: total | bytes: median of per-image ratios | median score delta | p5 score delta |",
-          "|---|---|---|---|---|---|---|---|---|"]
-    for (size, q, sp), d in sorted(R.items()):
-        if sp != "default" or (size, q, "fast") not in R:
-            continue
-        f = R[(size, q, "fast")]
-        ks = sorted(set(d) & set(f))
-        if not ks:
-            continue
-        tr = [f[k][2] / d[k][2] for k in ks]
-        br = [f[k][1] / d[k][1] for k in ks]
-        ds = [d[k][3] for k in ks]
-        fs = [f[k][3] for k in ks]
-        o.append(f"| {size} | {q} | {len(ks)} | {sum(f[k][2] for k in ks) / sum(d[k][2] for k in ks):.3f} | {rank(tr, 1, 2):.3f} | "
-                 f"{sum(f[k][1] for k in ks) / sum(d[k][1] for k in ks):.3f} | {rank(br, 1, 2):.3f} | "
-                 f"{rank(fs, 1, 2) - rank(ds, 1, 2):+.2f} | {rank(fs, 5, 100) - rank(ds, 5, 100):+.2f} |")
-    open(md, "w").write("\n".join(o) + "\n")
-
-
 def merge(work, pkg, refs, summary):
     names = [l.split()[0] for l in open(f"{work}/cases.txt")]
     cases = [json.load(open(f"{work}/{n}/case.json")) for n in names]
@@ -272,16 +205,14 @@ def merge(work, pkg, refs, summary):
     for l in open(refs):
         label, sha, ref, speed = l.rstrip("\n").split("\t")
         builds[label] = {"commit": sha, "git_ref": ref, "speed": speed}
-    builds["fast"]["note"] = "the main commit with `speed: Speed::Fast` in EncodeOptions::default() (src/enc/api.rs, one line, by sed)"
     index = {
-        "about": "Visual comparison of encoder builds (throwaway branch visual-cmp-5d1a). All builds: examples/encq.rs from main "
+        "about": "Visual comparison of encoder builds (throwaway branch visual-v6-7c3e). All builds: examples/encq.rs from main "
                  "patched to 1 thread and an encode timer (output bytes do not depend on threads). Crop 512 central (ENCQ_CROP), "
                  "quality = the default (85), Y'CbCr BT.601 full range, scores as tests/parity/enc-quality.sh.",
         "builds": builds, "cases": cases,
-        "part_b": {"files": ["thumbs.tsv", "thumbs.md"]},
     }
     json.dump(index, open(f"{pkg}/index.json", "w"), indent=1)
-    open(f"{pkg}/README.txt", "w").write("""visual-compare: encoder visual comparison (throwaway job visual.yml)
+    open(f"{pkg}/README.txt", "w").write("""visual-compare-v6: encoder visual comparison (throwaway job visual.yml)
 index.json     every number: per case the encodes (git ref, commit, speed, bytes, score), crop, worst window/block, heat gains, file list.
 <case>/source_full.png   the whole photograph, 1600 px wide, the 512x512 test crop in red (identical files are stored once; see index.json).
 <case>/source_crop.png   the 512x512 test region at 1:1; <label>_crop.png the same for each encode.
@@ -290,17 +221,15 @@ index.json     every number: per case the encodes (git ref, commit, speed, bytes
 <case>/heat_<v>_vs_source.png  the same against the source (absolute error).
 Alpha cases also have <label>_plane.png (the alpha plane as grey); _crop/_zoom are white over a 16 px checkerboard with that alpha.
 10-bit images are shown as R'G'B' >> 2 (the 16-bit source is first rounded to 10 bit); see "mapping" in index.json.
-thumbs.tsv / thumbs.md   part B: speed, bytes and score of Default vs Fast on 256/512/1024 px thumbnails, 1 thread.
 Licences and source pages of every photograph are in index.json (CC0-1.0 or public domain only).
 """)
-    o = ["## Visual comparison (part A)", "", "| case | encode | speed | commit | bytes | score |", "|---|---|---|---|---|---|"]
+    o = ["## Visual comparison", "", "| case | encode | speed | commit | bytes | score |", "|---|---|---|---|---|---|"]
     for c in cases:
         for e in c["encodes"]:
             o.append(f"| {c['name']} | {e['label']} | {e['speed']} | {e['commit'][:7]} | {e['bytes']} | {e['score']:.2f} {e['score_kind']} |")
-    o += ["", open(f"{pkg}/thumbs.md").read()]
-    open(summary, "w").write("\n".join(o))
+    open(summary, "w").write("\n".join(o) + "\n")
 
 
 if __name__ == "__main__":
     a = sys.argv[1:]
-    {"case": do_case, "thumbs": thumbs, "thumbstats": thumbstats, "merge": merge}[a[0]](*a[1:])
+    {"case": do_case, "merge": merge}[a[0]](*a[1:])

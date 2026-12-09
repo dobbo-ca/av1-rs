@@ -1,5 +1,5 @@
-# Visual comparison job (visual.yml, throwaway branch visual-cmp-5d1a). CI only, never merged.
-# The workflow prepares trees/<label>/ (main, v3, v4, v5, fast: one source tree each, with the
+# Visual comparison job (visual.yml, throwaway branch visual-v6-7c3e). CI only, never merged.
+# The workflow prepares trees/<label>/ (main, v6: one source tree each, with the
 # timed single-thread examples/encq.rs) and trees/refs.txt; each tree builds `encq` in its own
 # stage (BuildKit runs them side by side). The last stage runs .github/ci/visual.sh on the
 # corpus; its report (pkg/, summary.md, status) is the build output (target visual-report).
@@ -11,35 +11,11 @@ RUN --mount=type=cache,id=av1-rs-target-visual-main,sharing=locked,target=/src/t
     find src examples -name '*.rs' -exec touch {} + \
     && CARGO_NET_GIT_FETCH_WITH_CLI=true cargo build --locked --release --example encq && cp target/release/examples/encq /encq
 
-FROM rust:1.99.1-bookworm AS b-v3
+FROM rust:1.99.1-bookworm AS b-v6
 ENV CARGO_BUILD_JOBS=2
 WORKDIR /src
-COPY trees/v3 .
-RUN --mount=type=cache,id=av1-rs-target-visual-v3,sharing=locked,target=/src/target \
-    find src examples -name '*.rs' -exec touch {} + \
-    && CARGO_NET_GIT_FETCH_WITH_CLI=true cargo build --locked --release --example encq && cp target/release/examples/encq /encq
-
-FROM rust:1.99.1-bookworm AS b-v4
-ENV CARGO_BUILD_JOBS=2
-WORKDIR /src
-COPY trees/v4 .
-RUN --mount=type=cache,id=av1-rs-target-visual-v4,sharing=locked,target=/src/target \
-    find src examples -name '*.rs' -exec touch {} + \
-    && CARGO_NET_GIT_FETCH_WITH_CLI=true cargo build --locked --release --example encq && cp target/release/examples/encq /encq
-
-FROM rust:1.99.1-bookworm AS b-v5
-ENV CARGO_BUILD_JOBS=2
-WORKDIR /src
-COPY trees/v5 .
-RUN --mount=type=cache,id=av1-rs-target-visual-v5,sharing=locked,target=/src/target \
-    find src examples -name '*.rs' -exec touch {} + \
-    && CARGO_NET_GIT_FETCH_WITH_CLI=true cargo build --locked --release --example encq && cp target/release/examples/encq /encq
-
-FROM rust:1.99.1-bookworm AS b-fast
-ENV CARGO_BUILD_JOBS=2
-WORKDIR /src
-COPY trees/fast .
-RUN --mount=type=cache,id=av1-rs-target-visual-fast,sharing=locked,target=/src/target \
+COPY trees/v6 .
+RUN --mount=type=cache,id=av1-rs-target-visual-v6,sharing=locked,target=/src/target \
     find src examples -name '*.rs' -exec touch {} + \
     && CARGO_NET_GIT_FETCH_WITH_CLI=true cargo build --locked --release --example encq && cp target/release/examples/encq /encq
 
@@ -63,10 +39,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends dav1d curl ca-c
     && rm -rf /var/lib/apt/lists/*
 COPY --from=ssimulacra2 /usr/local/bin/ssimulacra2 /usr/local/bin/ssimulacra2
 COPY --from=b-main /encq /usr/local/bin/encq-main
-COPY --from=b-v3 /encq /usr/local/bin/encq-v3
-COPY --from=b-v4 /encq /usr/local/bin/encq-v4
-COPY --from=b-v5 /encq /usr/local/bin/encq-v5
-COPY --from=b-fast /encq /usr/local/bin/encq-fast
+COPY --from=b-v6 /encq /usr/local/bin/encq-v6
 COPY tests/parity/fetch.sh tests/parity/enc-corpus.txt trees/refs.txt .github/ci/visual.sh .github/ci/visual.py /v/
 # VISUAL_RUN changes per run, so a cache hit does not reuse an old timing. The scratch dir is
 # removed in the same RUN, so it never reaches the layer.
