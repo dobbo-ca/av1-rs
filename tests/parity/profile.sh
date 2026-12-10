@@ -135,6 +135,9 @@ if [ -n "$PERF" ]; then
   $PERF report -i $W/enc.data --stdio --no-children --sort srcfile --percent-limit 0.3 -g none > "$REP/enc.srcfile.txt" 2> "$REP/enc.srcfile.err"
   $PERF report -i $W/enc.data --stdio --no-children --sort srcfile --percent-limit 1 -g graph,0.5,callee,function > "$REP/enc.srcfile.callers.txt" 2>/dev/null
   $PERF report -i $W/enc.data --stdio --no-children --sort srcline --percent-limit 0.1 -g none > "$REP/enc.srcline.txt" 2> "$REP/enc.srcline.err"
+  for f in code_residual coeff_cost; do
+    $PERF report -i $W/enc.data --stdio --no-children --symbol-filter=$f --sort srcline --percent-limit 0.05 -g none > "$REP/enc.$f.srcline.txt" 2>/dev/null
+  done
   $PERF record -q --all-user -F 99 --call-graph dwarf,16384 -o $W/enccg.data -- timeout 300 av1-encbench-prof /enc-bench "$S" 1 >/dev/null 2>&1
   $PERF report -i $W/enccg.data --stdio --no-children --sort symbol -g graph,0.5,callee,function --percent-limit 0.3 > "$REP/enc.dwarf.txt" 2> "$REP/enc.dwarf.err"
   # Who calls memmove/memset in the encoder (the same DWARF record): enc.memcallers.txt.
@@ -162,6 +165,13 @@ if [ -n "$PERF" ]; then
     grep -v '^#' "$REP/enc.srcline.txt" | grep -v '^$' | head -n 60
     echo '```'
     echo
+    for f in code_residual coeff_cost; do
+      echo "Self time inside $f by source line:"
+      echo '```'
+      grep -v '^#' "$REP/enc.$f.srcline.txt" | grep -v '^$' | head -n 60
+      echo '```'
+      echo
+    done
     echo '```'
     grep -v '^#' "$REP/enc.memcallers.txt" | grep -v '^$' | head -n 80
     echo '```'
