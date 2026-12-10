@@ -347,3 +347,29 @@ RUN echo "run $DIAG_RUN" && mkdir -p /report && sh /v4-diag.sh > /report/v4-diag
 
 FROM scratch AS v4-diag-report
 COPY --from=v4-diag /report /
+
+# Photo path profile (profile.yml, tests/parity/photoprof.sh): examples/photopath.rs, the steps a
+# photo ingest runs, built with line tables and frame pointers, perf, and two public photographs
+# (a HEIC and a JPEG of metadata-extractor-images at a pinned commit) checked against their git
+# blob hashes. The workflow runs it with `docker create --privileged`, because perf_event_open is
+# not allowed inside a BuildKit RUN.
+FROM oracles AS photoprof
+RUN apt-get update && apt-get install -y --no-install-recommends linux-perf git curl ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+RUN mkdir -p /photo \
+    && base=https://raw.githubusercontent.com/drewnoakes/metadata-extractor-images/7b56b649039c57903bcd5cbe9846ab81eb518ec4 \
+    && fetch() { curl -fsSL --retry 3 -o "$1" "$2" && test "$(stat -c %s "$1")" = "$3" && test "$(git hash-object "$1")" = "$4"; } \
+    && fetch /photo/heic.heic "$base/heic/IMG_2928.HEIC" 6177768 6af08d382bbd9151a01aca8a41fbb49c358acc1b \
+    && fetch /photo/jpeg.jpg "$base/jpg/Google%20Pixel%202.jpg" 4360452 e943fbcbbf38e51159b168ebaba0857c724b3837
+COPY . .
+RUN --mount=type=cache,id=av1-rs-target-photoprof,sharing=locked,target=/src/target \
+    find src examples tests -name '*.rs' -exec touch {} + \
+    && RUSTFLAGS="-C force-frame-pointers=yes" CARGO_PROFILE_RELEASE_DEBUG=line-tables-only \
+       cargo build --locked --release --example photopath --target-dir target/photoprof \
+    && cp target/photoprof/release/examples/photopath /usr/local/bin/photopath
+
+# The timing table of both photographs, printed by the build (for a runner without perf; use
+# `docker build --target photoprof-time --progress=plain`).
+FROM photoprof AS photoprof-time
+RUN photopath time /photo/heic.heic 3 heic
+RUN photopath time /photo/jpeg.jpg 3 jpeg

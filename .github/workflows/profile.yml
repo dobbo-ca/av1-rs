@@ -1,13 +1,12 @@
 name: profile
-# Where the decoder spends its time (tests/parity/profile.sh), on the bench classes, and the
-# encoder, on the encoder bench's photographs. Dispatch only; information for the speed work,
-# not a check.
+# Where the steps of a photo ingest spend their time (tests/parity/photoprof.sh), on a HEIC and a
+# JPEG photograph. Dispatch only; information, not a check.
 on:
   workflow_dispatch:
     inputs:
-      simd:
-        description: AV1_SIMD tier to profile (empty = best available)
-        default: ''
+      cpu:
+        description: 'grep -E pattern the CPU model must match, else the job stops before the build; empty = any'
+        default: 'AMD EPYC 9V'
 permissions:
   contents: read
 concurrency:
@@ -16,21 +15,18 @@ concurrency:
 jobs:
   profile:
     runs-on: ubuntu-24.04
-    timeout-minutes: 300
+    timeout-minutes: 150
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { lfs: false }
-      # The CPU decides which SIMD kernels run. A hosted runner can lack AVX-512: with
-      # simd=avx512 the job stops here on such a runner, before the image build.
       - name: CPU
         env:
-          AV1_SIMD: ${{ inputs.simd }}
+          CPU: ${{ inputs.cpu }}
         run: |
           model=$(lscpu | sed -n 's/^Model name: *//p')
-          feats=$(grep -ow 'avx512[a-z_0-9]*' /proc/cpuinfo | sort -u | tr '\n' ' ')
-          echo "CPU: $model, $(nproc) vCPU; AVX-512: ${feats:-none}; AV1_SIMD=${AV1_SIMD:-best}" | tee -a "$GITHUB_STEP_SUMMARY"
-          if [ "$AV1_SIMD" = avx512 ] && ! grep -qw avx512f /proc/cpuinfo; then
-            echo '::error title=No AVX-512::simd=avx512, but this runner has no AVX-512; dispatch again.'
+          echo "CPU: $model, $(nproc) vCPU" | tee -a "$GITHUB_STEP_SUMMARY"
+          if [ -n "$CPU" ] && ! echo "$model" | grep -qE "$CPU"; then
+            echo "::error title=Wrong CPU::cpu=$CPU, but this runner is $model; dispatch again."
             exit 1
           fi
       - name: Free disk
@@ -40,25 +36,23 @@ jobs:
         with:
           context: .
           file: .github/ci/Dockerfile
-          target: profile
+          target: photoprof
           load: true
           push: false
-          tags: av1-profile:local
-          cache-from: type=gha,scope=av1-rs-profile
-          cache-to: type=gha,mode=max,scope=av1-rs-profile
-      # perf needs perf_event_open, which a BuildKit RUN does not allow; profile.sh falls back
-      # to callgrind when perf cannot record here either.
-      - env:
-          AV1_SIMD: ${{ inputs.simd }}
-        run: |
-          docker create --privileged --name prof -e AV1_SIMD av1-profile:local sh tests/parity/profile.sh run /report
+          tags: av1-photoprof:local
+          cache-from: type=gha,scope=photoprof
+          cache-to: type=gha,mode=max,scope=photoprof
+      # perf needs perf_event_open, which a BuildKit RUN does not allow.
+      - run: |
+          docker create --privileged --name prof av1-photoprof:local sh tests/parity/photoprof.sh run /report
           docker start -a prof
           docker cp prof:/report prof-out
       - if: always()
-        run: '[ ! -f prof-out/summary.md ] || cat prof-out/summary.md >> "$GITHUB_STEP_SUMMARY"'
+        run: |
+          [ ! -f prof-out/summary.md ] || { cat prof-out/summary.md >> "$GITHUB_STEP_SUMMARY"; cat prof-out/summary.md; }
       - if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: profile
+          name: photoprof-out
           path: prof-out
           if-no-files-found: ignore

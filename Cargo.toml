@@ -36,6 +36,10 @@ required-features = ["fuzzing"]
 # Reads the PNG photographs of the quality job (examples/encq.rs, CI only).
 [dev-dependencies]
 png = { git = "https://github.com/dobbo-ca/png-rs", rev = "31aa8d98dc1b6c5c7c5fab8f94149095520a183a" }
+hevc = { git = "https://github.com/dobbo-ca/hevc-rs", rev = "d6dbe443a226334156ec5a1d00aa9a8935b7adb3" }
+jpeg = { git = "https://github.com/dobbo-ca/jpeg-rs", rev = "cf437ee624d3d06edc31d43733e0bde0f3685e96" }
+exif = { git = "https://github.com/dobbo-ca/exif-rs", rev = "9ed8b6ecab3c555d7495c645f3d51471c2b9e567" }
+raster = { git = "https://github.com/dobbo-ca/raster-rs", rev = "debef1ea9b849d1fb5cf66c49b32b11c0d43c087" }
 
 # The quality job's harness (CI only): PNG to Y'CbCr, encode, conversions, PSNR.
 [[example]]
