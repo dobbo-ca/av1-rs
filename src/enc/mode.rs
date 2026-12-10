@@ -538,7 +538,7 @@ mod tests {
                 ..Default::default()
             };
             CHROMA.with(|t| t.borrow_mut().clear());
-            crate::enc::api::encode_frame(&img, &opts, &Limits::default(), &cancel, &hooks)
+            crate::enc::api::encode_frame(&img, &opts, &[], &Limits::default(), &cancel, &hooks)
                 .unwrap();
             let t = CHROMA.with(|t| t.take());
             assert_eq!(t.len(), want, "{size} {speed:?} fixed {f}");
@@ -623,7 +623,7 @@ mod tests {
             };
             TRIALS.with(|t| t.borrow_mut().clear());
             SCORES.with(|t| t.borrow_mut().clear());
-            crate::enc::api::encode_frame(&img, &opts, &Limits::default(), &cancel, &hooks)
+            crate::enc::api::encode_frame(&img, &opts, &[], &Limits::default(), &cancel, &hooks)
                 .unwrap();
             let t = TRIALS.with(|t| t.take());
             let s = SCORES.with(|t| t.take());
@@ -716,7 +716,8 @@ mod tests {
             ..Default::default()
         };
         let opts = EncodeOptions::default();
-        crate::enc::api::encode_frame(&img, &opts, &Limits::default(), &cancel, &hooks).unwrap();
+        crate::enc::api::encode_frame(&img, &opts, &[], &Limits::default(), &cancel, &hooks)
+            .unwrap();
         let all = SAME_AS_V.with(|r| r.take());
         assert_eq!(all.len(), 16, "one 64x64 block each");
         let below: Vec<_> = all.iter().filter(|r| r.0).collect();

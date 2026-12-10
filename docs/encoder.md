@@ -56,10 +56,25 @@ pub struct EncodeOptions { pub quality: u8 /* 0..=100 */, pub speed: Speed, pub 
 pub struct Encoded { pub obus: Vec<u8>, pub sequence_header: Vec<u8>, pub av1c: [u8; 4] }
 pub fn encode(img: &Image, opts: &EncodeOptions, limits: &Limits, cancel: &AtomicBool)
     -> Result<Encoded, Error>;
+pub fn encode_with_metadata(img: &Image, opts: &EncodeOptions, metadata: &[Metadata],
+    limits: &Limits, cancel: &AtomicBool) -> Result<Encoded, Error>;
 ```
 
 - `obus` is one Section 5 temporal unit: a temporal delimiter OBU (`0x12 0x00`), the sequence
-  header OBU, the frame OBU. dav1d and aomdec read it as is. An ISOBMFF sample or AVIF item
+  header OBU, the metadata OBUs (`encode_with_metadata` only), the frame OBU. dav1d and aomdec
+  read it as is.
+- Metadata (spec 5.8, 6.7): `encode_with_metadata` writes one metadata OBU per item of
+  `metadata` (the decoder's `Metadata` struct), in order, between the sequence header and the
+  frame: `obu_has_size_field` 1, no extension, `metadata_type` as leb128, the payload as given,
+  `trailing_bits( )`. Types: 1 HDR CLL (4-byte payload), 2 HDR MDCV (24 bytes), 4 ITU-T T.35
+  (a country code first, two bytes when it is 0xFF; the rest is not interpreted), 6 to 31
+  unregistered user private (any payload, empty included). Other types (3 scalability, 5
+  timecode, reserved ones) or a wrong payload size are `InvalidInput`. The items of a frame,
+  each counted as its payload plus `size_of::<Metadata>()` as the decoder counts them, take at
+  most `Limits::max_metadata` bytes (`MetadataLimit`), checked before the encode starts, so
+  the output also decodes under the same limits; the OBUs are charged to `max_alloc` with
+  `obus`. The crate's decoder gives the
+  items back byte-equal in `Frame::metadata`; the picture is the same as without them. An ISOBMFF sample or AVIF item
   holds no temporal delimiter: `Encoded::sample(&self) -> &[u8]` is `obus` without its first
   2 bytes.
   `sequence_header` is the whole sequence header OBU (OBU header, size and payload), the same
@@ -75,7 +90,7 @@ pub fn encode(img: &Image, opts: &EncodeOptions, limits: &Limits, cancel: &Atomi
 - The input is samples, not RGB. Colour conversion is the caller's (the colour stays as the
   source signalled it; the encoder writes the CICP it gets and never converts).
 - `Limits` is the decoder's struct: `max_alloc`, `max_threads`, `max_width`, `max_height`,
-  `max_pixels`. The input size is checked first, then every working buffer is charged to the
+  `max_pixels`, and `max_metadata` for `encode_with_metadata`. The input size is checked first, then every working buffer is charged to the
   ledger. Cancel is checked per superblock row in each tile.
 - `quality` 100 maps to the lowest lossy qindex (1), never to lossless. New error variant: `InvalidInput(&'static str)` (width or height 0 or above 65536, plane
   too short, stride below width, `quality` above 100, a sample above `(1 << bit_depth) - 1`, bad bit depth, U/V not
@@ -111,7 +126,7 @@ Modules (`src/enc/`):
 | Module | Content |
 |---|---|
 | `mod.rs` | module root, `Layout` |
-| `api.rs` | `encode`, `Image`, `EncodeOptions`, `Encoded`, input checks, qindex table |
+| `api.rs` | `encode`, `encode_with_metadata`, `Image`, `EncodeOptions`, `Encoded`, input checks, metadata OBUs, qindex table |
 | `tile.rs` | `TileEncoder`: per-tile contexts, superblock loop |
 | `blocks.rs` | per-tile block records for pass 2 |
 | `bitwriter.rs` | f(n), leb128, su, trailing bits; OBU framing |

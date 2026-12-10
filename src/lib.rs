@@ -33,7 +33,9 @@
 //! ([`Error::AllocLimit`], [`Error::OutOfMemory`] when the system refuses); returned frames are
 //! not counted ([`decode`] counts the frames it collects until it returns). `max_metadata`
 //! bounds the metadata OBUs kept with a frame, on top of `max_alloc`
-//! ([`Error::MetadataLimit`]). `max_threads` caps the worker threads of one call (1 spawns
+//! ([`Error::MetadataLimit`]); for [`encode_with_metadata`] it caps the metadata items written
+//! for the frame, counted the same way, and their OBUs are charged to `max_alloc` with the
+//! output. `max_threads` caps the worker threads of one call (1 spawns
 //! none).
 //!
 //! A [`Decoder`] reuses its frame buffers from one frame to the next, and
@@ -106,7 +108,7 @@ use std::sync::atomic::AtomicBool;
 
 pub use avif::{AvifImage, decode_avif, decode_avif_item};
 pub use decoder::Decoder;
-pub use enc::{EncodeOptions, Encoded, Image, Layout, Speed, encode};
+pub use enc::{EncodeOptions, Encoded, Image, Layout, Speed, encode, encode_with_metadata};
 pub use error::Error;
 pub use isobmff;
 pub use limits::Limits;

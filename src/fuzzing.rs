@@ -442,7 +442,7 @@ pub fn encode_debug(
     cancel: &std::sync::atomic::AtomicBool,
     hooks: &DebugHooks,
 ) -> Result<(crate::Encoded, Vec<Vec<u16>>, EncodeStats), crate::Error> {
-    let (encoded, out) = crate::enc::encode_frame(img, opts, limits, cancel, hooks)?;
+    let (encoded, out) = crate::enc::encode_frame(img, opts, &[], limits, cancel, hooks)?;
     let fs = &out.fs;
     let mut recon = Vec::new();
     for (plane, p) in fs.curr_frame.iter().enumerate() {

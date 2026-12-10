@@ -21,7 +21,11 @@ decode the frames of several temporal units at once (up to `max_threads` frames,
 - `max_alloc`: a ledger (src/ledger.rs) charges every buffer that scales with the input (frame
   planes, reference slots, per-block state, output planes) before it is allocated and releases
   it on drop. Allocation uses `try_reserve_exact`; a failure is `Error::OutOfMemory`.
-- `max_metadata`: the total payload of the metadata OBUs kept with a frame.
+- `max_metadata`: the total payload of the metadata OBUs kept with a frame. For
+  `encode_with_metadata`: the metadata items written for the frame, each counted as the
+  decoder counts it (payload plus `size_of::<Metadata>()`), so the output also decodes under
+  the same limits; checked before the encode starts. The metadata OBUs are also charged to
+  `max_alloc` as part of `Encoded::obus`.
 - `max_threads`: the most threads of one call, the calling thread included. The tiles and the
   in-loop filters of a frame and the tiles of an AVIF grid run in parallel within it
   (docs/threading.md); 1 spawns no thread, and a frame with `allow_intrabc` decodes its tiles
