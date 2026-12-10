@@ -1074,6 +1074,7 @@ mod tests {
             }
         }
         println!("RDOQ cheaper than the dead zone in {won} blocks");
+        assert!(won > 0, "RDOQ never beat the dead zone");
     }
 
     /// RDOQ's levels at any lambda are codable: `write_coeffs` accepts them, `eob` is one past

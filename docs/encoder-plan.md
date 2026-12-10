@@ -546,7 +546,7 @@ As built (deviations and choices the text above leaves open):
 - The quality map is piecewise linear with one knee: 255 at 0, `DEFAULT_Q_IDX[bd][layout]` at
   `DEFAULT_QUALITY`, 1 at 100. The default (85) was found with the old map `255 - 254 * quality
   / 100` for every bit depth and layout (8-bit 4:2:0 was the last to reach p5 80, at 85; the
-  others at 80). The knee qindex per bit depth and layout (8 bit: 45, 55, 27; 10 bit: 51, 57,
+  others at 80). The knee qindex per bit depth and layout (8 bit: 45, 55, 27; 10 bit: 51, 57 (54 since RDOQ, #120),
   37 for 4:2:0, 4:4:4, `Mono`) is 2 to 3 below the qindex at which p5 crossed the bar in that
   sweep, interpolated between the swept values. With the tables, 85 passes every bar and 80
   fails every colour bar, so 85 is still the lowest default in steps of 5.

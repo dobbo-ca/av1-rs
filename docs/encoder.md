@@ -122,7 +122,7 @@ Modules (`src/enc/`):
 | `quantize.rs` | dead-zone quantization, and the transform-domain distortion RDOQ uses (RDOQ itself is in `coefw.rs`) |
 | `rdo.rs` | lambda from qindex, RD cost `D + lambda * R` in integers |
 | `partition.rs`, `mode.rs`, `txfm.rs` | the searches |
-| `coefw.rs` | coefficient syntax writer (inverse of `crate::coef`), and the rate of a block; the search reads the level symbol costs from a table built once per superblock from the frozen CDFs (`CostTab`), the write pass uses live `symbol_cost` |
+| `coefw.rs` | coefficient syntax writer (inverse of `crate::coef`), RDOQ, and the rate of a block; the search and RDOQ read the level symbol costs from a table built once per superblock from the frozen CDFs (`CostTab`), the rate of the written levels uses live `symbol_cost` |
 | `filters.rs` | deblock level and CDEF strength searches |
 
 Outside `src/enc/`: `src/ctx.rs` holds the context derivations moved out of the decoder's
@@ -177,7 +177,7 @@ catch it.
   contexts read is decided first. In the same walk it tries each nonzero position, and the
   all-zero block, as a new end of block. The distortion is in the transform domain: the squared
   error in the domain of `|c| << dqShift` is 64 times the squared error in samples for every
-  transform size (`quantize::tdist`, pinned by the `tdist_scale` test). The pixel distortion that
+  transform size (`quantize::tdist`; the `tdist_scale` test checks it over all sizes together). The pixel distortion that
   `code_residual` returns is unchanged. A guard (`coefw::quantize_rd`) costs both the dead-zone
   levels and the RDOQ levels exactly, with the superblock's cost table, and keeps the cheaper.
   It runs in the calls that write the block, at every speed. At `Slow` and `Default` the search
