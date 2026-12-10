@@ -105,7 +105,11 @@ pub(crate) fn search_tx(te: &mut TileEncoder<'_>, y: PlaneMode) -> Result<TxChoi
             saved_max = Some((te.max_luma_w, te.max_luma_h));
         }
         te.tx_size = tx_size_at(te.mi_size, depth);
-        let (sse, rate) = te.plane_pass(0, y, false, true)?;
+        // Depth 0 codes the block the mode search's winning trial coded (`DEPTH0_REPLAY`).
+        te.replay = depth == 0;
+        let pass = te.plane_pass(0, y, false, true);
+        te.replay = false;
+        let (sse, rate) = pass?;
         let cost = rd_cost(sse, rate.saturating_add(dc), te.lambda);
         let prev = best.0;
         last = depth;
@@ -170,7 +174,8 @@ pub(crate) fn search_tx(te: &mut TileEncoder<'_>, y: PlaneMode) -> Result<TxChoi
 /// `intra_dir` is `YMode`. Returns `None` when the set has only `DCT_DCT` (nothing is run).
 /// Otherwise the winner's reconstruction and contexts are left in place, as one more
 /// `code_residual` call without `write` would leave them, and the result is the winner's type,
-/// squared error and rate, so the caller does not run that call again.
+/// squared error and rate, so the caller does not run that call again. With `replay` the first
+/// candidate, `DCT_DCT`, is taken from `TileEncoder::luma_trial` instead of being coded.
 ///
 /// # Errors
 /// `AllocLimit` / `OutOfMemory`, `Invalid` from the transform block path.
@@ -180,6 +185,7 @@ pub(crate) fn search_type(
     start_y: usize,
     tx_sz: usize,
     intra_dir: usize,
+    replay: bool,
 ) -> Result<Option<(usize, u64, u32)>, Error> {
     let tx_set = ctx::get_tx_set(tx_sz, false, te.fh.reduced_tx_set);
     let types = type_candidates(te.speed, tx_set);
@@ -203,7 +209,11 @@ pub(crate) fn search_type(
     let mut best_px = [0u16; 256];
     let mut best_ctx = [[0u8; 4]; 4];
     for &t in types {
-        let (sse, rate) = te.code_residual(0, start_x, start_y, tx_sz, t, intra_dir, false)?;
+        let (sse, rate) = if replay && t == DCT_DCT {
+            te.replay_residual(start_x, start_y, tx_sz, intra_dir)?
+        } else {
+            te.code_residual(0, start_x, start_y, tx_sz, t, intra_dir, false)?
+        };
         let cost = rd_cost(sse, rate, te.lambda);
         if cost < best.0 {
             best = (cost, (t, sse, rate));

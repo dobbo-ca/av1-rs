@@ -79,6 +79,24 @@ struct ResidScratch {
 /// code it again; `None` when it has to.
 pub(crate) type Done = Option<(u64, u32)>;
 
+/// Whether `search_tx` takes the depth-0 `DCT_DCT` trial of luma from the full luma trial
+/// that won the mode search ([`LumaTrial`]) instead of coding it again. Both run the same
+/// transform block with the same inputs, so the output bytes are the same either way; `false`
+/// codes it again. In tests every replay is checked against coding it again
+/// (`TileEncoder::replay_residual`).
+pub(crate) const DEPTH0_REPLAY: bool = true;
+
+/// The full luma trial that won the mode search: for the block at `key` (`mi_row`, `mi_col`, luma
+/// transform size, mode) its (squared error, rate), the luma samples over the block after it and
+/// the context entries it left (`trial_ctx`). `valid` is false until a trial is stored.
+pub(crate) struct LumaTrial {
+    pub valid: bool,
+    key: (usize, usize, usize, PlaneMode),
+    res: (u64, u32),
+    px: [u16; 4096],
+    ctx: [[u8; 16]; 4],
+}
+
 pub(crate) struct TileEncoder<'a> {
     pub enc: SymbolEncoder,
     /// The tile's working copy of the CDFs.
@@ -133,6 +151,11 @@ pub(crate) struct TileEncoder<'a> {
     /// The above / left context entries over the block that the last trial `plane_pass` left
     /// before it put them back (`keep_trial` writes them again).
     pub trial_ctx: [[u8; 16]; 4],
+    /// The full luma trial that won `search_luma` (see [`DEPTH0_REPLAY`]).
+    pub luma_trial: Box<LumaTrial>,
+    /// The next plane 0 transform block `k == 0` may take its result from `luma_trial`: set by
+    /// `search_tx` for its depth-0 pass only.
+    pub replay: bool,
 
     /// The multiplier of the RD search (`crate::enc::rdo::lambda`).
     pub lambda: u64,
@@ -260,6 +283,14 @@ impl<'a> TileEncoder<'a> {
             max_luma_w: 0,
             max_luma_h: 0,
             trial_ctx: [[0; 16]; 4],
+            luma_trial: Box::new(LumaTrial {
+                valid: false,
+                key: (0, 0, 0, mode::DC),
+                res: (0, 0),
+                px: [0; 4096],
+                ctx: [[0; 16]; 4],
+            }),
+            replay: false,
             lambda: lambda(fh.base_q_idx, seq.bit_depth),
             fixed_modes: false,
             fixed_partition: false,
@@ -755,6 +786,122 @@ impl<'a> TileEncoder<'a> {
         }
     }
 
+    /// The luma context entries over the current block (`plane_pass`'s spans for plane 0): above
+    /// level, above DC, left level, left DC.
+    fn luma_ctx_spans(&self) -> [(usize, usize); 4] {
+        let (w4, h4) = (
+            NUM_4X4_BLOCKS_WIDE[self.mi_size].min(16),
+            NUM_4X4_BLOCKS_HIGH[self.mi_size].min(16),
+        );
+        [
+            (self.mi_col, w4),
+            (self.mi_col, w4),
+            (self.mi_row, h4),
+            (self.mi_row, h4),
+        ]
+    }
+
+    /// The luma samples and context entries over the current block, to compare a replay with
+    /// the call it stands for.
+    #[cfg(test)]
+    fn luma_state(&self) -> ([u16; 4096], [[u8; 16]; 4]) {
+        let mut px = [0u16; 4096];
+        self.save_px(0, &mut px);
+        let arrays = [
+            &self.above_level_context[0],
+            &self.above_dc_context[0],
+            &self.left_level_context[0],
+            &self.left_dc_context[0],
+        ];
+        let mut out = [[0u8; 16]; 4];
+        for ((v, o), (start, n)) in arrays.into_iter().zip(&mut out).zip(self.luma_ctx_spans()) {
+            let src = v.get(start..(start + n).min(v.len())).unwrap_or_default();
+            o[..src.len()].copy_from_slice(src);
+        }
+        (px, out)
+    }
+
+    fn write_luma_ctx(&mut self, post: &[[u8; 16]; 4]) {
+        let spans = self.luma_ctx_spans();
+        let arrays = [
+            &mut self.above_level_context[0],
+            &mut self.above_dc_context[0],
+            &mut self.left_level_context[0],
+            &mut self.left_dc_context[0],
+        ];
+        for ((v, s), (start, n)) in arrays.into_iter().zip(post).zip(spans) {
+            let end = (start + n).min(v.len());
+            if let Some(dst) = v.get_mut(start..end) {
+                dst.copy_from_slice(&s[..dst.len()]);
+            }
+        }
+    }
+
+    /// Keeps the full luma trial `m` that just ran (`plane_pass` of plane 0, result `res`) as
+    /// the winner of the mode search, for [`DEPTH0_REPLAY`].
+    pub(crate) fn store_luma_trial(&mut self, m: PlaneMode, res: (u64, u32)) {
+        let tx_sz = ctx::get_tx_size(self.mi_size, 0, self.tx_size, 0, 0);
+        let (at, w, rows) = self.block_px_area(0);
+        let t = &mut *self.luma_trial;
+        if let Some(p) = self.fs.curr_frame.first() {
+            copy_rect(&mut t.px, (0, w), &p.px, at, (w, rows));
+        }
+        t.valid = true;
+        t.key = (self.mi_row, self.mi_col, tx_sz, m);
+        t.res = res;
+        t.ctx = self.trial_ctx;
+    }
+
+    /// Whether the plane 0 transform block `k == 0` of size `tx_sz` with `m` that is about to
+    /// run is the one `luma_trial` holds, and `search_tx` armed `replay` for it. Uses the trial
+    /// up (it is replayed at most once).
+    fn take_replay(&mut self, tx_sz: usize, m: PlaneMode) -> bool {
+        if !std::mem::take(&mut self.replay) {
+            return false;
+        }
+        let t = &mut *self.luma_trial;
+        let hit = t.valid && t.key == (self.mi_row, self.mi_col, tx_sz, m);
+        t.valid = false;
+        hit
+    }
+
+    /// `code_residual` of the luma `DCT_DCT` transform block at (`start_x`, `start_y`) without
+    /// `write`, from `luma_trial` (`take_replay` said it is the same call): puts its samples and
+    /// context entries in place and returns its (squared error, rate). In tests the call is
+    /// also run and must give the same result, samples and context entries.
+    #[cfg_attr(not(test), allow(unused_variables))]
+    pub(crate) fn replay_residual(
+        &mut self,
+        start_x: usize,
+        start_y: usize,
+        tx_sz: usize,
+        intra_dir: usize,
+    ) -> Result<(u64, u32), Error> {
+        #[cfg(test)]
+        let before = self.luma_state();
+        let res = self.luma_trial.res;
+        let (at, w, rows) = self.block_px_area(0);
+        if let Some(p) = self.fs.curr_frame.first_mut() {
+            copy_rect(&mut p.px, at, &self.luma_trial.px, (0, w), (w, rows));
+        }
+        let post = self.luma_trial.ctx;
+        self.write_luma_ctx(&post);
+        #[cfg(test)]
+        {
+            let replayed = self.luma_state();
+            self.load_px(0, &before.0);
+            self.write_luma_ctx(&before.1);
+            let fresh =
+                self.code_residual(0, start_x, start_y, tx_sz, DCT_DCT, intra_dir, false)?;
+            let now = self.luma_state();
+            assert_eq!(fresh, res, "depth-0 replay: (sse, rate)");
+            assert!(now.0 == replayed.0, "depth-0 replay: samples");
+            assert_eq!(now.1, replayed.1, "depth-0 replay: contexts");
+            tests::REPLAYS.with(|c| c.set(c.get() + 1));
+        }
+        Ok(res)
+    }
+
     /// Spec 5.11.35 `transform_block( plane, baseX, baseY, txSz, x, y )`: the prediction `m`
     /// ([`TileEncoder::predict`]), then the residual ([`TileEncoder::code_residual`]), coded
     /// when `write`. `k` counts the transform blocks of the plane in coding order: a luma one
@@ -790,10 +937,12 @@ impl<'a> TileEncoder<'a> {
         // A searched type (with `search_tx_types`, so `write` is off) comes with the winner's
         // result, and its reconstruction and contexts are already in place.
         let mut searched = None;
+        // The depth-0 pass of `search_tx` repeats the luma trial that won the mode search.
+        let replay = plane == 0 && k == 0 && self.take_replay(tx_sz, m);
         let luma_tx_type = if plane > 0 {
             DCT_DCT
         } else if self.search_tx_types {
-            let found = txfm::search_type(self, start_x, start_y, tx_sz, m.mode)?;
+            let found = txfm::search_type(self, start_x, start_y, tx_sz, m.mode, replay)?;
             let t = found.map_or(DCT_DCT, |(t, _, _)| t);
             searched = found.map(|(_, sse, rate)| (sse, rate));
             if let Some(v) = self.tx_types.get_mut(k) {
@@ -820,7 +969,11 @@ impl<'a> TileEncoder<'a> {
                 false,
                 self.fh.reduced_tx_set,
             );
-            self.code_residual(plane, start_x, start_y, tx_sz, tx_type, m.mode, write)?
+            if replay && tx_type == DCT_DCT {
+                self.replay_residual(start_x, start_y, tx_sz, m.mode)?
+            } else {
+                self.code_residual(plane, start_x, start_y, tx_sz, tx_type, m.mode, write)?
+            }
         };
         // `LoopfilterTxSizes`, as the decoder's `transform_block` stores it (a trial writes it
         // too; the coded blocks write the superblock's area again).
@@ -1294,6 +1447,62 @@ fn sub_rows<const N: usize>(
 #[cfg(test)]
 mod tests {
     use super::sub_rows;
+    use std::cell::Cell;
+
+    thread_local! {
+        /// The depth-0 replays `replay_residual` checked on this thread.
+        pub(super) static REPLAYS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// One block per frame (`fixed_partition`), so one `search_tx`, whose depth-0 trial is
+    /// replayed (and checked against coding it again): through `search_type` at 16x16 and
+    /// `Default`, without it at `Fast` and for the 64x64 transform. Not with `fixed_modes`,
+    /// which searches nothing. The image is one tile, so the encode runs on this thread.
+    #[test]
+    fn depth0_replayed_once() {
+        use crate::enc::{EncodeOptions, Image, Layout, Speed};
+        use crate::{ColorInfo, Limits};
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        for (size, speed, f, want) in [
+            (16u32, Speed::Default, false, 1),
+            (16, Speed::Fast, false, 1),
+            (64, Speed::Default, false, 1),
+            (16, Speed::Default, true, 0),
+        ] {
+            let y: Vec<u16> = (0..size * size)
+                .map(|i| 20 + ((3 * (i % size) + 2 * (i / size)) % 200) as u16)
+                .collect();
+            let c = vec![128u16; (size as usize / 2) * (size as usize / 2)];
+            let img = Image {
+                width: size,
+                height: size,
+                bit_depth: 8,
+                layout: Layout::Yuv420,
+                planes: [&y[..], &c[..], &c[..]],
+                strides: [size as usize, size as usize / 2, size as usize / 2],
+                color: ColorInfo {
+                    color_primaries: 2,
+                    transfer_characteristics: 2,
+                    matrix_coefficients: 2,
+                    color_range: false,
+                    chroma_sample_position: 0,
+                },
+            };
+            let hooks = crate::enc::api::DebugHooks {
+                fixed_partition: true,
+                fixed_modes: f,
+                ..Default::default()
+            };
+            let opts = EncodeOptions {
+                speed,
+                ..Default::default()
+            };
+            REPLAYS.with(|r| r.set(0));
+            crate::enc::api::encode_frame(&img, &opts, &Limits::default(), &cancel, &hooks)
+                .unwrap();
+            assert_eq!(REPLAYS.with(Cell::get), want, "{size} {speed:?} fixed {f}");
+        }
+    }
 
     fn check<const N: usize>() {
         let mut seed = 0x9e37_79b9_u32 ^ N as u32;

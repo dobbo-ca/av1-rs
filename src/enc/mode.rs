@@ -12,7 +12,7 @@
 use super::Speed;
 use super::cost::symbol_cost;
 use super::rdo::{rd_cost, satd_cost};
-use super::tile::{Done, TileEncoder};
+use super::tile::{DEPTH0_REPLAY, Done, TileEncoder};
 use crate::consts::*;
 use crate::ctx;
 use crate::error::Error;
@@ -206,6 +206,9 @@ pub(crate) fn search_luma(te: &mut TileEncoder<'_>) -> Result<PlaneMode, Error> 
     let (mi_size, fixed, speed) = (te.mi_size, te.fixed_modes, te.speed);
     let mut best = (u64::MAX, DC);
     let mut last = None;
+    // The winning trial is kept for the depth-0 trial of `search_tx` (`DEPTH0_REPLAY`); with
+    // `fixed_modes` that does not run.
+    te.luma_trial.valid = false;
     // One full RD trial of `m`, or its score; returns its cost. Luma is one transform block
     // here (the search runs at the largest transform size).
     staged_search(mi_size, fixed, speed, kept(speed), |m, full| {
@@ -220,6 +223,9 @@ pub(crate) fn search_luma(te: &mut TileEncoder<'_>) -> Result<PlaneMode, Error> 
         let cost = rd_cost(sse, rate.saturating_add(r), te.lambda);
         if cost < best.0 {
             best = (cost, m);
+            if DEPTH0_REPLAY && !fixed {
+                te.store_luma_trial(m, (sse, r));
+            }
         }
         last = Some(m);
         #[cfg(test)]
