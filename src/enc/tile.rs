@@ -820,7 +820,7 @@ impl<'a> TileEncoder<'a> {
                 false,
                 self.fh.reduced_tx_set,
             );
-            self.code_residual(plane, start_x, start_y, tx_sz, tx_type, m.mode, write)?
+            self.code_residual(plane, start_x, start_y, tx_sz, tx_type, m.mode, write, true)?
         };
         // `LoopfilterTxSizes`, as the decoder's `transform_block` stores it (a trial writes it
         // too; the coded blocks write the superblock's area again).
@@ -1053,6 +1053,8 @@ impl<'a> TileEncoder<'a> {
     /// (the CDF of the luma transform type). In a trial the contexts are updated too, for the
     /// next transform blocks; [`TileEncoder::plane_pass`] puts them back. Returns the squared
     /// error of the reconstruction against the source inside the image and the cost.
+    /// Without `fresh` the residual of the last call is used again: the caller makes sure it is
+    /// the same block, size and prediction (nothing else writes `rd.resid`).
     ///
     /// # Errors
     /// `AllocLimit` / `OutOfMemory` from the output buffer, `Invalid` from `write_coeffs`.
@@ -1065,13 +1067,16 @@ impl<'a> TileEncoder<'a> {
         tx_type: usize,
         intra_dir: usize,
         write: bool,
+        fresh: bool,
     ) -> Result<(u64, u32), Error> {
         let (sub_x, sub_y) = self.plane_subsampling(plane);
         let (w, h) = (TX_WIDTH[tx_sz], TX_HEIGHT[tx_sz]);
         let pw = (self.img.width as usize + sub_x) >> sub_x;
         let ph = (self.img.height as usize + sub_y) >> sub_y;
         let (src, src_stride) = (self.img.planes[plane], self.img.strides[plane]);
-        self.load_residual(plane, start_x, start_y, w, h)?;
+        if fresh {
+            self.load_residual(plane, start_x, start_y, w, h)?;
+        }
         let n = w.min(32) * h.min(32);
         let rd = &mut *self.rd;
         let (Some(resid), Some(coefs), Some(quant)) = (

@@ -202,8 +202,11 @@ pub(crate) fn search_type(
     let mut best = (u64::MAX, (DCT_DCT, 0u64, 0u32));
     let mut best_px = [0u16; 256];
     let mut best_ctx = [[0u8; 4]; 4];
-    for &t in types {
-        let (sse, rate) = te.code_residual(0, start_x, start_y, tx_sz, t, intra_dir, false)?;
+    // The prediction is put back after each call (below), so the residual of the first call
+    // holds for the others.
+    for (i, &t) in types.iter().enumerate() {
+        let (sse, rate) =
+            te.code_residual(0, start_x, start_y, tx_sz, t, intra_dir, false, i == 0)?;
         let cost = rd_cost(sse, rate, te.lambda);
         if cost < best.0 {
             best = (cost, (t, sse, rate));
