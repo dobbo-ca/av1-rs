@@ -192,8 +192,8 @@ pub(super) fn dr_z1(
 
 /// `interp` of `predict::directional_ref` on 8 lanes: `Round2( e[ base ] * ( 32 - s ) +
 /// e[ base + 1 ] * s, 5 )` with `s = ( ( idx << up ) >> 1 ) & 0x1f`. `up` is the shift count
-/// (0 or 1) in the low lane. Lanes whose `base` is outside the edge read a clamped entry (the
-/// callers discard them).
+/// (0 or 1) in the low lane. A `base` outside the edge reads a clamped entry; such lanes are
+/// discarded by the caller, and every kept lane is inside the edge, as in the oracle.
 #[inline]
 #[target_feature(enable = "avx2")]
 fn interp8(e: &Edge, idx: __m256i, base: __m256i, up: __m128i) -> __m256i {
