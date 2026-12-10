@@ -155,7 +155,7 @@ pub(crate) struct TileEncoder<'a> {
     pub luma_trial: Box<LumaTrial>,
     /// The next plane 0 transform block `k == 0` may take its result from `luma_trial`: set by
     /// `search_tx` for its depth-0 pass only.
-    pub replay: bool,
+    pub trial_armed: bool,
 
     /// The multiplier of the RD search (`crate::enc::rdo::lambda`).
     pub lambda: u64,
@@ -290,7 +290,7 @@ impl<'a> TileEncoder<'a> {
                 px: [0; 4096],
                 ctx: [[0; 16]; 4],
             }),
-            replay: false,
+            trial_armed: false,
             lambda: lambda(fh.base_q_idx, seq.bit_depth),
             fixed_modes: false,
             fixed_partition: false,
@@ -853,10 +853,10 @@ impl<'a> TileEncoder<'a> {
     }
 
     /// Whether the plane 0 transform block `k == 0` of size `tx_sz` with `m` that is about to
-    /// run is the one `luma_trial` holds, and `search_tx` armed `replay` for it. Uses the trial
+    /// run is the one `luma_trial` holds, and `search_tx` armed `trial_armed` for it. Uses the trial
     /// up (it is replayed at most once).
     fn take_replay(&mut self, tx_sz: usize, m: PlaneMode) -> bool {
-        if !std::mem::take(&mut self.replay) {
+        if !std::mem::take(&mut self.trial_armed) {
             return false;
         }
         let t = &mut *self.luma_trial;

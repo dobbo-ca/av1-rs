@@ -106,9 +106,9 @@ pub(crate) fn search_tx(te: &mut TileEncoder<'_>, y: PlaneMode) -> Result<TxChoi
         }
         te.tx_size = tx_size_at(te.mi_size, depth);
         // Depth 0 codes the block the mode search's winning trial coded (`DEPTH0_REPLAY`).
-        te.replay = depth == 0;
+        te.trial_armed = depth == 0;
         let pass = te.plane_pass(0, y, false, true);
-        te.replay = false;
+        te.trial_armed = false;
         let (sse, rate) = pass?;
         let cost = rd_cost(sse, rate.saturating_add(dc), te.lambda);
         let prev = best.0;
