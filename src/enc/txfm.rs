@@ -7,6 +7,7 @@
 //! block size and its type the chroma mode (`compute_tx_type`).
 
 use super::Speed;
+use super::coefw::RDOQ_FINAL_TYPES;
 use super::cost::symbol_cost;
 use super::mode::PlaneMode;
 use super::rdo::rd_cost;
@@ -125,6 +126,19 @@ pub(crate) fn search_tx(te: &mut TileEncoder<'_>, y: PlaneMode) -> Result<TxChoi
     te.search_tx_types = false;
     te.tx_size = tx_size_at(te.mi_size, best.1);
     te.tx_types = best.2;
+    if te.rdoq_final() {
+        // The winner coded once more with RDOQ as a trial whose state is kept: the last trial
+        // put the contexts and `BlockDecoded` back, and the pass rewrites the samples and
+        // `MaxLumaW` / `MaxLumaH`. An error leaves the flags set, but it also ends the encode.
+        te.rdoq_search = true;
+        te.search_tx_types = RDOQ_FINAL_TYPES;
+        let (sse, rate) = te.plane_pass(0, y, false, true)?;
+        te.rdoq_search = false;
+        te.search_tx_types = false;
+        let post = te.trial_ctx;
+        te.keep_trial(0, &post);
+        return Ok((best.1, te.tx_types, Some((sse, rate))));
+    }
     // Coding the winner again (`plane_pass`, no trial) would rebuild what its trial left: the
     // same samples and `MaxLumaW` / `MaxLumaH` (a copy of what was saved above), the same
     // (sse, rate) (the CDFs do not change without `write`, and a plane 0 type is the luma

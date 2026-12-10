@@ -390,6 +390,12 @@ fn code_levels<const CLASS: usize, S: Sink>(
 /// Whether [`quantize_rd`] also runs in the search calls at `Slow` and `Default` (`false`: only
 /// in the calls that write, so the search ranks on dead-zone levels).
 pub(crate) const RDOQ_SEARCH: bool = false;
+/// Whether the search at `Slow` and `Default` codes the winning luma transforms and chroma
+/// modes of each block once more with [`quantize_rd`], so the cost the partition search
+/// compares and the reconstruction later blocks predict from are those of RDOQ.
+pub(crate) const RDOQ_FINAL: bool = true;
+/// With [`RDOQ_FINAL`], whether that luma pass searches the transform types again.
+pub(crate) const RDOQ_FINAL_TYPES: bool = false;
 /// The multiplier of [`rdoq`] in 1/16 of the RD search's `lambda`.
 pub(crate) const RDOQ_LAMBDA_SIXTEENTHS: u64 = 16;
 /// The largest nearest level that [`rdoq`] also tries as 0 (one below the nearest level is

@@ -302,6 +302,20 @@ pub(crate) fn search_chroma(
             try_chroma(te, [m(alpha_u), m(alpha_v)], rate, &mut best)?;
         }
     }
+    if te.rdoq_final() {
+        // The winner coded once more with RDOQ, as trials whose state is kept (each trial put
+        // the contexts and `BlockDecoded` back; the passes rewrite the samples).
+        let ms = best.1;
+        te.rdoq_search = true;
+        let (su, ru) = te.plane_pass(1, ms[0], false, true)?;
+        let ctx_u = te.trial_ctx;
+        let (sv, rv) = te.plane_pass(2, ms[1], false, true)?;
+        te.rdoq_search = false;
+        let ctx_v = te.trial_ctx;
+        te.keep_trial(1, &ctx_u);
+        te.keep_trial(2, &ctx_v);
+        return Ok((ms, Some((su.saturating_add(sv), ru.saturating_add(rv)))));
+    }
     Ok(finish_chroma(te, best))
 }
 

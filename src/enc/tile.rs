@@ -14,7 +14,8 @@
 
 use super::blocks::Records;
 use super::coefw::{
-    CoefCtx, CostTab, RDOQ_LAMBDA_SIXTEENTHS, RDOQ_SEARCH, coeff_cost, quantize_rd, write_coeffs,
+    CoefCtx, CostTab, RDOQ_FINAL, RDOQ_LAMBDA_SIXTEENTHS, RDOQ_SEARCH, coeff_cost, quantize_rd,
+    write_coeffs,
 };
 use super::cost::symbol_cost;
 use super::fdct;
@@ -113,6 +114,8 @@ pub(crate) struct TileEncoder<'a> {
     /// The luma transform blocks search their type (`crate::enc::txfm::search_type`) and store
     /// it in `tx_types`, instead of reading it from there.
     pub search_tx_types: bool,
+    /// `code_residual` runs RDOQ in the search calls too.
+    pub rdoq_search: bool,
 
     /// `AboveLevelContext[ plane ][ x4 ]`, as in `crate::tile::TileDecoder`.
     pub above_level_context: [Vec<u8>; 3],
@@ -248,6 +251,7 @@ impl<'a> TileEncoder<'a> {
             tx_size: TX_4X4,
             tx_types: [DCT_DCT as u8; MAX_TX_BLOCKS],
             search_tx_types: false,
+            rdoq_search: false,
             above_level_context,
             above_dc_context,
             left_level_context,
@@ -657,6 +661,12 @@ impl<'a> TileEncoder<'a> {
             }
         }
         Ok((sse, rate))
+    }
+
+    /// Whether the search codes each block's winner once more with RDOQ ([`RDOQ_FINAL`] at
+    /// `Slow` and `Default`; not with `RDOQ_SEARCH`, where every search call has it).
+    pub(crate) fn rdoq_final(&self) -> bool {
+        RDOQ_FINAL && !RDOQ_SEARCH && matches!(self.speed, Speed::Slow | Speed::Default)
     }
 
     /// Leaves the state a non-trial `plane_pass` of `plane` (with `write` off) would leave after
@@ -1106,7 +1116,9 @@ impl<'a> TileEncoder<'a> {
         };
         // RDOQ in the calls that write (and, with `RDOQ_SEARCH`, in the search at `Slow` and
         // `Default`), kept only where it costs less than the dead zone.
-        let rdoq = write || (RDOQ_SEARCH && matches!(self.speed, Speed::Slow | Speed::Default));
+        let rdoq = write
+            || self.rdoq_search
+            || (RDOQ_SEARCH && matches!(self.speed, Speed::Slow | Speed::Default));
         let (eob, kept) = if rdoq {
             let lambda = self.lambda.saturating_mul(RDOQ_LAMBDA_SIXTEENTHS) / 16;
             let (eob, kept) = quantize_rd(

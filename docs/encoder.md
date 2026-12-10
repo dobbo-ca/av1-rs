@@ -180,9 +180,17 @@ catch it.
   transform size (`quantize::tdist`, pinned by the `tdist_scale` test). The pixel distortion that
   `code_residual` returns is unchanged. A guard (`coefw::quantize_rd`) costs both the dead-zone
   levels and the RDOQ levels exactly, with the superblock's cost table, and keeps the cheaper.
-  It runs in the calls that write the block, at every speed, so the search still ranks on
-  dead-zone levels. Pass 2 builds the cost table too, so it writes the same levels as pass 1.
-  Knobs in `coefw.rs`: `RDOQ_SEARCH` also runs it in the search at `Slow` and `Default`;
+  It runs in the calls that write the block, at every speed. At `Slow` and `Default` the search
+  also codes each block's winner once more with it (`RDOQ_FINAL`): the winning luma transforms
+  in `txfm::search_tx`, then the winning U and V modes in `mode::search_chroma`, as trials whose
+  state is kept. That pass's cost and reconstruction are the block's search result, so the
+  partition comparison and the neighbours of later blocks see RDOQ levels, while the mode and
+  transform ranking still uses dead-zone levels. Pass 2 builds the cost table too, so it writes
+  the same levels as pass 1.
+  Knobs in `coefw.rs`: `RDOQ_FINAL` turns that final pass on or off (off: only the write calls
+  use RDOQ); `RDOQ_FINAL_TYPES` makes its luma pass search the transform types again;
+  `RDOQ_SEARCH` runs RDOQ in every search call at `Slow` and `Default` (and turns the final
+  pass off, since every call has it);
   `RDOQ_LAMBDA_SIXTEENTHS` is its lambda in 1/16 of the search's; `RDOQ_ZERO_MAX` is the
   largest level it also tries as 0; `RDOQ_TRIM` turns the end-of-block trimming on or off.
 
