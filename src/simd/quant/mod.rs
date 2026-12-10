@@ -97,6 +97,7 @@ pub(crate) fn dequant(
         && (1..=32).contains(&cols)
         && cols <= tw
         && rows.checked_mul(tw).is_some_and(|m| m <= quant.len())
+        && (cols - 1) * crate::transform::DQ_STRIDE + rows <= dq.len()
         && let (Ok(dc_q), Ok(ac_q), Ok(lim)) = (
             i32::try_from(d.dc_q),
             i32::try_from(d.ac_q),
@@ -114,6 +115,74 @@ pub(crate) fn dequant(
     #[cfg(not(target_arch = "x86_64"))]
     let _ = (simd, d, quant, tw, rows, cols, dq);
     false
+}
+
+/// One quantize block and one dequant region (sizes, types, quantizers, coefficients of any
+/// magnitude and sign) with every parameter taken from `next`: every tier must equal the oracle.
+#[cfg(any(test, feature = "fuzzing"))]
+pub(crate) fn check_random(next: &mut dyn FnMut() -> u32) {
+    use crate::recon::ReconParams;
+    use crate::tables::{TX_HEIGHT, TX_WIDTH};
+    use crate::transform::{DQ_LEN, DQ_STRIDE};
+    const SENTINEL: i32 = 0x5555;
+    // A value of any magnitude and sign, small ones the most likely.
+    let val = |next: &mut dyn FnMut() -> u32| (next() as i32) >> (next() % 32);
+
+    let tx_sz = next() as usize % 19;
+    let scan = crate::scan::get_scan(tx_sz, next() as usize % 16);
+    let n = TX_WIDTH[tx_sz].min(32) * TX_HEIGHT[tx_sz].min(32);
+    let (dc_q, ac_q) = (val(next), val(next));
+    let coefs: Vec<i32> = (0..n)
+        .map(|_| {
+            if next().is_multiple_of(3) {
+                0
+            } else {
+                val(next)
+            }
+        })
+        .collect();
+    let mut want = vec![SENTINEL; n];
+    let w = quantize_scalar(&coefs, &mut want, dc_q, ac_q, tx_sz, scan);
+    for simd in crate::simd::available() {
+        let mut got = vec![SENTINEL; n];
+        let g = quantize(simd, &coefs, &mut got, dc_q, ac_q, tx_sz, scan);
+        assert_eq!((g, &got), (w, &want), "{:?} quantize", simd.tier());
+    }
+
+    let Some(d) = Dequant::new(&ReconParams {
+        tx_sz: next() as usize % 19,
+        tx_type: next() as usize % 16,
+        plane: next() as usize % 3,
+        dc_q: val(next),
+        ac_q: val(next),
+        qm_level: next() as usize % 17,
+        lossless: false,
+        bit_depth: 8 + 2 * (next() % 3),
+    }) else {
+        return;
+    };
+    let (rows, cols) = (1 + next() as usize % 32, 1 + next() as usize % 32);
+    let tw = 1 + next() as usize % 40;
+    let len = (rows * tw).saturating_sub(usize::from(next().is_multiple_of(4)));
+    let quant: Vec<i32> = (0..len).map(|_| val(next)).collect();
+    for simd in crate::simd::available() {
+        let mut got = vec![SENTINEL; DQ_LEN];
+        if dequant(simd, &d, &quant, tw, (rows, cols), &mut got) {
+            let mut want = vec![SENTINEL; DQ_LEN];
+            for i in 0..rows {
+                for j in 0..cols {
+                    want[j * DQ_STRIDE + i] = d.coef(quant[i * tw + j], i * tw + j);
+                }
+            }
+            assert_eq!(got, want, "{:?} dequant", simd.tier());
+        } else {
+            assert!(
+                got.iter().all(|&v| v == SENTINEL),
+                "{:?} dequant",
+                simd.tier()
+            );
+        }
+    }
 }
 
 #[cfg(test)]
@@ -169,6 +238,14 @@ mod tests {
         };
         let v = v.clamp(0, i64::from(i32::MAX)) as i32;
         if neg { -v } else { v }
+    }
+
+    #[test]
+    fn random_blocks_match_scalar() {
+        let mut next = xorshift(0x0bad_cafe);
+        for _ in 0..2000 {
+            check_random(&mut next);
+        }
     }
 
     #[test]

@@ -275,6 +275,21 @@ pub fn satd(data: &[u8]) {
     crate::simd::satd::check_random(&mut next);
 }
 
+/// Kernel family `quant`: one quantize block and one dequantization region (transform size,
+/// quantizers, coefficients of any magnitude) built from the bytes, every tier against scalar.
+/// Bytes past the end read as zero.
+pub fn quant(data: &[u8]) {
+    let mut bytes = data.iter().copied();
+    let mut next = move || {
+        let mut v = 0u32;
+        for _ in 0..4 {
+            v = (v << 8) | u32::from(bytes.next().unwrap_or(0));
+        }
+        v
+    };
+    crate::simd::quant::check_random(&mut next);
+}
+
 /// Kernel family `itx`: one block (size, type, bit depth, coded region, coefficients within
 /// the dequantizer clamp, samples) built from the bytes, every tier against scalar. Bytes past
 /// the end read as zero.
