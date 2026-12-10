@@ -130,7 +130,7 @@ const DEFAULT_QUALITY: u8 = 85;
 /// `base_q_idx` at `DEFAULT_QUALITY`, per bit depth (8, 10) and layout (4:2:0, 4:4:4, Mono),
 /// from the same sweep: 2 to 3 below the qindex at which the 5th percentile crossed
 /// SSIMULACRA2 80 (colour) or alpha PSNR 45 dB (`Mono`), interpolated between the swept values.
-const DEFAULT_Q_IDX: [[u8; 3]; 2] = [[45, 55, 27], [51, 57, 37]];
+const DEFAULT_Q_IDX: [[u8; 3]; 2] = [[45, 55, 27], [51, 54, 37]];
 
 /// `base_q_idx` of `quality` (0..=100) for the bit depth and layout: 255 at 0, the
 /// `DEFAULT_Q_IDX` entry at `DEFAULT_QUALITY`, 1 at 100, linear in between.
