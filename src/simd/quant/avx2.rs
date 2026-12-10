@@ -11,10 +11,11 @@ type V = __m256i;
 /// The 8 values at `r[ at.. ]`, zeros past the end of `r`.
 #[inline]
 fn chunk(r: &[i32], at: usize) -> [i32; 8] {
-    r.get(at..)
-        .and_then(|s| s.first_chunk::<8>())
-        .copied()
-        .unwrap_or([0; 8])
+    let mut t = [0; 8];
+    for (d, &v) in t.iter_mut().zip(r.get(at..).unwrap_or(&[])) {
+        *d = v;
+    }
+    t
 }
 
 /// The `f32` quantizer, the rounding offset and the dead-zone threshold `t` (a level is
