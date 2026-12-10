@@ -21,7 +21,6 @@ use super::cost::symbol_cost;
 use super::fdct;
 use super::mode::{self, PlaneMode};
 use super::partition::{self, BlockDec, MAX_STEPS, Step};
-use super::quantize::quantize;
 use super::rdo::{lambda, rd_cost};
 use super::symbol::SymbolEncoder;
 use super::txfm::{self, MAX_TX_BLOCKS};
@@ -38,6 +37,7 @@ use crate::predict::{IntraEdges, IntraParams, predict_cfl, predict_intra_simd};
 use crate::recon::{ItxScratch, reconstruct};
 use crate::scan::get_scan;
 use crate::seq::SequenceHeader;
+use crate::simd::quant::quantize;
 use crate::tables::{
     MAX_TX_DEPTH, MAX_TX_SIZE_RECT, NUM_4X4_BLOCKS_HIGH, NUM_4X4_BLOCKS_WIDE, SUBSAMPLED_SIZE,
     TX_HEIGHT, TX_HEIGHT_LOG2, TX_WIDTH, TX_WIDTH_LOG2,
@@ -1156,7 +1156,10 @@ impl<'a> TileEncoder<'a> {
             );
             (eob, Some(kept))
         } else {
-            (quantize(coefs, quant, p.dc_q, p.ac_q, tx_sz, scan), None)
+            (
+                quantize(simd, coefs, quant, p.dc_q, p.ac_q, tx_sz, scan),
+                None,
+            )
         };
         let (rate, mut word) = match kept {
             Some(kept) if !write => kept,
