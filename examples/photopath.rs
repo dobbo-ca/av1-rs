@@ -565,7 +565,7 @@ impl Perf {
         self.ctl.write_all(cmd.as_bytes()).map_err(|_| "perf")?;
         let mut line = String::new();
         self.ack.read_line(&mut line).map_err(|_| "perf")?;
-        if line.trim() == "ack" {
+        if line.trim_matches(|c: char| c == '\0' || c.is_whitespace()) == "ack" {
             Ok(())
         } else {
             Err("perf".to_string())
