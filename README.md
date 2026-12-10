@@ -47,6 +47,11 @@ back raw in `AvifImage::transforms`; `Options { apply_transforms: true, .. }` ap
 The encoder writes metadata OBUs with `av1::encode_with_metadata` (HDR CLL, HDR MDCV, ITU-T
 T.35 and unregistered user private types 6 to 31, payloads as given, within `max_metadata`
 per frame counted as the decoder counts it); a decode gives them back in `Frame::metadata`.
+For video frames (`still_picture: false`), `EncodeOptions::video` (`VideoTiming`: timescale, smallest frame gap, most
+frames in 1 s) sets `seq_level_idx` in the sequence header and `av1C` to the level
+`av1::choose_level` picks from the size, the timing and the encoder's tile layout (spec Annex
+A.3, Main tier; `LevelLimit` when no level up to 6.3 fits), the same for every frame of the
+stream; without it the level follows the picture size only.
 
 ## Docs
 

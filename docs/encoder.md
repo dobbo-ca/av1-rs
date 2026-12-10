@@ -52,7 +52,11 @@ pub struct Image<'a> {
     pub strides: [usize; 3],           // in samples
     pub color: ColorInfo,              // the decoder's struct: CICP, range, chroma position, written as is
 }
-pub struct EncodeOptions { pub quality: u8 /* 0..=100 */, pub speed: Speed, pub still_picture: bool }
+pub struct EncodeOptions { pub quality: u8 /* 0..=100 */, pub speed: Speed, pub still_picture: bool,
+    pub video: Option<VideoTiming> }
+pub struct VideoTiming { pub timescale: u32, pub min_gap: Option<u64>, pub max_frames_per_second: u32 }
+pub fn choose_level(width: u32, height: u32, timing: &VideoTiming, tiles_log2: Option<(u8, u8)>,
+    limits: &Limits) -> Result<u8, Error>;
 pub struct Encoded { pub obus: Vec<u8>, pub sequence_header: Vec<u8>, pub av1c: [u8; 4] }
 pub fn encode(img: &Image, opts: &EncodeOptions, limits: &Limits, cancel: &AtomicBool)
     -> Result<Encoded, Error>;
@@ -87,6 +91,26 @@ pub fn encode_with_metadata(img: &Image, opts: &EncodeOptions, metadata: &[Metad
   `Mono` writes only `color_range` and the CICP.
 - `still_picture: true` (default) writes `still_picture = 1` and `reduced_still_picture_header
   = 1`. `false` writes a full sequence header and a KEY_FRAME for a video key frame.
+- Level (spec Annex A.3): with `video: None` (default) `seq_level_idx` is the lowest level whose
+  MaxPicSize, MaxHSize and MaxVSize hold. With `video: Some(timing)` it is `choose_level` of
+  the size, the timing and the encoder's tile layout, Main tier, in the sequence header and
+  `av1C`; the same options give the same sequence header for every frame of a stream.
+  `video` needs `still_picture: false` (`InvalidInput` otherwise).
+  `choose_level` walks the levels from 2.0 to 6.3 (one table with the size, tile and rate
+  columns, from the spec and libaom `av1_level_defs`) and returns the first where, in exact
+  integers: the picture size limits hold; `max_frames_per_second` is at most MaxHeaderRate;
+  with `min_gap` given, `W*H` per `min_gap` ticks is at most MaxDisplayRate and
+  MaxDecodeRate (the sample rates are checked over the smallest gap, not over a 1 s window)
+  and `min_gap` is at least the minimum presentation
+  interval `MaxDecodeRate / (MaxHeaderRate * MaxDisplayRate)` s; and the tiles checks hold
+  (MaxTiles, MaxTileCols, MaxTiles x 120 tiles per second, frames at least 16x16, cropped
+  tiles at least 8x8, tile width and area, `MaxTileSizeInLumaSamples` x frames per second at
+  most 588,251,136). No level is `LevelLimit`, also when the tile layout fails a check that
+  holds at no level, e.g. a last tile row or column under 8 samples, which only a width or
+  height that is not a multiple of 8 can give (4096x769). Frames are never hidden, so each temporal unit
+  decodes one frame. Examples: 640x360 at 30 fps is 2.1, at 60 fps 3.0; 1920x1080 at 60 fps
+  is 4.1, at 120 fps 5.0; frames 1/300 s apart fit no level. The bitrate limits are not
+  checked.
 - The input is samples, not RGB. Colour conversion is the caller's (the colour stays as the
   source signalled it; the encoder writes the CICP it gets and never converts).
 - `Limits` is the decoder's struct: `max_alloc`, `max_threads`, `max_width`, `max_height`,
@@ -94,7 +118,8 @@ pub fn encode_with_metadata(img: &Image, opts: &EncodeOptions, metadata: &[Metad
   ledger. Cancel is checked per superblock row in each tile.
 - `quality` 100 maps to the lowest lossy qindex (1), never to lossless. New error variant: `InvalidInput(&'static str)` (width or height 0 or above 65536, plane
   too short, stride below width, `quality` above 100, a sample above `(1 << bit_depth) - 1`, bad bit depth, U/V not
-  empty for `Mono`, the colour rules above). The limit errors are the decoder's.
+  empty for `Mono`, the colour rules above). The limit errors are the decoder's, apart from
+  `LevelLimit` (no level fits `video`).
 
 ## Encoder structure
 
@@ -126,11 +151,11 @@ Modules (`src/enc/`):
 | Module | Content |
 |---|---|
 | `mod.rs` | module root, `Layout` |
-| `api.rs` | `encode`, `encode_with_metadata`, `Image`, `EncodeOptions`, `Encoded`, input checks, metadata OBUs, qindex table |
+| `api.rs` | `encode`, `encode_with_metadata`, `Image`, `EncodeOptions`, `VideoTiming`, `choose_level`, `Encoded`, input checks, metadata OBUs, qindex table |
 | `tile.rs` | `TileEncoder`: per-tile contexts, superblock loop |
 | `blocks.rs` | per-tile block records for pass 2 |
 | `bitwriter.rs` | f(n), leb128, su, trailing bits; OBU framing |
-| `headers.rs` | sequence header, frame header (KEY_FRAME, reduced still header) |
+| `headers.rs` | sequence header, frame header (KEY_FRAME, reduced still header), level table (Annex A.3) and level selection |
 | `symbol.rs` | range encoder (spec 8.2 inverse, libaom `od_ec_enc` shape), CDF adaptation shared with `crate::symbol::adapt_cdf` |
 | `cost.rs` | symbol costs in 1/512 bit from the current CDFs |
 | `fdct.rs` | forward transforms for the intra sets: DCT 4..64, ADST 4..16, identity 4..16, in `i32` (the scalar tier and oracle of `simd::ftx`; the module doc has the shifts, range and error bound) |
@@ -266,8 +291,9 @@ catch it.
 
 - `seq_profile` 0 (Main) for 4:2:0 and monochrome, 1 (High) for 4:4:4, 2 only if 4:2:2 or 12-bit
   is ever enabled.
-- `seq_level_idx` is the lowest level whose limits (picture size, width, height) hold for the
-  frame; above level 6.3 it is 31 (no level). A 12 MP image is level 6.0, outside the AVIF
+- With `video: None`, `seq_level_idx` is the lowest level whose limits (picture size, width,
+  height) hold for the frame; above level 6.3 it is 31 (no level). With `video: Some`, it is
+  `choose_level` of the size, timing and tile layout, or `LevelLimit` instead of 31. A 12 MP image is level 6.0, outside the AVIF
   Baseline profile (level 5.1); the encoder writes one frame with tiles, not an AVIF grid. A grid
   writer is a later option if a target decoder refuses large levels.
 - The AVIF file (av1C, ispe, pixi, colr, alpha auxiliary item) is written by isobmff-rs, which

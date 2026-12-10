@@ -18,6 +18,8 @@ pub(crate) struct SeqParams {
     pub layout: Layout,
     pub color: ColorInfo,
     pub still_picture: bool,
+    /// The `seq_level_idx` to write (`seq_tier` 0); `None`: [`level_for`] of the size.
+    pub level: Option<u8>,
 }
 
 /// Uniform tile spacing, as the two `increment_tile_*_log2` runs of spec 5.9.15.
@@ -67,23 +69,30 @@ pub(crate) fn check_color(layout: Layout, c: &ColorInfo) -> Result<(), Error> {
     Ok(())
 }
 
-/// The defined levels of spec Annex A table A.1 (2.0 to 6.3): `(seq_level_idx, MaxPicSize,
-/// MaxHSize, MaxVSize, MaxTiles, MaxTileCols)`, with `seq_level_idx` `(major - 2) * 4 + minor`.
-const LEVELS: [(u8, u64, u32, u32, u32, u32); 14] = [
-    (0, 147_456, 2048, 1152, 8, 4),
-    (1, 278_784, 2816, 1584, 8, 4),
-    (4, 665_856, 4352, 2448, 16, 6),
-    (5, 1_065_024, 5504, 3096, 16, 6),
-    (8, 2_359_296, 6144, 3456, 32, 8),
-    (9, 2_359_296, 6144, 3456, 32, 8),
-    (12, 8_912_896, 8192, 4352, 64, 8),
-    (13, 8_912_896, 8192, 4352, 64, 8),
-    (14, 8_912_896, 8192, 4352, 64, 8),
-    (15, 8_912_896, 8192, 4352, 64, 8),
-    (16, 35_651_584, 16384, 8704, 128, 16),
-    (17, 35_651_584, 16384, 8704, 128, 16),
-    (18, 35_651_584, 16384, 8704, 128, 16),
-    (19, 35_651_584, 16384, 8704, 128, 16),
+/// One level of spec Annex A table A.1: `(seq_level_idx, MaxPicSize,
+/// MaxHSize, MaxVSize, MaxTiles, MaxTileCols, MaxDisplayRate, MaxDecodeRate, MaxHeaderRate)`,
+/// with `seq_level_idx` `(major - 2) * 4 + minor`. The rates (samples or headers per second)
+/// equal libaom's `av1_level_defs` (`av1/encoder/level.c`) and ffmpeg's
+/// `libavcodec/av1_levels.c`.
+type LevelRow = (u8, u64, u32, u32, u32, u32, u64, u64, u32);
+
+/// The defined levels, 2.0 to 6.3.
+#[rustfmt::skip]
+const LEVELS: [LevelRow; 14] = [
+    (0, 147_456, 2048, 1152, 8, 4, 4_423_680, 5_529_600, 150),
+    (1, 278_784, 2816, 1584, 8, 4, 8_363_520, 10_454_400, 150),
+    (4, 665_856, 4352, 2448, 16, 6, 19_975_680, 24_969_600, 150),
+    (5, 1_065_024, 5504, 3096, 16, 6, 31_950_720, 39_938_400, 150),
+    (8, 2_359_296, 6144, 3456, 32, 8, 70_778_880, 77_856_768, 300),
+    (9, 2_359_296, 6144, 3456, 32, 8, 141_557_760, 155_713_536, 300),
+    (12, 8_912_896, 8192, 4352, 64, 8, 267_386_880, 273_715_200, 300),
+    (13, 8_912_896, 8192, 4352, 64, 8, 534_773_760, 547_430_400, 300),
+    (14, 8_912_896, 8192, 4352, 64, 8, 1_069_547_520, 1_094_860_800, 300),
+    (15, 8_912_896, 8192, 4352, 64, 8, 1_069_547_520, 1_176_502_272, 300),
+    (16, 35_651_584, 16384, 8704, 128, 16, 1_069_547_520, 1_176_502_272, 300),
+    (17, 35_651_584, 16384, 8704, 128, 16, 2_139_095_040, 2_189_721_600, 300),
+    (18, 35_651_584, 16384, 8704, 128, 16, 4_278_190_080, 4_379_443_200, 300),
+    (19, 35_651_584, 16384, 8704, 128, 16, 4_278_190_080, 4_706_009_088, 300),
 ];
 
 /// The lowest defined level whose `MaxPicSize`, `MaxHSize` and `MaxVSize` hold, as
@@ -101,6 +110,85 @@ fn level_tile_limits(level: u8) -> Option<(u32, u32)> {
     LEVELS.iter().find(|l| l.0 == level).map(|l| (l.4, l.5))
 }
 
+/// One direction of a uniform tile layout (spec 5.9.15) over `size` samples: `(tile count,
+/// samples of the first tile, samples of the last)`; only the last tile is cropped.
+fn tile_span(size: u32, log2: u8) -> (u32, u32, u32) {
+    let sb = size.div_ceil(64);
+    let side = sb
+        .div_ceil(1u32.checked_shl(u32::from(log2)).unwrap_or(u32::MAX))
+        .max(1);
+    let n = sb.div_ceil(side);
+    let first = side.saturating_mul(64).min(size);
+    let before_last = n.saturating_sub(1).saturating_mul(side).saturating_mul(64);
+    (n, first, size.saturating_sub(before_last))
+}
+
+/// The lowest level from 2.0, Main tier, whose Annex A limits hold for a video of `width` x
+/// `height` frames (both in 1..=65536) coded with the tile layout `t`, with `ts` ticks per
+/// second, `g_min` the smallest presentation gap in ticks (`None` below 2 frames) and `s_max`
+/// the most frames in any window `(p - ts, p]` ending on a frame: the checks
+/// `crate::choose_level` lists. `TileWidth` is without superres (`SuperresDenom` 8), and
+/// `TemporalParallelNum` and `TemporalParallelDen` are taken as 1.
+///
+/// # Errors
+/// `InvalidInput` for `ts` 0 or a layout that fails [`tile_layout_in_spec`]; `LevelLimit` when
+/// no level up to 6.3 fits.
+pub(crate) fn level_for_rate(
+    width: u32,
+    height: u32,
+    ts: u32,
+    g_min: Option<u64>,
+    s_max: u32,
+    t: TileLayout,
+) -> Result<u8, Error> {
+    if ts == 0 {
+        return Err(Error::InvalidInput("timescale 0"));
+    }
+    if !tile_layout_in_spec(width, height, t) {
+        return Err(Error::InvalidInput("tile layout out of range"));
+    }
+    let pic = u128::from(width) * u128::from(height);
+    let (ts, s) = (u128::from(ts), u128::from(s_max));
+    let (cols, tile_w, last_w) = tile_span(width, t.cols_log2);
+    let (rows, tile_h, last_h) = tile_span(height, t.rows_log2);
+    let tiles = u128::from(cols) * u128::from(rows);
+    let tile_area = u128::from(tile_w) * u128::from(tile_h);
+    let tiles_ok = width >= 16
+        && height >= 16
+        && last_w >= 8
+        && last_h >= 8
+        && (cols == 1 || tile_w >= 64)
+        && u128::from(tile_w) <= MAX_TILE_WIDTH as u128
+        && tile_area <= MAX_TILE_AREA as u128
+        && tile_area * s <= 588_251_136;
+    if !tiles_ok {
+        return Err(Error::LevelLimit);
+    }
+    // Every product below is under 2^105 (u64 gap x 300 x a u32 rate), so u128 holds it.
+    LEVELS
+        .iter()
+        .find(|l| {
+            let (max_tiles, display, decode) = (u128::from(l.4), u128::from(l.6), u128::from(l.7));
+            let header = u128::from(l.8);
+            let gap_ok = g_min.is_none_or(|g| {
+                let g = u128::from(g);
+                pic * ts <= display * g
+                    && pic * ts <= decode * g
+                    && g * header * display >= ts * decode
+            });
+            pic <= u128::from(l.1)
+                && width <= l.2
+                && height <= l.3
+                && s <= header
+                && gap_ok
+                && tiles <= max_tiles
+                && cols <= l.5
+                && tiles * s <= max_tiles * 120
+        })
+        .map(|l| l.0)
+        .ok_or(Error::LevelLimit)
+}
+
 /// The checks every header writer runs first: width and height in 1..=65536 (16-bit
 /// `frame_*_minus_1`), bit depth 8 or 10, and [`check_color`].
 pub(crate) fn check_seq(p: &SeqParams) -> Result<(), Error> {
@@ -116,6 +204,11 @@ pub(crate) fn check_seq(p: &SeqParams) -> Result<(), Error> {
 /// `seq_profile`: 1 for 4:4:4, else 0 (8 and 10 bit).
 fn seq_profile(p: &SeqParams) -> u8 {
     u8::from(p.layout == Layout::Yuv444)
+}
+
+/// The `seq_level_idx` written for `p`: `p.level`, else [`level_for`] of the size.
+fn seq_level(p: &SeqParams) -> u8 {
+    p.level.unwrap_or_else(|| level_for(p.width, p.height))
 }
 
 /// Bits of `frame_width_minus_1`-style fields: `n` bits to hold `v`, at least 1.
@@ -162,7 +255,7 @@ pub(crate) fn sequence_header(p: &SeqParams) -> Result<Vec<u8>, Error> {
     check_seq(p)?;
     let mut w = BitWriter::new();
     let reduced = p.still_picture;
-    let level = u64::from(level_for(p.width, p.height));
+    let level = u64::from(seq_level(p));
     w.f(3, u64::from(seq_profile(p)));
     w.f(1, u64::from(p.still_picture));
     w.f(1, u64::from(reduced)); // reduced_still_picture_header
@@ -222,7 +315,7 @@ pub(crate) fn av1c(p: &SeqParams) -> Result<[u8; 4], Error> {
     };
     Ok([
         0x81,
-        (seq_profile(p) << 5) | level_for(p.width, p.height),
+        (seq_profile(p) << 5) | seq_level(p),
         (u8::from(p.bit_depth > 8) << 6) | (u8::from(mono) << 4) | (sub << 3) | (sub << 2) | csp,
         0,
     ])
@@ -260,17 +353,23 @@ fn tile_bounds(width: u32, height: u32) -> (u32, u32, u32, u32) {
     )
 }
 
+/// Whether `t` is within the `TileColsLog2` and `TileRowsLog2` bounds of spec 5.9.15 for a
+/// frame of `width` x `height`.
+fn tile_layout_in_spec(width: u32, height: u32, t: TileLayout) -> bool {
+    let (min_cols, max_cols, max_rows, min_tiles) = tile_bounds(width, height);
+    let (cols, rows) = (u32::from(t.cols_log2), u32::from(t.rows_log2));
+    (min_cols..=max_cols).contains(&cols)
+        && (min_tiles.saturating_sub(cols)..=max_rows).contains(&rows)
+}
+
 /// Whether `t` is a layout the decoder ends at exactly for a frame of `width` x `height`
 /// (spec 5.9.15), within the MaxTileCols and MaxTiles of the frame's level (Annex A). Both
 /// sizes are in 1..=65536 ([`check_seq`]).
 pub(crate) fn tile_layout_valid(width: u32, height: u32, t: TileLayout) -> bool {
-    let (min_cols, max_cols, max_rows, min_tiles) = tile_bounds(width, height);
-    let (cols, rows) = (u32::from(t.cols_log2), u32::from(t.rows_log2));
-    if !(min_cols..=max_cols).contains(&cols)
-        || !(min_tiles.saturating_sub(cols)..=max_rows).contains(&rows)
-    {
+    if !tile_layout_in_spec(width, height, t) {
         return false;
     }
+    let (cols, rows) = (u32::from(t.cols_log2), u32::from(t.rows_log2));
     let Some((max_tiles, max_tile_cols)) = level_tile_limits(level_for(width, height)) else {
         return true;
     };
@@ -482,6 +581,7 @@ mod tests {
                                 layout,
                                 color,
                                 still_picture,
+                                level: None,
                             });
                         }
                     }
@@ -553,6 +653,7 @@ mod tests {
                         layout,
                         color: colors(layout)[0],
                         still_picture,
+                        level: None,
                     };
                     let f = FrameParams {
                         base_q_idx: 100,
@@ -1005,5 +1106,161 @@ mod tests {
             }
         }
         assert_eq!(n, 108);
+    }
+
+    /// [`level_for_rate`] with the encoder's own tile layout.
+    fn rate_level(w: u32, h: u32, ts: u32, g_min: Option<u64>, s_max: u32) -> Result<u8, Error> {
+        level_for_rate(w, h, ts, g_min, s_max, tile_layout(w, h))
+    }
+
+    /// Golden vectors. 640x360 at 30 fps is 2.1 (6,912,000 samples/s within 8,363,520), at 60
+    /// fps 3.0; 1920x1080 at 30, 60, 120 and 240 fps is 4.0, 4.1, 5.0 and 5.1; 2160x1080 is
+    /// 4.0 at 30 and 4.1 at 60 (MaxPicSize 2,359,296); 2582x1080 at 60 is 5.0; 3840x2160 at 120
+    /// is 5.2. 640x360 at `ts` 6000 with frames 49 ticks apart is 4.0: 3.1 passes the display
+    /// rate (1,382,400,000 <= 1,565,585,280) but not the minimum presentation interval
+    /// (234,837,792,000 < 239,630,400,000). Frames 2 ticks apart at `ts` 600 fit no level (at
+    /// 5.2, 641,728,512,000 < 656,916,480,000), nor do 302 frames 1 tick apart (`s_max` 301 is
+    /// above every MaxHeaderRate), nor a duplicate presentation time. The display rate is
+    /// checked over the smallest gap only, not over 1 s: 2160x1060 at `ts` 1000, gap 33 and 31
+    /// frames in 1 s is 4.0 (2,289,600,000 <= 70,778,880 * 33), though 31 frames of it are
+    /// 70,977,600 samples, above 4.0's 70,778,880.
+    #[test]
+    fn level_for_rate_vectors() {
+        assert_eq!(rate_level(640, 360, 600, Some(20), 30), Ok(1));
+        assert_eq!(rate_level(640, 360, 600, Some(10), 60), Ok(4));
+        assert_eq!(rate_level(1920, 1080, 600, Some(20), 30), Ok(8));
+        assert_eq!(rate_level(1920, 1080, 600, Some(10), 60), Ok(9));
+        assert_eq!(rate_level(1920, 1080, 600, Some(5), 120), Ok(12));
+        assert_eq!(rate_level(1920, 1080, 2400, Some(10), 240), Ok(13));
+        assert_eq!(rate_level(2160, 1080, 600, Some(20), 30), Ok(8));
+        assert_eq!(rate_level(2160, 1080, 600, Some(10), 60), Ok(9));
+        assert_eq!(rate_level(2582, 1080, 600, Some(10), 60), Ok(12));
+        assert_eq!(rate_level(3840, 2160, 600, Some(5), 120), Ok(14));
+        assert_eq!(rate_level(640, 360, 6000, Some(49), 2), Ok(8));
+        assert_eq!(rate_level(2160, 1060, 1000, Some(33), 31), Ok(8));
+        let limit = Err(Error::LevelLimit);
+        assert_eq!(rate_level(640, 360, 600, Some(2), 2), limit);
+        assert_eq!(rate_level(1920, 1080, 600, Some(1), 301), limit);
+        assert_eq!(rate_level(640, 360, 600, Some(0), 2), limit);
+        // One frame: no gap, the level of the size.
+        assert_eq!(rate_level(640, 360, 600, None, 1), Ok(level_for(640, 360)));
+        assert_eq!(
+            rate_level(640, 360, 0, None, 1),
+            Err(Error::InvalidInput("timescale 0"))
+        );
+    }
+
+    /// Every level boundary: a picture of the level's MaxPicSize at exactly its MaxDisplayRate
+    /// (`ts` = MaxDisplayRate, frames W*H ticks apart, so `W*H*ts = MaxDisplayRate * g_min`,
+    /// with the `s_max` that spacing gives) gets the lowest level with that size and display
+    /// rate; one sample per second more (`ts + 1`) gets the next level with a higher display
+    /// rate, or `LevelLimit` above 6.2 (6.3 has 6.2's display rate).
+    #[test]
+    fn level_for_rate_boundaries() {
+        let limit = Err(Error::LevelLimit);
+        // (seq_level_idx, W, H, the level at the rate, the level one sample above)
+        type Case = (u8, u32, u32, Result<u8, Error>, Result<u8, Error>);
+        let cases: [Case; 14] = [
+            (0, 512, 288, Ok(0), Ok(1)),
+            (1, 704, 396, Ok(1), Ok(4)),
+            (4, 1088, 612, Ok(4), Ok(5)),
+            (5, 1376, 774, Ok(5), Ok(8)),
+            (8, 2048, 1152, Ok(8), Ok(9)),
+            (9, 2048, 1152, Ok(9), Ok(12)),
+            (12, 4096, 2176, Ok(12), Ok(13)),
+            (13, 4096, 2176, Ok(13), Ok(14)),
+            (14, 4096, 2176, Ok(14), Ok(17)),
+            (15, 4096, 2176, Ok(14), Ok(17)),
+            (16, 8192, 4352, Ok(16), Ok(17)),
+            (17, 8192, 4352, Ok(17), Ok(18)),
+            (18, 8192, 4352, Ok(18), limit),
+            (19, 8192, 4352, Ok(18), limit),
+        ];
+        for (level, w, h, at, above) in cases {
+            let l = LEVELS.iter().find(|l| l.0 == level).unwrap();
+            let pic = u64::from(w) * u64::from(h);
+            assert_eq!(pic, l.1, "{level}");
+            let ts = u32::try_from(l.6).unwrap();
+            let fps = u32::try_from(l.6 / pic).unwrap();
+            assert_eq!(u64::from(fps) * pic, l.6, "{level}");
+            assert_eq!(
+                rate_level(w, h, ts, Some(pic), fps),
+                at,
+                "{level} at the rate"
+            );
+            assert_eq!(
+                rate_level(w, h, ts + 1, Some(pic), fps + 1),
+                above,
+                "{level} above"
+            );
+        }
+    }
+
+    /// The tile checks never raise the level of the encoder's own layout: for every size
+    /// tried (16 or more each way) and frame count per second up to 300, with no gap given, the
+    /// level is the lowest whose size and MaxHeaderRate hold.
+    #[test]
+    fn level_for_rate_own_tiles() {
+        for w in [16u32, 65, 640, 1088, 1920, 2048, 4096, 4097, 8192, 16384] {
+            for h in [16u32, 64, 65, 360, 1080, 2176, 4352, 8704] {
+                for s in [1u32, 30, 60, 120, 150, 151, 240, 300] {
+                    let pic = u64::from(w) * u64::from(h);
+                    let want = LEVELS
+                        .iter()
+                        .find(|l| pic <= l.1 && w <= l.2 && h <= l.3 && s <= l.8)
+                        .map(|l| l.0)
+                        .ok_or(Error::LevelLimit);
+                    assert_eq!(rate_level(w, h, 600, None, s), want, "{w}x{h} {s}");
+                }
+            }
+        }
+    }
+
+    /// The tile checks with a given layout: a last tile column or row cropped below 8
+    /// samples, or a frame below 16, fits no level; 8 tiles at 150 frames per second need
+    /// MaxTiles 16 (3.0), at 120 MaxTiles 8 holds; more tiles than the size's level allows
+    /// raise the level; a layout spec 5.9.15 does not allow is `InvalidInput`.
+    #[test]
+    fn level_for_rate_tile_checks() {
+        let t = |cols_log2, rows_log2| TileLayout {
+            cols_log2,
+            rows_log2,
+        };
+        let limit = Err(Error::LevelLimit);
+        assert_eq!(level_for_rate(132, 64, 600, None, 1, t(1, 0)), limit);
+        assert_eq!(level_for_rate(136, 64, 600, None, 1, t(1, 0)), Ok(0));
+        assert_eq!(level_for_rate(64, 132, 600, None, 1, t(0, 1)), limit);
+        assert_eq!(level_for_rate(64, 136, 600, None, 1, t(0, 1)), Ok(0));
+        assert_eq!(level_for_rate(15, 64, 600, None, 1, t(0, 0)), limit);
+        assert_eq!(level_for_rate(64, 15, 600, None, 1, t(0, 0)), limit);
+        assert_eq!(level_for_rate(16, 16, 600, None, 1, t(0, 0)), Ok(0));
+        // 200x72 is 4x2 superblocks: (2, 1) is 8 tiles, the last column 8 wide.
+        assert_eq!(level_for_rate(200, 72, 600, None, 120, t(2, 1)), Ok(0));
+        assert_eq!(level_for_rate(200, 72, 600, None, 150, t(2, 1)), Ok(4));
+        // 640x360 in 5 x 3 tiles: above 2.1's MaxTiles 8, so 3.0 (MaxTiles 16).
+        assert_eq!(level_for_rate(640, 360, 600, Some(20), 30, t(3, 2)), Ok(4));
+        assert_eq!(
+            level_for_rate(64, 64, 600, None, 1, t(1, 0)),
+            Err(Error::InvalidInput("tile layout out of range"))
+        );
+        // The encoder's layout of 4096x769 ends in a tile row of 1 sample: no level.
+        assert_eq!(rate_level(4096, 769, 600, None, 1), limit);
+    }
+
+    /// A `level` given is written as `seq_level_idx` (tier 0) and in `av1C`, whatever the
+    /// size, in both sequence header forms.
+    #[test]
+    fn sequence_header_given_level() {
+        for p in cases() {
+            for level in [0u8, 9, 14] {
+                let q = SeqParams {
+                    level: Some(level),
+                    ..p
+                };
+                let s = SequenceHeader::parse(&sequence_header(&q).unwrap(), 0).unwrap();
+                assert_eq!((s.seq_level_idx[0], s.seq_tier[0]), (level, 0));
+                assert_eq!(av1c(&q).unwrap()[1] & 0x1f, level);
+            }
+        }
     }
 }

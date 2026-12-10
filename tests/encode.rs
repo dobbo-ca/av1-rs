@@ -4,8 +4,8 @@
 
 use av1::fuzzing::{DebugHooks, EncodeStats, encode_debug};
 use av1::{
-    ColorInfo, EncodeOptions, Error, Format, Image, Layout, Limits, Options, PlaneData, Speed,
-    encode,
+    ColorInfo, EncodeOptions, Encoded, Error, Format, Image, Layout, Limits, Options, PlaneData,
+    Speed, VideoTiming, choose_level, encode,
 };
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
@@ -951,4 +951,76 @@ fn same_bytes_every_cpu() {
     }
     let hex: Vec<String> = got.iter().map(|h| format!("{h:#018x}")).collect();
     assert_eq!(got, WANT, "hashes: [{}]", hex.join(", "));
+}
+
+/// With `video`, every frame of a stream gets the same sequence header OBU and `av1C`, at the
+/// level of the rate: 640x360 at 30 fps (`timescale` 600, gaps of 20 ticks) is 2.1, at 60 fps
+/// 3.0. One frame with no gap is the level of the size, so the bytes equal those without
+/// `video`. Frames 2 ticks apart fit no level, and `video` with `still_picture` is refused.
+/// `Speed::Fast`, to keep the test time down.
+#[test]
+fn video_level_same_sequence_header() {
+    let (w, h) = (640, 360);
+    let limits = Limits::default();
+    let cancel = AtomicBool::new(false);
+    let timing = |min_gap, max_frames_per_second| VideoTiming {
+        timescale: 600,
+        min_gap,
+        max_frames_per_second,
+    };
+    let opts = |video| EncodeOptions {
+        speed: Speed::Fast,
+        still_picture: false,
+        video,
+        ..EncodeOptions::default()
+    };
+    for (gap, fps, level) in [(20, 30, 1), (10, 60, 4)] {
+        let o = opts(Some(timing(Some(gap), fps)));
+        assert_eq!(
+            choose_level(w, h, &timing(Some(gap), fps), None, &limits),
+            Ok(level)
+        );
+        let frames: Vec<Encoded> = [3, 5, 7]
+            .iter()
+            .map(|&seed| {
+                let planes = photo(w, h, Layout::Yuv420, 8, seed);
+                let img = image(w, h, 8, Layout::Yuv420, &planes);
+                encode(&img, &o, &limits, &cancel).unwrap()
+            })
+            .collect();
+        for e in &frames {
+            assert_eq!(e.av1c[1] & 0x1f, level, "{fps} fps");
+            assert!(e.sample().starts_with(&e.sequence_header));
+            assert_eq!(e.sequence_header, frames[0].sequence_header, "{fps} fps");
+            assert_eq!(e.av1c, frames[0].av1c);
+        }
+        assert_ne!(frames[1].obus, frames[0].obus);
+    }
+    let planes = photo(w, h, Layout::Yuv420, 8, 3);
+    let img = image(w, h, 8, Layout::Yuv420, &planes);
+    let plain = encode(&img, &opts(None), &limits, &cancel).unwrap();
+    let one = encode(&img, &opts(Some(timing(None, 1))), &limits, &cancel).unwrap();
+    assert_eq!(one, plain);
+    let r = encode(&img, &opts(Some(timing(Some(2), 2))), &limits, &cancel);
+    assert_eq!(r, Err(Error::LevelLimit));
+    let still = EncodeOptions {
+        video: Some(timing(Some(20), 30)),
+        ..EncodeOptions::default()
+    };
+    assert_eq!(
+        encode(&img, &still, &limits, &cancel),
+        Err(Error::InvalidInput("video needs still_picture false"))
+    );
+    let small = Limits {
+        max_width: 639,
+        ..Limits::default()
+    };
+    assert_eq!(
+        choose_level(w, h, &timing(Some(20), 30), None, &small),
+        Err(Error::WidthLimit)
+    );
+    assert!(matches!(
+        choose_level(0, h, &timing(Some(20), 30), None, &limits),
+        Err(Error::InvalidInput(_))
+    ));
 }
