@@ -7,7 +7,8 @@ use std::arch::x86_64::*;
 use crate::consts::{SMOOTH_PRED, SMOOTH_V_PRED};
 use crate::predict::{Edge, OFF};
 use crate::simd::x86::{
-    load64_u8, load128_u8, load128_u16, load256_i32, store128_u16, store256_i32,
+    gather256_i32_clamp, load64_u8, load128_u8, load128_u16, load256_i32, store128_u16,
+    store256_i32,
 };
 
 /// `e[ k..k + 8 ]` (zero if not all in `e`; the callers stay inside).
@@ -185,6 +186,120 @@ pub(super) fn dr_z1(
             // Lanes with base + lane >= maxBaseX take AboveRow[ maxBaseX ].
             let over = _mm256_cmpgt_epi32(_mm256_add_epi32(_mm256_set1_epi32(base), lanes), last);
             st(d, _mm256_blendv_epi8(v, vfill, over));
+        }
+    }
+}
+
+/// `interp` of `predict::directional_ref` on 8 lanes: `Round2( e[ base ] * ( 32 - s ) +
+/// e[ base + 1 ] * s, 5 )` with `s = ( ( idx << up ) >> 1 ) & 0x1f`. `up` is the shift count
+/// (0 or 1) in the low lane. A `base` outside the edge reads a clamped entry; such lanes are
+/// discarded by the caller, and every kept lane is inside the edge, as in the oracle.
+#[inline]
+#[target_feature(enable = "avx2")]
+fn interp8(e: &Edge, idx: __m256i, base: __m256i, up: __m128i) -> __m256i {
+    let s = _mm256_and_si256(
+        _mm256_srai_epi32::<1>(_mm256_sll_epi32(idx, up)),
+        _mm256_set1_epi32(0x1f),
+    );
+    let b = _mm256_add_epi32(base, _mm256_set1_epi32(OFF as i32));
+    let a0 = gather256_i32_clamp(e, b);
+    let a1 = gather256_i32_clamp(e, _mm256_add_epi32(b, _mm256_set1_epi32(1)));
+    let v = _mm256_add_epi32(
+        _mm256_mullo_epi32(a0, _mm256_sub_epi32(_mm256_set1_epi32(32), s)),
+        _mm256_mullo_epi32(a1, s),
+    );
+    _mm256_srai_epi32::<5>(_mm256_add_epi32(v, _mm256_set1_epi32(16)))
+}
+
+/// Directional zone 1 with an upsampled above edge, zone 2 (91..=179) and zone 3 (> 180): the
+/// matching arms of `predict::directional_ref` (pAngle 90 and 180 are handled by the caller).
+/// Zone 2 takes the above part by contiguous loads when `upsample_above` is 0 (the weight is
+/// the same for the whole row) and gathers otherwise; the left part and zone 3 gather.
+#[target_feature(enable = "avx2")]
+pub(super) fn dr_gather(
+    px: &mut [u16],
+    stride: usize,
+    x: usize,
+    y: usize,
+    w: usize,
+    h: usize,
+    above: &Edge,
+    left: &Edge,
+    p_angle: i32,
+    dx: i32,
+    dy: i32,
+    ua: u32,
+    ul: u32,
+) {
+    let lanes = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
+    let one = _mm256_set1_epi32(1);
+    // ua and ul are 0 or 1.
+    let (ca, cl) = (
+        _mm_cvtsi32_si128((6 - ua) as i32),
+        _mm_cvtsi32_si128((6 - ul) as i32),
+    );
+    let (ha, hl) = (_mm_cvtsi32_si128(ua as i32), _mm_cvtsi32_si128(ul as i32));
+    let z1 = p_angle < 90;
+    let z2 = (91..180).contains(&p_angle);
+    let max_base_x = ((w + h - 1) as i32) << ua;
+    let fill = above.get(OFF + max_base_x as usize).copied().unwrap_or(0);
+    let vfill = _mm256_set1_epi32(fill);
+    let above_min = _mm256_set1_epi32(-(1 << ua) - 1);
+    for i in 0..h {
+        let ii = i as i32;
+        let row = &mut px[(y + i) * stride + x..][..w];
+        for (k, d) in row.chunks_mut(8).enumerate() {
+            let jv = _mm256_add_epi32(lanes, _mm256_set1_epi32(8 * k as i32));
+            let v = if z1 {
+                let idx = _mm256_set1_epi32((ii + 1) * dx);
+                let base = _mm256_add_epi32(_mm256_sra_epi32(idx, ca), _mm256_sll_epi32(jv, ha));
+                let over = _mm256_cmpgt_epi32(base, _mm256_set1_epi32(max_base_x - 1));
+                _mm256_blendv_epi8(interp8(above, idx, base, ha), vfill, over)
+            } else if z2 {
+                let c = -((ii + 1) * dx);
+                let ida = _mm256_add_epi32(_mm256_slli_epi32::<6>(jv), _mm256_set1_epi32(c));
+                let basea = _mm256_sra_epi32(ida, ca);
+                let use_a = _mm256_cmpgt_epi32(basea, above_min);
+                let full = (1i32 << d.len()) - 1;
+                let m = _mm256_movemask_ps(_mm256_castsi256_ps(use_a)) & full;
+                let mut v = _mm256_setzero_si256();
+                if m != 0 {
+                    // With ua 0, base = j + ( c >> 6 ) and the weight is ( c >> 1 ) & 0x1f for
+                    // every lane (64 * j does not reach bits 0..=5), so the reads are
+                    // contiguous. The lanes that use the above row are at least at OFF - 1.
+                    let b0 = (c >> 6) + 8 * k as i32 + OFF as i32;
+                    v = if ua == 0 && b0 >= 0 {
+                        let b = b0 as usize;
+                        let s = (c >> 1) & 0x1f;
+                        let t = _mm256_add_epi32(
+                            _mm256_mullo_epi32(ld(above, b), _mm256_set1_epi32(32 - s)),
+                            _mm256_mullo_epi32(ld(above, b + 1), _mm256_set1_epi32(s)),
+                        );
+                        _mm256_srai_epi32::<5>(_mm256_add_epi32(t, _mm256_set1_epi32(16)))
+                    } else {
+                        interp8(above, ida, basea, ha)
+                    };
+                }
+                if m != full {
+                    let idl = _mm256_sub_epi32(
+                        _mm256_set1_epi32(ii << 6),
+                        _mm256_mullo_epi32(_mm256_add_epi32(jv, one), _mm256_set1_epi32(dy)),
+                    );
+                    let basel = _mm256_sra_epi32(idl, cl);
+                    let lv = interp8(left, idl, basel, hl);
+                    v = if m == 0 {
+                        lv
+                    } else {
+                        _mm256_blendv_epi8(lv, v, use_a)
+                    };
+                }
+                v
+            } else {
+                let idx = _mm256_mullo_epi32(_mm256_add_epi32(jv, one), _mm256_set1_epi32(dy));
+                let base = _mm256_add_epi32(_mm256_sra_epi32(idx, cl), _mm256_set1_epi32(ii << ul));
+                interp8(left, idx, base, hl)
+            };
+            st(d, v);
         }
     }
 }
