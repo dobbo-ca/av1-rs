@@ -4,7 +4,7 @@
 //! it; [`coeff_cost`] walks the same syntax and sums the symbol costs instead.
 
 use super::cost::{MAX_COST, symbol_cost};
-use super::quantize::{dq_err, quantize, tdist};
+use super::quantize::{dq_err, tdist};
 use super::symbol::SymbolEncoder;
 use crate::cdf::CdfContext;
 use crate::consts::*;
@@ -15,6 +15,7 @@ use crate::ctx::{
 use crate::error::Error;
 use crate::recon::dq_shift;
 use crate::scan::get_scan;
+use crate::simd::quant::quantize;
 use crate::tables::{ADJUSTED_TX_SIZE, TX_HEIGHT, TX_HEIGHT_LOG2, TX_SIZE_SQR, TX_WIDTH_LOG2};
 
 /// What `coeffs( )` reads besides the levels: the contexts the caller derives from its above
@@ -643,7 +644,8 @@ pub(crate) fn quantize_rd(
     levels: &mut [u8; LEVELS_LEN],
 ) -> (usize, (u32, u8)) {
     let scan = get_scan(tx_sz, tx_type);
-    let eob_dz = quantize(coefs, out, dc_q, ac_q, tx_sz, scan);
+    let simd = crate::simd::best();
+    let eob_dz = quantize(simd, coefs, out, dc_q, ac_q, tx_sz, scan);
     let dz = coeff_cost(
         Some(tab),
         cdf,
@@ -663,7 +665,7 @@ pub(crate) fn quantize_rd(
     if rd_j(tdist(coefs, out, dc_q, ac_q, tx_sz, scan), rq.0, lambda) < j_dz {
         return (eob, rq);
     }
-    (quantize(coefs, out, dc_q, ac_q, tx_sz, scan), dz)
+    (quantize(simd, coefs, out, dc_q, ac_q, tx_sz, scan), dz)
 }
 
 #[cfg(test)]
@@ -1056,7 +1058,15 @@ mod tests {
                             rd_j(tdist(&coefs, out, q, q, tx_sz, scan), rate, lambda)
                         };
                         let mut dz = vec![0i32; scan.len()];
-                        let eob_dz = quantize(&coefs, &mut dz, q, q, tx_sz, scan);
+                        let eob_dz = quantize(
+                            crate::simd::Simd::scalar(),
+                            &coefs,
+                            &mut dz,
+                            q,
+                            q,
+                            tx_sz,
+                            scan,
+                        );
                         let j_dz = cost(&mut cdf, &dz, eob_dz);
                         let mut out = vec![0i32; scan.len()];
                         let (eob, _) = quantize_rd(

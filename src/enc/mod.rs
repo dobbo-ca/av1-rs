@@ -13,7 +13,7 @@ mod filters;
 mod headers;
 mod mode;
 mod partition;
-mod quantize;
+pub(crate) mod quantize;
 pub(crate) mod rdo;
 mod symbol;
 mod tile;

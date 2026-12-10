@@ -26,6 +26,7 @@ pub(crate) mod x86;
 
 pub(crate) mod ftx;
 pub(crate) mod itx;
+pub(crate) mod quant;
 pub(crate) mod satd;
 
 use std::sync::OnceLock;

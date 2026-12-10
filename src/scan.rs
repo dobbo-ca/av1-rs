@@ -454,15 +454,54 @@ mod tests {
             &DEFAULT_SCAN_4X4[..],
             &MCOL_SCAN_4X4,
             &MROW_SCAN_4X4,
+            &DEFAULT_SCAN_4X8,
+            &MCOL_SCAN_4X8,
+            &MROW_SCAN_4X8,
+            &DEFAULT_SCAN_8X4,
+            &MCOL_SCAN_8X4,
+            &MROW_SCAN_8X4,
+            &DEFAULT_SCAN_8X8,
+            &MCOL_SCAN_8X8,
+            &MROW_SCAN_8X8,
             &DEFAULT_SCAN_8X16,
+            &MCOL_SCAN_8X16,
+            &MROW_SCAN_8X16,
+            &DEFAULT_SCAN_16X8,
+            &MCOL_SCAN_16X8,
+            &MROW_SCAN_16X8,
+            &DEFAULT_SCAN_16X16,
+            &MCOL_SCAN_16X16,
             &MROW_SCAN_16X16,
             &DEFAULT_SCAN_16X32,
+            &DEFAULT_SCAN_32X16,
             &DEFAULT_SCAN_32X32,
+            &DEFAULT_SCAN_4X16,
+            &MCOL_SCAN_4X16,
+            &MROW_SCAN_4X16,
+            &DEFAULT_SCAN_16X4,
+            &MCOL_SCAN_16X4,
+            &MROW_SCAN_16X4,
             &DEFAULT_SCAN_8X32,
             &DEFAULT_SCAN_32X8,
-            &MCOL_SCAN_16X4,
         ] {
             assert!(is_permutation(s));
+        }
+    }
+
+    /// Every scan `get_scan` returns for a size and type is a permutation, of the whole coded
+    /// block (`min( w, 32 ) * min( h, 32 )`) except the 16x4 fallback of a 1D type on a size
+    /// without such a table. `simd::quant::quantize` runs a scan of the block's length in raster
+    /// order.
+    #[test]
+    fn get_scan_is_a_permutation_of_the_block() {
+        for tx_sz in 0..19 {
+            let n =
+                crate::tables::TX_WIDTH[tx_sz].min(32) * crate::tables::TX_HEIGHT[tx_sz].min(32);
+            for tx_type in 0..16 {
+                let s = get_scan(tx_sz, tx_type);
+                assert!(is_permutation(s), "tx {tx_sz} type {tx_type}");
+                assert!(s.len() == n || s.len() == 64, "tx {tx_sz} type {tx_type}");
+            }
         }
     }
 

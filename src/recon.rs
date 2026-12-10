@@ -130,9 +130,11 @@ pub(crate) fn reconstruct_region(
     let Some(d) = Dequant::new(p) else {
         return;
     };
-    for i in 0..rows {
-        for j in 0..cols {
-            scratch.dq[j * DQ_STRIDE + i] = d.coef(quant[i * tw + j], i * tw + j);
+    if !simd::quant::dequant(simd, &d, quant, tw, (rows, cols), &mut scratch.dq) {
+        for i in 0..rows {
+            for j in 0..cols {
+                scratch.dq[j * DQ_STRIDE + i] = d.coef(quant[i * tw + j], i * tw + j);
+            }
         }
     }
     transform_dq(px, stride, x, y, p, (rows, cols), scratch, simd);
@@ -152,12 +154,12 @@ pub(crate) fn dq_shift(tx_sz: usize) -> u32 {
 /// `dqDenom` shift of [`ReconParams`].
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Dequant {
-    dc_q: i64,
-    ac_q: i64,
+    pub(crate) dc_q: i64,
+    pub(crate) ac_q: i64,
     /// The quantizer matrix of the block from its first entry, when it applies.
-    qm: Option<&'static [u8]>,
-    dq_shift: u32,
-    lim: i64,
+    pub(crate) qm: Option<&'static [u8]>,
+    pub(crate) dq_shift: u32,
+    pub(crate) lim: i64,
 }
 
 impl Dequant {

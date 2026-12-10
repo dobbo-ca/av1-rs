@@ -6,7 +6,7 @@ use crate::recon::dq_shift;
 
 /// The rounding offset of intra blocks in 1/256 of the quantizer: about 1/3 (a dead zone
 /// below 2/3 of a step).
-const ROUND_INTRA_Q8: i64 = 85;
+pub(crate) const ROUND_INTRA_Q8: i64 = 85;
 
 /// Quantizes the `Dequant`-domain values `coefs` (layout of `Quant[ ]`, see
 /// `crate::enc::fdct::forward`) of a transform block of size `tx_sz` with the quantizers
