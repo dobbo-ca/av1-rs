@@ -523,8 +523,9 @@ impl<'a> TileEncoder<'a> {
             .take(if self.has_chroma { 3 } else { 1 })
         {
             // A searched block (`write` off) has the winner's reconstruction, contexts and
-            // `BlockDecoded` in place and its result in `done`: with the CDFs frozen, this
-            // pass would rebuild exactly that. U + V come as one result, taken at U.
+            // `BlockDecoded` in place and its result in `done` (with `RDOQ_FINAL`, those of the
+            // RDOQ pass of the winner), so it is not coded again. U + V come as one result,
+            // taken at U.
             let left = match plane {
                 0 => done.0,
                 1 => done.1,
@@ -1114,8 +1115,9 @@ impl<'a> TileEncoder<'a> {
             qindex: fh.get_qindex(true, 0, qindex),
             intra_dir,
         };
-        // RDOQ in the calls that write (and, with `RDOQ_SEARCH`, in the search at `Slow` and
-        // `Default`), kept only where it costs less than the dead zone.
+        // RDOQ in the calls that write, in the search's pass over each block's winner
+        // (`rdoq_search`, set by `RDOQ_FINAL`), and with `RDOQ_SEARCH` in every search call at
+        // `Slow` and `Default`; kept only where it costs less than the dead zone.
         let rdoq = write
             || self.rdoq_search
             || (RDOQ_SEARCH && matches!(self.speed, Speed::Slow | Speed::Default));
