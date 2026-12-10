@@ -13,7 +13,10 @@
 //! block codes `all_zero`).
 
 use super::blocks::Records;
-use super::coefw::{CoefCtx, CostTab, coeff_cost, write_coeffs};
+use super::coefw::{
+    CoefCtx, CostTab, RDOQ_FINAL, RDOQ_LAMBDA_SIXTEENTHS, RDOQ_SEARCH, coeff_cost, quantize_rd,
+    write_coeffs,
+};
 use super::cost::symbol_cost;
 use super::fdct;
 use super::mode::{self, PlaneMode};
@@ -111,6 +114,8 @@ pub(crate) struct TileEncoder<'a> {
     /// The luma transform blocks search their type (`crate::enc::txfm::search_type`) and store
     /// it in `tx_types`, instead of reading it from there.
     pub search_tx_types: bool,
+    /// `code_residual` runs RDOQ in the search calls too.
+    pub rdoq_search: bool,
 
     /// `AboveLevelContext[ plane ][ x4 ]`, as in `crate::tile::TileDecoder`.
     pub above_level_context: [Vec<u8>; 3],
@@ -246,6 +251,7 @@ impl<'a> TileEncoder<'a> {
             tx_size: TX_4X4,
             tx_types: [DCT_DCT as u8; MAX_TX_BLOCKS],
             search_tx_types: false,
+            rdoq_search: false,
             above_level_context,
             above_dc_context,
             left_level_context,
@@ -324,10 +330,10 @@ impl<'a> TileEncoder<'a> {
                 );
                 self.cdef_pending = true;
                 // The CDFs only adapt in the write pass, so the search of this superblock sees
-                // them as they are now; the replay pass does not search.
-                if self.replay.is_none() {
-                    self.rd.tab.build(&self.cdf);
-                }
+                // them as they are now. The replay pass does not search but RDOQ reads the table
+                // when it writes, so it is built there too: `cdef_idx` is a literal, so the
+                // CDFs at the start of each superblock are those of pass 1 and so is the table.
+                self.rd.tab.build(&self.cdf);
                 partition::encode_superblock(&mut self, r, c)?;
             }
             hook(sb_rows.fetch_add(1, Ordering::Relaxed).saturating_add(1));
@@ -517,8 +523,9 @@ impl<'a> TileEncoder<'a> {
             .take(if self.has_chroma { 3 } else { 1 })
         {
             // A searched block (`write` off) has the winner's reconstruction, contexts and
-            // `BlockDecoded` in place and its result in `done`: with the CDFs frozen, this
-            // pass would rebuild exactly that. U + V come as one result, taken at U.
+            // `BlockDecoded` in place and its result in `done` (with `RDOQ_FINAL`, those of the
+            // RDOQ pass of the winner), so it is not coded again. U + V come as one result,
+            // taken at U.
             let left = match plane {
                 0 => done.0,
                 1 => done.1,
@@ -655,6 +662,12 @@ impl<'a> TileEncoder<'a> {
             }
         }
         Ok((sse, rate))
+    }
+
+    /// Whether the search codes each block's winner once more with RDOQ ([`RDOQ_FINAL`] at
+    /// `Slow` and `Default`; not with `RDOQ_SEARCH`, where every search call has it).
+    pub(crate) fn rdoq_final(&self) -> bool {
+        RDOQ_FINAL && !RDOQ_SEARCH && matches!(self.speed, Speed::Slow | Speed::Default)
     }
 
     /// Leaves the state a non-trial `plane_pass` of `plane` (with `write` off) would leave after
@@ -1072,14 +1085,13 @@ impl<'a> TileEncoder<'a> {
         if !crate::simd::ftx::forward(simd, tx_type, tx_sz, bit_depth, resid, coefs, &mut rd.mid) {
             coefs.fill(0);
         }
-        // `quantize` writes every position of a scan, and a scan of `n` entries is a
-        // permutation of `0..n`; only a scan of another length (the 16x4 fallback of
-        // `get_scan` for a 1D type the size has no table for) leaves levels to clear.
+        // `quantize` (and `quantize_rd`) writes every position of a scan, and a scan of `n`
+        // entries is a permutation of `0..n`; only a scan of another length (the 16x4 fallback
+        // of `get_scan` for a 1D type the size has no table for) leaves levels to clear.
         let scan = get_scan(tx_sz, tx_type);
         if scan.len() != n {
             quant.fill(0);
         }
-        let eob = quantize(coefs, quant, p.dc_q, p.ac_q, tx_sz, scan);
 
         let (x4, y4, w4, h4) = (start_x >> 2, start_y >> 2, w >> 2, h >> 2);
         let max_x4 = self.fs.mi_cols >> sub_x;
@@ -1103,17 +1115,46 @@ impl<'a> TileEncoder<'a> {
             qindex: fh.get_qindex(true, 0, qindex),
             intra_dir,
         };
-        let (rate, mut word) = coeff_cost(
-            (!write).then_some(&rd.tab),
-            &mut self.cdf,
-            &cc,
-            quant,
-            eob,
-            tx_sz,
-            tx_type,
-            plane,
-            levels,
-        );
+        // RDOQ in the calls that write, in the search's pass over each block's winner
+        // (`rdoq_search`, set by `RDOQ_FINAL`), and with `RDOQ_SEARCH` in every search call at
+        // `Slow` and `Default`; kept only where it costs less than the dead zone.
+        let rdoq = write
+            || self.rdoq_search
+            || (RDOQ_SEARCH && matches!(self.speed, Speed::Slow | Speed::Default));
+        let (eob, kept) = if rdoq {
+            let lambda = self.lambda.saturating_mul(RDOQ_LAMBDA_SIXTEENTHS) / 16;
+            let (eob, kept) = quantize_rd(
+                &rd.tab,
+                &mut self.cdf,
+                &cc,
+                coefs,
+                quant,
+                p.dc_q,
+                p.ac_q,
+                tx_sz,
+                tx_type,
+                plane,
+                lambda,
+                levels,
+            );
+            (eob, Some(kept))
+        } else {
+            (quantize(coefs, quant, p.dc_q, p.ac_q, tx_sz, scan), None)
+        };
+        let (rate, mut word) = match kept {
+            Some(kept) if !write => kept,
+            _ => coeff_cost(
+                (!write).then_some(&rd.tab),
+                &mut self.cdf,
+                &cc,
+                quant,
+                eob,
+                tx_sz,
+                tx_type,
+                plane,
+                levels,
+            ),
+        };
         if write {
             let n = eob.saturating_mul(LEVEL_SYMBOLS).saturating_add(16);
             let ledger = std::sync::Arc::clone(&self.fs.ledger);

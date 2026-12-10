@@ -119,10 +119,10 @@ Modules (`src/enc/`):
 | `symbol.rs` | range encoder (spec 8.2 inverse, libaom `od_ec_enc` shape), CDF adaptation shared with `crate::symbol::adapt_cdf` |
 | `cost.rs` | symbol costs in 1/512 bit from the current CDFs |
 | `fdct.rs` | forward transforms for the intra sets: DCT 4..64, ADST 4..16, identity 4..16, in `i32` (the scalar tier and oracle of `simd::ftx`; the module doc has the shifts, range and error bound) |
-| `quantize.rs` | quantization with rounding offsets; later trellis (RDOQ) |
+| `quantize.rs` | dead-zone quantization, and the transform-domain distortion RDOQ uses (RDOQ itself is in `coefw.rs`) |
 | `rdo.rs` | lambda from qindex, RD cost `D + lambda * R` in integers |
 | `partition.rs`, `mode.rs`, `txfm.rs` | the searches |
-| `coefw.rs` | coefficient syntax writer (inverse of `crate::coef`), and the rate of a block; the search reads the level symbol costs from a table built once per superblock from the frozen CDFs (`CostTab`), the write pass uses live `symbol_cost` |
+| `coefw.rs` | coefficient syntax writer (inverse of `crate::coef`), RDOQ, and the rate of a block; the search and RDOQ read the level symbol costs from a table built once per superblock from the frozen CDFs (`CostTab`), the rate of the written levels uses live `symbol_cost` |
 | `filters.rs` | deblock level and CDEF strength searches |
 
 Outside `src/enc/`: `src/ctx.rs` holds the context derivations moved out of the decoder's
@@ -149,7 +149,7 @@ catch it.
   search stops at a deeper depth that does not gain at least 2% on the depth before it); the transform types of the intra set that
   `get_tx_set` (spec 5.11.48) gives for each size (TX_SET_INTRA_1, TX_SET_INTRA_2, or DCT only
   when the size squared up is 32 or more; flipADST is never an intra type; reduced_tx_set off); one base qindex, delta-q for chroma from a table; deblocking and CDEF with
-  searched strengths. Loop restoration, RDOQ, palette, filter intra and quantizer matrices come
+  searched strengths; RDOQ (below). Loop restoration, palette, filter intra and quantizer matrices come
   after the quality and speed gates show where they pay.
 - **Quality knob.** `quality` maps to `base_q_idx` by a table per bit depth and layout. The default value
   is the lowest-rate setting whose SSIMULACRA2 on the corpus is >= 80 at the 5th percentile
@@ -171,6 +171,28 @@ catch it.
 - **Partition early exits.** At `Default`, `Quick` and `Slow` (not `Fast`) a partition trial stops once
   its cost so far cannot win, which does not change the result. At `Default` and `Quick` only (the
   gated search), a colour block whose whole-block cost is low per sample skips every other partition.
+- **RDOQ.** `coefw::rdoq` walks the scan from the last nonzero nearest level back to the first
+  position and keeps, at each position, the cheapest of the nearest level, the level below it and
+  (for small levels) 0. The rate is exact for the position's own symbols, since every neighbour its
+  contexts read is decided first. In the same walk it tries each nonzero position, and the
+  all-zero block, as a new end of block. The distortion is in the transform domain: the squared
+  error in the domain of `|c| << dqShift` is 64 times the squared error in samples for every
+  transform size (`quantize::tdist`; the `tdist_scale` test checks it over all sizes together). The pixel distortion that
+  `code_residual` returns is unchanged. A guard (`coefw::quantize_rd`) costs both the dead-zone
+  levels and the RDOQ levels exactly, with the superblock's cost table, and keeps the cheaper.
+  It runs in the calls that write the block, at every speed. At `Slow` and `Default` the search
+  also codes each block's winner once more with it (`RDOQ_FINAL`): the winning luma transforms
+  in `txfm::search_tx`, then the winning U and V modes in `mode::search_chroma`, as trials whose
+  state is kept. That pass's cost and reconstruction are the block's search result, so the
+  partition comparison and the neighbours of later blocks see RDOQ levels, while the mode and
+  transform ranking still uses dead-zone levels. Pass 2 builds the cost table too, so it writes
+  the same levels as pass 1.
+  Knobs in `coefw.rs`: `RDOQ_FINAL` turns that final pass on or off (off: only the write calls
+  use RDOQ); `RDOQ_FINAL_TYPES` makes its luma pass search the transform types again;
+  `RDOQ_SEARCH` runs RDOQ in every search call at `Slow` and `Default` (and turns the final
+  pass off, since every call has it);
+  `RDOQ_LAMBDA_SIXTEENTHS` is its lambda in 1/16 of the search's; `RDOQ_ZERO_MAX` is the
+  largest level it also tries as 0; `RDOQ_TRIM` turns the end-of-block trimming on or off.
 
 ## Verification
 

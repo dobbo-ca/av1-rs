@@ -130,7 +130,9 @@ const DEFAULT_QUALITY: u8 = 85;
 /// `base_q_idx` at `DEFAULT_QUALITY`, per bit depth (8, 10) and layout (4:2:0, 4:4:4, Mono),
 /// from the same sweep: 2 to 3 below the qindex at which the 5th percentile crossed
 /// SSIMULACRA2 80 (colour) or alpha PSNR 45 dB (`Mono`), interpolated between the swept values.
-const DEFAULT_Q_IDX: [[u8; 3]; 2] = [[45, 55, 27], [51, 57, 37]];
+/// 10-bit 4:4:4 is 3 lower (57 before RDOQ), which keeps its 5th percentile at or above the
+/// lowest group's of the encoder before RDOQ.
+const DEFAULT_Q_IDX: [[u8; 3]; 2] = [[45, 55, 27], [51, 54, 37]];
 
 /// `base_q_idx` of `quality` (0..=100) for the bit depth and layout: 255 at 0, the
 /// `DEFAULT_Q_IDX` entry at `DEFAULT_QUALITY`, 1 at 100, linear in between.
@@ -397,6 +399,8 @@ pub(crate) fn encode_frame(
             let mut te = TileEncoder::new(row, col, &frame_cdf, &mut fs, &fh, &seq, img)?;
             te.steps = std::mem::take(&mut out.3.list);
             te.replay = Some(0);
+            // As in pass 1, so whatever the write path reads of the speed matches.
+            te.speed = opts.speed;
             let (bytes, charged, _, _) = te.encode_tile(cancel, None, None, &sb_rows)?;
             ledger.release(out.1);
             (out.0, out.1) = (bytes, charged);

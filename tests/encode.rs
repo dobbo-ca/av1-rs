@@ -152,9 +152,12 @@ const STRUCTURED: [(&str, Gen); 5] = [
 ];
 
 /// On the structured images, the RD cost (`EncodeStats::rd_cost`, the same lambda) of the mode
-/// search is at most 1.01 times that of the fixed `DC_PRED` decisions on every image (the
-/// fixed choice is one of the candidates; the 1% allows for the CDFs adapting along a
-/// different path) and below 0.9 times on the sum. Both round trip exactly. The fixed
+/// search is at most 1.02 times that of the fixed `DC_PRED` decisions on every image (the
+/// fixed choice is one of the candidates; the 2% allows for the CDFs adapting along a
+/// different path, and for the mode trials ranking on dead-zone levels while only each
+/// block's winner and the write pass are coded with RDOQ; 1.015 on the 8-bit 4:2:0 gradient
+/// when only the write pass had RDOQ) and below 0.9 times on the sum. Both round trip exactly.
+/// The fixed
 /// decisions keep the largest transform and `DCT_DCT`; the partition is searched in both
 /// (measured 0.27 on the sum; 0.915 before the partition and transform search, when only the
 /// 64x64 transform existed and sharp edges left error no mode removed).
@@ -179,7 +182,7 @@ fn rd_cost_drops() {
             let ratio = rd.rd_cost as f64 / fixed.rd_cost as f64;
             ratios.push(format!("{what}: {ratio:.3}"));
             assert!(
-                u128::from(rd.rd_cost) * 100 <= u128::from(fixed.rd_cost) * 101,
+                u128::from(rd.rd_cost) * 100 <= u128::from(fixed.rd_cost) * 102,
                 "{what}: RD {} fixed {} ({ratio:.3}); {ratios:?}",
                 rd.rd_cost,
                 fixed.rd_cost
@@ -924,12 +927,12 @@ fn fnv1a(b: &[u8]) -> u64 {
 #[test]
 fn same_bytes_every_cpu() {
     const WANT: [u64; 6] = [
-        0x64be_a6e4_42e1_3ae8,
-        0x3d39_8946_f44a_0a28,
-        0xf267_a4f7_c075_fed0,
-        0xf732_19b2_b443_9b9b,
-        0x8118_37a6_c444_c75a,
-        0x7e02_95d6_bc35_4b56,
+        0xa8cc_0bf7_f135_5143,
+        0x0bb3_f3df_add6_8a3a,
+        0xaf35_c9ee_6339_7c92,
+        0xda1f_f06d_390b_c1a3,
+        0x7ba4_d04d_bdc3_bb8e,
+        0x47a3_405a_c7b3_d5d5,
     ];
     let mut got = Vec::new();
     for layout in LAYOUTS {

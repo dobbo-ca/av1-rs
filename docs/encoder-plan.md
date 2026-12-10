@@ -546,7 +546,7 @@ As built (deviations and choices the text above leaves open):
 - The quality map is piecewise linear with one knee: 255 at 0, `DEFAULT_Q_IDX[bd][layout]` at
   `DEFAULT_QUALITY`, 1 at 100. The default (85) was found with the old map `255 - 254 * quality
   / 100` for every bit depth and layout (8-bit 4:2:0 was the last to reach p5 80, at 85; the
-  others at 80). The knee qindex per bit depth and layout (8 bit: 45, 55, 27; 10 bit: 51, 57,
+  others at 80). The knee qindex per bit depth and layout (8 bit: 45, 55, 27; 10 bit: 51, 57 (54 since RDOQ, #120),
   37 for 4:2:0, 4:4:4, `Mono`) is 2 to 3 below the qindex at which p5 crossed the bar in that
   sweep, interpolated between the swept values. With the tables, 85 passes every bar and 80
   fails every colour bar, so 85 is still the lowest default in steps of 5.
@@ -832,6 +832,52 @@ same runner for both builds, bytes identical on every photograph):
 |---|---|---|---|---|
 | `Default` | EPYC 7763 1.286 (63.01 s to 49.02 s) | EPYC 9V74 1.239 (21.77 s to 17.58 s) | Neoverse N2 1.058 | Neoverse N2 1.050 |
 | `Quick` | Xeon 8370C 1.101 (39.91 s to 36.25 s) | Xeon 6975P 1.311 (14.08 s to 10.75 s) | Neoverse V3 1.045 | Neoverse N2 1.035 |
+
+#### RDOQ sweep (#120)
+
+RDOQ changes bytes, so it was chosen by a sweep against 2cb21de rather than the 1% rule. To
+merge, a variant had to pass every floor, give no group a 5th percentile below the base's
+lowest (80.90, 10-bit 4:4:4), lower the bytes mean, and keep `Quick` at least 1.2 times faster
+than `Default`. Speed was a cost, not a gate.
+
+Variants (knobs in `coefw.rs` and `DEFAULT_Q_IDX`):
+
+- V1: RDOQ in the write pass only.
+- V2: V1 with lambda times 1.5.
+- V3: RDOQ in every search call at `Slow` and `Default`.
+- V4: V1 with zeroing only for level 1 and no eob trimming.
+- V5a: V1, plus one more pass of the search over each block's winning luma transforms and
+  chroma modes with RDOQ (`RDOQ_FINAL`).
+- V5b: V5a, and that pass searches the transform types again.
+- "+q": 10-bit 4:4:4 `DEFAULT_Q_IDX` 57 to 54.
+
+"Equal score" is the change in bits at the same median SSIMULACRA2. Log(bits/px) is
+interpolated in the score over the quality job's sweep (settings 60 to 90), then averaged over
+the score range that both encodes share. Groups are given in the order 8-bit 4:2:0 / 8-bit
+4:4:4 / 10-bit 4:2:0 / 10-bit 4:4:4. "Default q" is the enc-bench bytes of the 8-bit
+photographs at the default quality. The time ratio is base / this at `Default`.
+
+| Variant | Bits at equal score | p5 at the default quality | Default q bytes, mean | Time at `Default` | Result |
+|---|---|---|---|---|---|
+| base | - | 81.05 / 81.09 / 81.58 / 80.90 | - | 1 | - |
+| V1 | +0.87 / -0.52 / -1.33 / -4.80% | 81.38 / 80.91 / 81.46 / 80.63 | -0.13% | EPYC 7763 0.965 | rejected: new lowest p5, almost no gain |
+| V2 | +5.37 / +2.13 / +0.63 / -4.46% | 79.93 / 79.59 / 79.50 / 78.08 | -5.27% | EPYC 7763 0.968 | rejected: every floor fails |
+| V3 | -1.65 / -3.56 / -4.10 / -7.60% | 81.50 / 81.06 / 81.63 / 80.53 | -2.30% | EPYC 9V45 0.493 | rejected: new lowest p5 |
+| V4 | +1.32 / +1.18 / +0.92 / +0.07% | 81.41 / 81.10 / 81.65 / 80.90 | +2.19% | EPYC 7763 0.966 | rejected: bytes up |
+| V3+q | -1.65 / -3.56 / -4.10 / -7.82% | 81.50 / 81.06 / 81.63 / 81.73 | -2.30% | EPYC 9V74 0.499 | passes; twice the `Default` time |
+| V5a | -1.13 / -3.23 / -3.70 / -6.57% | 81.47 / 81.31 / 81.72 / 80.53 | -1.50% | EPYC 9V45 0.800 | rejected: new lowest p5 |
+| V5a+q | -1.13 / -3.23 / -3.70 / -6.93% | 81.47 / 81.31 / 81.72 / 81.67 | -1.50% | EPYC 7763 0.854 | **taken** |
+| V5b | -1.21 / -2.74 / -4.27 / -7.03% | 81.38 / 81.22 / 81.62 / 80.65 | -1.77% | Xeon 6975P 0.693 | rejected: new lowest p5, 1.4 times the time |
+
+Every variant passes the alpha floor: its p5 is 45.09 dB or more at 8 and 10 bit, against a
+bar of 45. Quick always has write-pass RDOQ only, so its bytes are -0.43% and its time is 0.93
+to 0.98 of the base in every variant.
+
+V5a+q gets 70 to 90% of the V3 gain at equal score for about a sixth of V3's extra time. Its
+default-q rows are -4.29 / -3.46 / -7.12 / -0.74 / +1.36%. At the default quality, 10-bit
+4:4:4 uses 2.2% more bits/px (1.799 to 1.839), because the retune raised its quality; at
+equal score it uses 6.9% fewer. Its ours / aomenc ratio at the same score is 0.948 / 0.927 /
+0.953 / 0.931, against the base's 0.961 / 0.955 / 0.979 / 0.993.
 
 ### Task 12: Fuzz target and docs
 

@@ -509,7 +509,7 @@ mod tests {
     use super::*;
     use crate::consts::*;
     use crate::ctx::{TX_TYPE_INTRA_INV_SET1, TX_TYPE_INTRA_INV_SET2, get_tx_set};
-    use crate::enc::quantize::quantize;
+    use crate::enc::quantize::{quantize, tdist};
     use crate::recon::{ItxScratch, ReconParams, reconstruct};
     use crate::scan::get_scan;
     use crate::simd::ftx;
@@ -784,5 +784,65 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The squared error of the reconstruction in samples is `tdist / 64` (RDOQ's distortion
+    /// scale) within 5% over every size and intra type, quantized at q = 120. A 64-point size
+    /// gets a smooth source, as in `forward_inverse_round_trip`, since `tdist` does not see the
+    /// frequencies it drops.
+    #[test]
+    fn tdist_scale() {
+        const Q: i32 = 120;
+        let mut rng = XorShift(0x7d15);
+        let mut mid = [0i32; MID_LEN];
+        let mut scratch = ItxScratch::new();
+        let simd = crate::simd::best();
+        let (mut pixel, mut tdist_sum) = (0u64, 0u64);
+        for tx_sz in 0..TX_SIZES_ALL {
+            let (w, h) = (TX_WIDTH[tx_sz], TX_HEIGHT[tx_sz]);
+            let (tw, th) = (w.min(32), h.min(32));
+            for &tx_type in intra_types(tx_sz) {
+                let scan = get_scan(tx_sz, tx_type);
+                for _ in 0..20 {
+                    let src: Vec<i32> = if w == 64 || h == 64 {
+                        let mut q = vec![0i32; tw * th];
+                        for v in q.iter_mut().take(8 * tw) {
+                            *v = (rng.next_u32() % 801) as i32 - 400;
+                        }
+                        let mut px = vec![128u16; w * h];
+                        let p = params(tx_sz, tx_type, 8);
+                        reconstruct(&mut px, w, 0, 0, &p, &q, &mut scratch, simd);
+                        px.iter().map(|&v| i32::from(v)).collect()
+                    } else {
+                        (0..w * h)
+                            .map(|_| 48 + (rng.next_u32() % 161) as i32)
+                            .collect()
+                    };
+                    let resid: Vec<i32> = src.iter().map(|&s| s - 128).collect();
+                    let mut coefs = vec![0i32; tw * th];
+                    ftx::forward(simd, tx_type, tx_sz, 8, &resid, &mut coefs, &mut mid);
+                    let mut quant = vec![0i32; tw * th];
+                    quantize(&coefs, &mut quant, Q, Q, tx_sz, scan);
+                    tdist_sum += tdist(&coefs, &quant, Q, Q, tx_sz, scan);
+                    let mut px = vec![128u16; w * h];
+                    let p = ReconParams {
+                        dc_q: Q,
+                        ac_q: Q,
+                        ..params(tx_sz, tx_type, 8)
+                    };
+                    reconstruct(&mut px, w, 0, 0, &p, &quant, &mut scratch, simd);
+                    for (&r, &s) in px.iter().zip(&src) {
+                        let d = (i32::from(r) - s).unsigned_abs();
+                        pixel += u64::from(d * d);
+                    }
+                }
+            }
+        }
+        let scaled = tdist_sum / 64;
+        println!("pixel SSE {pixel}, tdist / 64 {scaled}");
+        assert!(
+            pixel * 100 >= scaled * 95 && pixel * 100 <= scaled * 105,
+            "pixel SSE {pixel}, tdist / 64 {scaled}"
+        );
     }
 }
