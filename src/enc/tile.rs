@@ -1002,13 +1002,30 @@ impl<'a> TileEncoder<'a> {
         if start_x + w > pw || start_y + h > ph {
             resid.fill(0);
         }
-        for (i, row) in resid
-            .chunks_exact_mut(w)
-            .take(h.min(ph.saturating_sub(start_y)))
-            .enumerate()
-        {
+        let rows = h.min(ph.saturating_sub(start_y));
+        let n = w.min(pw.saturating_sub(start_x));
+        let (s, p) = (
+            src.get(start_y * src_stride + start_x..)
+                .unwrap_or_default(),
+            fp.px
+                .get(start_y * fp.stride + start_x..)
+                .unwrap_or_default(),
+        );
+        // A block not clipped on the right has a row length known at compile time.
+        let fast = n == w
+            && match w {
+                4 => sub_rows::<4>(resid, s, src_stride, p, fp.stride, rows),
+                8 => sub_rows::<8>(resid, s, src_stride, p, fp.stride, rows),
+                16 => sub_rows::<16>(resid, s, src_stride, p, fp.stride, rows),
+                32 => sub_rows::<32>(resid, s, src_stride, p, fp.stride, rows),
+                64 => sub_rows::<64>(resid, s, src_stride, p, fp.stride, rows),
+                _ => false,
+            };
+        if fast {
+            return Ok(());
+        }
+        for (i, row) in resid.chunks_exact_mut(w).take(rows).enumerate() {
             let y = start_y + i;
-            let n = w.min(pw.saturating_sub(start_x));
             let (p0, s0) = (y * fp.stride + start_x, y * src_stride + start_x);
             if let (Some(p), Some(s), Some(row)) =
                 (fp.px.get(p0..p0 + n), src.get(s0..s0 + n), row.get_mut(..n))
@@ -1246,5 +1263,85 @@ pub(crate) fn copy_rect<T: Copy>(
         if let (Some(d), Some(s)) = (dst.get_mut(d..d + w), src.get(s..s + w)) {
             d.copy_from_slice(s);
         }
+    }
+}
+
+/// Row `i < rows` of `out` (rows of `N`, packed) = row `i` of `src` minus row `i` of `pred`
+/// (rows `ss` and `ps` apart). Returns false at the first row either input slice is too
+/// short for, the earlier rows written.
+fn sub_rows<const N: usize>(
+    out: &mut [i32],
+    src: &[u16],
+    ss: usize,
+    pred: &[u16],
+    ps: usize,
+    rows: usize,
+) -> bool {
+    for (i, o) in out.as_chunks_mut::<N>().0.iter_mut().take(rows).enumerate() {
+        let (Some(s), Some(p)) = (
+            src.get(i * ss..).and_then(<[u16]>::first_chunk::<N>),
+            pred.get(i * ps..).and_then(<[u16]>::first_chunk::<N>),
+        ) else {
+            return false;
+        };
+        for ((o, &s), &p) in o.iter_mut().zip(s).zip(p) {
+            *o = i32::from(s) - i32::from(p);
+        }
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sub_rows;
+
+    fn check<const N: usize>() {
+        let mut seed = 0x9e37_79b9_u32 ^ N as u32;
+        let mut next = move || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            seed >> 8
+        };
+        for bd in [8u32, 10] {
+            let max = (1u32 << bd) - 1;
+            for stride in [N, N + 7] {
+                for rows in 0..=64usize {
+                    let len = rows * stride;
+                    let mut mk = || -> Vec<u16> {
+                        (0..len)
+                            .map(|_| match next() % 4 {
+                                0 => 0,
+                                1 => max as u16,
+                                _ => (next() % (max + 1)) as u16,
+                            })
+                            .collect()
+                    };
+                    let (src, pred) = (mk(), mk());
+                    let mut out = vec![i32::MIN; rows * N];
+                    assert!(sub_rows::<N>(&mut out, &src, stride, &pred, stride, rows));
+                    for r in 0..rows {
+                        for c in 0..N {
+                            let want =
+                                i32::from(src[r * stride + c]) - i32::from(pred[r * stride + c]);
+                            assert_eq!(out[r * N + c], want, "N={N} bd={bd} row {r} col {c}");
+                        }
+                    }
+                    if rows > 0 {
+                        let short = &src[..(rows - 1) * stride + N - 1];
+                        assert!(!sub_rows::<N>(&mut out, short, stride, &pred, stride, rows));
+                        let short = &pred[..(rows - 1) * stride + N - 1];
+                        assert!(!sub_rows::<N>(&mut out, &src, stride, short, stride, rows));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sub_rows_matches_naive() {
+        check::<4>();
+        check::<8>();
+        check::<16>();
+        check::<32>();
+        check::<64>();
     }
 }
