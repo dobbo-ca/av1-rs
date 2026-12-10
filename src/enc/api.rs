@@ -13,7 +13,10 @@ use super::tile::TileEncoder;
 use crate::bits::BitReader;
 use crate::cdef::{cdef_alloc, cdef_on};
 use crate::cdf::CdfContext;
-use crate::consts::{MI_SIZE, OBU_FRAME, OBU_SEQUENCE_HEADER};
+use crate::consts::{
+    METADATA_TYPE_HDR_CLL, METADATA_TYPE_HDR_MDCV, METADATA_TYPE_ITUT_T35, MI_SIZE, OBU_FRAME,
+    OBU_METADATA, OBU_SEQUENCE_HEADER,
+};
 use crate::decoder::check_cancel;
 use crate::error::Error;
 use crate::frame::FrameState;
@@ -22,7 +25,7 @@ use crate::ledger::Ledger;
 use crate::lf::loop_filter_frame;
 use crate::parallel::run_parallel;
 use crate::seq::SequenceHeader;
-use crate::{ColorInfo, Limits};
+use crate::{ColorInfo, Limits, Metadata};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -86,7 +89,8 @@ impl Default for EncodeOptions {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Encoded {
     /// One temporal unit (spec Section 5 format): a temporal delimiter OBU, the sequence header
-    /// OBU and the frame OBU.
+    /// OBU, the metadata OBUs given to [`encode_with_metadata`] (none for [`encode`]) and the
+    /// frame OBU.
     pub obus: Vec<u8>,
     /// The whole sequence header OBU, the same bytes as in `obus`: with `av1c` it is what an
     /// AVIF `av1C` box needs (`configOBUs`).
@@ -208,7 +212,65 @@ pub fn encode(
     limits: &Limits,
     cancel: &AtomicBool,
 ) -> Result<Encoded, Error> {
-    encode_frame(img, opts, limits, cancel, &DebugHooks::default()).map(|(e, _)| e)
+    encode_with_metadata(img, opts, &[], limits, cancel)
+}
+
+/// [`encode`] with metadata OBUs (spec 5.8) in the temporal unit: one per item of `metadata`,
+/// in order, after the sequence header OBU and before the frame OBU, each with
+/// `obu_has_size_field` 1 and no extension. The payload is written as given, then
+/// `trailing_bits( )`; a decode gives the items back unchanged in [`crate::Frame::metadata`].
+///
+/// `metadata_type` 1 (HDR CLL) needs a payload of 4 bytes, 2 (HDR MDCV) one of 24 bytes, 4
+/// (ITU-T T.35) a country code (two bytes when the first is 0xFF); 6 to 31 (unregistered user
+/// private) take any payload, empty included. Every other type is `InvalidInput`. The items,
+/// each counted as its payload plus `size_of::<Metadata>()` as the decoder counts what it keeps,
+/// may take at most `limits.max_metadata` bytes, so the output also decodes under `limits`; the
+/// metadata OBUs are charged to `max_alloc` with the rest of the output.
+///
+/// # Errors
+/// As [`encode`]; also `InvalidInput` for a `metadata_type` or a payload size above, and
+/// `MetadataLimit` for items over `max_metadata`.
+pub fn encode_with_metadata(
+    img: &Image<'_>,
+    opts: &EncodeOptions,
+    metadata: &[Metadata],
+    limits: &Limits,
+    cancel: &AtomicBool,
+) -> Result<Encoded, Error> {
+    encode_frame(img, opts, metadata, limits, cancel, &DebugHooks::default()).map(|(e, _)| e)
+}
+
+/// The OBU header, `obu_size` and `metadata_type` of the metadata OBU of `m` (spec 5.8.1): the
+/// OBU is these bytes, `m.payload` and `trailing_bits( )` (one byte, 0x80).
+///
+/// # Errors
+/// `InvalidInput` for a type or payload size [`encode_with_metadata`] does not take, or an OBU
+/// above `u32::MAX` bytes.
+fn metadata_head(m: &Metadata) -> Result<Vec<u8>, Error> {
+    let len = m.payload.len();
+    let ok = match m.metadata_type {
+        METADATA_TYPE_HDR_CLL => len == 4,
+        METADATA_TYPE_HDR_MDCV => len == 24,
+        METADATA_TYPE_ITUT_T35 => m.payload.first().is_some_and(|&c| c != 0xff || len >= 2),
+        6..=31 => true,
+        _ => return Err(Error::InvalidInput("metadata_type not supported")),
+    };
+    if !ok {
+        return Err(Error::InvalidInput(
+            "metadata payload size wrong for its type",
+        ));
+    }
+    let mut w = BitWriter::new();
+    w.leb128(m.metadata_type);
+    let ty = w.into_bytes();
+    let size = ty
+        .len()
+        .checked_add(len)
+        .and_then(|n| n.checked_add(1))
+        .ok_or(Error::InvalidInput("OBU too large"))?;
+    let mut head = obu_head(OBU_METADATA, size)?;
+    head.extend_from_slice(&ty);
+    Ok(head)
 }
 
 /// What [`encode_frame`] leaves besides the bytes, for the test hooks.
@@ -289,6 +351,7 @@ fn sub_image<'a>(img: &Image<'a>, x0: usize, y0: usize) -> Result<Image<'a>, Err
 pub(crate) fn encode_frame(
     img: &Image<'_>,
     opts: &EncodeOptions,
+    metadata: &[Metadata],
     limits: &Limits,
     cancel: &AtomicBool,
     hooks: &DebugHooks,
@@ -312,6 +375,19 @@ pub(crate) fn encode_frame(
         still_picture: opts.still_picture,
     };
     check_input(img, opts, &sp)?;
+    // Counted as the decoder counts what it keeps, so a stream encoded under `limits` also
+    // decodes under them.
+    let mut metadata_len = 0usize;
+    for m in metadata {
+        metadata_head(m)?;
+        metadata_len = m
+            .payload
+            .len()
+            .checked_add(size_of::<Metadata>())
+            .and_then(|n| n.checked_add(metadata_len))
+            .filter(|&n| n <= limits.max_metadata)
+            .ok_or(Error::MetadataLimit)?;
+    }
     let tiles = match hooks.tile_layout_log2 {
         Some((cols_log2, rows_log2)) => TileLayout {
             cols_log2,
@@ -434,10 +510,11 @@ pub(crate) fn encode_frame(
     // A few dozen bytes, inside the ledger's allowance for small allocations.
     let mut sequence_header = Vec::new();
     write_obu(&mut sequence_header, OBU_SEQUENCE_HEADER, &seq_payload)?;
-    // `obus`, exactly: the temporal delimiter, the sequence header OBU and the frame OBU,
-    // whose payload is written in place.
+    // `obus`, exactly: the temporal delimiter, the sequence header OBU, the metadata OBUs and
+    // the frame OBU, whose payload is written in place.
     let obus_len = 2usize
         .saturating_add(sequence_header.len())
+        .saturating_add(metadata_len)
         .saturating_add(frame_head.len())
         .saturating_add(payload_len);
     ledger.reserve(obus_len)?;
@@ -447,6 +524,11 @@ pub(crate) fn encode_frame(
     // The temporal delimiter OBU: obu_type 2, obu_has_size_field, size 0.
     obus.extend_from_slice(&[0x12, 0x00]);
     obus.extend_from_slice(&sequence_header);
+    for m in metadata {
+        obus.extend_from_slice(&metadata_head(m)?);
+        obus.extend_from_slice(&m.payload);
+        obus.push(0x80); // trailing_bits( )
+    }
     obus.extend_from_slice(&frame_head);
     obus.extend_from_slice(&header);
     if num_tiles > 1 {
@@ -482,6 +564,144 @@ pub(crate) fn encode_frame(
 mod tests {
     use super::*;
     use crate::tile::PADDING_CHECKS;
+
+    fn meta(metadata_type: u64, payload: &[u8]) -> Metadata {
+        Metadata {
+            metadata_type,
+            payload: payload.to_vec(),
+        }
+    }
+
+    /// Encodes a 64x48 8-bit 4:2:0 gradient with `metadata`.
+    fn encode_gradient(metadata: &[Metadata], limits: &Limits) -> Result<Encoded, Error> {
+        let (w, h) = (64usize, 48usize);
+        let y: Vec<u16> = (0..w * h).map(|i| (i % w * 2 + i / w) as u16).collect();
+        let uv = vec![128u16; w / 2 * h / 2];
+        let img = Image {
+            width: w as u32,
+            height: h as u32,
+            bit_depth: 8,
+            layout: Layout::Yuv420,
+            planes: [&y, &uv, &uv],
+            strides: [w, w / 2, w / 2],
+            color: ColorInfo {
+                color_primaries: 2,
+                transfer_characteristics: 2,
+                matrix_coefficients: 2,
+                color_range: false,
+                chroma_sample_position: 0,
+            },
+        };
+        let opts = EncodeOptions::default();
+        encode_with_metadata(&img, &opts, metadata, limits, &AtomicBool::new(false))
+    }
+
+    fn decode_one(obus: &[u8], limits: &Limits) -> crate::Frame {
+        let mut frames = crate::decode(
+            obus,
+            crate::Format::Section5,
+            &crate::Options::default(),
+            limits,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert_eq!(frames.len(), 1);
+        frames.pop().unwrap()
+    }
+
+    /// Metadata OBUs of every type the encoder writes come back from the decoder byte-equal and
+    /// in order, between the sequence header and the frame, and leave the picture unchanged.
+    #[test]
+    fn metadata_round_trip() {
+        let mdcv: Vec<u8> = (0..24).collect();
+        let items = [
+            meta(6, b"private"),
+            meta(6, &[]),
+            meta(METADATA_TYPE_HDR_CLL, &[0x03, 0xe8, 0x01, 0x90]),
+            meta(METADATA_TYPE_HDR_MDCV, &mdcv),
+            meta(METADATA_TYPE_ITUT_T35, &[0xb5, 0x00, 0x3c, 0x00, 0x01]),
+            // Payloads that end in 0x80 or zero bytes, as the trailing bits look.
+            meta(31, &[0x00, 0x80]),
+            meta(7, &[0x80, 0x00, 0x00]),
+        ];
+        let limits = Limits::default();
+        let plain = encode_gradient(&[], &limits).unwrap();
+        let with = encode_gradient(&items, &limits).unwrap();
+        let types: Vec<u8> = crate::obu::ObuIter::new(&with.obus, crate::Format::Section5)
+            .map(|o| {
+                let o = o.unwrap();
+                assert!(o.header.obu_has_size_field && !o.header.obu_extension_flag);
+                o.header.obu_type
+            })
+            .collect();
+        let mut want = vec![2, OBU_SEQUENCE_HEADER];
+        want.extend([OBU_METADATA; 7]);
+        want.push(OBU_FRAME);
+        assert_eq!(types, want);
+        // Only the metadata OBUs are added.
+        let at = 2 + plain.sequence_header.len();
+        assert_eq!(with.obus[..at], plain.obus[..at]);
+        assert!(with.obus.ends_with(&plain.obus[at..]));
+        assert_eq!(with.sequence_header, plain.sequence_header);
+        let limits = Limits::default();
+        let (a, b) = (
+            decode_one(&plain.obus, &limits),
+            decode_one(&with.obus, &limits),
+        );
+        assert_eq!(b.metadata, items);
+        assert!(a.metadata.is_empty());
+        assert_eq!(a.planes, b.planes);
+    }
+
+    /// The bytes of a metadata OBU head: header 0x2a (type 5, has size), `obu_size` as leb128,
+    /// `metadata_type` as leb128.
+    #[test]
+    fn metadata_head_bytes() {
+        assert_eq!(metadata_head(&meta(6, &[1, 2])).unwrap(), [0x2a, 4, 6]);
+        assert_eq!(metadata_head(&meta(31, &[])).unwrap(), [0x2a, 2, 31]);
+        // obu_size 1 + 200 + 1 = 202 takes two leb128 bytes.
+        assert_eq!(
+            metadata_head(&meta(6, &[0; 200])).unwrap(),
+            [0x2a, 0xca, 0x01, 6]
+        );
+        let mut w = BitWriter::new();
+        w.leb128(300);
+        assert_eq!(w.into_bytes(), [0xac, 0x02]);
+    }
+
+    #[test]
+    fn metadata_errors() {
+        let limits = Limits::default();
+        for m in [
+            meta(0, &[]),
+            meta(3, &[0]),
+            meta(5, &[0]),
+            meta(32, &[]),
+            meta(300, &[]),
+            meta(METADATA_TYPE_HDR_CLL, &[0; 3]),
+            meta(METADATA_TYPE_HDR_MDCV, &[0; 25]),
+            meta(METADATA_TYPE_ITUT_T35, &[]),
+            meta(METADATA_TYPE_ITUT_T35, &[0xff]),
+        ] {
+            let r = encode_gradient(std::slice::from_ref(&m), &limits);
+            assert!(matches!(r, Err(Error::InvalidInput(_))), "{m:?}: {r:?}");
+        }
+        // Two items of 10 payload bytes, each counted as the decoder counts it: `max` fits, and
+        // decodes under the same limits; one byte less does not.
+        let items = [meta(6, &[7; 10]), meta(9, &[8; 10])];
+        let max = 2 * (10 + size_of::<Metadata>());
+        let at = |max_metadata| Limits {
+            max_metadata,
+            ..Limits::default()
+        };
+        let e = encode_gradient(&items, &at(max)).unwrap();
+        assert_eq!(decode_one(&e.obus, &at(max)).metadata, items);
+        assert_eq!(
+            encode_gradient(&items, &at(max - 1)),
+            Err(Error::MetadataLimit)
+        );
+        assert_eq!(encode_gradient(&[], &at(0)).map(|_| ()), Ok(()));
+    }
 
     /// Every tile of the odd-size encodes passes the padding check of the decoder's exit
     /// process (spec 8.2.4): a symbol the encoder writes and the decoder does not read, or the

@@ -26,7 +26,10 @@ pub struct Limits {
     pub max_pixels: u64,
     /// Sum of the metadata OBU payloads kept for one frame, in bytes (default 16 MiB). A
     /// [`Decoder`](crate::Decoder) counts it in addition to `max_alloc`; the AVIF item decodes also
-    /// book what they keep in `max_alloc`. More is
+    /// book what they keep in `max_alloc`. For
+    /// [`encode_with_metadata`](crate::encode_with_metadata) it caps the metadata items written
+    /// for the frame, counted as the decoder counts them, so the output also decodes under the
+    /// same limits. More is
     /// [`Error::MetadataLimit`](crate::Error::MetadataLimit).
     pub max_metadata: usize,
 }

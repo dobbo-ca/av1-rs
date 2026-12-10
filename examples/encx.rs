@@ -18,12 +18,14 @@
 //! `DebugHooks::tile_layout_log2`) and one wider than 4096 (two tile columns).
 //! Each is encoded at every `Speed`: `Default` under its own name, `Slow`, `Quick` and `Fast`
 //! with the suffix `_slow`, `_quick` and `_fast`; a 1280x1024 photo-like image (two tile rows
-//! from its size) at `Fast` only. Prints the number of images written, then how many have a
+//! from its size) at `Fast` only, and a 96x72 one at `Fast` whose `.obu` comes from
+//! `av1::encode_with_metadata` with metadata OBUs before the frame (the decoders must skip them
+//! and still give the reconstruction). Prints the number of images written, then how many have a
 //! nonzero loop filter level, `cdef_bits` above 0 and more than one tile; exits with status 1
 //! if any of the three is 0.
 
 use av1::fuzzing::{DebugHooks, encode_debug};
-use av1::{ColorInfo, EncodeOptions, Image, Layout, Limits, Speed};
+use av1::{ColorInfo, EncodeOptions, Image, Layout, Limits, Metadata, Speed, encode_with_metadata};
 use std::sync::atomic::AtomicBool;
 
 const LAYOUTS: [(Layout, &str); 3] = [
@@ -62,7 +64,8 @@ fn make_planes(
 
 /// The output directory, the number of images written, the speed of the encodes with the
 /// suffix of their names, the hooks of the encodes, and the number of images with a nonzero
-/// loop filter level, with `cdef_bits` above 0 and with more than one tile.
+/// loop filter level, with `cdef_bits` above 0 and with more than one tile, and the metadata
+/// that, when not empty, the `.obu` is encoded with (default hooks only).
 struct Out(
     std::path::PathBuf,
     usize,
@@ -70,6 +73,7 @@ struct Out(
     &'static str,
     DebugHooks<'static>,
     [usize; 3],
+    Vec<Metadata>,
 );
 
 impl Out {
@@ -132,7 +136,14 @@ impl Out {
                 }
             })
             .collect();
-        std::fs::write(self.0.join(format!("{name}.obu")), &enc.obus).expect("write .obu");
+        let obus = if self.6.is_empty() {
+            enc.obus
+        } else {
+            encode_with_metadata(&img, opts, &self.6, &Limits::default(), &cancel)
+                .unwrap_or_else(|e| panic!("{name}: {e:?}"))
+                .obus
+        };
+        std::fs::write(self.0.join(format!("{name}.obu")), obus).expect("write .obu");
         std::fs::write(self.0.join(format!("{name}.recon.yuv")), yuv).expect("write .recon.yuv");
         self.1 += 1;
     }
@@ -148,6 +159,7 @@ fn main() {
         "",
         DebugHooks::default(),
         [0; 3],
+        Vec::new(),
     );
     for (speed, suffix) in [
         (Speed::Default, ""),
@@ -167,6 +179,29 @@ fn main() {
     out.write(
         "photo_1280x1024_420_8b",
         (w, h, 8, Layout::Yuv420),
+        &planes,
+        &EncodeOptions::default(),
+    );
+    // Metadata OBUs of each type the encoder writes, user private ones among them.
+    out.6 = [
+        (6, b"user private".to_vec()),
+        (6, Vec::new()),
+        (1, vec![0x03, 0xe8, 0x01, 0x90]),
+        (2, (0..24).collect()),
+        (4, vec![0xb5, 0x00, 0x3c, 0x00, 0x01]),
+    ]
+    .into_iter()
+    .map(|(metadata_type, payload)| Metadata {
+        metadata_type,
+        payload,
+    })
+    .collect();
+    let planes = make_planes(96, 72, Layout::Yuv420, |p, x, y| {
+        (40 + x + y + p * 10) as u16
+    });
+    out.write(
+        "meta_96x72_420_8b",
+        (96, 72, 8, Layout::Yuv420),
         &planes,
         &EncodeOptions::default(),
     );

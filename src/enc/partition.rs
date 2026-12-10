@@ -608,7 +608,7 @@ mod tests {
             ..DebugHooks::default()
         };
         let cancel = std::sync::atomic::AtomicBool::new(false);
-        let (_, out) = encode_frame(&img, &opts, &Limits::default(), &cancel, &hooks).unwrap();
+        let (_, out) = encode_frame(&img, &opts, &[], &Limits::default(), &cancel, &hooks).unwrap();
         assert_eq!(out.fs.mi_sizes.len(), 256);
         out.fs.mi_sizes.clone()
     }

@@ -44,6 +44,9 @@ What is and is not counted: [docs/limits.md](docs/limits.md).
 back raw in `AvifImage::transforms`; `Options { apply_transforms: true, .. }` applies them
 (docs/design.md). Metadata OBUs are kept raw in `Frame::metadata` unless
 `Options::keep_metadata = false`; the parsed colour configuration is always in `Frame::color`.
+The encoder writes metadata OBUs with `av1::encode_with_metadata` (HDR CLL, HDR MDCV, ITU-T
+T.35 and unregistered user private types 6 to 31, payloads as given, within `max_metadata`
+per frame counted as the decoder counts it); a decode gives them back in `Frame::metadata`.
 
 ## Docs
 
