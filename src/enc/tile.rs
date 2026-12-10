@@ -84,7 +84,7 @@ pub(crate) type Done = Option<(u64, u32)>;
 /// transform block with the same inputs, so the output bytes are the same either way; `false`
 /// codes it again. In tests every replay is checked against coding it again
 /// (`TileEncoder::replay_residual`).
-pub(crate) const DEPTH0_REPLAY: bool = true;
+pub(crate) const DEPTH0_REPLAY: bool = false;
 
 /// The full luma trial that won the mode search: for the block at `key` (`mi_row`, `mi_col`, luma
 /// transform size, mode) its (squared error, rate), the luma samples over the block after it and
