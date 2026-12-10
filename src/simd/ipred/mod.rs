@@ -4,9 +4,10 @@
 //! SIMD kernels: Paeth, Smooth / Smooth_V / Smooth_H, directional zone 1 without upsampling,
 //! the intra edge filter, palette (rows of 8) and the CFL alpha step. On every SIMD tier V_PRED
 //! and H_PRED (pAngle 90 / 180) are row copies and fills instead of the per-sample directional
-//! loop, and the CFL luma average is computed once per sample instead of twice. The rest (DC,
-//! directional zones 2 and 3, upsampled edges, filter intra) runs the scalar oracle on every
-//! tier (docs/safety.md says why).
+//! loop, and the CFL luma average is computed once per sample instead of twice. On x86_64
+//! directional zones 2 and 3 and zone 1 with an upsampled edge use a clamped gather kernel.
+//! The rest (DC, those directional cases on NEON, filter intra) runs the scalar oracle
+//! (docs/safety.md says why).
 
 #[cfg(target_arch = "x86_64")]
 mod avx2;
@@ -137,6 +138,28 @@ pub(crate) fn directional(
             // SAFETY: a Simd of tier Avx2 or Avx512 is made only by simd::available() / best()
             // after detecting AVX2 (Avx512 includes it).
             unsafe { avx2::dr_z1(px, stride, x, y, w, h, above, dx) }
+        }
+        #[cfg(target_arch = "x86_64")]
+        Tier::Avx2 | Tier::Avx512 if ok => {
+            // SAFETY: a Simd of tier Avx2 or Avx512 is made only by simd::available() / best()
+            // after detecting AVX2 (Avx512 includes it). pAngle 90 and 180 returned above.
+            unsafe {
+                avx2::dr_gather(
+                    px,
+                    stride,
+                    x,
+                    y,
+                    w,
+                    h,
+                    above,
+                    left,
+                    p_angle,
+                    dx,
+                    dy,
+                    upsample_above,
+                    upsample_left,
+                )
+            }
         }
         #[cfg(target_arch = "aarch64")]
         Tier::Neon if z1 => {
@@ -601,6 +624,70 @@ mod tests {
                                     bit_depth: bd,
                                 };
                                 check::intra_case(&px, S, 27, 21, e, &p);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Every directional mode and angle delta at 8, 10 and 12 bits, on random and on extreme
+    /// (0 or max) neighbours, with the smooth neighbour flag on and off (so the upsampled edges
+    /// of the 4x4, 4x8, 8x4 and 8x8 blocks are covered), with and without `max_x` / `max_y`
+    /// clipping, against the scalar oracle (zones 2 and 3, upsampled zone 1).
+    // x86 only: on other targets every tier here is the oracle itself.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn intra_directional_gather() {
+        const S: usize = 128;
+        let mut next = rng(0x2468_ace0_1357_0005);
+        let sizes = [
+            (2usize, 2usize),
+            (2, 3),
+            (3, 2),
+            (3, 3),
+            (2, 4),
+            (4, 2),
+            (4, 4),
+            (5, 5),
+            (6, 6),
+        ];
+        for bd in [8u32, 10, 12] {
+            let max = (1u32 << bd) - 1;
+            let planes: [Vec<u16>; 2] = [
+                (0..S * S).map(|_| (next() & max) as u16).collect(),
+                (0..S * S)
+                    .map(|_| max as u16 * (next() & 1) as u16)
+                    .collect(),
+            ];
+            let e = IntraEdges {
+                have_left: true,
+                have_above: true,
+                have_above_right: true,
+                have_below_left: true,
+            };
+            for mode in 1..=8 {
+                for delta in -3..=3 {
+                    for (log2w, log2h) in sizes {
+                        for smooth_neighbor in [false, true] {
+                            for clip in [false, true] {
+                                let p = IntraParams {
+                                    mode,
+                                    angle_delta: delta,
+                                    log2w,
+                                    log2h,
+                                    use_filter_intra: false,
+                                    filter_intra_mode: 0,
+                                    enable_intra_edge_filter: true,
+                                    smooth_neighbor,
+                                    max_x: if clip { 27 + (1 << log2w) / 2 } else { S - 1 },
+                                    max_y: if clip { 21 + (1 << log2h) / 2 } else { S - 1 },
+                                    bit_depth: bd,
+                                };
+                                for px in &planes {
+                                    check::intra_case(px, S, 27, 21, e, &p);
+                                }
                             }
                         }
                     }

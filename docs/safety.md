@@ -65,7 +65,7 @@ Production code passes `simd::best()`; tests loop over `simd::available()`.
 | `grain` | `grain::blend_luma_row`, `grain::blend_chroma_row` | `blend_luma`, `blend_chroma`: the film grain noise blend of one row (scaling lookup, `round2( scale * noise, ScalingShift )`, clip, chroma merge and chroma scaling from luma), 8/10/12-bit, all subsamplings. The scale is looked up in `grain::scale_table` (`scale_lut` at every sample value), so the high bit depth interpolation is exact by construction; the x86 helper `gather256_i32` masks every index to the 4096-entry table before the gather. The grain template generation (auto-regression) and the stripe building stay scalar (once per frame, and a copy) | AVX2 (8 lanes), NEON (4 lanes); AVX-512 runs the AVX2 kernel |
 | `lr` | `lr::wiener_filter`, `lr::self_guided_filter` | `wiener`, `self_guided`: loop restoration of one block of at most 64 x 64 samples inside one stripe, from the source window that `lr::source_window` gathers (stripe edge rules unchanged): the Wiener filter and the self guided filter (box sums r = 1 and r = 2, the a/b computation, the weighted combination). The arithmetic is in 32-bit lanes; the module doc gives the bounds that make it exact. Blocks narrower than one vector use the oracle | AVX2 (8 x i32), NEON (4 x i32); AVX-512 runs the AVX2 kernel |
 | `cdef` | `cdef::cdef_direction`, `cdef::cdef_filter` | `direction` (7.15.2, one 8x8 luma block), `filter` (7.15.3, one 8x8, 4x4, 4x8 or 8x4 block), 8/10/12-bit. The filter copies the block and a 2-sample border into a padded 16-bit block with the sentinel `0x8000` for unavailable taps (dav1d's design, see NOTICE), so the kernel has no per-tap check. The dispatch takes the oracle for a block whose premises do not hold (block not fully inside `MiRows` x `MiCols`, a sample of 4096 or more, strengths above 255, a plane too short); decoded frames always meet them (`MiRows` and `MiCols` are even, samples fit the bit depth) | AVX2 (16 lanes), NEON (8 lanes); AVX-512 (`filter`, 32 lanes, blocks of at least 32 samples; `direction` and 4x4 blocks run the AVX2 kernels) |
-| `ipred` | `src/predict.rs` | Paeth; Smooth, Smooth_V, Smooth_H; directional zone 1 without upsampling; intra edge filter; palette (rows of 8); CFL alpha step | AVX2 (8 x i32), NEON (4 x i32); AVX-512 runs the AVX2 kernels |
+| `ipred` | `src/predict.rs` | Paeth; Smooth, Smooth_V, Smooth_H; directional zone 1 without upsampling; directional zones 2, 3 and upsampled zone 1 (AVX2 only: contiguous loads and the bounds-clamped gather `gather256_i32_clamp`); intra edge filter; palette (rows of 8); CFL alpha step | AVX2 (8 x i32), NEON (4 x i32); AVX-512 runs the AVX2 kernels |
 | `itx` | `transform::inverse_transform_add` | 2D inverse transform + add/clip into the samples: DCT 4..64, ADST 4/8/16, identity 4..32, flips, rect scaling, row/column shifts and clamps | AVX2 (8 x i32), NEON (4 x i32); AVX-512 runs the AVX2 kernel (the 16-lane kernel was dropped, see below) |
 | `ftx` | `enc::fdct::forward` | 2D forward transform of the encoder: DCT 4..64, ADST 4/8/16, identity 4/8/16, every intra size (square, 2:1, 4:1), 8/10/12-bit residuals; column pass on 8 (AVX-512: 16) columns, row pass on 8 (16) coded rows, the scale shared with the oracle (`fdct::finish`) | AVX2 (8 x i32), AVX-512 (16 x i32, blocks with both sides >= 16; narrower blocks run the AVX2 kernel); scalar `i32` on aarch64 (no NEON kernel) |
 | `satd` | `enc::rdo::satd` | SATD of the encoder's mode ranking: the 2D Hadamard of each 8x8 tile (4x4 when a side is 4) of an `i32` residual, summed in absolute value; 16-bit lanes, 2 tiles (8x8) or 4 tiles (4x4) per vector, in-register transpose | AVX2 (16 x i16, bit depth <= 10, blocks of at most 64 x 64 whose sides are multiples of the tile; anything else runs the oracle); scalar on aarch64 (no NEON kernel); AVX-512 runs the AVX2 kernel (tiles too small) |
@@ -85,11 +85,12 @@ Tiers not written:
   instead of the per-sample directional loop, and computes the CFL luma average once per
   sample (the oracle computes it twice) before the alpha kernel. Same arithmetic, so the same
   output.
-- Not written, so the scalar oracle runs on every tier: DC (DC_TOP / LEFT / 128 included: one
-  sum and a `fill` per row, already memset speed), directional zones 2 and 3 (per-sample
-  source positions; they need gathers or a transpose, left for a later round), upsampled edges
-  (at most 16 entries, only for blocks with w + h <= 16), the upsample itself, recursive filter
-  intra (7-tap dependent cells; not in the profile).
+- AVX2 also predicts directional zones 2 and 3 and upsampled edges; the source positions
+  differ per sample, so it gathers them with every index clamped into the edge array.
+- Not written, so the scalar oracle runs on that tier: DC (DC_TOP / LEFT / 128 included: one
+  sum and a `fill` per row, already memset speed), on NEON directional zones 2 and 3 and
+  upsampled edges (at most 16 entries, only for blocks with w + h <= 16), the upsample itself,
+  recursive filter intra (7-tap dependent cells; not in the profile).
 - AVX-512: not written; the Avx512 tier runs the AVX2 kernels. Rows are 4 to 64 samples and
   most intra blocks are 4 to 16 wide, so 16-lane vectors would only help the widest blocks.
 - Code written for this crate; dav1d's ipred was not ported.

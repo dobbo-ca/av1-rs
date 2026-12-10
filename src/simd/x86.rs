@@ -185,9 +185,48 @@ pub(crate) fn gather256_i32(table: &[i32; 4096], idx: __m256i) -> __m256i {
     unsafe { _mm256_i32gather_epi32::<4>(table.as_ptr(), idx) }
 }
 
+/// `table[idx.clamp(0, len - 1)]` for each of the 8 lanes of `idx` (zero for an empty table):
+/// no `i32` index can read outside `table`.
+#[inline]
+#[target_feature(enable = "avx2")]
+pub(crate) fn gather256_i32_clamp(table: &[i32], idx: __m256i) -> __m256i {
+    let Some(last) = table.len().checked_sub(1) else {
+        return _mm256_setzero_si256();
+    };
+    let last = i32::try_from(last).unwrap_or(i32::MAX);
+    let idx = _mm256_min_epi32(
+        _mm256_max_epi32(idx, _mm256_setzero_si256()),
+        _mm256_set1_epi32(last),
+    );
+    // SAFETY: every lane index was just clamped to 0..=len-1 (`last` is at most len - 1), so
+    // each 4-byte read (scale 4) is inside `table`; the target feature is enabled on this fn.
+    unsafe { _mm256_i32gather_epi32::<4>(table.as_ptr(), idx) }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gather_clamp_every_extreme() {
+        if !std::arch::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        let t: [i32; 10] = std::array::from_fn(|i| 100 + i as i32);
+        let idx = [i32::MIN, -1, 0, 9, 10, i32::MAX, 3, 5];
+        let mut got = [0i32; 8];
+        // SAFETY: test only; avx2 (and so avx) was just detected.
+        unsafe { gc(&t, &idx, &mut got) };
+        assert_eq!(got, [100, 100, 100, 109, 109, 109, 103, 105]);
+        // SAFETY: as above.
+        unsafe { gc(&[], &idx, &mut got) };
+        assert_eq!(got, [0; 8]);
+    }
+
+    #[target_feature(enable = "avx2")]
+    fn gc(t: &[i32], idx: &[i32; 8], out: &mut [i32; 8]) {
+        store256_i32(out, gather256_i32_clamp(t, load256_i32(idx)));
+    }
 
     #[test]
     fn round_trip_every_width() {
