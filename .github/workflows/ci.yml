@@ -13,6 +13,9 @@ jobs:
   # A PR runs `test` (the required check) and `arm64`; parity, parity-arm64, enc-oracle, quality
   # and quality-quick run on main and on workflow_dispatch. avx512-sde (no Docker) runs on every
   # event.
+  # `test` also runs clippy, the alloc and decode tests and the state unit tests with the hidden
+  # feature unstable-inter; `parity` and `parity-arm64` add the tile exit report of the oracle
+  # built with it.
   test:
     runs-on: ubuntu-24.04
     timeout-minutes: 90

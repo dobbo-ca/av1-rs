@@ -135,12 +135,54 @@ impl Charged {
         self.bytes += n * size_of::<T>();
         Ok(v)
     }
+
+    /// Books `bytes` for a buffer the caller makes next.
+    fn book(&mut self, bytes: usize) -> Result<(), Error> {
+        self.ledger.reserve(bytes)?;
+        self.bytes += bytes;
+        Ok(())
+    }
 }
 
 impl Drop for Charged {
     fn drop(&mut self) {
         self.ledger.release(self.bytes);
     }
+}
+
+/// True with the hidden feature `unstable-inter`: a decoded frame keeps what only an inter frame
+/// inherits from a reference slot ([`Saved`]). Without it nothing of that is made or charged.
+pub(crate) const UNSTABLE_INTER: bool = cfg!(feature = "unstable-inter");
+
+/// A buffer a reference slot keeps, booked in the ledger until it drops.
+#[derive(Debug)]
+pub(crate) struct Booked<T> {
+    pub v: T,
+    _charged: Charged,
+}
+
+/// `SegmentIds` of a whole frame, one per mode info unit.
+pub(crate) type SegmentMap = Booked<Vec<u8>>;
+
+/// What an inter frame inherits from a reference slot beyond the slot's `RefInfo` and planes.
+#[derive(Debug, Default)]
+pub(crate) struct Saved {
+    /// The CDFs of `save_cdfs( )`: the frame-end CDFs (spec 7.7), or the frame's first ones
+    /// with `disable_frame_end_update_cdf`. `None` without [`UNSTABLE_INTER`], before
+    /// `prepare_saved`, and in a tile state.
+    pub cdfs: Option<Booked<Box<CdfContext>>>,
+    /// `SavedSegmentIds`; `None` when they are all 0 because segmentation is off (an `Arc`
+    /// around an empty `Vec` would still allocate).
+    pub segment_ids: Option<Arc<SegmentMap>>,
+}
+
+/// What a reference slot keeps of a decoded frame beyond its `RefInfo` (spec 7.20). The slots
+/// that took the same frame share one.
+#[derive(Debug, Default)]
+pub(crate) struct RefFrame {
+    /// `FrameStore`: `LrFrame`, `UpscaledWidth` x `FrameHeight`.
+    pub planes: Vec<Plane>,
+    pub saved: Saved,
 }
 
 /// Copies the `rows` x `cols` top-left rectangle of `src` (rows `src_stride` apart) into `dst`
@@ -197,9 +239,9 @@ pub(crate) struct FrameState {
     pub is_inters: Vec<bool>,
     /// `SegmentIds`.
     pub segment_ids: Vec<u8>,
-    /// `PrevSegmentIds`: not allocated (empty). An intra frame has `primary_ref_frame` equal to
-    /// `PRIMARY_REF_NONE`, so the spec's `PrevSegmentIds` are all 0 and nothing reads them.
-    pub prev_segment_ids: Vec<u8>,
+    /// `PrevSegmentIds` of the whole frame, shared with the slot it comes from; `None` when they
+    /// are all 0, as in every intra frame. Always `None` in a tile state.
+    pub prev_segment_ids: Option<Arc<SegmentMap>>,
     /// `YModes`.
     pub y_modes: Vec<u8>,
     /// `UVModes`.
@@ -282,6 +324,12 @@ pub(crate) struct FrameState {
     pub tile_scratch: Option<TileScratch>,
     /// The frame CDFs of the last frame decoded on this state, reused by the next.
     pub frame_cdf: Option<Box<CdfContext>>,
+    /// What the frame leaves for later ones, and before the decode the buffers of an earlier
+    /// frame to fill again (see [`FrameState::prepare_saved`]). Empty in a tile state.
+    pub saved: Saved,
+    /// Tiles decoded, and those that failed the padding check of the symbol decoder's exit process
+    /// (spec 8.2.4), which does not stop the decode.
+    pub tile_exits: (u64, u64),
     /// The sizes every buffer above was allocated for.
     shape: Shape,
 }
@@ -393,7 +441,8 @@ impl FrameState {
         self.skips.fill(false);
         self.is_inters.fill(false);
         self.segment_ids.fill(0);
-        self.prev_segment_ids.clear();
+        self.prev_segment_ids = None;
+        self.tile_exits = (0, 0);
         self.y_modes.fill(0);
         self.uv_modes.fill(0);
         self.ref_frames0.fill(0);
@@ -505,6 +554,8 @@ impl FrameState {
     /// the superblocks it covers (`sb_size` is 64 or 128). Tiles are disjoint, so the order of
     /// the merges does not matter.
     pub(crate) fn merge_tile(&mut self, t: &FrameState, sb_size: usize) {
+        self.tile_exits.0 += t.tile_exits.0;
+        self.tile_exits.1 += t.tile_exits.1;
         let (r0, c0, rows, cols) = (t.mi_row0, t.mi_col0, t.mi_rows, t.mi_cols);
         let (dst_stride, src_stride) = (self.mi_cols, t.mi_cols);
         let (at, dims) = ((r0, c0), (rows, cols));
@@ -605,6 +656,69 @@ impl FrameState {
         }
     }
 
+    /// Gets the buffers of [`FrameState::saved`] for the frame of header `h` before its tiles
+    /// decode, so saving never fails after them: those already there when no slot shares them
+    /// and the size is the same, else new ones. The CDFs start as `frame_cdf`, the frame's CDFs,
+    /// which a frame without the frame end update keeps.
+    ///
+    /// # Errors
+    /// `AllocLimit` or `OutOfMemory` from the buffers.
+    pub(crate) fn prepare_saved(
+        &mut self,
+        h: &FrameHeader,
+        frame_cdf: &CdfContext,
+    ) -> Result<(), Error> {
+        if !UNSTABLE_INTER {
+            return Ok(());
+        }
+        match &mut self.saved.cdfs {
+            Some(c) => c.v.as_mut().clone_from(frame_cdf),
+            None => {
+                let mut charged = Charged::new(&self.ledger);
+                charged.book(size_of::<CdfContext>())?;
+                self.saved.cdfs = Some(Booked {
+                    v: frame_cdf.save_cdfs(),
+                    _charged: charged,
+                });
+            }
+        }
+        // Without a new map the frame saves the previous one, or none.
+        let n = if h.segmentation_enabled && h.segmentation_update_map {
+            self.segment_ids.len()
+        } else {
+            0
+        };
+        let map = &mut self.saved.segment_ids;
+        let fits = map
+            .as_mut()
+            .and_then(Arc::get_mut)
+            .is_some_and(|m| m.v.len() == n);
+        if !fits {
+            *map = None;
+            if n > 0 {
+                let mut charged = Charged::new(&self.ledger);
+                let v = charged.vec(n)?;
+                *map = Some(Arc::new(Booked {
+                    v,
+                    _charged: charged,
+                }));
+            }
+        }
+        Ok(())
+    }
+
+    /// The segment map the frame saves (spec 7.4, then 7.20), once the filters are done: the ids
+    /// its blocks stored, or with `segmentation_update_map` 0 the whole `PrevSegmentIds`, which
+    /// is not what the blocks stored (each stores the minimum over its area).
+    pub(crate) fn finish_saved(&mut self, h: &FrameHeader) {
+        let prev = self.prev_segment_ids.take();
+        if h.segmentation_enabled && !h.segmentation_update_map {
+            self.saved.segment_ids = prev;
+        } else if let Some(m) = self.saved.segment_ids.as_mut().and_then(Arc::get_mut) {
+            m.v.clone_from(&self.segment_ids);
+        }
+    }
+
     /// Allocates a state of `mi_rows` x `mi_cols` mode info units and luma planes of
     /// `luma_w` x `luma_h` samples (chroma shifted down) for the frame of header `h`.
     fn build(
@@ -683,7 +797,7 @@ impl FrameState {
             skips,
             is_inters,
             segment_ids,
-            prev_segment_ids: Vec::new(),
+            prev_segment_ids: None,
             y_modes,
             uv_modes,
             ref_frames0,
@@ -731,6 +845,8 @@ impl FrameState {
             lr_frame: Vec::new(),
             tile_scratch: None,
             frame_cdf: None,
+            saved: Saved::default(),
+            tile_exits: (0, 0),
             shape,
         })
     }

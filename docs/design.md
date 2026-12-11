@@ -98,10 +98,13 @@ OBUs -> seq header -> frame header -> tile groups -> (per tile) blocks:
 
 Tiles decode (`TileDecoder`, one per tile) in tile group order, or in parallel on up to
 `max_threads` threads, each on a tile-sized state merged into the frame state (docs/threading.md;
-an `allow_intrabc` frame is serial); the frame CDFs are the
-defaults for `base_q_idx` (an intra frame has `primary_ref_frame == NONE`), and the tile CDFs
-the exit process returns are dropped: only a later frame that loads them would need the frame
-end update, and no intra frame does. The wrapup (`decoder.rs`) runs `loop_filter_frame` on
+an `allow_intrabc` frame is serial); the frame CDFs are the defaults for `base_q_idx` (an intra
+frame has `primary_ref_frame == NONE`). In the default build the tile CDFs the exit process
+returns are dropped: only a later frame that loads them would need the frame end update, and no
+intra frame does. With the hidden feature `unstable-inter` every frame saves its frame-end CDFs
+(those of tile `context_update_tile_id`) and its segment map in its reference slots, and an
+inter frame loads those of its primary reference (docs/inter-decode.md, step 2). The wrapup
+(`decoder.rs`) runs `loop_filter_frame` on
 `CurrFrame` in place, `cdef_alloc` into `CdefFrame`, then, with `use_superres`, `upscale` of
 `CdefFrame` (and of the deblocked `CurrFrame` when `UsesLr`), then `lr_frame`. `LrFrame` is
 allocated exactly `UpscaledWidth` x `FrameHeight` (chroma `(size + ss) >> ss`) and is what the
@@ -111,6 +114,8 @@ tile is `Error::Unsupported`; intra block copy is decoded (`intrabc.rs`).
 Frames that are not KEY_FRAME or INTRA_ONLY_FRAME stop the decode with `Error::InterFrame`, after
 their header is parsed and before any buffer of the frame is allocated; frames decoded before it
 are returned by the streaming `Decoder`. `probe` and `HeaderReader` decode no tile and read on.
+With `unstable-inter` the refusal comes later, where the tiles of the inter frame would decode
+(docs/limits.md, "Reference slots").
 
 ## Untrusted input
 

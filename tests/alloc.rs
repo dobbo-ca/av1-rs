@@ -146,8 +146,9 @@ fn sequence_header(high_bitdepth: u64, width: u64, height: u64) -> Vec<u8> {
 }
 
 /// The key frame header of that sequence (loop filter, CDEF, switchable loop restoration on U),
-/// byte aligned, then `tile` as the data of its one tile (of a `width` x `height` frame).
-fn frame(tile: &[u8], (width, height): (u64, u64)) -> Vec<u8> {
+/// byte aligned, then `tile` as the data of its one tile (of a `width` x `height` frame). With
+/// `segmented`, segmentation is on, with one feature on segment 7 (so a segment map is kept).
+fn frame(tile: &[u8], (width, height): (u64, u64), segmented: bool) -> Vec<u8> {
     let mut w = Bits::default();
     w.put(1, 0); // disable_cdf_update
     w.put(1, 0); // allow_screen_content_tools
@@ -161,7 +162,19 @@ fn frame(tile: &[u8], (width, height): (u64, u64)) -> Vec<u8> {
     }
     w.put(8, 100); // base_q_idx
     w.put(4, 0); // DeltaQYDc, DeltaQUDc, DeltaQUAc not coded; using_qmatrix 0
-    w.put(1, 0); // segmentation_enabled
+    w.put(1, u64::from(segmented)); // segmentation_enabled
+    if segmented {
+        // update_map and update_data are implied (no primary reference frame).
+        for segment in 0..8 {
+            for feature in 0..8 {
+                let on = segment == 7 && feature == 0;
+                w.put(1, u64::from(on)); // feature_enabled
+                if on {
+                    w.put(9, 20); // feature_value of SEG_LVL_ALT_Q: a sign and 8 bits
+                }
+            }
+        }
+    }
     w.put(1, 0); // delta_q_present
     for level in [10, 11, 12, 13] {
         w.put(6, level); // loop_filter_level[ i ]
@@ -191,12 +204,12 @@ fn frame(tile: &[u8], (width, height): (u64, u64)) -> Vec<u8> {
 }
 
 /// Temporal delimiter, sequence header (`high_bitdepth` as given) and one key frame with tile
-/// data `tile`.
-fn unit(tile: &[u8], high_bitdepth: u64, size: (u64, u64)) -> Vec<u8> {
+/// data `tile`, segmented or not ([`frame`]).
+fn unit(tile: &[u8], high_bitdepth: u64, size: (u64, u64), segmented: bool) -> Vec<u8> {
     [
         obu(2, &[]),
         obu(1, &sequence_header(high_bitdepth, size.0, size.1)),
-        obu(6, &frame(tile, size)),
+        obu(6, &frame(tile, size, segmented)),
     ]
     .concat()
 }
@@ -211,7 +224,7 @@ fn limits(max_alloc: usize) -> Limits {
 
 /// A unit that decodes to one frame (tile data is read as some syntax; the first candidate whose
 /// syntax is valid), with the frame.
-fn decodable_unit(high_bitdepth: u64, size: (u64, u64)) -> (Vec<u8>, Vec<Frame>) {
+fn decodable_unit(high_bitdepth: u64, size: (u64, u64), segmented: bool) -> (Vec<u8>, Vec<Frame>) {
     let cancel = AtomicBool::new(false);
     let tiles: [&[u8]; 7] = [
         &[1, 2, 3, 4],
@@ -223,7 +236,7 @@ fn decodable_unit(high_bitdepth: u64, size: (u64, u64)) -> (Vec<u8>, Vec<Frame>)
         &[0xff; 8],
     ];
     for t in tiles {
-        let data = unit(t, high_bitdepth, size);
+        let data = unit(t, high_bitdepth, size, segmented);
         let mut d = Decoder::new(Options::default(), limits(64 << 20));
         if let Ok(frames) = d.decode_temporal_unit(&data, Format::Section5, &cancel)
             && frames.len() == 1
@@ -236,18 +249,22 @@ fn decodable_unit(high_bitdepth: u64, size: (u64, u64)) -> (Vec<u8>, Vec<Frame>)
 
 #[test]
 fn second_unit_after_recycle_allocates_nothing() {
-    let (data, want) = decodable_unit(0, (64, 32));
-    let cancel = AtomicBool::new(false);
-    let mut d = Decoder::new(Options::default(), limits(64 << 20));
-    for round in 0..3 {
-        let (frames, allocations, _) =
-            measured(|| d.decode_temporal_unit(&data, Format::Section5, &cancel));
-        let frames = frames.unwrap();
-        assert_eq!(frames, want, "round {round}");
-        if round > 0 {
-            assert_eq!(allocations, 0, "allocations in round {round}");
+    // With segmentation the frame also saves its segment map (feature `unstable-inter`), and
+    // the next frame reuses that buffer too.
+    for segmented in [false, true] {
+        let (data, want) = decodable_unit(0, (64, 32), segmented);
+        let cancel = AtomicBool::new(false);
+        let mut d = Decoder::new(Options::default(), limits(64 << 20));
+        for round in 0..3 {
+            let (frames, allocations, _) =
+                measured(|| d.decode_temporal_unit(&data, Format::Section5, &cancel));
+            let frames = frames.unwrap();
+            assert_eq!(frames, want, "round {round}, segmented {segmented}");
+            if round > 0 {
+                assert_eq!(allocations, 0, "round {round}, segmented {segmented}");
+            }
+            d.recycle(frames);
         }
-        d.recycle(frames);
     }
 }
 
@@ -255,7 +272,7 @@ fn second_unit_after_recycle_allocates_nothing() {
 fn reuse_keeps_the_heap_within_max_alloc() {
     // 256x256: the output frame (96 KiB) is above the uncharged slack, so an output that is not
     // charged fails the bound.
-    let (data, want) = decodable_unit(0, (256, 256));
+    let (data, want) = decodable_unit(0, (256, 256), false);
     assert_eq!((want[0].width, want[0].height), (256, 256));
     let cancel = AtomicBool::new(false);
     let (mut fitted, mut runs) = (0, 0);
@@ -308,7 +325,7 @@ fn decode_repeated(data: &[u8], frames: usize, max_alloc: usize) -> Result<Vec<F
 fn decode_of_many_high_bitdepth_frames_keeps_the_heap_within_max_alloc() {
     // 10-bit output planes come from the pool of (larger) work planes: the frames `decode`
     // collects must be charged for what they hold, not for their samples.
-    let (data, _) = decodable_unit(1, (64, 32));
+    let (data, _) = decodable_unit(1, (64, 32), false);
     let stream = data.repeat(400);
     let max_alloc = 2 << 20;
     let cancel = AtomicBool::new(false);
@@ -339,7 +356,7 @@ fn decode_of_many_high_bitdepth_frames_keeps_the_heap_within_max_alloc() {
 fn decode_of_many_tiny_frames_keeps_the_heap_within_max_alloc() {
     // A 1x1 frame has 3 bytes of samples: the `Frame`, its plane list and its slot in the
     // collected `Vec` must be charged too, or a long stream of them outgrows `max_alloc`.
-    let (data, frames) = decodable_unit(0, (1, 1));
+    let (data, frames) = decodable_unit(0, (1, 1), false);
     assert_eq!((frames[0].width, frames[0].height), (1, 1));
     let stream = data.repeat(8000);
     let max_alloc = 1 << 20;

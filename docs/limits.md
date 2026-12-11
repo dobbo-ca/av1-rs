@@ -121,9 +121,22 @@ stops allocating after the first frames:
   the one thing the decoder now holds that it did not before: they count against `max_alloc`
   from the end of a frame (output and film grain included) until the next frame takes them or
   an error drops them.
-- **Reference slots.** The slots a frame refreshes are emptied before its tiles decode, as
-  dav1d does (a frame that fails leaves them empty), so the planes of a frame that no slot keeps
-  any more are free for the new one, and its `Arc` is reused for the new frame.
+- **Reference slots.** Each slot holds a `RefFrame`: the final planes of a frame and what an
+  inter frame inherits from it. Slots that took the same frame share one. The slots a frame
+  refreshes are emptied before its tiles decode, as dav1d does (a frame that fails leaves them
+  empty), so the planes of a frame that no slot keeps any more are free for the new one, and its
+  `RefFrame` (the allocation and the inherited buffers) is reused as a whole for the new frame.
+  In the default build a frame keeps only its planes: the memory of an intra stream, its peak
+  and the point where an inter frame is refused (after its header, before any buffer of the
+  frame) are as they were before reference state was kept. The hidden feature `unstable-inter`
+  (unstable, for the inter decode work, not for users) also keeps, per decoded frame, its
+  frame-end CDFs (`size_of::<CdfContext>()`, about 13 KB) and, when segmentation is on, its
+  segment map (one byte per 4x4 block). Both are charged before the frame's tiles decode, and
+  stay charged while a slot keeps the frame. With the feature an inter frame is refused later:
+  once its tile groups are in and its inherited state is loaded, where its tiles would decode,
+  so `AllocLimit` or an error in a tile group can come first, and the slots it refreshes are left
+  empty. The in-place reuse of these two buffers holds when frames decode one at a time: a frame
+  of a parallel batch books new ones (not in the batch estimate) while the slots keep the old.
 - **Output frames.** `Decoder::recycle(frames)` takes back returned frames: their sample buffers
   go to the pool (charged; a buffer that does not fit is dropped instead), their plane lists and
   the `Vec` itself are reused for the next frames. It cannot fail.
