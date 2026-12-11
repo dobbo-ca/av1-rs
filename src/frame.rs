@@ -168,7 +168,8 @@ pub(crate) type SegmentMap = Booked<Vec<u8>>;
 #[derive(Debug, Default)]
 pub(crate) struct Saved {
     /// The CDFs of `save_cdfs( )`: the frame-end CDFs (spec 7.7), or the frame's first ones
-    /// with `disable_frame_end_update_cdf`. `None` only without [`UNSTABLE_INTER`].
+    /// with `disable_frame_end_update_cdf`. `None` without [`UNSTABLE_INTER`], before
+    /// `prepare_saved`, and in a tile state.
     pub cdfs: Option<Booked<Box<CdfContext>>>,
     /// `SavedSegmentIds`; `None` when they are all 0 because segmentation is off (an `Arc`
     /// around an empty `Vec` would still allocate).

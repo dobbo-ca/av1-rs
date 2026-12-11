@@ -134,7 +134,9 @@ stops allocating after the first frames:
   segment map (one byte per 4x4 block). Both are charged before the frame's tiles decode, and
   stay charged while a slot keeps the frame. With the feature an inter frame is refused later:
   once its tile groups are in and its inherited state is loaded, where its tiles would decode,
-  so `AllocLimit` or an error in a tile group can come first.
+  so `AllocLimit` or an error in a tile group can come first, and the slots it refreshes are left
+  empty. The in-place reuse of these two buffers holds when frames decode one at a time: a frame
+  of a parallel batch books new ones (not in the batch estimate) while the slots keep the old.
 - **Output frames.** `Decoder::recycle(frames)` takes back returned frames: their sample buffers
   go to the pool (charged; a buffer that does not fit is dropped instead), their plane lists and
   the `Vec` itself are reused for the next frames. It cannot fail.

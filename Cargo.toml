@@ -24,8 +24,9 @@ codegen-units = 1
 fuzzing = []
 # Unstable and hidden: for the inter decode work of docs/inter-decode.md. It may change or go away
 # at any time. Not for users. A decoded frame also keeps what an inter frame inherits (frame-end
-# CDFs, segment map), and the decoder counts the tile exits that fail the padding check
-# (docs/parity.md). Inter frames are still refused, only later: where their tiles would decode.
+# CDFs, segment map), and `Decoder::tile_exits()` reports the tile exits that fail the padding
+# check (docs/parity.md). Inter frames are still refused, only later: where their tiles would
+# decode.
 unstable-inter = []
 
 # The encoder round trips need the reconstruction, which only `av1::fuzzing::encode_debug` gives.

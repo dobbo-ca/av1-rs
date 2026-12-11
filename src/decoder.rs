@@ -3478,7 +3478,7 @@ mod tests {
     #[test]
     fn saved_segment_map_is_the_one_of_the_frame() {
         let mut used = 0;
-        for seed in 1..=12 {
+        for seed in (1..=23).step_by(2) {
             let (mut h, data, tiles) = six_tiles(seed);
             h.segmentation_enabled = true;
             h.segmentation_update_map = true;
