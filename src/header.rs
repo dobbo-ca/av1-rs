@@ -594,13 +594,12 @@ impl FrameHeader {
                 }
             }
         }
-        h.refresh_frame_flags = if h.frame_type == SWITCH_FRAME
-            || (h.frame_type == KEY_FRAME && h.show_frame)
-        {
-            all_frames
-        } else {
-            r.f(8)? as u8
-        };
+        h.refresh_frame_flags =
+            if h.frame_type == SWITCH_FRAME || (h.frame_type == KEY_FRAME && h.show_frame) {
+                all_frames
+            } else {
+                r.f(8)? as u8
+            };
         if h.frame_type == INTRA_ONLY_FRAME && h.refresh_frame_flags == all_frames {
             return Err(Error::Invalid("intra only frame refreshes every slot"));
         }
