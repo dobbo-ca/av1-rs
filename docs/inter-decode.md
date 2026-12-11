@@ -296,7 +296,8 @@ interpolation filters (dual filter when `enable_dual_filter`).
   `is_inter_intras`, `skip_modes`, written by `fill_rows` (`src/tile.rs:418`) like the others.
   `Shape` (`src/frame.rs:292`) gains an `inter: bool`, so an intra frame allocates none of them
   but `mvs`, and that only with `allow_intrabc`. The previous segment map is the frame's, shared
-  read-only by its tiles (section 3.11).
+  read-only by its tiles (section 3.11). Where `ref_frames1` is not allocated (every intra frame),
+  `RefFrames[ ][ ][ 1 ]` reads as `NONE`, which the general `find_mv_stack` relies on for intrabc.
 - `inter_tx_sizes` and `tx_types`, like `mvs`, are allocated today only with `allow_intrabc`
   (`src/frame.rs:641-644`). The condition becomes `allow_intrabc || !FrameIsIntra`: in every inter
   frame `txfm_split_ctx` (`src/tile.rs:1597`) and `transform_tree` (`src/coef.rs:316`) index the
@@ -551,8 +552,8 @@ Checks added over the series:
   whose rule also holds for inter tiles.
 - Thread counts (step 4 on): the `unstable-inter` oracle runs with `--threads 1` and with default
   threads, and both must give the same output and reports, as the default build does today
-  (`run.sh:110-111`, `:217`). This is the check of the tile coordinates and of the snapshot of
-  section 3.1: both go wrong only with `max_threads` above 1.
+  (`run.sh:110-111`, `:217`). This is the check of the tile coordinates and of the header half of
+  the snapshot (section 3.1): both go wrong only with `max_threads` above 1.
 - Tool census (step 4): the syntax pass also prints, per frame, the tools its blocks use: scaled
   reference, compound average, distance weights, skip mode, wedge, difference weight,
   inter-intra, OBMC, local warp, global warp, and the number of tiles. From it step 4 commits
@@ -660,20 +661,23 @@ syntax pass of step 4.
 Scope: section 3.5: `find_mv_stack` with the spatial and temporal scans, 7.10.3, 7.10.4, 7.19 at
 frame end, 7.9 as a frame stage, `get_relative_dist`, all with the frame positions of section 3.11;
 the arrays they read, `ref_frames1` and the two-vector `mvs`, with `Shape::inter` and their copy in
-`merge_tile`; intrabc moved onto the general `find_mv_stack`. What only inter frames call is
+`merge_tile`; intrabc moved onto the general `find_mv_stack`, and the range check of `assign_mv`
+(3.1) for its vectors, because this step narrows them to `i16`. What only inter frames call is
 compiled under the feature until step 7.
 Files: `src/mvpred.rs` (new), `src/mfmv.rs` (new), `src/intrabc.rs`, `src/frame.rs`,
 `src/tile.rs`, `src/decoder.rs`, `src/consts.rs`.
 Must pass: intra gate unchanged (the intrabc vector and the screen content AVIF files bit-exact
 through the general `find_mv_stack`); unit tests on hand-built neighbourhoods and reference MV
-fields: order hint wrap, each projection exit, holes left invalid, MVs at the limits, and the tile
-origin tests of section 4.
+fields: order hint wrap, each projection exit, holes left invalid, MVs at the limits, an intrabc
+vector with a component of magnitude `2^14` or more is `Invalid`, and the tile origin tests of
+section 4.
 
 **Step 4. Inter syntax.**
-Scope: section 3.4: inter CDFs, `inter_frame_mode_info` and everything under it, `assign_mv` with
-its range check, the syntax arrays of `FrameState`, `inter_tx_sizes` and `tx_types` in every inter
-frame; inter tiles on threads (3.11), with the correction of `docs/threading.md:171-173` and of the
-`FrameState` doc comment; the syntax pass and the tool census.
+Scope: section 3.4: inter CDFs, `inter_frame_mode_info` and everything under it, `assign_mv` for
+one or two MVs under the same range check, the syntax arrays of `FrameState`, `inter_tx_sizes` and
+`tx_types` in every inter frame; inter tiles on threads (3.11), with the correction of
+`docs/threading.md:171-173` and of the `FrameState` doc comment; the syntax pass and the tool
+census.
 Files: `src/tile.rs`, `src/ctx.rs`, `src/cdf.rs`, `src/cdf_tables.rs`, `src/consts.rs`,
 `src/frame.rs`, `src/intrabc.rs`, `src/decoder.rs`, `examples/oracle.rs`, `tests/parity/run.sh`,
 `tests/parity/inter-frames.txt` (new), `docs/threading.md`.
