@@ -298,7 +298,8 @@ pub struct Probe {
 /// Decodes a whole stream and returns its output frames.
 ///
 /// Decoding stops at the first inter frame with [`Error::InterFrame`] and the frames before it
-/// are not returned: use [`Decoder`] to keep them.
+/// are not returned: use [`Decoder`] to keep them. An inter frame whose header is broken, or whose
+/// references were not decoded before it, is `Truncated` or `Invalid` instead.
 /// The frames it collects and the list of temporal units (16 bytes each) stay charged against
 /// `max_alloc` until it returns, so a stream whose output is larger than `max_alloc` is
 /// `AllocLimit`: use [`Decoder`] to stream it.

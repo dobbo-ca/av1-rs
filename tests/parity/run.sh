@@ -62,6 +62,7 @@ fsize() {
     420) echo $((($1 * $2 + 2 * (($1 + 1) / 2) * (($2 + 1) / 2)) * b)) ;;
     422) echo $((($1 * $2 + 2 * (($1 + 1) / 2) * $2) * b)) ;;
     444) echo $((3 * $1 * $2 * b)) ;;
+    *) echo 0 ;; # no such AV1 layout: a size mismatch, not a shell arithmetic error
   esac
 }
 

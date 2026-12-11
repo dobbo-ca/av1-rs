@@ -709,6 +709,11 @@ mod tests {
         let options = Options::default();
         let all = decode(&stream, Format::Section5, &options, &limits, &cancel);
         assert_eq!(all.err(), Some(Error::InterFrame));
+        let all = decode(&alone, Format::Section5, &options, &limits, &cancel);
+        assert_eq!(
+            all.err(),
+            Some(Error::Invalid("reference to an empty or invalid slot"))
+        );
         let mut d = Decoder::new(options.clone(), limits);
         let mut unit = |i: usize| d.decode_temporal_unit(&units[i], Format::Section5, &cancel);
         assert_eq!(unit(0).unwrap().len(), 1);

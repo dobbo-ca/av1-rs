@@ -470,8 +470,8 @@ impl FrameHeader {
     /// # Errors
     /// `Truncated` if the data ends early, `Invalid` for values the spec forbids: a frame larger
     /// than the sequence maximum, an intra only frame refreshing all slots, too many tiles, a
-    /// `show_existing_frame` of an empty or not showable slot, an inter frame whose references are
-    /// not valid (6.8.2) or outside the scale limits (6.8.6).
+    /// `show_existing_frame` of an empty or not showable slot or with another frame id, an inter
+    /// frame whose references are not valid (6.8.2) or outside the scale limits (6.8.6).
     pub(crate) fn parse(
         r: &mut BitReader<'_>,
         seq: &SequenceHeader,
@@ -508,12 +508,13 @@ impl FrameHeader {
                 if seq.decoder_model_info_present_flag && !seq.equal_picture_interval {
                     r.f(u32::from(seq.frame_presentation_time_length_minus_1) + 1)?;
                 }
-                if seq.frame_id_numbers_present_flag {
-                    r.f(id_len)?; // display_frame_id
-                }
+                let display_frame_id = r.f(id_len)?; // no bits without frame ids
                 let slot = &refs.slots[h.frame_to_show_map_idx];
                 if !slot.ref_valid {
                     return Err(Error::Invalid("show_existing_frame of an empty slot"));
+                }
+                if seq.frame_id_numbers_present_flag && display_frame_id != slot.ref_frame_id {
+                    return Err(Error::Invalid("show_existing_frame with another frame id"));
                 }
                 if !slot.ref_showable_frame {
                     return Err(Error::Invalid(
@@ -1930,10 +1931,8 @@ pub(crate) mod tests {
         Ok(h)
     }
 
-    #[test]
-    fn switch_frame_header() {
-        let s = inter_seq();
-        let mut refs = filled(&s, HINTS);
+    /// A shown `SWITCH_FRAME` of `inter_seq()`, 32x16.
+    fn switch_frame() -> BitWriter {
         let mut w = BitWriter::default();
         w.put(1, 0); // show_existing_frame
         w.put(2, 3); // frame_type = SWITCH_FRAME
@@ -1957,6 +1956,14 @@ pub(crate) mod tests {
         w.put(1, 0); // reference_select
         w.put(1, 1); // reduced_tx_set
         w.put(7, 0); // is_global
+        w
+    }
+
+    #[test]
+    fn switch_frame_header() {
+        let s = inter_seq();
+        let mut refs = filled(&s, HINTS);
+        let w = switch_frame();
         assert_eq!(w.n, 151);
         let h = parse_all(w, &s, &mut refs).unwrap();
         assert_eq!(h.frame_type, SWITCH_FRAME);
@@ -2326,6 +2333,65 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn film_grain_of_a_switch_frame_is_always_coded() {
+        let mut s = inter_seq();
+        s.film_grain_params_present = true;
+        let mut w = switch_frame();
+        w.put(1, 1); // apply_grain
+        w.put(16, 0x1234); // grain_seed; update_grain is implied
+        w.put(4, 0); // num_y_points
+        w.put(1, 0); // chroma_scaling_from_luma
+        w.put(2, 3); // grain_scaling_minus_8
+        w.put(2, 0); // ar_coeff_lag
+        w.put(2, 1); // ar_coeff_shift_minus_6
+        w.put(2, 2); // grain_scale_shift
+        w.put(1, 1); // overlap_flag
+        w.put(1, 0); // clip_to_restricted_range
+        let h = parse_all(w, &s, &mut filled(&s, HINTS)).unwrap();
+        let want = FilmGrainParams {
+            apply_grain: true,
+            grain_seed: 0x1234,
+            update_grain: true,
+            grain_scaling_minus_8: 3,
+            ar_coeff_shift_minus_6: 1,
+            grain_scale_shift: 2,
+            overlap_flag: true,
+            ..FilmGrainParams::default()
+        };
+        assert_eq!(h.film_grain, want);
+    }
+
+    #[test]
+    fn film_grain_is_not_coded_for_a_frame_that_is_never_shown() {
+        let mut s = inter_seq();
+        s.film_grain_params_present = true;
+        for showable in [false, true] {
+            let mut w = BitWriter::default();
+            w.put(1, 0); // show_existing_frame
+            w.put(2, 1); // frame_type
+            w.put(1, 0); // show_frame
+            w.put(1, u64::from(showable)); // showable_frame
+            w.put(1, 0); // error_resilient_mode
+            w.put(1, 0); // disable_cdf_update
+            w.put(1, 0); // frame_size_override_flag
+            w.put(7, 20); // order_hint
+            w.put(3, 7); // primary_ref_frame
+            w.put(8, 1); // refresh_frame_flags
+            put_refs(&mut w);
+            w.put(1, 0); // render_and_frame_size_different
+            put_mv_params(&mut w);
+            put_quant_to_tx(&mut w, (1, 0));
+            put_inter_end(&mut w);
+            if showable {
+                w.put(1, 0); // apply_grain
+            }
+            let h = parse_all(w, &s, &mut filled(&s, HINTS)).unwrap();
+            assert_eq!((h.show_frame, h.showable_frame), (false, showable));
+            assert_eq!(h.film_grain, FilmGrainParams::default());
+        }
+    }
+
+    #[test]
     fn relative_dist_wraps() {
         let mut s = inter_seq();
         assert_eq!(get_relative_dist(&s, 3, 1), 2);
@@ -2402,6 +2468,31 @@ pub(crate) mod tests {
         let h = parse_all(w, &s, &mut refs).unwrap();
         assert_eq!(h.ref_frame_idx, [0, 2, 3, 1, 4, 5, 6]);
         assert_eq!(h.order_hints, [0, 18, 14, 12, 16, 22, 24, 28]);
+    }
+
+    #[test]
+    fn short_signaling_with_frame_ids() {
+        let mut s = inter_seq();
+        s.frame_id_numbers_present_flag = true;
+        s.delta_frame_id_length_minus_2 = 2; // 4 bits; the ids have 5
+        let mut refs = filled(&s, [18, 16, 14, 12, 22, 24, 28, 10]);
+        for (i, slot) in refs.slots.iter_mut().enumerate() {
+            slot.ref_frame_id = 19 - i as u32;
+        }
+        let mut w = BitWriter::default();
+        put_inter_start(&mut w, &s, false, 7);
+        w.put(1, 1); // frame_refs_short_signaling
+        w.put(3, 0); // last_frame_idx
+        w.put(3, 1); // gold_frame_idx
+        for slot in [0, 2, 3, 1, 4, 5, 6] {
+            w.put(4, slot); // delta_frame_id_minus_1 of the slot derived for reference i
+        }
+        w.put(1, 0); // render_and_frame_size_different
+        put_mv_params(&mut w);
+        put_quant_to_tx(&mut w, (1, 0));
+        put_inter_end(&mut w);
+        let h = parse_all(w, &s, &mut refs).unwrap();
+        assert_eq!(h.ref_frame_idx, [0, 2, 3, 1, 4, 5, 6]);
     }
 
     #[test]
@@ -2546,6 +2637,28 @@ pub(crate) mod tests {
         assert!(h.show_existing_frame);
         assert_eq!(h.frame_to_show_map_idx, 2);
         assert_eq!(h.refresh_frame_flags, 0xff);
+    }
+
+    #[test]
+    fn show_existing_frame_names_the_frame_id() {
+        let mut s = inter_seq();
+        s.frame_id_numbers_present_flag = true;
+        s.delta_frame_id_length_minus_2 = 2; // the ids have 5 bits
+        let mut refs = filled(&s, HINTS);
+        refs.slots[2].ref_showable_frame = true;
+        refs.slots[2].ref_frame_id = 19;
+        let mut show = |display_frame_id| {
+            let mut w = BitWriter::default();
+            w.put(1, 1); // show_existing_frame
+            w.put(3, 2); // frame_to_show_map_idx
+            w.put(5, display_frame_id);
+            parse_all(w, &s, &mut refs)
+        };
+        assert!(show(19).is_ok());
+        assert_eq!(
+            show(18),
+            Err(Error::Invalid("show_existing_frame with another frame id"))
+        );
     }
 
     #[test]

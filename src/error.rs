@@ -14,6 +14,8 @@ pub enum Error {
     Unsupported(&'static str),
     /// The stream contains an inter frame (`INTER_FRAME` or `SWITCH_FRAME`), which this decoder
     /// does not decode. [`Decoder`](crate::Decoder) keeps the frames before it.
+    /// An inter frame whose header is broken, or whose references were not decoded before it, is
+    /// `Truncated` or `Invalid` instead.
     /// [`probe`](crate::probe) and [`HeaderReader`](crate::HeaderReader) never return this: they
     /// report the header of an inter frame like any other, with its type in
     /// [`FrameInfo::frame_type`](crate::FrameInfo::frame_type).
