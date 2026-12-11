@@ -2293,7 +2293,7 @@ pub(crate) mod tests {
         let h = parse_all(inter(2, (1, 0)), &s, &mut refs).unwrap();
         assert!(!h.feature_enabled[1][SEG_LVL_ALT_Q]);
         assert_eq!(h.feature_data[1][SEG_LVL_ALT_Q], 0);
-        // Without a primary reference everything starts from the defaults.
+        // With PRIMARY_REF_NONE everything starts from the defaults.
         let h = parse_all(inter(7, (1, 0)), &s, &mut refs).unwrap();
         assert_eq!(h.loop_filter_ref_deltas, DEFAULT_LOOP_FILTER_REF_DELTAS);
         assert_eq!(h.loop_filter_mode_deltas, [0, 0]);
