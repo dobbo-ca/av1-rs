@@ -11,7 +11,9 @@ use crate::cdf::CdfContext;
 use crate::consts::*;
 use crate::error::Error;
 use crate::facts::{FrameFacts, SequenceFacts, UnitFacts};
-use crate::frame::{FrameState, Plane as WorkPlane, View};
+use crate::frame::{
+    FrameState, Plane as WorkPlane, RefFrame, Saved, SegmentMap, UNSTABLE_INTER, View,
+};
 use crate::grain::{GrainInput, apply_film_grain};
 use crate::header::{FrameHeader, RefInfo, RefState, TileRange, parse_tile_group};
 use crate::ledger::Ledger;
@@ -22,7 +24,7 @@ use crate::obu::{Obu, ObuIter, parse_metadata};
 use crate::parallel::{Team, run_parallel, with_team};
 use crate::seq::SequenceHeader;
 use crate::superres::{upscale, upscale_rows};
-use crate::tile::TileDecoder;
+use crate::tile::{TileDecoder, TileScratch};
 use crate::{ColorInfo, Format, Frame, FrameInfo, Metadata, Options, Plane, PlaneData};
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -50,9 +52,111 @@ struct QueuedFrame {
     /// The reference state after this frame's header was parsed and before its update: what a
     /// failed decode leaves behind.
     refs: RefState,
+    /// The references of an inter frame (`None` for an intra frame).
+    snapshot: Option<Box<RefSnapshot>>,
     /// The metadata an output frame takes (empty for a hidden frame).
     metadata: Vec<Metadata>,
     metadata_bytes: usize,
+}
+
+/// The seven references of an inter frame, both halves, indexed like `ref_frame_idx`, as they
+/// were before the frame's own reference update: a frame may refresh a slot it predicts from, so
+/// its decode reads this and never the slots. It keeps the references alive until the frame is
+/// done.
+#[derive(Debug)]
+struct RefSnapshot {
+    info: [RefInfo; REFS_PER_FRAME],
+    frames: [Arc<RefFrame>; REFS_PER_FRAME],
+}
+
+impl RefSnapshot {
+    /// The snapshot for the frame of header `h`, or `None` for an intra frame. Taken before
+    /// `refs` and `store` change for the frame.
+    ///
+    /// # Errors
+    /// `Invalid` for a reference to a slot without a frame.
+    fn take(
+        h: &FrameHeader,
+        refs: &RefState,
+        store: &[Option<Arc<RefFrame>>; NUM_REF_FRAMES],
+    ) -> Result<Option<Box<RefSnapshot>>, Error> {
+        if h.frame_is_intra {
+            return Ok(None);
+        }
+        let frames = h.ref_frame_idx.iter().filter_map(|&i| store[i].clone());
+        let Ok(frames) = <[_; REFS_PER_FRAME]>::try_from(frames.collect::<Vec<_>>()) else {
+            return Err(Error::Invalid("reference to a slot without a frame"));
+        };
+        Ok(Some(Box::new(RefSnapshot {
+            info: h.ref_frame_idx.map(|i| refs.slots[i].clone()),
+            frames,
+        })))
+    }
+
+    /// The reference `primary_ref_frame` names, or `None` for `PRIMARY_REF_NONE`.
+    fn primary(&self, h: &FrameHeader) -> Option<(&RefInfo, &Arc<RefFrame>)> {
+        let i = h.primary_ref_frame;
+        Some((self.info.get(i)?, self.frames.get(i)?))
+    }
+}
+
+/// The CDFs the frame of header `h` starts with (spec 5.9.2): those `prev`, the slot
+/// `primary_ref_frame` names, saved (`load_cdfs( )`), or the defaults for `base_q_idx`.
+fn init_frame_cdfs(
+    cdf: &mut CdfContext,
+    h: &FrameHeader,
+    prev: Option<&Saved>,
+) -> Result<(), Error> {
+    let Some(prev) = prev else {
+        cdf.init_non_coeff_cdfs();
+        cdf.init_coeff_cdfs(h.base_q_idx);
+        return Ok(());
+    };
+    let Some(saved) = &prev.cdfs else {
+        return Err(Error::Invalid("reference without saved CDFs"));
+    };
+    cdf.load_cdfs(&saved.v);
+    Ok(())
+}
+
+/// `load_previous_segment_ids( )` (spec 6.8.2): the map saved with `prev`, the slot
+/// `primary_ref_frame` names, when segmentation is on and the sizes agree; else `None`, all 0.
+fn load_previous_segment_ids(
+    h: &FrameHeader,
+    prev: Option<(&RefInfo, &Arc<RefFrame>)>,
+) -> Option<Arc<SegmentMap>> {
+    let (info, frame) = prev?;
+    let same_size = info.ref_mi_rows == h.mi_rows && info.ref_mi_cols == h.mi_cols;
+    if !h.segmentation_enabled || !same_size {
+        return None;
+    }
+    frame.saved.segment_ids.clone()
+}
+
+/// The frame end update CDF process (spec 7.7) and the copy of 8.2.4 it uses: when tile
+/// `tile_num`, which left its exit CDFs in `scratch`, is the `context_update_tile_id` tile of a
+/// frame with the frame end update, `saved` takes them.
+fn save_end_cdfs(
+    saved: &mut Saved,
+    scratch: Option<&TileScratch>,
+    h: &FrameHeader,
+    tile_num: usize,
+) {
+    if !h.disable_frame_end_update_cdf
+        && tile_num == h.tile_info.context_update_tile_id
+        && let (Some(end), Some(s)) = (&mut saved.cdfs, scratch)
+    {
+        end.v.clone_from(&s.cdf);
+    }
+}
+
+/// What the slot entry `spare` ([`Decoder::empty_slots`]) kept beside its planes, for the next
+/// frame to fill again.
+fn take_saved(spare: &mut Option<Arc<RefFrame>>) -> Saved {
+    match spare.as_mut().and_then(Arc::get_mut) {
+        Some(f) => std::mem::take(&mut f.saved),
+        None => Saved::default(),
+    }
 }
 
 /// What one [`Decoder::decode_temporal_units`] call has collected so far.
@@ -170,9 +274,9 @@ pub struct Decoder {
     probe_only: bool,
     seq: Option<SequenceHeader>,
     refs: RefState,
-    /// `FrameStore`: the final planes of each reference slot. Slots that took the same frame
-    /// share one allocation.
-    store: [Option<Arc<Vec<WorkPlane>>>; NUM_REF_FRAMES],
+    /// The pixel half of each reference slot (`RefState` is the header half). Slots that took the
+    /// same frame share one allocation.
+    store: [Option<Arc<RefFrame>>; NUM_REF_FRAMES],
     pending: Option<Pending>,
     /// The frame being decoded between `decode_frame_tiles` and the reference update.
     state: Option<FrameState>,
@@ -200,6 +304,9 @@ pub struct Decoder {
     spare_planes: Vec<Vec<Plane>>,
     /// False only for the `fuzzing` oracle: no frame state is reused.
     pub(crate) reuse: bool,
+    /// Tiles of the frames decoded so far, and those whose exit check failed
+    /// ([`FrameState::tile_exits`]).
+    tile_exits: (u64, u64),
     /// True while [`Decoder::decode_temporal_units`] runs frames in parallel: a finished frame
     /// is queued in `jobs` instead of decoded.
     batching: bool,
@@ -212,6 +319,9 @@ pub struct Decoder {
     /// The most frames a flush had decoding at once.
     #[cfg(test)]
     jobs_peak: usize,
+    /// The frame types of each flush, in order.
+    #[cfg(test)]
+    flushes: Vec<Vec<u8>>,
 }
 
 impl Decoder {
@@ -273,12 +383,15 @@ impl Decoder {
             tile_buf: Vec::new(),
             spare_planes: Vec::new(),
             reuse: true,
+            tile_exits: (0, 0),
             batching: false,
             jobs: Vec::new(),
             parse_unit: 0,
             batch_done: Vec::new(),
             #[cfg(test)]
             jobs_peak: 0,
+            #[cfg(test)]
+            flushes: Vec::new(),
         }
     }
 
@@ -518,7 +631,9 @@ impl Decoder {
             self.advance_unit(b, self.parse_unit)?;
         }
         self.handle_obu(unit, obu, cancel)?;
-        if self.jobs.len() >= self.limits.max_threads {
+        // An inter frame decodes alone: the barrier flushed the frames before it.
+        let inter = self.jobs.last().is_some_and(|j| !j.header.frame_is_intra);
+        if inter || self.jobs.len() >= self.limits.max_threads {
             self.flush(units, cancel, b)?;
         }
         Ok(())
@@ -526,7 +641,8 @@ impl Decoder {
 
     /// True for an OBU that needs the decoded frames before it: a sequence header that starts a
     /// new coded video sequence (it empties the slots), and a frame header that may be a
-    /// `show_existing_frame` (it reads a slot's planes). A false alarm only flushes early.
+    /// `show_existing_frame` (it reads a slot's planes) or an inter or switch frame (it predicts
+    /// from the slots). A false alarm only flushes early.
     fn is_barrier(&self, obu: &Obu<'_>) -> bool {
         match obu.header.obu_type {
             OBU_SEQUENCE_HEADER => SequenceHeader::parse(obu.payload, self.options.operating_point)
@@ -535,12 +651,13 @@ impl Decoder {
                         .as_ref()
                         .is_some_and(|old| !same_sequence(old, &new))
                 }),
-            // A redundant frame header with no frame pending parses as a frame header too.
-            OBU_FRAME_HEADER | OBU_REDUNDANT_FRAME_HEADER => {
+            // A redundant frame header with no frame pending parses as a frame header too. Bit 7
+            // is show_existing_frame, bits 6 and 5 are frame_type: bit 5 is set for 1 and 3.
+            OBU_FRAME | OBU_FRAME_HEADER | OBU_REDUNDANT_FRAME_HEADER => {
                 self.seq
                     .as_ref()
                     .is_some_and(|s| !s.reduced_still_picture_header)
-                    && obu.payload.first().is_some_and(|byte| byte & 0x80 != 0)
+                    && obu.payload.first().is_some_and(|byte| byte & 0xa0 != 0)
             }
             _ => false,
         }
@@ -580,6 +697,9 @@ impl Decoder {
         tiles: Vec<TileRange>,
     ) -> Result<(), Error> {
         self.jobs.try_reserve(1).map_err(|_| Error::OutOfMemory)?;
+        // Before the update. No frame is queued before an inter frame (a barrier), so `store`
+        // holds the frames that its slots name.
+        let snapshot = RefSnapshot::take(&header, &self.refs, &self.store)?;
         let refs = self.refs.clone();
         self.refs.update(&header, &seq);
         // A shown frame takes the metadata before it; a hidden one leaves it for the next.
@@ -597,6 +717,7 @@ impl Decoder {
             unit: self.parse_unit,
             tiles,
             refs,
+            snapshot,
             metadata,
             metadata_bytes,
         });
@@ -617,6 +738,9 @@ impl Decoder {
             return Ok(());
         }
         let jobs = std::mem::take(&mut self.jobs);
+        #[cfg(test)]
+        self.flushes
+            .push(jobs.iter().map(|j| j.header.frame_type).collect());
         let threads = self.limits.max_threads.max(1);
         let est = jobs
             .iter()
@@ -636,7 +760,7 @@ impl Decoder {
                 peak.fetch_max(live.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
                 let data = units.get(job.unit).copied().unwrap_or_default();
                 let spare = spare.lock().unwrap_or_else(|e| e.into_inner()).take();
-                let r = decode_job(ledger, t, job, data, spare, cancel);
+                let r = decode_job(ledger, t, job, data, spare, Saved::default(), cancel);
                 live.fetch_sub(1, Ordering::Relaxed);
                 Ok(r)
             })?;
@@ -654,13 +778,14 @@ impl Decoder {
         let mut done = done.into_iter();
         for mut job in jobs {
             // The slots this frame refreshes are emptied first, as in `finish_frame`.
-            let spare_arc = self.empty_slots(&job.header);
+            let mut spare_ref = self.empty_slots(&job.header);
             let fs = match done.next().flatten() {
                 Some(r) => r,
                 None => {
                     let data = units.get(job.unit).copied().unwrap_or_default();
                     let spare = self.spare.take().filter(|_| self.reuse);
-                    decode_job(&self.ledger, threads, &job, data, spare, cancel)
+                    let saved = take_saved(&mut spare_ref);
+                    decode_job(&self.ledger, threads, &job, data, spare, saved, cancel)
                 }
             };
             let mut state = match fs {
@@ -671,17 +796,7 @@ impl Decoder {
                 }
                 Err(e) => return Err(self.job_failed(&job, e, false, b)),
             };
-            let planes = std::mem::take(&mut state.lr_frame);
-            let stored = match spare_arc {
-                Some(mut a) => match Arc::get_mut(&mut a) {
-                    Some(v) => {
-                        *v = planes;
-                        a
-                    }
-                    None => Arc::new(planes),
-                },
-                None => Arc::new(planes),
-            };
+            let stored = self.ref_frame(spare_ref, &mut state);
             state.curr_frame.clear();
             self.spare = Some(state);
             let mut tiles = std::mem::take(&mut job.tiles);
@@ -693,7 +808,7 @@ impl Decoder {
                 }
             }
             if job.header.show_frame
-                && let Err(e) = self.commit_output(&mut job, &stored, cancel, b, &mut done)
+                && let Err(e) = self.commit_output(&mut job, &stored.planes, cancel, b, &mut done)
             {
                 return Err(self.job_failed(&job, e, true, b));
             }
@@ -764,20 +879,52 @@ impl Decoder {
     }
 
     /// Empties the slots a frame with `h` refreshes (a frame that fails leaves them empty, as in
-    /// dav1d), so the planes no slot keeps any more are free for it. Returns the allocation of
-    /// the last one nobody else holds, for the new frame's planes.
-    fn empty_slots(&mut self, h: &FrameHeader) -> Option<Arc<Vec<WorkPlane>>> {
-        let mut spare_arc = None;
+    /// dav1d), so the planes no slot keeps any more are free for it. Returns the last
+    /// `RefFrame` nobody else holds, without its planes, for the new frame to fill in place.
+    fn empty_slots(&mut self, h: &FrameHeader) -> Option<Arc<RefFrame>> {
+        let mut spare_ref = None;
         for (i, slot) in self.store.iter_mut().enumerate() {
             if (h.refresh_frame_flags >> i) & 1 != 0
                 && let Some(mut a) = slot.take()
-                && let Some(v) = Arc::get_mut(&mut a)
+                && let Some(f) = Arc::get_mut(&mut a)
             {
-                self.ledger.put_planes(std::mem::take(v));
-                spare_arc = Some(a);
+                self.ledger.put_planes(std::mem::take(&mut f.planes));
+                spare_ref = Some(a);
             }
         }
-        spare_arc
+        spare_ref
+    }
+
+    /// The slot entry of the decoded frame `fs`, which gives up its final planes and what it
+    /// saved, in the allocation `spare` ([`Decoder::empty_slots`]) when there is one. Counts the
+    /// frame's tile exits.
+    fn ref_frame(&mut self, spare: Option<Arc<RefFrame>>, fs: &mut FrameState) -> Arc<RefFrame> {
+        self.tile_exits.0 += fs.tile_exits.0;
+        self.tile_exits.1 += fs.tile_exits.1;
+        let frame = RefFrame {
+            planes: std::mem::take(&mut fs.lr_frame),
+            saved: std::mem::take(&mut fs.saved),
+        };
+        match spare {
+            Some(mut a) => match Arc::get_mut(&mut a) {
+                Some(f) => {
+                    *f = frame;
+                    a
+                }
+                None => Arc::new(frame),
+            },
+            None => Arc::new(frame),
+        }
+    }
+
+    /// The tile exit report, for this repository's oracle only (docs/parity.md): the tiles of
+    /// the frames decoded so far, and how many of them broke the conformance requirement of the
+    /// symbol decoder's exit process (spec 8.2.4), which libaom enforces and this decoder does
+    /// not.
+    #[cfg(feature = "unstable-inter")]
+    #[doc(hidden)]
+    pub fn tile_exits(&self) -> (u64, u64) {
+        self.tile_exits
     }
 
     /// Hands frames returned by this decoder back for reuse: their sample buffers, the plane
@@ -1078,7 +1225,8 @@ impl Decoder {
             }
             return self.show_existing(h, cancel);
         }
-        if !h.frame_is_intra && !self.probe_only {
+        // With `UNSTABLE_INTER` the frame goes on, up to `decode_frame`.
+        if !h.frame_is_intra && !self.probe_only && !UNSTABLE_INTER {
             return Err(Error::InterFrame);
         }
         self.check_limits(&h)?;
@@ -1121,10 +1269,10 @@ impl Decoder {
         let idx = h.frame_to_show_map_idx;
         if !self.probe_only {
             let s = Shown::of_slot(&self.refs.slots[idx]);
-            let planes = self.store[idx].clone().ok_or(Error::Invalid(
+            let shown = self.store[idx].clone().ok_or(Error::Invalid(
                 "show_existing_frame of a slot without a decoded frame",
             ))?;
-            let frame = self.make_frame(&s, &h, &planes, cancel)?;
+            let frame = self.make_frame(&s, &h, &shown.planes, cancel)?;
             self.ready.push(frame);
         }
         if h.frame_type == KEY_FRAME {
@@ -1181,13 +1329,17 @@ impl Decoder {
         let mut tiles = p.tiles;
         let mut stored = None;
         if !self.probe_only {
+            // The references first: the frame may refresh a slot it predicts from.
+            let refs = RefSnapshot::take(&h, &self.refs, &self.store)?;
             // The slots this frame refreshes are emptied first, as dav1d does (a frame that fails
             // leaves them empty), so the planes of a frame no slot keeps any more are free for this
-            // one, and its `Arc` holds the new frame.
-            let mut spare_arc = self.empty_slots(&h);
+            // one, and its `RefFrame` holds the new frame.
+            let mut spare_ref = self.empty_slots(&h);
             let spare = self.spare.take().filter(|_| self.reuse);
-            self.state = Some(FrameState::reuse(spare, &h, &seq, &self.ledger)?);
-            let decoded = self.decode_frame_tiles(&h, &seq, data, &tiles, cancel);
+            let mut fs = FrameState::reuse(spare, &h, &seq, &self.ledger)?;
+            fs.saved = take_saved(&mut spare_ref);
+            self.state = Some(fs);
+            let decoded = self.decode_frame_tiles(&h, &seq, refs.as_deref(), data, &tiles, cancel);
             tiles.clear();
             self.tile_buf = tiles;
             decoded?;
@@ -1198,14 +1350,7 @@ impl Decoder {
             if state.lr_frame.len() != usize::from(seq.num_planes) {
                 return Err(Error::Invalid("frame decode produced no output planes"));
             }
-            let planes = std::mem::take(&mut state.lr_frame);
-            stored = match spare_arc.as_mut().and_then(Arc::get_mut) {
-                Some(v) => {
-                    *v = planes;
-                    spare_arc
-                }
-                None => Some(Arc::new(planes)),
-            };
+            stored = Some(self.ref_frame(spare_ref, &mut state));
             // `CurrFrame` goes to the pool; the arrays wait for the next frame.
             state.curr_frame.clear();
             self.spare = Some(state);
@@ -1217,10 +1362,10 @@ impl Decoder {
             }
         }
         if h.show_frame
-            && let Some(planes) = &stored
+            && let Some(f) = &stored
         {
             let s = Shown::of_header(&h, &seq);
-            let frame = self.make_frame(&s, &h, planes, cancel)?;
+            let frame = self.make_frame(&s, &h, &f.planes, cancel)?;
             self.ready.push(frame);
         }
         Ok(())
@@ -1237,17 +1382,17 @@ impl Decoder {
     /// docs/threading.md); `cancel` is checked before every tile, by every tile once per
     /// superblock row and by every filter item.
     ///
-    /// The frame CDFs are the defaults for `base_q_idx` (`primary_ref_frame` is `NONE` in an
-    /// intra frame). The tile CDFs the exit process returns are dropped: the frame end update
-    /// (7.4) only feeds a later frame that loads them, and no intra frame does.
+    /// `refs` has the references of an inter frame. The frame CDFs, the previous segment map and
+    /// what the frame saves for later ones are described at [`decode_frame`].
     ///
     /// # Errors
-    /// `Truncated` and `Invalid` from the symbol decoder, `Cancelled`, `AllocLimit`,
-    /// `OutOfMemory`.
+    /// `Truncated` and `Invalid` from the symbol decoder, `InterFrame` for an inter frame,
+    /// `Cancelled`, `AllocLimit`, `OutOfMemory`.
     fn decode_frame_tiles(
         &mut self,
         h: &FrameHeader,
         seq: &SequenceHeader,
+        refs: Option<&RefSnapshot>,
         data: &[u8],
         tiles: &[TileRange],
         cancel: &AtomicBool,
@@ -1262,6 +1407,7 @@ impl Decoder {
             self.limits.max_threads,
             h,
             seq,
+            refs,
             data,
             tiles,
             cancel,
@@ -1452,6 +1598,13 @@ impl Decoder {
 /// then the wrapup of 7.4 (loop filter, CDEF, superres, loop restoration); returns `fs` with
 /// `LrFrame` in `lr_frame`.
 ///
+/// `refs` has the references of an inter frame and is `None` for an intra frame. The frame CDFs
+/// are those saved with the reference `primary_ref_frame` names, or the defaults for
+/// `base_q_idx` ([`init_frame_cdfs`]; an intra frame names none). With [`UNSTABLE_INTER`]
+/// `fs.saved` gets what a later frame inherits: the frame-end CDFs and the segment map. Without
+/// it the exit CDFs of the tiles are dropped, as no intra frame loads them. An inter frame is
+/// refused where its tiles would decode, once its inherited state is set up.
+///
 /// With one thread ([`team_size`]) the tiles decode in order straight into `fs` and
 /// [`wrapup`] runs on the whole frame, spawning nothing. Otherwise one team of threads
 /// ([`with_team`], one scope per frame) runs the stages of [`Wrap::lead`]: the tiles (each
@@ -1468,14 +1621,21 @@ fn decode_frame(
     max_threads: usize,
     h: &FrameHeader,
     seq: &SequenceHeader,
+    refs: Option<&RefSnapshot>,
     data: &[u8],
     tiles: &[TileRange],
     cancel: &AtomicBool,
 ) -> Result<FrameState, Error> {
-    // Every field is set by the two inits, so the CDFs of an earlier frame can be reused.
+    let prev = refs.and_then(|r| r.primary(h));
+    // Every field is set here, so the CDFs of an earlier frame can be reused.
     let mut frame_cdf = fs.frame_cdf.take().unwrap_or_else(CdfContext::new_boxed);
-    frame_cdf.init_non_coeff_cdfs();
-    frame_cdf.init_coeff_cdfs(h.base_q_idx);
+    init_frame_cdfs(&mut frame_cdf, h, prev.map(|(_, f)| &f.saved))?;
+    fs.prev_segment_ids = load_previous_segment_ids(h, prev);
+    fs.prepare_saved(h, &frame_cdf)?;
+    if refs.is_some() {
+        // Inter tiles are not decoded yet (docs/inter-decode.md).
+        return Err(Error::InterFrame);
+    }
     let threads = team_size(max_threads, &fs, tiles.len());
     if threads <= 1 {
         let tile_cols = h.tile_info.tile_cols.max(1);
@@ -1488,6 +1648,7 @@ fn decode_frame(
         }
         fs.lr_frame = wrapup(&mut fs, seq, h, cancel)?;
         fs.frame_cdf = Some(frame_cdf);
+        fs.finish_saved(h);
         return Ok(fs);
     }
     let w = Wrap {
@@ -1527,7 +1688,7 @@ fn decode_frame(
             ledger.evict();
             let mut fs = FrameState::reuse(spare, h, seq, ledger)?;
             fs.frame_cdf = Some(w.frame_cdf);
-            return decode_frame(fs, ledger, 1, h, seq, data, tiles, cancel);
+            return decode_frame(fs, ledger, 1, h, seq, refs, data, tiles, cancel);
         }
         Err(e) => return Err(e),
     };
@@ -1537,26 +1698,31 @@ fn decode_frame(
     fs.curr_frame = w.curr.into_inner().unwrap_or_else(|e| e.into_inner());
     fs.lr_frame = planes;
     fs.frame_cdf = Some(w.frame_cdf);
+    fs.finish_saved(h);
     Ok(fs)
 }
 
 /// The pixel work of a queued frame: its frame state (on the arrays of `spare` when the shape
-/// fits) and [`decode_frame`] with `threads` threads. `data` is the frame's temporal unit.
+/// fits, with the buffers of `saved`) and [`decode_frame`] with `threads` threads. `data` is the
+/// frame's temporal unit.
 fn decode_job(
     ledger: &Arc<Ledger>,
     threads: usize,
     job: &QueuedFrame,
     data: &[u8],
     spare: Option<FrameState>,
+    saved: Saved,
     cancel: &AtomicBool,
 ) -> Result<FrameState, Error> {
-    let fs = FrameState::reuse(spare, &job.header, &job.seq, ledger)?;
+    let mut fs = FrameState::reuse(spare, &job.header, &job.seq, ledger)?;
+    fs.saved = saved;
     decode_frame(
         fs,
         ledger,
         threads,
         &job.header,
         &job.seq,
+        job.snapshot.as_deref(),
         data,
         &job.tiles,
         cancel,
@@ -1597,6 +1763,7 @@ fn decode_tile(
         .get(t.start..t.end)
         .ok_or(Error::Invalid("tile data outside the temporal unit"))?;
     TileDecoder::new(bytes, row, col, frame_cdf, fs, h, seq)?.decode_tile(cancel)?;
+    save_end_cdfs(&mut fs.saved, fs.tile_scratch.as_ref(), h, t.tile_num);
     Ok(())
 }
 
@@ -1784,6 +1951,7 @@ impl Wrap<'_> {
         let sb_size = if seq.use_128x128_superblock { 128 } else { 64 };
         if let Some(fs) = lock(&self.tiles_fs).as_mut() {
             fs.merge_tile(&local, sb_size);
+            save_end_cdfs(&mut fs.saved, local.tile_scratch.as_ref(), h, t.tile_num);
         }
         Ok(())
     }
@@ -2346,6 +2514,7 @@ pub(crate) fn wrapup_frame(
         threads,
         &h,
         &seq,
+        None,
         &[],
         &[],
         &AtomicBool::new(false),
@@ -2377,6 +2546,7 @@ pub(crate) fn check_threads(data: &[u8], threads: &[usize]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::facts::tests::{encode_flat, inter_frame};
     use crate::header::tests::still_frame_header;
     use crate::seq::tests::{BitWriter, still_sequence_header};
     use crate::{decode, probe};
@@ -2705,20 +2875,35 @@ mod tests {
         (h, data, tiles)
     }
 
-    /// The tiles and the wrapup of `six_tiles( seed )` with `threads` threads and `max_alloc`; the ledger is
-    /// returned to read its peak.
+    /// The tiles and the wrapup of a [`six_tiles`] frame with `threads` threads and `max_alloc`;
+    /// the ledger is returned to read its peak.
+    fn decode_tiles(
+        h: &FrameHeader,
+        data: &[u8],
+        tiles: &[TileRange],
+        threads: usize,
+        max_alloc: usize,
+    ) -> (Result<FrameState, Error>, Arc<Ledger>) {
+        let seq = SequenceHeader::parse(&still_sequence_header(), 0).unwrap();
+        let ledger = Arc::new(Ledger::default());
+        ledger.reset(max_alloc, 0).unwrap();
+        let fs = match FrameState::new(h, &seq, &ledger) {
+            Ok(fs) => fs,
+            Err(e) => return (Err(e), ledger),
+        };
+        let go = cancel();
+        let r = decode_frame(fs, &ledger, threads, h, &seq, None, data, tiles, &go);
+        (r, ledger)
+    }
+
+    /// [`decode_tiles`] of `six_tiles( seed )`.
     fn run_tiles(
         seed: u64,
         threads: usize,
         max_alloc: usize,
     ) -> (Result<FrameState, Error>, Arc<Ledger>) {
-        let seq = SequenceHeader::parse(&still_sequence_header(), 0).unwrap();
         let (h, data, tiles) = six_tiles(seed);
-        let ledger = Arc::new(Ledger::default());
-        ledger.reset(max_alloc, 0).unwrap();
-        let r = FrameState::new(&h, &seq, &ledger)
-            .and_then(|fs| decode_frame(fs, &ledger, threads, &h, &seq, &data, &tiles, &cancel()));
-        (r, ledger)
+        decode_tiles(&h, &data, &tiles, threads, max_alloc)
     }
 
     fn assert_same_state(a: &FrameState, b: &FrameState) {
@@ -2738,6 +2923,11 @@ mod tests {
         assert_eq!(a.lr_wiener, b.lr_wiener);
         assert_eq!(a.lr_sgr_set, b.lr_sgr_set);
         assert_eq!(a.lr_sgr_xqd, b.lr_sgr_xqd);
+        assert_eq!(a.tile_exits, b.tile_exits);
+        let cdfs = |s: &FrameState| s.saved.cdfs.as_ref().map(|c| c.v.values());
+        assert!(cdfs(a) == cdfs(b));
+        let map = |s: &FrameState| s.saved.segment_ids.as_ref().map(|m| m.v.clone());
+        assert_eq!(map(a), map(b));
         for (x, y) in [(&a.curr_frame, &b.curr_frame), (&a.lr_frame, &b.lr_frame)] {
             assert_eq!(x.len(), y.len());
             for (p, q) in x.iter().zip(y) {
@@ -2920,7 +3110,7 @@ mod tests {
         for threads in [1, 3] {
             let fs = FrameState::new(&h, &seq, &ledger).unwrap();
             let stop = AtomicBool::new(true);
-            let r = decode_frame(fs, &ledger, threads, &h, &seq, &data, &tiles, &stop);
+            let r = decode_frame(fs, &ledger, threads, &h, &seq, None, &data, &tiles, &stop);
             assert_eq!(r.err(), Some(Error::Cancelled));
         }
     }
@@ -3018,6 +3208,14 @@ mod tests {
                 assert_eq!(d.refs, want_d.refs, "{threads} threads");
                 let held = |d: &Decoder| d.store.each_ref().map(|s| s.is_some());
                 assert_eq!(held(&d), held(&want_d), "{threads} threads");
+                let cdfs = |d: &Decoder| {
+                    d.store.each_ref().map(|s| {
+                        let saved = s.as_ref().and_then(|f| f.saved.cdfs.as_ref());
+                        saved.map(|c| c.v.values())
+                    })
+                };
+                assert!(cdfs(&d) == cdfs(&want_d), "{threads} threads");
+                assert_eq!(d.tile_exits, want_d.tile_exits, "{threads} threads");
             }
         }
         // The streams decode some frames and the broken one fails: the test compares something.
@@ -3065,25 +3263,302 @@ mod tests {
         assert!(refused > 0);
     }
 
+    /// Each OBU type that can start a frame is a barrier with `show_existing_frame` or with an
+    /// inter (1) or switch (3) `frame_type`, and not with a key (0) or intra only (2) one.
     #[test]
-    fn show_existing_in_either_header_obu_is_a_barrier() {
+    fn show_existing_and_inter_headers_are_barriers_in_every_header_obu() {
         let (_, _, mut d) = run_batch(&units_of(1), 2, 64 << 20);
-        // The sequence is a still one, which has no show_existing_frame: make it a full one.
-        d.seq.as_mut().unwrap().reduced_still_picture_header = false;
-        for obu_type in [OBU_FRAME_HEADER, OBU_REDUNDANT_FRAME_HEADER] {
-            let bytes = obu(obu_type, &[0x80]);
-            let o = ObuIter::new(&bytes, Format::Section5)
-                .next()
-                .unwrap()
-                .unwrap();
-            assert!(d.is_barrier(&o), "type {obu_type}");
-            let bytes = obu(obu_type, &[0x00]);
-            let o = ObuIter::new(&bytes, Format::Section5)
-                .next()
-                .unwrap()
-                .unwrap();
-            assert!(!d.is_barrier(&o), "type {obu_type}");
+        for reduced in [true, false] {
+            // The sequence is a still one, whose frame header has neither element: its first
+            // bits are others. Then a full one.
+            d.seq.as_mut().unwrap().reduced_still_picture_header = reduced;
+            for obu_type in [OBU_FRAME, OBU_FRAME_HEADER, OBU_REDUNDANT_FRAME_HEADER] {
+                for (byte, barrier) in [
+                    (0x80, true),
+                    (0x20, true),
+                    (0x60, true),
+                    (0x00, false),
+                    (0x40, false),
+                    (0x1f, false),
+                ] {
+                    let bytes = obu(obu_type, &[byte]);
+                    let o = ObuIter::new(&bytes, Format::Section5)
+                        .next()
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(
+                        d.is_barrier(&o),
+                        barrier && !reduced,
+                        "type {obu_type} byte {byte:#x}"
+                    );
+                }
+            }
         }
+    }
+
+    /// Two key frames, an inter frame, whose header is in an `OBU_FRAME` or, with a tile group
+    /// after it, in an `OBU_FRAME_HEADER` or an `OBU_REDUNDANT_FRAME_HEADER`, and a key frame.
+    fn inter_units() -> [Vec<Vec<u8>>; 3] {
+        let key = encode_flat(128, 64, 8, &[]).obus;
+        let frame = inter_frame(false);
+        let (header, tile) = frame[2..].split_at(frame.len() - 6); // 4 bytes of tile data
+        let mut header = header.to_vec();
+        *header.last_mut().unwrap() |= 2; // trailing_one_bit: the header ends at bit 6
+        let split = |obu_type| [obu(obu_type, &header), obu(OBU_TILE_GROUP, tile)].concat();
+        [
+            frame.clone(),
+            split(OBU_FRAME_HEADER),
+            split(OBU_REDUNDANT_FRAME_HEADER),
+        ]
+        .map(|inter| {
+            let inter = [obu(OBU_TEMPORAL_DELIMITER, &[]), inter].concat();
+            vec![key.clone(), key.clone(), inter, key.clone()]
+        })
+    }
+
+    /// The frames before an inter frame are flushed before it is parsed, and with
+    /// `unstable-inter` it is flushed alone. Its refusal leaves what a loop of units leaves.
+    #[test]
+    fn an_inter_frame_is_alone_in_its_flush_in_every_header_obu() {
+        for units in inter_units() {
+            let (want, want_err, want_d) = run_loop(&units, 64 << 20);
+            assert_eq!((want.len(), want_err), (2, Some(Error::InterFrame)));
+            for threads in [2, 4, 8] {
+                let (got, err, d) = run_batch(&units, threads, 64 << 20);
+                assert_eq!(got, want, "{threads} threads");
+                assert_eq!(err, Some(Error::InterFrame), "{threads} threads");
+                assert_eq!(d.refs, want_d.refs, "{threads} threads");
+                let mut flushes = vec![vec![KEY_FRAME; 2]];
+                if UNSTABLE_INTER {
+                    flushes.push(vec![INTER_FRAME]);
+                }
+                assert_eq!(d.flushes, flushes, "{threads} threads");
+            }
+        }
+    }
+
+    /// A queued frame that refreshes every slot, those it predicts from included, still has the
+    /// `RefInfo` and the `RefFrame` of the frames before it.
+    #[test]
+    fn the_snapshot_holds_the_references_from_before_the_frame() {
+        let (_, err, mut d) = run_batch(&units_of(1), 2, 64 << 20);
+        assert_eq!(err, None);
+        // The key frame filled all slots alike: make two of them differ.
+        d.store[3] = Some(Arc::default());
+        d.refs.slots[3].ref_frame_id = 33;
+        d.refs.slots[6].ref_frame_id = 66;
+        let (old_refs, old_store) = (d.refs.clone(), d.store.clone());
+        let h = FrameHeader {
+            ref_frame_idx: [6, 3, 0, 3, 1, 2, 7],
+            primary_ref_frame: 1,
+            refresh_frame_flags: 0xff,
+            frame_width: 16,
+            ..FrameHeader::default()
+        };
+        assert!(!h.frame_is_intra);
+        let seq = d.seq.clone().unwrap();
+        d.queue_frame(h.clone(), seq.clone(), Vec::new()).unwrap();
+        d.empty_slots(&h);
+        assert!(d.store.iter().all(Option::is_none));
+        assert!(d.refs.slots.iter().all(|s| s.ref_frame_width == 16));
+        let snapshot = d.jobs[0].snapshot.as_deref().unwrap();
+        for (i, &slot) in h.ref_frame_idx.iter().enumerate() {
+            assert_eq!(snapshot.info[i], old_refs.slots[slot]);
+            let old = old_store[slot].as_ref().unwrap();
+            assert!(Arc::ptr_eq(&snapshot.frames[i], old));
+            assert_eq!(snapshot.frames[i].planes.is_empty(), slot == 3);
+        }
+        let (info, frame) = snapshot.primary(&h).unwrap();
+        assert_eq!(info.ref_frame_id, 33);
+        assert!(Arc::ptr_eq(frame, old_store[3].as_ref().unwrap()));
+        let none = FrameHeader {
+            primary_ref_frame: 7,
+            ..h.clone()
+        };
+        assert!(snapshot.primary(&none).is_none());
+        // The slots are empty now: the same frame again has no references.
+        let again = d.queue_frame(h, seq.clone(), Vec::new());
+        assert!(matches!(again, Err(Error::Invalid(_))));
+        // An intra frame needs none.
+        let intra = FrameHeader {
+            frame_is_intra: true,
+            ..FrameHeader::default()
+        };
+        d.queue_frame(intra, seq, Vec::new()).unwrap();
+        assert_eq!(d.jobs.len(), 2);
+        assert!(d.jobs[1].snapshot.is_none());
+    }
+
+    /// Every tile of a decoded frame is in the tile exit report once, with the result of its own
+    /// check, for every thread count (`assert_same_state`).
+    #[test]
+    fn tile_exits_count_every_tile_once() {
+        let checks = || crate::tile::PADDING_CHECKS.with(|v| v.take());
+        checks();
+        let (serial, _) = run_tiles(1, 1, 64 << 20);
+        let serial = serial.unwrap();
+        let checks = checks();
+        let failed = checks.iter().filter(|&&ok| !ok).count() as u64;
+        assert_eq!(checks.len(), 6);
+        assert!(failed > 0); // random data after the last symbol is no padding
+        assert_eq!(serial.tile_exits, (6, failed));
+        for threads in [2, 6] {
+            let (par, _) = run_tiles(1, threads, 64 << 20);
+            assert_eq!(par.unwrap().tile_exits, (6, failed), "{threads} threads");
+        }
+        // The encoder pads its tiles as the spec wants.
+        let key = encode_flat(128, 64, 8, &[]).obus;
+        let units = [key.clone(), key.clone(), key];
+        let (frames, err, d) = run_loop(&units, 64 << 20);
+        assert_eq!((frames.len(), err), (3, None));
+        assert_eq!(d.tile_exits, (3, 0));
+        let (_, _, d) = run_batch(&units, 3, 64 << 20);
+        assert_eq!(d.tile_exits, (3, 0));
+    }
+
+    /// The frame-end CDFs are the exit CDFs of the `context_update_tile_id` tile, for one thread
+    /// and several, or the frame's own CDFs without the frame end update.
+    #[cfg(feature = "unstable-inter")]
+    #[test]
+    fn saved_cdfs_come_from_the_context_update_tile() {
+        let seq = SequenceHeader::parse(&still_sequence_header(), 0).unwrap();
+        let (mut h, data, tiles) = six_tiles(1);
+        let ledger = Arc::new(Ledger::default());
+        ledger.reset(64 << 20, 0).unwrap();
+        let mut first = CdfContext::new_boxed();
+        init_frame_cdfs(&mut first, &h, None).unwrap();
+        let first_values = first.values();
+        // The exit CDFs of each tile decoded alone.
+        let mut exits = Vec::new();
+        for t in &tiles {
+            let (row, col) = (t.tile_num / 3, t.tile_num % 3);
+            let mut fs = FrameState::new_tile(&h, &seq, &ledger, row, col).unwrap();
+            decode_tile(&mut fs, &first, &data, t, 0, 0, &h, &seq, &cancel()).unwrap();
+            let exit = fs.tile_scratch.take().unwrap().cdf.values();
+            assert!(exit != first_values && !exits.contains(&exit));
+            exits.push(exit);
+        }
+        for threads in [1, 2, 6] {
+            for (id, exit) in exits.iter().enumerate() {
+                h.tile_info.context_update_tile_id = id;
+                for disable in [false, true] {
+                    h.disable_frame_end_update_cdf = disable;
+                    let (fs, _) = decode_tiles(&h, &data, &tiles, threads, 64 << 20);
+                    let saved = fs.unwrap().saved.cdfs.unwrap().v.values();
+                    let want = if disable { &first_values } else { exit };
+                    assert!(saved == *want, "{threads} threads, tile {id}, {disable}");
+                }
+            }
+        }
+    }
+
+    /// `load_cdfs( )`: the saved values with the counters at 0.
+    #[cfg(feature = "unstable-inter")]
+    #[test]
+    fn frame_cdfs_are_the_saved_ones_of_the_primary_reference() {
+        let seq = SequenceHeader::parse(&still_sequence_header(), 0).unwrap();
+        let (h, _, _) = six_tiles(1);
+        let ledger = Arc::new(Ledger::default());
+        ledger.reset(64 << 20, 0).unwrap();
+        let mut fs = FrameState::new(&h, &seq, &ledger).unwrap();
+        let mut cdf = CdfContext::new_boxed();
+        cdf.skip_cdf[1] = [1234, 32768, 9];
+        fs.prepare_saved(&h, &cdf).unwrap();
+        let mut got = CdfContext::new_boxed();
+        init_frame_cdfs(&mut got, &h, Some(&fs.saved)).unwrap();
+        assert_eq!(got.skip_cdf[1], [1234, 32768, 0]);
+        cdf.reset_counters();
+        assert!(got.values() == cdf.values());
+        let r = init_frame_cdfs(&mut got, &h, Some(&Saved::default()));
+        assert!(matches!(r, Err(Error::Invalid(_))));
+    }
+
+    /// With a new segment map the frame saves the ids its blocks stored, for every thread count.
+    #[cfg(feature = "unstable-inter")]
+    #[test]
+    fn saved_segment_map_is_the_one_of_the_frame() {
+        let mut used = 0;
+        for seed in 1..=12 {
+            let (mut h, data, tiles) = six_tiles(seed);
+            h.segmentation_enabled = true;
+            h.segmentation_update_map = true;
+            h.last_active_seg_id = 7;
+            let (serial, _) = decode_tiles(&h, &data, &tiles, 1, 64 << 20);
+            for threads in [2, 6] {
+                let (par, _) = decode_tiles(&h, &data, &tiles, threads, 64 << 20);
+                match (&serial, &par) {
+                    (Ok(a), Ok(b)) => assert_same_state(a, b),
+                    (Err(a), Err(b)) => assert_eq!(a, b),
+                    _ => panic!("serial and {threads} threads differ in Ok or Err"),
+                }
+            }
+            if let Ok(fs) = serial {
+                assert_eq!(fs.saved.segment_ids.unwrap().v, fs.segment_ids);
+                used += usize::from(fs.segment_ids.iter().any(|&s| s > 0));
+            }
+        }
+        assert!(used > 0);
+    }
+
+    /// The rules of section 7.4 and of `load_previous_segment_ids( )`.
+    #[cfg(feature = "unstable-inter")]
+    #[test]
+    fn segment_map_is_inherited_by_its_rules() {
+        let seq = SequenceHeader::parse(&still_sequence_header(), 0).unwrap();
+        let (mut h, _, _) = six_tiles(1);
+        h.segmentation_enabled = true;
+        h.segmentation_update_map = true;
+        let ledger = Arc::new(Ledger::default());
+        ledger.reset(64 << 20, 0).unwrap();
+        let cdf = CdfContext::new_boxed();
+        let mut fs = FrameState::new(&h, &seq, &ledger).unwrap();
+        // The ids a frame stores, then what it saves.
+        let mut save = |h: &FrameHeader, prev: Option<Arc<SegmentMap>>, id: u8| {
+            fs.prev_segment_ids = prev;
+            fs.prepare_saved(h, &cdf).unwrap();
+            fs.segment_ids.fill(id);
+            fs.finish_saved(h);
+            fs.saved.segment_ids.clone()
+        };
+        let map = save(&h, None, 3).unwrap();
+        assert_eq!(map.v.len(), 48 * 32);
+        assert!(map.v.iter().all(|&s| s == 3));
+        // A map that a slot shares is not written again.
+        let next = save(&h, Some(map.clone()), 5).unwrap();
+        assert_eq!((map.v[0], next.v[0]), (3, 5));
+
+        let frame = Arc::new(RefFrame {
+            planes: Vec::new(),
+            saved: Saved {
+                cdfs: None,
+                segment_ids: Some(map.clone()),
+            },
+        });
+        let info = RefInfo {
+            ref_mi_rows: h.mi_rows,
+            ref_mi_cols: h.mi_cols,
+            ..RefInfo::default()
+        };
+        // segmentation_update_map 0: the previous map, not the ids of the blocks.
+        h.segmentation_update_map = false;
+        let prev = load_previous_segment_ids(&h, Some((&info, &frame)));
+        assert!(Arc::ptr_eq(prev.as_ref().unwrap(), &map));
+        let kept = save(&h, prev, 1).unwrap();
+        assert!(Arc::ptr_eq(&kept, &map));
+        // All 0 (`None`): another size, no primary reference, segmentation off.
+        for (rows, cols) in [(h.mi_rows + 2, h.mi_cols), (h.mi_rows, h.mi_cols - 2)] {
+            let other = RefInfo {
+                ref_mi_rows: rows,
+                ref_mi_cols: cols,
+                ..info.clone()
+            };
+            assert!(load_previous_segment_ids(&h, Some((&other, &frame))).is_none());
+        }
+        assert!(load_previous_segment_ids(&h, None).is_none());
+        assert!(save(&h, None, 1).is_none());
+        h.segmentation_enabled = false;
+        assert!(load_previous_segment_ids(&h, Some((&info, &frame))).is_none());
+        assert!(save(&h, None, 0).is_none());
     }
 
     #[test]

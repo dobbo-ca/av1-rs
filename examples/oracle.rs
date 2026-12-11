@@ -29,6 +29,10 @@
 //!
 //! With `--null` the samples are decoded but no `.yuv` is written (the bench and profile runs).
 //!
+//! Built with the hidden feature `unstable-inter` (CI only, docs/parity.md), a stream decode also
+//! writes `<stem>.exits`: `tiles failed`, the tiles of the frames it decoded and how many of them
+//! failed the padding check of the symbol decoder's exit process (spec 8.2.4).
+//!
 //! With `--info` the decode is replaced by `av1::HeaderReader`, which reads a stream to its end,
 //! inter frames included. `<stem>.info` has one line per frame: `type show W H frameW bitdepth
 //! layout existing unit` (`show` is 1 when the frame is output, `existing` for a
@@ -340,6 +344,11 @@ fn run_file(
         }
     }
     write_frames(&frames, &stem, args.null)?;
+    #[cfg(feature = "unstable-inter")]
+    {
+        let (tiles, failed) = decoder.tile_exits();
+        fs::write(out(&stem, "exits"), format!("{tiles} {failed}\n"))?;
+    }
     match stopped {
         Some(e) => write_err(&stem, &e),
         None => Ok(()),

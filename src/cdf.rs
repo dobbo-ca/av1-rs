@@ -195,6 +195,15 @@ impl CdfContext {
         Box::new(self.clone())
     }
 
+    /// Every value of every array, to compare two contexts.
+    #[cfg(test)]
+    pub(crate) fn values(&self) -> Vec<u16> {
+        let mut out = Vec::new();
+        self.save_cdfs()
+            .for_each_row(&mut |row| out.extend_from_slice(row));
+        out
+    }
+
     /// Spec 8.2.2, the CDF copies made by `init_symbol`: the tile's working context is a copy of
     /// the frame's CDFs, except that `IntraFrameYModeCdf` is reset to its default.
     pub(crate) fn init_symbol_cdfs(&self) -> Box<CdfContext> {

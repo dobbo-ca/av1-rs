@@ -184,7 +184,7 @@ pub struct FrameFacts {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::consts::*;
     use crate::enc::headers::tile_layout;
@@ -323,7 +323,12 @@ mod tests {
     };
 
     /// A flat 4:2:0 frame encoded as video at the default quality, with `metadata`.
-    fn encode_flat(width: u32, height: u32, bit_depth: u8, metadata: &[Metadata]) -> Encoded {
+    pub(crate) fn encode_flat(
+        width: u32,
+        height: u32,
+        bit_depth: u8,
+        metadata: &[Metadata],
+    ) -> Encoded {
         let (w, h) = (width as usize, height as usize);
         let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
         let mid = 1u16 << (bit_depth - 1);
@@ -628,7 +633,7 @@ mod tests {
     /// An `OBU_FRAME` that follows `encode_flat(128, 64, ..)` in its sequence (CDEF on, no order
     /// hints): a shown inter frame that refreshes slot 1, or a shown switch frame. Every
     /// reference is slot 0.
-    fn inter_frame(switch: bool) -> Vec<u8> {
+    pub(crate) fn inter_frame(switch: bool) -> Vec<u8> {
         let mut w = BitWriter::default();
         w.put(1, 0); // show_existing_frame
         if switch {
