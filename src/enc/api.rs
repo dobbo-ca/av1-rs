@@ -6,7 +6,8 @@ use super::bitwriter::{BitWriter, obu_head, write_obu};
 use super::blocks::Records;
 use super::filters;
 use super::headers::{
-    FrameParams, SeqParams, TileLayout, av1c, check_seq, frame_header, sequence_header, tile_layout,
+    FrameParams, SeqParams, TileLayout, av1c, check_seq, frame_header, level_for_rate,
+    sequence_header, tile_layout,
 };
 use super::rdo::lambda;
 use super::tile::TileEncoder;
@@ -73,6 +74,12 @@ pub struct EncodeOptions {
     /// `true` (default): a still picture (`still_picture` and `reduced_still_picture_header`
     /// 1), as AVIF uses. `false`: a full sequence header and a shown key frame.
     pub still_picture: bool,
+    /// `None` (default): `seq_level_idx` is the lowest level whose picture size limits hold.
+    /// `Some`: the level [`choose_level`] gives for the frame size, this timing and the
+    /// encoder's tile layout (Main tier), in the sequence header and `av1C`; `LevelLimit` when
+    /// none fits. Needs `still_picture` `false` (`InvalidInput` otherwise). Give every frame of a stream the same value, so every sequence header of the
+    /// stream is the same.
+    pub video: Option<VideoTiming>,
 }
 
 impl Default for EncodeOptions {
@@ -81,8 +88,93 @@ impl Default for EncodeOptions {
             quality: DEFAULT_QUALITY,
             speed: Speed::Default,
             still_picture: true,
+            video: None,
         }
     }
+}
+
+/// The presentation timing of a whole video, which sets its level (spec Annex A.3): times are
+/// in ticks, `timescale` ticks per second.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VideoTiming {
+    /// Ticks per second; not 0.
+    pub timescale: u32,
+    /// The smallest gap between the presentation times of two consecutive frames, in ticks;
+    /// `None` for a video of fewer than 2 frames.
+    pub min_gap: Option<u64>,
+    /// The most frames whose presentation times lie in any window `(p - timescale, p]`, `p`
+    /// the presentation time of a frame.
+    pub max_frames_per_second: u32,
+}
+
+/// The lowest AV1 level from 2.0, Main tier, as `seq_level_idx` (`(major - 2) * 4 + minor`),
+/// whose limits (spec Annex A.3) hold for a video of `width` x `height` frames with `timing`,
+/// coded with the tile layout `tiles_log2` (`(TileColsLog2, TileRowsLog2)`, uniform spacing;
+/// `None`: the layout [`encode`] uses for this size). No frame is hidden, so each temporal unit
+/// decodes one frame and carries one frame header. The checks, in exact integers, with `W*H`
+/// the picture size, `ts` the timescale, `g` the smallest gap and `s` the most frames in 1 s:
+///
+/// - picture size: `W*H <= MaxPicSize`, `W <= MaxHSize`, `H <= MaxVSize`;
+/// - headers: `s <= MaxHeaderRate`;
+/// - sample rates over the smallest gap (when `g` is given; there is no 1 s window):
+///   `W*H*ts` at most `MaxDisplayRate*g` and `MaxDecodeRate*g`; and the minimum presentation interval
+///   `MinFrameTime = MaxDecodeRate / (MaxHeaderRate * MaxDisplayRate)` s, as `g *
+///   MaxHeaderRate * MaxDisplayRate >= ts * MaxDecodeRate`;
+/// - tiles: `NumTiles <= MaxTiles`, `TileCols <= MaxTileCols`, `NumTiles * s <= MaxTiles *
+///   120`; and at every level a frame at least 16 x 16, cropped tiles at least 8 x 8, tiles
+///   other than the rightmost at least 64 wide, `TileWidth <= 4096`, `TileWidth * TileHeight
+///   <= 4096 * 2304`, and `MaxTileSizeInLumaSamples * s <= 588,251,136`.
+///
+/// `MinFrameTime` is 1/120 s at 2.0 to 3.1 and 297/87,040 s (about 3.41 ms) to 11/3000 s from
+/// 4.0, so a gap below 297/87,040 s fits no level, however small the picture. The bitrate limits (MainMbps, MainCR) are the encoder's
+/// output, not checked here.
+///
+/// # Errors
+/// `WidthLimit`, `HeightLimit`, `PixelLimit` for a size over `limits`; `InvalidInput` for a
+/// size outside 1..=65536, `timescale` 0, or a tile layout that spec 5.9.15 does not allow;
+/// `LevelLimit` when no level up to 6.3 fits, also when the tile layout (for `None`, the
+/// encoder's own) fails a check that holds at no level, e.g. a last tile row or column under
+/// 8 samples, which only a width or height that is not a multiple of 8 can give (4096x769).
+pub fn choose_level(
+    width: u32,
+    height: u32,
+    timing: &VideoTiming,
+    tiles_log2: Option<(u8, u8)>,
+    limits: &Limits,
+) -> Result<u8, Error> {
+    check_limits(width, height, limits)?;
+    if !(1..=65536).contains(&width) || !(1..=65536).contains(&height) {
+        return Err(Error::InvalidInput("width or height outside 1..=65536"));
+    }
+    let tiles = match tiles_log2 {
+        Some((cols_log2, rows_log2)) => TileLayout {
+            cols_log2,
+            rows_log2,
+        },
+        None => tile_layout(width, height),
+    };
+    level_for_rate(
+        width,
+        height,
+        timing.timescale,
+        timing.min_gap,
+        timing.max_frames_per_second,
+        tiles,
+    )
+}
+
+/// `WidthLimit`, `HeightLimit`, `PixelLimit` for a size over `limits`.
+fn check_limits(width: u32, height: u32, limits: &Limits) -> Result<(), Error> {
+    if width > limits.max_width {
+        return Err(Error::WidthLimit);
+    }
+    if height > limits.max_height {
+        return Err(Error::HeightLimit);
+    }
+    if u64::from(width) * u64::from(height) > limits.max_pixels {
+        return Err(Error::PixelLimit);
+    }
+    Ok(())
 }
 
 /// The result of [`encode`].
@@ -158,6 +250,9 @@ fn check_input(img: &Image<'_>, opts: &EncodeOptions, seq: &SeqParams) -> Result
     if opts.quality > 100 {
         return Err(Error::InvalidInput("quality above 100"));
     }
+    if opts.video.is_some() && opts.still_picture {
+        return Err(Error::InvalidInput("video needs still_picture false"));
+    }
     check_seq(seq)?;
     let max = (1u16 << img.bit_depth) - 1;
     let sub = usize::from(img.layout == Layout::Yuv420);
@@ -205,7 +300,9 @@ fn check_input(img: &Image<'_>, opts: &EncodeOptions, seq: &SeqParams) -> Result
 /// image or options the encoder cannot encode (a size outside 1..=65536, a bit depth other
 /// than 8 or 10, a plane too short or a stride below its width, a sample above
 /// `(1 << bit_depth) - 1`, U or V not empty for `Mono`, `quality` above 100, a colour
-/// description `color_config` cannot carry); `AllocLimit`, `OutOfMemory`; `Cancelled`.
+/// description `color_config` cannot carry, `video` with `still_picture`); with `video`, the
+/// errors of [`choose_level`] (`InvalidInput` for `timescale` 0, `LevelLimit`); `AllocLimit`,
+/// `OutOfMemory`; `Cancelled`.
 pub fn encode(
     img: &Image<'_>,
     opts: &EncodeOptions,
@@ -357,22 +454,15 @@ pub(crate) fn encode_frame(
     hooks: &DebugHooks,
 ) -> Result<(Encoded, FrameOut), Error> {
     // Nothing is read or allocated for an image over the limits.
-    if img.width > limits.max_width {
-        return Err(Error::WidthLimit);
-    }
-    if img.height > limits.max_height {
-        return Err(Error::HeightLimit);
-    }
-    if u64::from(img.width) * u64::from(img.height) > limits.max_pixels {
-        return Err(Error::PixelLimit);
-    }
-    let sp = SeqParams {
+    check_limits(img.width, img.height, limits)?;
+    let mut sp = SeqParams {
         width: img.width,
         height: img.height,
         bit_depth: img.bit_depth,
         layout: img.layout,
         color: img.color,
         still_picture: opts.still_picture,
+        level: None,
     };
     check_input(img, opts, &sp)?;
     // Counted as the decoder counts what it keeps, so a stream encoded under `limits` also
@@ -395,6 +485,16 @@ pub(crate) fn encode_frame(
         },
         None => tile_layout(img.width, img.height),
     };
+    if let Some(v) = &opts.video {
+        sp.level = Some(level_for_rate(
+            img.width,
+            img.height,
+            v.timescale,
+            v.min_gap,
+            v.max_frames_per_second,
+            tiles,
+        )?);
+    }
     let mut fp = FrameParams {
         base_q_idx: base_q_idx(opts.quality, img.bit_depth, img.layout),
         delta_q_u_dc: 0,

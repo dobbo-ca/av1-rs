@@ -27,6 +27,9 @@ pub enum Error {
     PixelLimit,
     /// The metadata would pass [`Limits::max_metadata`](crate::Limits::max_metadata).
     MetadataLimit,
+    /// No AV1 level (2.0 to 6.3, Main tier) fits the size, rate and tile layout of a video
+    /// ([`choose_level`](crate::choose_level)).
+    LevelLimit,
     /// The cancel flag was set.
     Cancelled,
     /// The AVIF container is broken or over a limit: the `class()` of the `isobmff` error.
@@ -39,7 +42,7 @@ pub enum Error {
 impl Error {
     /// A short stable token for the kind of error, for logs and test oracles: `"truncated"`,
     /// `"invalid"`, `"unsupported"`, `"inter"`, `"alloc"`, `"oom"`, `"width"`, `"height"`,
-    /// `"pixels"`, `"metadata"`, `"cancelled"`, `"container"` or `"invalid_input"`.
+    /// `"pixels"`, `"metadata"`, `"level"`, `"cancelled"`, `"container"` or `"invalid_input"`.
     pub fn class(&self) -> &'static str {
         match self {
             Error::Truncated => "truncated",
@@ -52,6 +55,7 @@ impl Error {
             Error::HeightLimit => "height",
             Error::PixelLimit => "pixels",
             Error::MetadataLimit => "metadata",
+            Error::LevelLimit => "level",
             Error::Cancelled => "cancelled",
             Error::Container(_) => "container",
             Error::InvalidInput(_) => "invalid_input",
@@ -72,6 +76,7 @@ impl fmt::Display for Error {
             Error::HeightLimit => f.write_str("frame height limit exceeded"),
             Error::PixelLimit => f.write_str("frame pixel limit exceeded"),
             Error::MetadataLimit => f.write_str("metadata limit exceeded"),
+            Error::LevelLimit => f.write_str("no level fits"),
             Error::Cancelled => f.write_str("cancelled"),
             Error::Container(class) => write!(f, "container: {class}"),
             Error::InvalidInput(why) => write!(f, "invalid input: {why}"),

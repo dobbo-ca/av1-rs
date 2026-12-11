@@ -23,7 +23,9 @@ mod txfm;
 pub use api::DebugHooks;
 #[cfg(feature = "fuzzing")]
 pub(crate) use api::encode_frame;
-pub use api::{EncodeOptions, Encoded, Image, Speed, encode, encode_with_metadata};
+pub use api::{
+    EncodeOptions, Encoded, Image, Speed, VideoTiming, choose_level, encode, encode_with_metadata,
+};
 
 /// The sample layout of an image.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
