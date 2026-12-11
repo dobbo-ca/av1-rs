@@ -378,13 +378,14 @@ pub fn alloc(data: &[u8]) {
         return;
     };
     // Work budget, as in the `decode` target: tile data past the end reads as zeros, so a few
-    // bytes can decode whole frames.
+    // bytes can decode whole frames. The decode stops at the first inter frame.
     let Ok(p) = crate::probe(data, Format::Section5, &limits) else {
         return;
     };
     let work: u64 = p
         .frames
         .iter()
+        .take_while(|f| f.frame_type == 0 || f.frame_type == 2)
         .map(|f| u64::from(f.width) * u64::from(f.height))
         .sum();
     if work > 16 << 20 {

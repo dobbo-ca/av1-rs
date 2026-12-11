@@ -93,7 +93,8 @@ RUN --mount=type=cache,id=av1-rs-data,target=/data,sharing=locked \
     && (cd /data && find . -type f \( -name '*.ivf' -o -name '*.obu' -o -name '*.avif' \) | sort) > /data.list && wc -l /data.list
 
 # Parity gate (tests/parity/run.sh full): av1-rs vs dav1d and aomdec on the corpus, and one
-# thread vs default threads. The stage does not fail on a diff: the report (summary.md, *.diff,
+# thread vs default threads; then the header pass (run.sh info) on the whole streams, into the
+# same report. The stage does not fail on a diff: the report (summary.md, *.diff,
 # status) is the build output (target parity-report), and the workflow fails on `status`. Job
 # `parity` builds it on x86_64, job `parity-arm64` on aarch64 (NEON, and the scalar tier). The
 # scratch dir of the run (/work, several GB of decoded output; /work-tr for the transform gate,
@@ -107,7 +108,7 @@ RUN --mount=type=cache,id=av1-rs-target-parity,sharing=locked,target=/src/target
     && cargo build --locked --release --example oracle --example avifx && cp target/release/examples/oracle /usr/local/bin/av1-oracle && cp target/release/examples/avifx /usr/local/bin/av1-avifx
 RUN --mount=type=cache,id=av1-rs-data,target=/data,sharing=locked \
     sh tests/parity/fetch.sh tests/parity/corpus.txt /data \
-    && mkdir -p /report && { sh tests/parity/run.sh full /report; echo $? > /report/status; } && rm -rf /work
+    && mkdir -p /report && { sh tests/parity/run.sh full /report; a=$?; sh tests/parity/run.sh info /report; echo $((a | $?)) > /report/status; } && rm -rf /work
 
 FROM scratch AS parity-report
 COPY --from=parity /report /

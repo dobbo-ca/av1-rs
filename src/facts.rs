@@ -27,7 +27,11 @@ use std::sync::atomic::AtomicBool;
 ///   `show_existing_frame` (spec 6.8.1: `SeenFrameHeader` must be 1);
 /// - a temporal delimiter anywhere but first in the unit (spec 7.5).
 ///
-/// Like [`crate::Decoder`], it stops at the first inter frame with [`Error::InterFrame`].
+/// It does not stop at an inter or switch frame, which [`crate::Decoder`] refuses: a caller that
+/// needs intra frames only must check `info.frame_type` of every [`FrameFacts`] (0 and 2 are
+/// intra, 1 and 3 are not) and not rely on an error. The header of such a frame is parsed with its
+/// references, so a unit whose references were not read before it (a stream joined in the middle,
+/// or a unit left out) is [`Error::Invalid`].
 #[derive(Debug)]
 pub struct HeaderReader {
     dec: Decoder,
@@ -53,8 +57,8 @@ impl HeaderReader {
     ///
     /// # Errors
     /// `Truncated` or `Invalid` for a broken unit, including the units [`HeaderReader`] refuses
-    /// beyond the parse (`Invalid`); `Unsupported` for a tile list OBU;
-    /// `InterFrame` at an inter frame; `WidthLimit`, `HeightLimit`, `PixelLimit`,
+    /// beyond the parse and an inter frame whose references are missing (`Invalid`);
+    /// `Unsupported` for a tile list OBU; `WidthLimit`, `HeightLimit`, `PixelLimit`,
     /// `MetadataLimit`, `AllocLimit`, `OutOfMemory` from the limits; `Cancelled` when `cancel`
     /// is set (checked before every OBU). After an error the reader's state is unspecified:
     /// stop reading the stream.
@@ -158,11 +162,12 @@ impl SequenceFacts {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FrameFacts {
     /// What [`crate::probe`] reports; for a `show_existing_frame` the type and sizes are those
-    /// of the frame shown.
+    /// of the frame shown. `info.frame_type` tells an intra frame (0 key, 2 intra only) from one
+    /// the decoder refuses (1 inter, 3 switch).
     pub info: FrameInfo,
     /// The frame's `OBU_FRAME` or `OBU_FRAME_HEADER` in the unit's `data`.
     pub obu: Range<usize>,
-    /// `refresh_frame_flags`: all slots (0xFF) for a shown key frame and for a
+    /// `refresh_frame_flags`: all slots (0xFF) for a shown key frame, a switch frame and a
     /// `show_existing_frame` of a key frame, 0 for that of any other frame.
     pub refresh_frame_flags: u8,
     /// `base_q_idx` (spec 5.9.12); 0 for a `show_existing_frame`.
@@ -185,7 +190,8 @@ mod tests {
     use crate::enc::headers::tile_layout;
     use crate::seq::tests::BitWriter;
     use crate::{
-        EncodeOptions, Encoded, Image, Layout, VideoTiming, choose_level, encode_with_metadata,
+        EncodeOptions, Encoded, Image, Layout, Options, VideoTiming, choose_level, decode,
+        encode_with_metadata, probe,
     };
 
     /// An OBU with a one byte size field.
@@ -619,6 +625,112 @@ mod tests {
         assert_eq!(u.frames[0].obu, frame_start..unit.len());
     }
 
+    /// An `OBU_FRAME` that follows `encode_flat(128, 64, ..)` in its sequence (CDEF on, no order
+    /// hints): a shown inter frame that refreshes slot 1, or a shown switch frame. Every
+    /// reference is slot 0.
+    fn inter_frame(switch: bool) -> Vec<u8> {
+        let mut w = BitWriter::default();
+        w.put(1, 0); // show_existing_frame
+        if switch {
+            w.put(2, u64::from(SWITCH_FRAME));
+            w.put(1, 1); // show_frame
+            w.put(1, 0); // disable_cdf_update
+            w.put(21, 0); // ref_frame_idx
+            w.put(7, 127); // frame_width_minus_1
+            w.put(6, 63); // frame_height_minus_1
+        } else {
+            w.put(2, u64::from(INTER_FRAME));
+            w.put(1, 1); // show_frame
+            w.put(1, 0); // error_resilient_mode
+            w.put(1, 0); // disable_cdf_update
+            w.put(1, 0); // frame_size_override_flag
+            w.put(3, 7); // primary_ref_frame
+            w.put(8, 0x02); // refresh_frame_flags
+            w.put(21, 0); // ref_frame_idx
+        }
+        w.put(1, 0); // render_and_frame_size_different
+        w.put(1, 0); // allow_high_precision_mv
+        w.put(1, 1); // is_filter_switchable
+        w.put(1, 0); // is_motion_mode_switchable
+        w.put(1, 0); // disable_frame_end_update_cdf
+        w.put(1, 1); // uniform_tile_spacing_flag
+        w.put(1, 0); // increment_tile_cols_log2
+        w.put(8, 100); // base_q_idx
+        w.put(3, 0); // DeltaQYDc, DeltaQUDc, DeltaQUAc coded
+        w.put(1, 0); // using_qmatrix
+        w.put(1, 0); // segmentation_enabled
+        w.put(1, 0); // delta_q_present
+        w.put(12, 0); // loop_filter_level[0], loop_filter_level[1]
+        w.put(3, 0); // loop_filter_sharpness
+        w.put(1, 0); // loop_filter_delta_enabled
+        w.put(4, 0); // cdef_damping_minus_3, cdef_bits
+        w.put(12, 0); // the CDEF strengths
+        w.put(1, 1); // tx_mode_select
+        w.put(1, 0); // reference_select
+        w.put(1, 0); // reduced_tx_set
+        w.put(7, 0); // is_global
+        w.align();
+        let mut payload = w.bytes;
+        payload.extend_from_slice(&[1, 2, 3, 4]); // the tile data
+        obu(OBU_FRAME, &payload)
+    }
+
+    #[test]
+    fn inter_and_switch_frames_are_read_but_not_decoded() {
+        let td = obu(OBU_TEMPORAL_DELIMITER, &[]);
+        let e = encode_flat(128, 64, 8, &[]);
+        let units = [
+            e.obus.clone(),
+            [td.clone(), inter_frame(false)].concat(),
+            [td, inter_frame(true)].concat(),
+        ];
+        let cancel = AtomicBool::new(false);
+        let limits = Limits::default();
+        let mut r = HeaderReader::new(&limits);
+        let mut got = Vec::new();
+        for unit in &units {
+            let u = r.read_unit(unit, Format::Section5, &cancel).unwrap();
+            for f in &u.frames {
+                assert_eq!((f.info.width, f.info.height), (128, 64));
+                got.push((f.info.frame_type, f.refresh_frame_flags));
+            }
+        }
+        assert_eq!(got, [(0, 0xff), (1, 0x02), (3, 0xff)]);
+        // Without the key frame the references are missing.
+        let alone = [e.sequence_header.clone(), inter_frame(false)].concat();
+        assert_eq!(
+            read(&alone),
+            Err(Error::Invalid("reference to an empty or invalid slot"))
+        );
+
+        let stream = units.concat();
+        let p = probe(&stream, Format::Section5, &limits).unwrap();
+        assert_eq!((p.frames.len(), p.stopped), (3, None));
+        let options = Options::default();
+        let all = decode(&stream, Format::Section5, &options, &limits, &cancel);
+        assert_eq!(all.err(), Some(Error::InterFrame));
+        let all = decode(&alone, Format::Section5, &options, &limits, &cancel);
+        assert_eq!(
+            all.err(),
+            Some(Error::Invalid("reference to an empty or invalid slot"))
+        );
+        let mut d = Decoder::new(options.clone(), limits);
+        let mut unit = |i: usize| d.decode_temporal_unit(&units[i], Format::Section5, &cancel);
+        assert_eq!(unit(0).unwrap().len(), 1);
+        assert_eq!(unit(1).err(), Some(Error::InterFrame));
+        for max_threads in [1, 3] {
+            let limits = Limits {
+                max_threads,
+                ..Limits::default()
+            };
+            let mut d = Decoder::new(options.clone(), limits);
+            let batch: Vec<&[u8]> = units.iter().map(Vec::as_slice).collect();
+            let all = d.decode_temporal_units(&batch, Format::Section5, &cancel);
+            assert_eq!(all.err(), Some(Error::InterFrame));
+            assert_eq!(d.take_frames().len(), 1);
+        }
+    }
+
     #[test]
     fn broken_units() {
         let seq = seq_obu();
@@ -630,7 +742,7 @@ mod tests {
         w.put(2, u64::from(INTER_FRAME));
         w.trailing();
         let inter = [seq.clone(), obu(OBU_FRAME_HEADER, &w.bytes)].concat();
-        assert_eq!(read(&inter), Err(Error::InterFrame));
+        assert_eq!(read(&inter), Err(Error::Truncated));
         let empty_slot = [seq.clone(), show_existing(0)].concat();
         assert!(matches!(read(&empty_slot), Err(Error::Invalid(_))));
         let mut past_end = seq.clone();

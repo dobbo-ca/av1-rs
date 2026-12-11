@@ -34,9 +34,9 @@ bits.rs       BitReader: f(n), uvlc, le(n), leb128, su(n), ns(n), byte alignment
 obu.rs        OBU framing: low-overhead (section 5) and Annex B; OBU header, extension,
               operating point drop rule, metadata OBUs (HDR CLL / MDCV kept raw), padding
 seq.rs        SequenceHeader (5.5) incl. color_config, timing/decoder model, operating points
-header.rs     FrameHeader (5.9): uncompressed_header for KEY_FRAME and INTRA_ONLY_FRAME,
-              show_existing_frame; the ref state it reads (RefValid, RefFrameType, ...); an inter
-              frame stops here with Error::InterFrame
+header.rs     FrameHeader (5.9): uncompressed_header for every frame type, show_existing_frame,
+              set_frame_refs (7.8); the ref state it reads (RefValid, RefOrderHint,
+              SavedGmParams, ...) and the checks on the references of an inter frame
 symbol.rs     symbol decoder (8.2): init, read_symbol + CDF adaptation, read_bool, read_literal,
               exit process (padding / trailing check)
 cdf.rs        CdfContext: every CDF array; default init (spec "Default CDF tables"), coefficient
@@ -108,8 +108,9 @@ allocated exactly `UpscaledWidth` x `FrameHeight` (chroma `(size + ss) >> ss`) a
 reference slots store and the output reads; film grain runs at output on a copy. Large scale
 tile is `Error::Unsupported`; intra block copy is decoded (`intrabc.rs`).
 
-Frames that are not KEY_FRAME or INTRA_ONLY_FRAME stop the decode with `Error::InterFrame`;
-frames decoded before it are returned by the streaming `Decoder`.
+Frames that are not KEY_FRAME or INTRA_ONLY_FRAME stop the decode with `Error::InterFrame`, after
+their header is parsed and before any buffer of the frame is allocated; frames decoded before it
+are returned by the streaming `Decoder`. `probe` and `HeaderReader` decode no tile and read on.
 
 ## Untrusted input
 

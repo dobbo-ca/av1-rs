@@ -29,14 +29,17 @@
 //!
 //! With `--null` the samples are decoded but no `.yuv` is written (the bench and profile runs).
 //!
-//! With `--info` the decode is replaced by `av1::probe` and `<stem>.info` has one line per
-//! frame: `type show W H frameW bitdepth layout` (`show` is 1 when the frame is output).
+//! With `--info` the decode is replaced by `av1::HeaderReader`, which reads a stream to its end,
+//! inter frames included. `<stem>.info` has one line per frame: `type show W H frameW bitdepth
+//! layout existing unit` (`show` is 1 when the frame is output, `existing` for a
+//! `show_existing_frame`, `unit` is the number of the temporal unit). `<stem>.seq` has the
+//! `seq_profile` and the `operating_point_idc[0]` of the first sequence header.
 //!
 //! Exit status: 0 when every file was processed (whatever the decode result), 2 on a usage or
 //! I/O error.
 
 use av1::{
-    Decoder, Error, Format, Frame, Limits, Options, PlaneData, decode_avif, probe,
+    Decoder, Error, Format, Frame, HeaderReader, Limits, Options, PlaneData, decode_avif,
     split_temporal_units,
 };
 use std::fmt::Write as _;
@@ -267,32 +270,48 @@ fn run_file(
         }
     };
     if args.info {
-        // An IVF file's frames are whole temporal units; joined they are a low-overhead stream.
+        // An IVF frame may hold one layer of a temporal unit: joined, the frames are a
+        // low-overhead stream, split again at its temporal delimiters.
         let joined: Vec<u8>;
-        let stream = match kind {
+        let units = match kind {
             Kind::Ivf => {
                 joined = units.concat();
-                &joined[..]
+                split_temporal_units(&joined, format, limits)
             }
-            Kind::Obu(_) | Kind::Avif => &data[..],
+            Kind::Obu(_) | Kind::Avif => Ok(units),
         };
+        let (units, mut stopped) = match units {
+            Ok(u) => (u, None),
+            Err(e) => (Vec::new(), Some(e)),
+        };
+        let mut reader = HeaderReader::new(limits);
         let mut text = String::new();
-        let stopped = match probe(stream, format, limits) {
-            Ok(p) => {
-                for f in &p.frames {
-                    let show = u8::from(f.show_frame || f.show_existing_frame);
-                    let l = layout(f.mono_chrome, f.subsampling_x, f.subsampling_y);
-                    let _ = writeln!(
-                        text,
-                        "{} {} {} {} {} {} {}",
-                        f.frame_type, show, f.width, f.height, f.frame_width, f.bit_depth, l
-                    );
+        let mut seq = None;
+        for (n, unit) in units.iter().enumerate() {
+            let facts = match reader.read_unit(unit, format, &AtomicBool::new(false)) {
+                Ok(u) => u,
+                Err(e) => {
+                    stopped = Some(e);
+                    break;
                 }
-                p.stopped
+            };
+            for f in facts.frames.iter().map(|f| &f.info) {
+                let show = u8::from(f.show_frame || f.show_existing_frame);
+                let existing = u8::from(f.show_existing_frame);
+                let l = layout(f.mono_chrome, f.subsampling_x, f.subsampling_y);
+                let _ = writeln!(
+                    text,
+                    "{} {show} {} {} {} {} {l} {existing} {n}",
+                    f.frame_type, f.width, f.height, f.frame_width, f.bit_depth
+                );
             }
-            Err(e) => Some(e),
-        };
+            seq = seq.or(facts.sequence);
+        }
         fs::write(out(&stem, "info"), text)?;
+        if let Some(s) = seq {
+            let line = format!("{} {:#x}", s.seq_profile, s.operating_point_idc[0]);
+            fs::write(out(&stem, "seq"), line)?;
+        }
         return match stopped {
             Some(e) => write_err(&stem, &e),
             None => Ok(()),

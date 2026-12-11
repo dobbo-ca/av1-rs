@@ -48,6 +48,7 @@ fuzz_target!(|data: &[u8]| {
     let work: u64 = p
         .frames
         .iter()
+        .take_while(|f| f.frame_type == 0 || f.frame_type == 2)
         .map(|f| u64::from(f.width) * u64::from(f.height))
         .sum();
     if work > 12 << 20 {

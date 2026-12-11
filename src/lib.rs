@@ -45,15 +45,20 @@
 //!
 //! # Header facts
 //!
-//! [`probe`] lists the frame headers of a whole stream. [`HeaderReader`] reads one temporal unit
-//! at a time (an ISOBMFF sample, say) without decoding any tile, and returns its
-//! [`UnitFacts`]: the sequence header fields (largest frame size, film grain, timing info,
-//! decoder model, frame id and superres flags included), the byte ranges of its sequence header
-//! and frame OBUs, each frame's tile starts, `base_q_idx` and `refresh_frame_flags`, and its
-//! metadata OBUs. Its working memory is charged to `max_alloc` and given back when each call
-//! returns.
-//! Unlike [`decode`] and [`probe`], it refuses with [`Error::Invalid`] a unit that ends inside a
-//! frame or drops one, an `OBU_FRAME_HEADER` while a frame is in progress and an
+//! [`probe`] lists the frame headers of a whole stream, inter frames included. [`HeaderReader`]
+//! reads one temporal unit at a time (an ISOBMFF sample, say) without decoding any tile, and
+//! returns its [`UnitFacts`]: the sequence header fields (largest frame size, film grain, timing
+//! info, decoder model, frame id and superres flags included), the byte ranges of its sequence
+//! header and frame OBUs, each frame's type, tile starts, `base_q_idx` and
+//! `refresh_frame_flags`, and its metadata OBUs. Its working memory is charged to `max_alloc` and
+//! given back when each call returns.
+//!
+//! Neither stops at an inter frame, which the decoder refuses: a caller that needs intra frames
+//! only checks [`FrameInfo::frame_type`] (0 key and 2 intra only; 1 inter and 3 switch frames are
+//! not intra).
+//!
+//! Unlike [`decode`] and [`probe`], [`HeaderReader`] refuses with [`Error::Invalid`] a unit that
+//! ends inside a frame or drops one, an `OBU_FRAME_HEADER` while a frame is in progress and an
 //! `OBU_REDUNDANT_FRAME_HEADER` with none (spec 6.8.1), and a temporal delimiter anywhere but
 //! first (spec 7.5).
 //!
@@ -247,8 +252,9 @@ pub struct Frame {
     pub metadata: Vec<Metadata>,
     /// Whether film grain synthesis was applied to `planes`.
     pub film_grain_applied: bool,
-    /// `frame_type`: 0 key frame, 2 intra only frame (the type of the frame; for a
-    /// `show_existing_frame` the type of the frame shown).
+    /// `frame_type`: 0 key frame, 1 inter frame, 2 intra only frame, 3 switch frame (the type of
+    /// the frame; for a `show_existing_frame` the type of the frame shown). The decoder only
+    /// returns 0 and 2, because an inter or switch frame is [`Error::InterFrame`].
     pub frame_type: u8,
     pub temporal_id: u8,
     pub spatial_id: u8,
@@ -257,6 +263,9 @@ pub struct Frame {
 /// The header facts of one frame, from [`probe`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FrameInfo {
+    /// `frame_type` (spec 6.8.2): 0 key frame, 1 inter frame, 2 intra only frame, 3 switch frame.
+    /// 1 and 3 are predicted from other frames, so [`decode`] and [`Decoder`] refuse them with
+    /// [`Error::InterFrame`]. For a `show_existing_frame` the type of the frame shown.
     pub frame_type: u8,
     pub show_frame: bool,
     pub show_existing_frame: bool,
@@ -281,15 +290,16 @@ pub struct FrameInfo {
 pub struct Probe {
     /// The frames whose headers parsed, in stream order.
     pub frames: Vec<FrameInfo>,
-    /// Why the probe stopped before the end of the stream, if it did: [`Error::InterFrame`] at
-    /// the first inter frame, or a parse error.
+    /// Why the probe stopped before the end of the stream, if it did: a parse error or a limit
+    /// error. An inter frame does not stop it (see [`FrameInfo::frame_type`]).
     pub stopped: Option<Error>,
 }
 
 /// Decodes a whole stream and returns its output frames.
 ///
 /// Decoding stops at the first inter frame with [`Error::InterFrame`] and the frames before it
-/// are not returned: use [`Decoder`] to keep them.
+/// are not returned: use [`Decoder`] to keep them. An inter frame whose header is broken, or whose
+/// references were not decoded before it, is `Truncated` or `Invalid` instead.
 /// The frames it collects and the list of temporal units (16 bytes each) stay charged against
 /// `max_alloc` until it returns, so a stream whose output is larger than `max_alloc` is
 /// `AllocLimit`: use [`Decoder`] to stream it.
@@ -329,8 +339,8 @@ pub fn decode(
 }
 
 /// Parses every OBU header, sequence header and frame header of a stream without decoding any
-/// tile, and returns the facts of each frame. Stops at the first inter frame (the `stopped`
-/// field of the result is then `Some(Error::InterFrame)`).
+/// tile, and returns the facts of each frame, inter and switch frames included: check
+/// [`FrameInfo::frame_type`] to know whether [`decode`] can decode the stream.
 ///
 /// The frame size limits of `limits` apply to every frame header (a frame over them stops the
 /// probe with the limit error); nothing is allocated for pixels.

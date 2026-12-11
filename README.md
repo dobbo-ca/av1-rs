@@ -60,9 +60,11 @@ one temporal unit at a time (an ISOBMFF sample or `av1C` configOBUs) and returns
 `UnitFacts` without decoding any tile: the sequence header fields (`SequenceFacts`: profile,
 level, tier, bit depth, subsampling, color, largest frame size, and the timing info, frame id,
 superres and film grain flags), the byte ranges of its sequence header and frame OBUs, each
-frame's type, sizes, `refresh_frame_flags`, `base_q_idx`, superres denominator and tile starts (`FrameFacts`), and its metadata OBUs. It
-stops at an inter frame with `Error::InterFrame`. Unlike `decode` and `probe`, it refuses as
-`Invalid`:
+frame's type, sizes, `refresh_frame_flags`, `base_q_idx`, superres denominator and tile starts
+(`FrameFacts`), and its metadata OBUs. Both read inter and switch frames, which `decode` refuses: a
+caller that needs intra frames only must check `frame_type` (0 and 2 are intra). An inter frame
+whose references were not read before it is `Invalid`. Unlike `decode` and `probe`,
+`HeaderReader` refuses as `Invalid`:
 
 - a unit that ends inside a frame, or drops one with a temporal delimiter or a new sequence;
 - an `OBU_FRAME_HEADER` while a frame is in progress, and an `OBU_REDUNDANT_FRAME_HEADER` with

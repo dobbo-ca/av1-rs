@@ -108,7 +108,8 @@ jobs:
           cache-to: ${{ github.event_name != 'pull_request' && 'type=gha,mode=max,scope=av1-rs-arm64' || '' }}
 
   # dav1d, aomdec and examples/oracle.rs decode the same public corpus
-  # (tests/parity/corpus.txt); every output plane must be equal (tests/parity/run.sh). The
+  # (tests/parity/corpus.txt); every output plane must be equal, and the headers of every stream
+  # must read to its end (tests/parity/run.sh full and info). The
   # stage never fails on a diff: the report is the build output, and the last step fails on its
   # status file.
   parity:
@@ -272,8 +273,8 @@ jobs:
       - if: always()
         run: exit "$(cat quality-out/status)"
 
-  # The same parity gate (run.sh full) natively on aarch64: the NEON tier and the scalar tier
-  # against dav1d and aomdec built for arm64.
+  # The same parity gates (run.sh full and info) natively on aarch64: the NEON tier and the
+  # scalar tier against dav1d and aomdec built for arm64.
   parity-arm64:
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-24.04-arm

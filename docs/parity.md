@@ -29,10 +29,27 @@ tier and with the scalar tier.
 `examples/oracle.rs` also takes `.avif` files (`av1::decode_avif`; the alpha image goes to `<stem>.alpha.yuv`).
 `examples/avifx.rs` is a CI-only extraction tool, not part of the library: `avifx <out-dir> <file.avif>...` writes every AV1 coded item reachable from the primary image (itself, its grid tiles, its alpha item and the alpha's tiles) as `<out-dir>/<stem>.item<id>.obu`, the `av1C` configOBUs followed by the item data, a Section 5 stream that dav1d and aomdec read.
 
-## Modes
+## Header pass
 
-`tests/parity/mode` holds the gate mode. `info` (phase 1, headers only): the frame size and
-count from `probe()` against dav1d's y4m output. `pixels` (from phase 3): every plane byte-exact.
+`run.sh full` compares pixels, so it ends at the first inter frame of a stream. `run.sh info`, run
+after it by the same jobs, reads the headers of every stream and AVIF item to the end
+(`oracle --info`, `HeaderReader`) and checks:
+
+- no error on any input, class `inter` included (`info-err`; the `poc_*` files are left out);
+- the first shown frame has the size in the header of dav1d's y4m, and the y4m of the whole
+  stream (no `--limit`) is as long as the shown frames together, each with its own size
+  (`info-dav1d`);
+- a libaom vector shows as many frames as its `.md5` has lines (`info-md5`). `svc-L2*` is left
+  out: libaom outputs one of the two layers, `HeaderReader` reports both.
+
+Floors: 289 streams, 238 AVIF items and 238 vectors with a `.md5`. The second table of
+`summary.md` has the result and the `operating_point_idc[0]` of the layered streams.
+`stream-counts.txt` in the report has, per input, the profile, the coded frames, the shown frames,
+the temporal units with a shown frame and the shown frames before the first inter frame.
+
+The pass proves the header elements up to the frame size: an error after it stays inside one
+header, because the next one starts at an OBU boundary. The unit tests of `src/header.rs` check
+the rest, with the bit position at the end of hand-built headers.
 
 ## Corpus
 

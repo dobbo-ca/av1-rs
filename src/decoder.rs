@@ -159,7 +159,8 @@ fn same_sequence(a: &SequenceHeader, b: &SequenceHeader) -> bool {
 /// error are still available through [`Decoder::take_frames`].
 ///
 /// A [`Decoder`] keeps the reference slots between calls, so the temporal units of one stream go
-/// through one decoder in order.
+/// through one decoder in order. After an error the reference state is unspecified: stop reading
+/// the stream.
 #[derive(Debug)]
 pub struct Decoder {
     options: Options,
@@ -297,6 +298,8 @@ impl Decoder {
     /// `OutOfMemory` and `MetadataLimit` from the limits, and `Cancelled` when `cancel` is set
     /// (checked before every OBU and by the tile decode). Frames of this temporal unit that were
     /// finished before the error are returned by [`Decoder::take_frames`].
+    /// An inter frame whose header is broken, or whose references were not decoded before it, is
+    /// `Truncated` or `Invalid` instead of `InterFrame`.
     pub fn decode_temporal_unit(
         &mut self,
         data: &[u8],
@@ -1074,6 +1077,9 @@ impl Decoder {
                 self.push_facts(&h, obu)?;
             }
             return self.show_existing(h, cancel);
+        }
+        if !h.frame_is_intra && !self.probe_only {
+            return Err(Error::InterFrame);
         }
         self.check_limits(&h)?;
         if self.probe_only {
