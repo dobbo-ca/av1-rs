@@ -72,10 +72,11 @@ Frame header (`src/header.rs`, `FrameHeader` at `:145`):
   `global_motion_params`, `OrderHints[]`, `RefFrameSignBias`. `FrameHeader` has no field for
   any of them.
 - Parsed and general: `show_existing_frame`, `error_resilient_mode`, `disable_cdf_update`,
-  screen content tools, `force_integer_mv` (forced to 1 for intra), `current_frame_id`,
-  `order_hint`, `refresh_frame_flags`, `ref_order_hint[]` in error resilient mode
-  (`:474-481`), `tile_info`, quantization, delta q / lf, loop filter, CDEF, LR, `tx_mode`,
-  `reduced_tx_set`, film grain (`:834`).
+  screen content tools, `current_frame_id`, `order_hint`, `refresh_frame_flags`,
+  `ref_order_hint[]` in error resilient mode (`:474-481`), `tile_info`, quantization, delta q /
+  lf, loop filter, CDEF, LR, `tx_mode`, `reduced_tx_set`, film grain (`:834`).
+- `force_integer_mv` is not general: the coded bit is read and dropped, and the field is `true`
+  for every frame (`:436-439`), which is right only while inter frames are refused.
 
 Reference state:
 
@@ -97,7 +98,9 @@ Tile and block decode:
 - `decode_block` (`src/tile.rs:795`) always calls `intra_frame_mode_info` (`:964`).
   `read_var_tx_size` (`:1549`) and `txfm_split_ctx` (`:1589`), which inter blocks need, exist
   for intra block copy. `coef.rs` already handles `is_inter` for the inter transform sets and
-  `transform_tree` (`src/coef.rs:269`, `:392`, `:575-601`).
+  `transform_tree` (`src/coef.rs:269`, `:392`, `:575-601`). The arrays they work on,
+  `inter_tx_sizes` and `tx_types`, are allocated only with `allow_intrabc`
+  (`src/frame.rs:641-644`).
 - `src/intrabc.rs` holds a reduced `find_mv_stack` (`:80`), its scans (`:134-208`),
   `assign_mv` (`:228`), `read_mv` fixed to the intrabc MV context (`:250`),
   `read_mv_component` without the fractional bits (`:267`) and `compute_prediction` (`:299`).
@@ -107,20 +110,25 @@ Tile and block decode:
   (`:669`), reading and writing `CurrFrame`.
 - `FrameState` (`src/frame.rs:191`) has one reference (`ref_frames0`) and one MV per 4x4
   (`mvs`, only with `allow_intrabc`), and `prev_segment_ids` deliberately empty (`:200`).
-- CDFs: the MV CDFs exist with an MV context dimension of 2 (`src/cdf.rs:~90-98`), as do the
+- CDFs: the MV CDFs exist with an MV context dimension of 2 (`src/cdf.rs:116-124`), as do the
   inter transform type CDFs; every other inter CDF is missing from `src/cdf.rs` and
   `src/cdf_tables.rs`.
 
 Filters: `src/lf.rs` keys the skip rule on `ref_frames0` (`:243-262`, `:440`), which is the
 spec's `RefFrames[ ][ ][ 0 ] <= INTRA_FRAME` test, but `filter_level` adds only the intra
-reference delta (`:526`): no per-reference delta, no mode delta. CDEF reads only `skips`
-(`src/cdef.rs:110`, `:160`). `ctx::is_smooth` (`src/ctx.rs:782`) reads `uv_modes` without the
+reference delta (`:526`): no per-reference delta, no mode delta. With `delta_lf_present` equal to
+0 the level does not come from `filter_level` at all, but from a table with one level per segment
+(`:150`, `:172`, read at `:303`). CDEF reads only `skips` (`src/cdef.rs:110`, `:160`).
+`ctx::is_smooth` (`src/ctx.rs:782`) reads `uv_modes` without the
 `RefFrames[ ][ ][ 0 ] > INTRA_FRAME` test of 7.11.2, which only matters once a neighbour can be
 an inter block.
 
 Threading: tiles of a frame run in parallel except with `allow_intrabc` (`splits`,
 `src/decoder.rs:1566`); `decode_temporal_units` overlaps whole frames, which is valid only
-because every frame is self-contained (`docs/threading.md`, "Frames of a batch").
+because every frame is self-contained (`docs/threading.md`, "Frames of a batch"). A tile on a
+thread decodes as tile (0, 0) of a state of its own size (`FrameState::new_tile`,
+`src/decoder.rs:1766-1777`), so its block positions, `mi_rows` and `mi_cols` are those of the tile;
+only `read_lr` adds the tile's origin in the frame (`src/tile.rs:1655`).
 
 ## 3. Design
 
@@ -146,7 +154,7 @@ pub(crate) struct RefFrame {
     cdfs: Box<CdfContext>,         // save_cdfs(): the frame-end CDFs (7.7) or the loaded ones
     mf_ref_frames: Vec<i8>,        // SavedRefFrames, one per 8x8
     mf_mvs: Vec<[i16; 2]>,         // SavedMvs, one per 8x8
-    segment_ids: Arc<Vec<u8>>,     // SavedSegmentIds, one per 4x4; empty = all 0
+    segment_ids: Option<Arc<Vec<u8>>>, // SavedSegmentIds, one per 4x4; None = all 0
 }
 store: [Option<Arc<RefFrame>>; NUM_REF_FRAMES]
 ```
@@ -159,21 +167,35 @@ store: [Option<Arc<RefFrame>>; NUM_REF_FRAMES]
   assign MV semantics), not something the syntax guarantees, so `assign_mv` checks it and returns
   `Error::Invalid` before the value is narrowed: no wrap and no clamp on hostile input. Saved MVs
   are smaller still (7.19 drops those above `REFMVS_LIMIT`). Arithmetic on MVs is `i32`.
-- Segment map. A frame with `segmentation_enabled = 0` has `SegmentIds` all 0; it stores an empty
-  vector. With `segmentation_enabled = 1` and `segmentation_update_map = 0`, the wrapup (7.4,
-  after loop restoration and 7.19, before 7.20) sets `SegmentIds` to the whole `PrevSegmentIds`.
+- Segment map. A frame with `segmentation_enabled = 0` has `SegmentIds` all 0; it stores `None`.
+  With `segmentation_enabled = 1` and `segmentation_update_map = 0`, the wrapup (7.4, after
+  loop restoration and 7.19, before 7.20) sets `SegmentIds` to the whole `PrevSegmentIds`.
   That is not what the blocks stored while decoding (each stores the minimum over its area), so
   the saved map must be the previous map: the new `RefFrame` takes a clone of that `Arc`. The loop
   filter still reads the ids the blocks stored, because it runs before this rule.
 - `show_existing_frame` of a key frame (7.21 then 7.20 with all slots) is one `Arc` clone into
   every slot, as `src/decoder.rs:1126-1127` does now.
 
-Before a frame's slots are emptied (`empty_slots`), the frame takes its references: an
-`[Option<Arc<RefFrame>>; 7]` indexed like `ref_frame_idx` (the slot that `primary_ref_frame` names
-is one of them, `ref_frame_idx[ primary_ref_frame ]`). A
-frame commonly refreshes a slot it also predicts from; the snapshot keeps that reference alive
-until the frame is done, and the reuse of the emptied planes stays correct (`Arc::get_mut` fails
-while the snapshot holds it, so a new allocation is made).
+A frame commonly refreshes a slot it also predicts from. So it decodes from a snapshot of its
+references, both halves, indexed like `ref_frame_idx`: 7 `RefInfo` and 7 `Arc<RefFrame>` (the slot
+that `primary_ref_frame` names is one of them, `ref_frame_idx[ primary_ref_frame ]`).
+
+- Header half: the state before the frame's own update. The serial path updates `self.refs` after
+  the decode (`src/decoder.rs:1207`), but `queue_frame` updates it when the frame is queued, before
+  the decode (`:580-581`). A decode that read `self.refs` would, only with `max_threads` above 1,
+  take the frame's own size, type and order hints for those of the reference it replaces (scaling,
+  `is_scaled`, the `MiRows` and `MiCols` test of the segment map, 7.9). So the batch path takes the
+  snapshot from `QueuedFrame.refs`, the copy made before the update.
+- Pixel half: taken from `self.store` before `empty_slots` runs, in both paths (`:1181`, `:654`).
+  It keeps the reference alive until the frame is done, and the reuse of the emptied buffers stays
+  correct (`Arc::get_mut` fails while the snapshot holds it, so a new allocation is made).
+
+Reuse. `tests/alloc.rs` (`second_unit_after_recycle_allocates_nothing`) requires that a repeated
+intra unit allocates nothing, and every stored frame now has a CDF copy, an MV field and perhaps a
+segment map. So `empty_slots`, which recovers only the planes and their `Arc` today, hands back the
+whole `RefFrame` when nobody else holds it, and the new frame fills it in place: the CDFs are
+copied into the same box (`save_cdfs`, `src/cdf.rs:194`, makes a new one), and the MV field and an
+unshared segment map keep their buffer and charge when the size is the same.
 
 ### 3.2 Memory accounting
 
@@ -182,10 +204,10 @@ made. Per slot frame (4:2:0, `u16` samples, `W x H` luma): planes `3 W H` bytes,
 `W H / 64 * 5` (padded to 6), segment map `W H / 16`, CDFs fixed (the same `CdfContext` the tile
 decoders copy). Per current frame, on top of what `docs/limits.md` lists: the inter mode info
 arrays (second reference, two MVs, interpolation filters, motion mode, compound and inter-intra
-flags, skip mode; about 16 bytes per 4x4, so 1 byte per pixel), `MotionFieldMvs` (7.9 keeps one
-field per reference frame type: 7 x 4 bytes per 8x8, under 0.5 byte per pixel), the previous
-segment map, and per tile decoder a prediction scratch (two 128x128 `i32` predictions, the
-filter intermediate, a mask; about 220 KB), charged with the tile decoder.
+flags, skip mode, `InterTxSizes`, `TxTypes`; about 18 bytes per 4x4, so 1.1 bytes per pixel),
+`MotionFieldMvs` (7.9 keeps one field per reference frame type: 7 x 4 bytes per 8x8, under 0.5
+byte per pixel), the previous segment map, and per tile decoder a prediction scratch (two 128x128
+`i32` predictions, the filter intermediate, a mask; about 220 KB), charged with the tile decoder.
 
 Worst case: 8 distinct slot frames plus the current frame's working set (`CurrFrame`, `CdefFrame`,
 the upscaled and `LrFrame` planes) plus the output frames of the unit, `(8 x 3 + 4 x 3 + 2) W H`
@@ -194,8 +216,9 @@ info, `MotionFieldMvs`, the previous segment map): about `41 W H`. For 4K (3840x
 about 340 MB, inside the 1 GiB default `max_alloc` (`src/limits.rs:40`). For 8K (7680x4320) it is
 about 1.36 GB, so a stream
 that keeps 8 distinct 8K references is `AllocLimit` at the default and needs a larger
-`max_alloc`; the docs say so. The frame fails with `AllocLimit` before its tile decode, never
-after passing the limit, as now.
+`max_alloc`; the docs say so. The frame fails with `AllocLimit` before its tile decode or at the
+wrapup, which allocates `CdefFrame` and the exact-size planes after the tiles
+(`src/decoder.rs:1678`, `:1697`), and never after passing the limit, as now (`docs/limits.md`).
 
 ### 3.3 Frame header completion
 
@@ -209,6 +232,11 @@ after passing the limit, as now.
   `load_previous_segment_ids()` use it, and the slot must be valid (`Invalid` if not). The
   previous segment map is used only when `segmentation_enabled` is 1 and the slot has the same
   `MiRows` and `MiCols`; otherwise it is all 0.
+- `force_integer_mv` has three sources: the coded bit when `allow_screen_content_tools` is 1 and
+  `seq_force_integer_mv` is `SELECT_INTEGER_MV`; `seq_force_integer_mv` when
+  `allow_screen_content_tools` is 1 otherwise; 0 when `allow_screen_content_tools` is 0. Then it is
+  1 if `FrameIsIntra`. Today's constant `true` (`src/header.rs:439`) would skip the
+  `allow_high_precision_mv` bit of every inter frame and desync the header.
 - `refresh_frame_flags` is `allFrames`, and not read, for a `SWITCH_FRAME` as for a shown
   `KEY_FRAME`; every other frame reads `f(8)`. Today's code (`src/header.rs:466-470`) reads the
   8 bits unless the frame is a shown key frame.
@@ -263,11 +291,16 @@ interpolation filters (dual filter when `enable_dual_filter`).
   `interintra`, `interintra_mode`, `wedge_interintra`, `skip_mode`, `y_mode`, the segment id
   predicted CDF. Partition needs nothing new: the spec has one set
   (`Default_Partition_W8_Cdf` to `Default_Partition_W128_Cdf`) for every frame type.
-- `FrameState` gains `ref_frames1`, `mvs: Vec<[[i16; 2]; 2]>` (always allocated in an inter
-  frame, still only with `allow_intrabc` in an intra one), `interp_filters`, `motion_modes`,
-  `comp_group_idxs`, `compound_idxs`, `is_inter_intras`, `skip_modes`, `prev_segment_ids`,
-  written by `fill_rows` (`src/tile.rs:418`) like the others. `Shape` (`src/frame.rs:~295`)
-  gains an `inter: bool` so an intra frame allocates none of them.
+- `FrameState` gains `ref_frames1` and `mvs: Vec<[[i16; 2]; 2]>` in step 3, whose scans and 7.19
+  read them, and in step 4 `interp_filters`, `motion_modes`, `comp_group_idxs`, `compound_idxs`,
+  `is_inter_intras`, `skip_modes`, written by `fill_rows` (`src/tile.rs:418`) like the others.
+  `Shape` (`src/frame.rs:292`) gains an `inter: bool`, so an intra frame allocates none of them
+  but `mvs`, and that only with `allow_intrabc`. The previous segment map is the frame's, shared
+  read-only by its tiles (section 3.11).
+- `inter_tx_sizes` and `tx_types`, like `mvs`, are allocated today only with `allow_intrabc`
+  (`src/frame.rs:641-644`). The condition becomes `allow_intrabc || !FrameIsIntra`: in every inter
+  frame `txfm_split_ctx` (`src/tile.rs:1597`) and `transform_tree` (`src/coef.rs:316`) index the
+  first, and the chroma transform type of an inter block (`src/ctx.rs:717`) reads the second.
 - Frame CDFs: `load_cdfs` from the `primary_ref_frame` slot, else the defaults; the tile
   given by `context_update_tile_id` keeps its exit CDFs, which become the frame-end CDFs (7.7)
   when `disable_frame_end_update_cdf` is 0 and are saved into the `RefFrame`. Today these are
@@ -281,7 +314,9 @@ interpolation filters (dual filter when `enable_dual_filter`).
   lower precision, sorting, the extra search, and the context and clamping process
   (`NewMvContext`, `RefMvContext`, `ZeroMvContext`, `DrlCtxStack`). `MvStack` entries hold two
   MVs. Has overlappable candidates (7.10.3) and find warp samples (7.10.4) are syntax inputs
-  (`read_motion_mode`), so they land here, before the syntax that reads them (step 3).
+  (`read_motion_mode`), so they land here, before the syntax that reads them (step 3). The clamps
+  move here from `src/intrabc.rs:116-131`, where they use tile values; they, the global MVs and the
+  motion field lookup take frame positions (section 3.11).
 - `src/intrabc.rs` keeps only the intrabc specifics (`assign_mv` default vector,
   `INTRABC_DELAY_PIXELS`) and calls the general `find_mv_stack` with `INTRA_FRAME`. The intra
   parity gate (the intrabc vector `av1-1-b8-16-intra_only-intrabc-extreme-dv` and the
@@ -302,7 +337,8 @@ interpolation filters (dual filter when `enable_dual_filter`).
 
 A new `src/mc.rs` holds 7.11.3 as functions on plain arguments (source plane and stride, the
 reference's size, block position and size, MV, filter, rounding), not `TileDecoder` methods,
-so the encoder can call them.
+so the encoder can call them. The block's position in the frame, which scaling and warp use, and
+the position its samples are written to in the tile's planes are separate arguments (section 3.11).
 
 - Block inter prediction (7.11.3.4) with the rounding variables (7.11.3.2) and MV scaling
   (7.11.3.3). The scalar code is the spec's general form: per-sample position stepping with
@@ -347,10 +383,18 @@ so the encoder can call them.
   `loop_filter_delta_enabled`; `filter_level` / `seg_level` (`src/lf.rs:492`, `:505`, `:526`)
   take the block's reference and mode. The duplicated skip logic (`:222` and `:440`) stays
   keyed on `ref_frames0`, which inter blocks now fill.
+- The level table of `Lines` (`src/lf.rs:150`, `:172`), used when `delta_lf_present` is 0, returns
+  before `filter_level` is reached (`:303-314`), so it would drop both deltas. It becomes
+  `[segment][ref][modeType]` (8 x 8 x 2), and `Lines::level` indexes it with the `RefFrames[ 0 ]`
+  and `modeType` of the block it is asked for, the current one or the previous one. A reference of
+  `INTRA_FRAME` or below is intra and ignores `modeType`.
 - `LoopfilterTxSizes` is written per transform block also when the block is skipped (5.11.34 and
-  the transform block syntax), with the size that applies to the plane: `TX_4X4` when `Lossless`,
-  else `TxSize` for luma and `get_tx_size( plane, TxSize )` for chroma. For a skipped inter block
-  that is not lossless, `TxSize` is the largest size of the block.
+  the transform block syntax): `TX_4X4` when `Lossless`, else `get_tx_size( plane, TxSize )` for
+  chroma, `TxSize` for the luma of an intra block, and for the luma of an inter block the leaf of
+  `transform_tree` (5.11.36), which comes from `InterTxSizes`. `TxSize` is only the last leaf read,
+  so it is wrong for an inter block whose parts split differently; it equals the leaf when the
+  block is skipped (the largest size of the block). The write in `transform_block`
+  (`src/coef.rs:520`) already stores the size it is given, so it needs no change.
 - CDEF (7.15) and loop restoration need no change: CDEF reads `skips` only, and `read_cdef` in
   an inter frame is the same syntax after `read_skip`.
 - `ctx::is_smooth` adds the `RefFrames[ ][ ][ 0 ] > INTRA_FRAME` test for chroma.
@@ -387,12 +431,36 @@ named by `show_existing_frame`. The existing `ready` list and layer selection pe
 
 - Inside a frame: tiles stay independent in an inter frame. Spatial candidates, OBMC neighbours
   and warp samples use `AvailU` / `AvailL` and `is_inside`, which stop at the tile edge;
-  references, the previous segment map and `MotionFieldMvs` are read-only and shared. So
-  `FrameState::new_tile` (`src/frame.rs:465`) and the existing team run inter tiles unchanged,
-  each tile state gaining the inter arrays. The motion field stage runs before the tile stage
-  (one thread first; split by rows if a profile shows it matters).
-- Across frames: an inter frame is a barrier in `decode_temporal_units`: the batch flushes, the
-  inter frame decodes alone with all `max_threads`, and intra frames after it batch again.
+  references, the previous segment map and `MotionFieldMvs` are read-only and shared. The existing
+  team runs them, each tile state (`FrameState::new_tile`, `src/frame.rs:465`) gaining the inter
+  arrays. The motion field stage runs before the tile stage (one thread first; split by rows if a
+  profile shows it matters).
+- Tile coordinates. A tile state counts from its own origin (`mi_row0`, `mi_col0`), and its
+  `mi_rows` and `mi_cols` are the size of the tile. That is exact for intra decode, and in an inter
+  frame for neighbour scans, `is_inside`, parities, 64x64 checks, and every read and write of the
+  tile's own mode info arrays and `CurrFrame`. These inter processes need the position in the
+  frame, `MiRow + mi_row0` and `MiCol + mi_col0`, and take `MiRows` and `MiCols` from
+  `FrameHeader`, never from the tile state:
+  - `clamp_mv_row` and `clamp_mv_col` (5.11.53, 5.11.54);
+  - the setup of the global MVs (7.10.2.1);
+  - the index into `MotionFieldMvs` (7.10.2.6; its `is_inside` test stays in tile coordinates);
+  - the index into `PrevSegmentIds`, whose stride is the frame's `MiCols`;
+  - the position given to MV scaling (7.11.3.3), in samples of the plane, for the block, its
+    sub8x8 chroma parts and the OBMC predictions;
+  - warp: `midX` and `midY` of the candidates (7.10.4) and of the block (7.11.3.8, where the clamp
+    of the translation makes the result depend on them), and the source position of block warp
+    (7.11.3.5), local and global.
+
+  `FrameState::merge_tile` (`src/frame.rs:507`) must also copy `ref_frames1`, and `mvs` with both
+  vectors, because 7.19 reads them after the tiles; the other arrays the filters read are copied
+  today. `docs/threading.md:171-173` ("Everything the decode takes from frame position is the same
+  in tile coordinates") and the doc comment of `FrameState` (`src/frame.rs:185-189`) are right for
+  today's intra tiles and wrong for inter ones; step 4, which lands threaded inter tiles, must
+  correct both.
+- Across frames: an inter frame is a barrier in `decode_temporal_units`: the batch flushes before
+  it and again as soon as it is queued (`batch_obu`, `src/decoder.rs:505`, flushes today only for a
+  barrier or a full queue). So the inter frame decodes alone with all `max_threads`, from the
+  snapshot of section 3.1, and intra frames after it batch again.
   `is_barrier` (`src/decoder.rs:527-542`) looks only at `OBU_FRAME_HEADER` and
   `OBU_REDUNDANT_FRAME_HEADER`, for `show_existing_frame`; it must also look at `OBU_FRAME`, and
   in all three treat `frame_type` 1 or 3 (the two bits after `show_existing_frame`) as a
@@ -419,9 +487,9 @@ aomdec 3.6.0 and the published per-frame `.md5` on the libaom vectors, all fetch
 `test/test_vectors.cc` (240 streams; the two `.mkv` vectors `av1-1-b8-03-sizeup` and
 `-sizedown` are used through their dav1d-test-data IVF copies, `dtd/8-bit/resize/`) and 49
 dav1d-test-data streams, many with inter frames (`issues/*tennis*`, `48_delayed`,
-`86_decode_model`, `frames_refs_short_signaling`, `resize`, `svc`, `cdfupdate`). The gate already
-accepts class `inter` as a stop (`tests/parity/run.sh:134`), so every step before the last keeps
-the existing gate green with the same or higher counts.
+`86_decode_model`, `frames_refs_short_signaling`, `resize`, `svc`, `cdfupdate`). The pixel gate
+already accepts class `inter` as a stop (`tests/parity/run.sh:134`), so every step before the last
+keeps it green with the same or higher counts.
 
 Which coding tools each libaom vector uses is not recorded in the repo. libaom's encoder is
 expected to turn on most of them by default (reference frame MVs, OBMC, warp, masked compound,
@@ -441,29 +509,71 @@ Checks added over the series:
   equals the line count. `svc-L2*` is left out there because `probe` counts the frames of both
   layers and libaom outputs one layer (`docs/parity.md:94`). The dav1d-test-data streams have no
   `.md5`.
+
+  A parser that stops early must not pass. Today it can: `run.sh:162` gives dav1d `--limit` with
+  av1-rs's own count, and `:134` accepts a stop of class `inter`. So in `info` mode dav1d runs
+  without `--limit`, and any `.err` of a stream or of an extracted AVIF item is a failure, class
+  `inter` included. The existing exceptions (`poc_*`, `_tile_shared_in_dimg`) stay, and `.avif`
+  inputs keep today's rule: `oracle --info` decodes them (`examples/oracle.rs:24`), and a layered
+  item stops there with `inter` until step 7. The pixel gate also accepts `inter` until step 7.
+- Expected counts (step 1): the header pass that passed these checks is written to
+  `tests/parity/stream-counts.txt`: per stream and extracted item, the profile, the coded frames,
+  the shown frames, the temporal units with a shown frame, and the shown frames before the first
+  inter frame. Steps 4 and 7 take their expected values from this file. The `.info` line gains a
+  `show_existing_frame` flag (today it counts as any shown frame, `examples/oracle.rs:283`) and the
+  number of its temporal unit, which `HeaderReader` gives.
+- What the header pass proves: only the elements up to the frame size. A slip after it, or a wrong
+  `ref_frame_idx` that does not change the size, stays inside the header, because the next one
+  starts at an OBU boundary. Unit tests prove the rest (step 1):
+  - `inter_header_ends_at_the_exact_bit`: hand-built headers for each element after the frame size,
+    with the value and the bit position at the end of the header;
+  - `short_signaling_matches_the_worked_case`: a 7.8 case worked by hand from the spec text,
+    compared on all seven `ref_frame_idx`;
+  - `global_motion_starts_from_prev_gm_params`: `primary_ref_frame` names a slot whose
+    `SavedGmParams` are not the defaults, against the same bits with `PRIMARY_REF_NONE`;
+  - `force_integer_mv_has_three_sources`: an inter frame for each source of section 3.3, with the
+    value and the bit position.
 - Tile exit report (step 2): an oracle built with the hidden cargo feature `unstable-inter` counts
   the tiles whose symbol decoder exit (8.2.4, `SymbolDecoder::exit`, result ignored today at
-  `src/tile.rs:637`) fails the trailing bit and padding check. dav1d and libaom do not enforce
-  that check (`src/tile.rs:635-636`) and nobody has measured the corpus, so the first run is on
-  the intra frames that decode today. Streams that fail there are listed by name in `run.sh`.
+  `src/tile.rs:637`) fails the trailing bit and padding check. libaom enforces that check: in
+  v3.6.0 `check_trailing_bits_after_symbol_coder` (`av1/decoder/decodeframe.c:2632-2653`) marks the
+  tile corrupted, and the frame fails with "Failed to decode tile data" (`:2846-2849`). dav1d 1.0.0
+  only refuses a read well past the end of the tile (`src/decode.c:2810`). The comment at
+  `src/tile.rs:635-636` says that neither enforces it; step 2 corrects it. So a failed exit in a
+  stream that aomdec decodes to the end is a bug of av1-rs. `run.sh` may list a stream as an
+  exception only if aomdec rejects it too, run on the whole stream, and the list is expected to be
+  empty. The first run is on the intra frames that decode today.
 - Syntax pass (step 4): the same oracle decodes inter frames with prediction set to mid-grey.
   AV1 parsing does not depend on sample values, only on syntax state (MVs, refs, segment map,
   CDFs), so a clean exit on every tile is a strong desync test. Gate: the number of frames decoded
-  in each profile 0 stream equals the number of coded frames the header pass counts in it (so the
-  expected value is known before the step is written), no error, and no failed exit outside the
-  streams listed in step 2. A stream that fails only on inter tiles is added to the list only
-  with the reason in the PR.
+  in each profile 0 stream equals its coded frames in `stream-counts.txt` (so the expected value is
+  known before the step is written), no error, and no failed exit outside the exceptions of step 2,
+  whose rule also holds for inter tiles.
+- Thread counts (step 4 on): the `unstable-inter` oracle runs with `--threads 1` and with default
+  threads, and both must give the same output and reports, as the default build does today
+  (`run.sh:110-111`, `:217`). This is the check of the tile coordinates and of the snapshot of
+  section 3.1: both go wrong only with `max_threads` above 1.
 - Tool census (step 4): the syntax pass also prints, per frame, the tools its blocks use: scaled
   reference, compound average, distance weights, skip mode, wedge, difference weight,
-  inter-intra, OBMC, local warp, global warp. From it step 4 commits
+  inter-intra, OBMC, local warp, global warp, and the number of tiles. From it step 4 commits
   `tests/parity/inter-frames.txt`: per stream, the output frames, and the inter frames decoded
-  for them, before the first frame that needs a tool of step 6 or 7.
+  for them, before the first frame that needs a tool of step 6 or 7. It must also confirm that a
+  profile 0 stream has an inter frame of several tiles. If none has, the thread comparison says
+  nothing about tile coordinates, the unit tests below are their only cover, and the PR says so.
 - Pixel pass (steps 5 to 7): the same oracle, pixels on. A block that uses a tool not yet
   implemented makes the frame `Error::InterFrame`. Gate: every stream outputs exactly the frames
-  `inter-frames.txt` gives for that step, all equal to the oracles below.
+  `inter-frames.txt` gives for that step, all equal to the oracles below. Fallback, only if the
+  census finds no inter frame for step 5 or 6: streams made in CI by the `aomenc` of the `oracles`
+  image (`.github/ci/Dockerfile:78`) with the tools of the later steps turned off.
 - Whole stream (step 7 on): the default build decodes every profile 0 stream to the end; every
   frame against the `.md5`, aomdec and dav1d; `--threads 1` against default threads; the
-  `tiers` gate; the same on `parity-arm64`.
+  `tiers` gate; the same on `parity-arm64`. For profile 0, dav1d and aomdec run without `--limit`
+  and class `inter` is a failure; profile 1 and 2 streams keep both. The frame floor is per stream
+  and per extracted AVIF item, from `stream-counts.txt`, not one total:
+  - profile 0, one layer: the shown frames;
+  - profile 0, layered: the shown frames with `--all-layers`, the temporal units with a shown frame
+    with the default output (risk 5 has the case of `OperatingPointIdc` equal to 0);
+  - profile 1 and 2: the shown frames before the first inter frame.
 - Layered streams (`svc-L2*` and the items of the Xiph AVIF files): in steps 5 and 6
   `oracle --all-layers` against dav1d, which outputs all layers by default, because that holds
   also when a stream stops inside a temporal unit. From step 7 on the same, and also the default
@@ -480,6 +590,13 @@ Checks added over the series:
   and `Warped_Filters` (first, middle and last rows, and every row's sum of 128) and of `Div_Lut`;
   `find_mv_stack` on hand-built neighbourhoods; each 7.11.3 process on small blocks against values
   worked from the spec text; wedge mask symmetry and complement properties.
+- Tile origin tests: the same block decoded on a `new_tile` state with a non-zero origin and on the
+  frame state gives the same result. Step 3: the clamped MVs (vectors that reach the clamps), the
+  global MV, the temporal candidates and the warp samples. Step 4: the predicted segment id, and
+  `tiles_decode_the_same_for_every_thread_count` (`src/decoder.rs:2758`) on a multi-tile inter
+  frame with `use_ref_frame_mvs` and a previous segment map, at several thread counts against
+  `--threads 1`. Step 5: the same two on predicted samples, scaled references included. Step 7:
+  OBMC and warp.
 - Fuzz: `decode`, `probe`, `frames_threads` and `simd_alloc` cover inter once it decodes, with
   the parity corpus as seeds (`run.sh seeds`, `docs/fuzzing.md:5`), which now reach past the
   first frame. Step 8 adds `simd_mc` (every MC kernel, every tier against scalar, random size,
@@ -496,74 +613,93 @@ branch, with the run id in the PR. Estimates are working days.
 |---|---|---|
 | 1 | Inter frame header and reference header state; probe and `HeaderReader` through inter | 5 |
 | 2 | Reference store; CDF and segment map inheritance; tile exit report | 4 |
-| 3 | MV prediction (spatial and temporal), motion field; intrabc moved onto it | 6 |
-| 4 | Inter CDFs and block syntax; syntax pass on whole streams; tool census | 7 |
+| 3 | Second reference and MV arrays; MV prediction, motion field; intrabc moved onto it | 7 |
+| 4 | Inter CDFs and block syntax, threaded tiles; syntax pass on whole streams; tool census | 7 |
 | 5 | Translational MC (single, compound average and distance, scaled), skip mode, inter LF | 8 |
 | 6 | Wedge and difference weight compound, inter-intra | 5 |
 | 7 | OBMC, local and global warp; feature removed; whole-stream gate | 7 |
 | 8 | SIMD MC kernels, AVX2 and NEON, `simd_mc` fuzz target | 8 |
 
-Total: about 50 days.
+Total: about 51 days.
 
 **Step 1. Header and reference header state.**
-Scope: section 3.3; `RefInfo` gains `saved_gm_params` and `saved_order_hints`; the
-`InterFrame` refusal moves from `FrameHeader::parse` to the decode path, so `probe()` and
-`HeaderReader` read whole inter streams; the `info` mode sums per-frame sizes and runs in the
-parity jobs; doc updates in `src/lib.rs`, `src/error.rs`, `src/facts.rs`, `docs/design.md`.
+Scope: section 3.3, the three sources of `force_integer_mv` included; `RefInfo` gains
+`saved_gm_params` and `saved_order_hints`; the `InterFrame` refusal moves from
+`FrameHeader::parse` to the decode path, so `probe()` and `HeaderReader` read whole inter streams;
+the `info` mode sums per-frame sizes, gives dav1d no `--limit`, fails on any `.err` of a stream,
+writes the expected counts and runs in the parity jobs; doc updates in `src/lib.rs`,
+`src/error.rs`, `src/facts.rs`, `docs/design.md`.
 Files: `src/header.rs`, `src/decoder.rs`, `src/facts.rs`, `src/lib.rs`, `src/error.rs`,
-`tests/parity/run.sh`, `.github/ci/Dockerfile`, `docs/design.md`, `docs/parity.md`.
+`examples/oracle.rs`, `tests/parity/run.sh`, `tests/parity/stream-counts.txt` (new),
+`.github/ci/Dockerfile`, `docs/design.md`, `docs/parity.md`.
 Must pass: pixel gate unchanged (same counts); the header pass against dav1d on all 289 streams,
-`frames_refs_short_signaling`, `resize/*` and `svc-*` included; the `.md5` line count on the 238
-libaom vectors other than `svc-L2*`; header unit tests for each new element, with a hand-built
-`SWITCH_FRAME` and an error resilient `INTER_FRAME` that refreshes every slot, both checked for
-the exact bit position after the header.
+run to their end, `frames_refs_short_signaling`, `resize/*` and `svc-*` included; the `.md5` line
+count on the 238 libaom vectors other than `svc-L2*`; header unit tests for each new element, the
+four named in section 4 among them, with a hand-built `SWITCH_FRAME` and an error resilient
+`INTER_FRAME` that refreshes every slot, both checked for the exact bit position after the header.
 
 **Step 2. Reference store and inheritance.**
-Scope: `RefFrame` and the reference snapshot (3.1), ledger charges (3.2), CDF load / save and
-frame-end CDFs (3.4), the previous segment map with its wrapup rule (3.1), the inter barrier in
-the batch (3.11), the `unstable-inter` feature and its oracle build with the tile exit report.
+Scope: `RefFrame`, its reuse as a whole, and the reference snapshot of both halves (3.1), ledger
+charges (3.2), CDF load / save and frame-end CDFs (3.4), the previous segment map with its wrapup
+rule (3.1), the inter barrier in the batch with the flush after the frame (3.11), the
+`unstable-inter` feature and its oracle build with the tile exit report, the comment at
+`src/tile.rs:635`.
 Files: `src/decoder.rs`, `src/frame.rs`, `src/tile.rs`, `src/cdf.rs`, `examples/oracle.rs`,
 `Cargo.toml`, `.github/ci/Dockerfile`, `.github/workflows/ci.yml` (clippy and tests with the
-feature), `tests/parity/run.sh`.
-Must pass: intra gate unchanged; unit tests: the frame-end CDFs come from the
-`context_update_tile_id` tile for one thread and several, the saved map is the previous one when
-`segmentation_update_map` is 0, a map of another size reads as 0, an inter frame is a barrier in
-each of the three OBU types; the tile exit report on today's frames, with its list. No intra frame
-inherits CDFs or a segment map, so the real check of this step is the syntax pass of step 4.
+feature), `tests/parity/run.sh`, `tests/alloc.rs`, `docs/limits.md`.
+Must pass: intra gate unchanged; `tests/alloc.rs` with zero allocations for a repeated unit, as
+now; unit tests: the frame-end CDFs come from the `context_update_tile_id` tile for one thread and
+several, the saved map is the previous one when `segmentation_update_map` is 0, a map of another
+size reads as 0, an inter frame is a barrier in each of the three OBU types and is alone in its
+flush, the snapshot of a queued frame that refreshes a slot it references holds the old `RefInfo`
+and the old `RefFrame`; the tile exit report on today's frames, with no exception that aomdec
+decodes. No intra frame inherits CDFs or a segment map, so the real check of this step is the
+syntax pass of step 4.
 
 **Step 3. Motion vector prediction and motion field.**
 Scope: section 3.5: `find_mv_stack` with the spatial and temporal scans, 7.10.3, 7.10.4, 7.19 at
-frame end, 7.9 as a frame stage, `get_relative_dist`; intrabc moved onto the general
-`find_mv_stack`. What only inter frames call is compiled under the feature until step 7.
+frame end, 7.9 as a frame stage, `get_relative_dist`, all with the frame positions of section 3.11;
+the arrays they read, `ref_frames1` and the two-vector `mvs`, with `Shape::inter` and their copy in
+`merge_tile`; intrabc moved onto the general `find_mv_stack`. What only inter frames call is
+compiled under the feature until step 7.
 Files: `src/mvpred.rs` (new), `src/mfmv.rs` (new), `src/intrabc.rs`, `src/frame.rs`,
-`src/decoder.rs`, `src/consts.rs`.
+`src/tile.rs`, `src/decoder.rs`, `src/consts.rs`.
 Must pass: intra gate unchanged (the intrabc vector and the screen content AVIF files bit-exact
 through the general `find_mv_stack`); unit tests on hand-built neighbourhoods and reference MV
-fields: order hint wrap, each projection exit, holes left invalid, MVs at the limits.
+fields: order hint wrap, each projection exit, holes left invalid, MVs at the limits, and the tile
+origin tests of section 4.
 
 **Step 4. Inter syntax.**
 Scope: section 3.4: inter CDFs, `inter_frame_mode_info` and everything under it, `assign_mv` with
-its range check, the inter arrays of `FrameState`; the syntax pass and the tool census.
+its range check, the syntax arrays of `FrameState`, `inter_tx_sizes` and `tx_types` in every inter
+frame; inter tiles on threads (3.11), with the correction of `docs/threading.md:171-173` and of the
+`FrameState` doc comment; the syntax pass and the tool census.
 Files: `src/tile.rs`, `src/ctx.rs`, `src/cdf.rs`, `src/cdf_tables.rs`, `src/consts.rs`,
-`src/frame.rs`, `src/intrabc.rs`, `examples/oracle.rs`, `tests/parity/run.sh`,
-`tests/parity/inter-frames.txt` (new).
+`src/frame.rs`, `src/intrabc.rs`, `src/decoder.rs`, `examples/oracle.rs`, `tests/parity/run.sh`,
+`tests/parity/inter-frames.txt` (new), `docs/threading.md`.
 Must pass: intra gate unchanged; the syntax pass of section 4 on every coded frame of every
 profile 0 stream, `av1-1-b8-06-mfmv`, `av1-1-b8-04-cdfupdate`, `av1-1-b8-05-mv`, `svc-*`,
-`resize/*` and `issues/*tennis*` included. No frame is skipped for `use_ref_frame_mvs`.
+`resize/*` and `issues/*tennis*` included, equal for `--threads 1` and default threads; the tile
+origin tests; the census says which stream has a multi-tile inter frame, or that none has. No frame
+is skipped for `use_ref_frame_mvs`.
 
 **Step 5. Translational motion compensation.**
 Scope: `src/mc.rs` with 7.11.3.1 to 7.11.3.4 and 7.11.3.15, the five missing `Subpel_Filters`,
 compound average, the general `compute_prediction` without OBMC and masks, skip mode prediction,
-7.14 reference and mode deltas, `is_smooth`; `predict_intrabc` replaced. Blocks with OBMC, warp, a
-masked compound or inter-intra make the frame `InterFrame`.
+7.14 reference and mode deltas with the level table per segment, reference and mode type,
+`is_smooth`; `predict_intrabc` replaced. Blocks with OBMC, warp, a masked compound or inter-intra
+make the frame `InterFrame`.
 Files: `src/mc.rs` (new), `src/consts.rs`, `src/intrabc.rs`, `src/predict.rs`, `src/tile.rs`,
 `src/lf.rs`, `src/ctx.rs`, `tests/parity/run.sh`.
 Must pass: intra gate unchanged; the pixel pass with exactly the frames `inter-frames.txt` gives
-for this step, against `.md5`, aomdec and dav1d; unit tests for each process, scaled references
-included. The table must give this step at least one inter frame on a named stream (the
-`svc-*` and `resize/*` streams are the likely ones, to be confirmed by the census). If it gives
-none, the step has no pixel gate: it lands on its unit tests, its pixel pass is report-only, and
-the PR says so. If OBMC and warp open more frames than masks do, steps 6 and 7 swap their tools.
+for this step, against `.md5`, aomdec and dav1d, equal for `--threads 1` and default threads; unit
+tests for each process, scaled references and a non-zero tile origin included;
+`segment_walk_matches_every_position` (`src/lf.rs:1032`) with all 8 references, both mode types and
+random reference and mode deltas in `random_blocks` and `random_layout`. The table must give this
+step at least one inter frame on a named stream (the `svc-*` and `resize/*` streams are the likely
+ones, to be confirmed by the census). If it gives none, the pixel gate runs on the `aomenc` streams
+of section 4 instead, and the PR says so. If OBMC and warp open more frames than masks do, steps 6
+and 7 swap their tools.
 
 **Step 6. Masked compound and inter-intra.**
 Scope: 7.11.3.11 to 7.11.3.14, wedge tables, inter-intra with the intra predictors.
@@ -582,8 +718,8 @@ Files: `src/warp.rs` (new), `src/consts.rs`, `src/mc.rs`, `src/tile.rs`, `src/de
 Must pass: all 240 libaom vectors whole stream, every frame against `.md5` (monochrome against
 aomdec and dav1d only, as now), aomdec and dav1d, with `svc-L2*` compared as section 4 says; the
 profile 0 dav1d-test-data streams whole against dav1d and aomdec, the profile 1 and 2 ones to
-their first inter frame; the frame floor equal to the shown-frame total of the header pass;
-`--threads 1` equal to default threads; `tiers` and `parity-arm64` green.
+their first inter frame; the frame floor of each stream and item as section 4 says; the OBMC and
+warp tile origin tests; `--threads 1` equal to default threads; `tiers` and `parity-arm64` green.
 
 **Step 8. SIMD motion compensation.**
 Scope: section 3.12; `av1::fuzzing::mc` and the `simd_mc` target; `docs/fuzzing.md`,
@@ -593,6 +729,14 @@ Files: `src/simd/mc/{mod,avx2,neon}.rs`, `src/simd/mod.rs`, `src/mc.rs`, `src/fu
 Must pass: the whole-stream gate with each tier (`AV1_SIMD=scalar`, `avx2`, best) byte-equal on
 x86_64 and NEON against scalar on aarch64; `simd_mc` clean in the weekly fuzz run.
 
+**When an inter encoder may start.** Development of an inter encoder may start after step 5, with
+single-reference and average-compound translational prediction only, and the tools of steps 6 and 7
+switched off in its headers. It is built with `unstable-inter` (`encx` and `tests/encode.rs` too),
+and its gate is the encoder oracle (`tests/parity/enc-oracle.sh`) on its inter streams: dav1d and
+aomdec against the encoder's reconstruction. No writer may ship inter streams to consumers before
+step 7, because consumers read them with the default decoder, which refuses inter frames until
+then.
+
 ## 6. Risks and open questions
 
 Each has the default this plan takes until the evidence says otherwise.
@@ -601,9 +745,10 @@ Each has the default this plan takes until the evidence says otherwise.
    has 4:2:2, 4:4:4 and 12-bit dav1d-test-data streams. Default: keep `InterFrame` for them;
    lifting it is one follow-up step gated by those streams against dav1d.
 2. How many inter frames steps 5 and 6 can compare. Expected to be few on the libaom vectors;
-   the census of step 4 answers it. Default: the rule in step 5 (report-only when the count is
-   zero, swap the tools of steps 6 and 7 if that opens more frames). The first gate that covers
-   every inter frame's pixels is step 7, so a mismatch found there may lie in any of steps 5 to 7.
+   the census of step 4 answers it. Default: the rule in step 5 (streams made by `aomenc` when the
+   count is zero, swap the tools of steps 6 and 7 if that opens more frames). The first gate that
+   covers every inter frame's pixels is step 7, so a mismatch found there may lie in any of steps 3
+   to 7.
 3. Scale limits at the header. The spec requires them for all seven references, so the default
    is `Invalid`. If a corpus stream names an out-of-range reference it never uses and both oracles
    decode it, move the check to the first block that uses the reference.
@@ -631,9 +776,11 @@ Each has the default this plan takes until the evidence says otherwise.
     is bit-identical.
 11. Prediction scratch per tile decoder (about 220 KB). Default: charged to the ledger, unlike
     the 27 KB of fixed tile state that is not.
-12. Frame-end CDFs with threaded tiles: the `context_update_tile_id` tile's exit CDFs must leave
-    the worker. A threaded and a serial decode of a multi-tile inter stream must match; the
-    `--threads 1` gate catches it.
+12. Threaded inter tiles. The `context_update_tile_id` tile's exit CDFs must leave the worker, and
+    the processes of section 3.11 must use frame positions. A threaded and a serial decode of a
+    multi-tile inter stream must match; the `--threads 1` comparison catches it only if the corpus
+    has such a stream, which the census of step 4 tells. Default: the unit tests of section 4 cover
+    it in any case.
 13. Batch barrier cost: inter streams lose the frame overlap intra streams have. Default: accept;
     tile and filter parallelism remain.
 
@@ -657,5 +804,8 @@ encoder needs, and this design provides:
 
 The risk this guards against: a bug shared by encoder and decoder (MV clamping at frame edges,
 temporal candidates, loop filter deltas) passes an encoder round trip while real decoders
-drift. The whole-stream dav1d, aomdec and `.md5` gate of step 7 is what catches it, so it must be
-green before an inter encoder ships.
+drift. The encoder oracle catches it for the tools the encoder uses, which is why development may
+start after step 5. The whole-stream dav1d, aomdec and `.md5` gate of step 7 covers the rest of the
+decoder; it is the condition for shipping inter streams (section 5). The encoder also codes each
+tile on a state of its own (`src/enc/api.rs:553`), so the frame positions of section 3.11 apply to
+it too.
