@@ -1,0 +1,592 @@
+//! Header facts of one temporal unit at a time ([`HeaderReader`]): the sequence header, the
+//! frame headers and the metadata OBUs, parsed by the decoder's probe mode without decoding any
+//! tile.
+
+use crate::decoder::Decoder;
+use crate::error::Error;
+use crate::limits::Limits;
+use crate::seq::{MAX_OPERATING_POINTS, SequenceHeader};
+use crate::{ColorInfo, Format, FrameInfo, Metadata};
+use std::ops::Range;
+use std::sync::atomic::AtomicBool;
+
+/// Reads the headers of a stream one temporal unit at a time and returns the facts of each
+/// unit. It parses OBU headers, sequence headers, frame headers, tile group headers and
+/// metadata OBUs (operating point 0); it decodes no tile and keeps no pixels. Between calls it
+/// keeps only the active sequence header and the reference slot state (spec 7.20) that the
+/// frame headers read, so the units of one stream go through one reader in order.
+///
+/// It reports what the stream holds and enforces no rule beyond the parse: a hidden key frame,
+/// a `show_existing_frame` of a key frame or several frames in one unit are reported. Like
+/// [`crate::Decoder`], it stops at the first inter frame with [`Error::InterFrame`].
+#[derive(Debug)]
+pub struct HeaderReader {
+    dec: Decoder,
+}
+
+impl HeaderReader {
+    /// A reader with its own working memory budget (`limits.max_alloc`).
+    pub fn new(limits: Limits) -> HeaderReader {
+        HeaderReader {
+            dec: Decoder::header_reader(limits),
+        }
+    }
+
+    /// Parses one temporal unit: for [`Format::Section5`] a run of OBUs (an ISOBMFF sample, or
+    /// the OBUs between temporal delimiters; a delimiter at the start is fine), for
+    /// [`Format::AnnexB`] one `temporal_unit( sz )` payload without its leading size, as
+    /// [`crate::Decoder::decode_temporal_unit`] takes it.
+    ///
+    /// The size limits of `limits` apply to every frame header, `max_metadata` to the metadata
+    /// OBUs of the unit, and `max_alloc` to what the call builds (the frame facts and their tile
+    /// start lists, the sequence header ranges and the metadata), which is charged as it is
+    /// built and given back when the call returns; the returned facts are not counted.
+    ///
+    /// # Errors
+    /// `Truncated` or `Invalid` for a broken unit, including a unit that ends while a frame
+    /// still waits for tile groups (`Invalid`); `Unsupported` for a tile list OBU;
+    /// `InterFrame` at an inter frame; `WidthLimit`, `HeightLimit`, `PixelLimit`,
+    /// `MetadataLimit`, `AllocLimit`, `OutOfMemory` from the limits; `Cancelled` when `cancel`
+    /// is set (checked before every OBU). After an error the reader's state is unspecified:
+    /// stop reading the stream.
+    pub fn read_unit(
+        &mut self,
+        data: &[u8],
+        format: Format,
+        cancel: &AtomicBool,
+    ) -> Result<UnitFacts, Error> {
+        self.dec.read_facts(data, format, cancel)
+    }
+}
+
+/// The header facts of one temporal unit, from [`HeaderReader::read_unit`]. Byte ranges are
+/// offsets into the unit's `data` and cover a whole OBU: its header, `obu_size` and payload
+/// (in Annex B, without the `obu_length` before it).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnitFacts {
+    /// The active sequence header after this unit (`None` until one has been read).
+    pub sequence: Option<SequenceFacts>,
+    /// Every `OBU_SEQUENCE_HEADER` of the unit, in order.
+    pub sequence_headers: Vec<Range<usize>>,
+    /// Each new frame header (`OBU_FRAME` or `OBU_FRAME_HEADER`, `show_existing_frame`
+    /// included), in order. A `frame_header_copy()` (spec 5.9.1) is not a new frame; an
+    /// `OBU_REDUNDANT_FRAME_HEADER` is one only when no frame is in progress, as the spec
+    /// parses it.
+    pub frames: Vec<FrameFacts>,
+    /// Every metadata OBU of the unit (spec 5.8), in order, as [`crate::Frame::metadata`] keeps
+    /// them.
+    pub metadata: Vec<Metadata>,
+}
+
+/// The fields of a sequence header (spec 5.5.1, 5.5.2, semantics 6.4) that describe the
+/// stream, for comparing the sequence headers of a stream with each other and with a
+/// configuration record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SequenceFacts {
+    pub seq_profile: u8,
+    pub still_picture: bool,
+    pub reduced_still_picture_header: bool,
+    pub operating_points_cnt_minus_1: u8,
+    /// One entry per operating point; the entries past `operating_points_cnt_minus_1` are 0.
+    pub operating_point_idc: [u16; MAX_OPERATING_POINTS],
+    pub seq_level_idx: [u8; MAX_OPERATING_POINTS],
+    pub seq_tier: [u8; MAX_OPERATING_POINTS],
+    /// `BitDepth`: 8, 10 or 12 (`high_bitdepth` is `bit_depth > 8`, `twelve_bit` is
+    /// `bit_depth == 12`).
+    pub bit_depth: u8,
+    pub mono_chrome: bool,
+    pub subsampling_x: bool,
+    pub subsampling_y: bool,
+    pub color: ColorInfo,
+}
+
+impl SequenceFacts {
+    pub(crate) fn of(s: &SequenceHeader) -> SequenceFacts {
+        SequenceFacts {
+            seq_profile: s.seq_profile,
+            still_picture: s.still_picture,
+            reduced_still_picture_header: s.reduced_still_picture_header,
+            operating_points_cnt_minus_1: s.operating_points_cnt_minus_1,
+            operating_point_idc: s.operating_point_idc,
+            seq_level_idx: s.seq_level_idx,
+            seq_tier: s.seq_tier,
+            bit_depth: s.bit_depth,
+            mono_chrome: s.mono_chrome,
+            subsampling_x: s.subsampling_x != 0,
+            subsampling_y: s.subsampling_y != 0,
+            color: ColorInfo {
+                color_primaries: s.color_primaries,
+                transfer_characteristics: s.transfer_characteristics,
+                matrix_coefficients: s.matrix_coefficients,
+                color_range: s.color_range,
+                chroma_sample_position: s.chroma_sample_position,
+            },
+        }
+    }
+}
+
+/// The facts of one frame header (spec 5.9.2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FrameFacts {
+    /// What [`crate::probe`] reports; for a `show_existing_frame` the type and sizes are those
+    /// of the frame shown.
+    pub info: FrameInfo,
+    /// The frame's `OBU_FRAME` or `OBU_FRAME_HEADER` in the unit's `data`.
+    pub obu: Range<usize>,
+    /// `refresh_frame_flags`: all slots (0xFF) for a shown key frame and for a
+    /// `show_existing_frame` of a key frame, 0 for that of any other frame.
+    pub refresh_frame_flags: u8,
+    /// `base_q_idx` (spec 5.9.12); 0 for a `show_existing_frame`.
+    pub base_q_idx: u8,
+    /// `SuperresDenom` (spec 5.9.8): `SUPERRES_NUM` (8) without superres, and for a
+    /// `show_existing_frame`.
+    pub superres_denom: u8,
+    /// `MiColStarts[ 0..=TileCols ]` (spec 5.9.15); the last entry is `MiCols`. Empty for a
+    /// `show_existing_frame`.
+    pub mi_col_starts: Vec<u32>,
+    /// `MiRowStarts[ 0..=TileRows ]`; the last entry is `MiRows`. Empty for a
+    /// `show_existing_frame`.
+    pub mi_row_starts: Vec<u32>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::consts::*;
+    use crate::enc::headers::tile_layout;
+    use crate::seq::tests::BitWriter;
+    use crate::{
+        EncodeOptions, Encoded, Image, Layout, VideoTiming, choose_level, encode_with_metadata,
+    };
+
+    /// An OBU with a one byte size field.
+    fn obu(obu_type: u8, payload: &[u8]) -> Vec<u8> {
+        let mut v = vec![(obu_type << 3) | 2, payload.len() as u8];
+        v.extend_from_slice(payload);
+        v
+    }
+
+    /// A full sequence header (not a still picture): 128x32, 8-bit 4:2:0, 64x64 superblocks;
+    /// no order hints, screen content tools, superres, CDEF or loop restoration.
+    fn video_seq() -> Vec<u8> {
+        let mut w = BitWriter::default();
+        w.put(3, 0); // seq_profile
+        w.put(1, 0); // still_picture
+        w.put(1, 0); // reduced_still_picture_header
+        w.put(1, 0); // timing_info_present_flag
+        w.put(1, 0); // initial_display_delay_present_flag
+        w.put(5, 0); // operating_points_cnt_minus_1
+        w.put(12, 0); // operating_point_idc[0]
+        w.put(5, 4); // seq_level_idx[0]
+        w.put(4, 7); // frame_width_bits_minus_1
+        w.put(4, 6); // frame_height_bits_minus_1
+        w.put(8, 127); // max_frame_width_minus_1
+        w.put(7, 31); // max_frame_height_minus_1
+        w.put(1, 0); // frame_id_numbers_present_flag
+        w.put(1, 0); // use_128x128_superblock
+        w.put(1, 0); // enable_filter_intra
+        w.put(1, 0); // enable_intra_edge_filter
+        w.put(4, 0); // interintra, masked, warped, dual_filter
+        w.put(1, 0); // enable_order_hint
+        w.put(1, 0); // seq_choose_screen_content_tools
+        w.put(1, 0); // seq_force_screen_content_tools
+        w.put(3, 0); // superres, cdef, restoration
+        w.put(1, 0); // high_bitdepth
+        w.put(1, 0); // mono_chrome
+        w.put(1, 0); // color_description_present_flag
+        w.put(1, 0); // color_range
+        w.put(2, 0); // chroma_sample_position
+        w.put(1, 0); // separate_uv_delta_q
+        w.put(1, 0); // film_grain_params_present
+        w.trailing();
+        w.bytes
+    }
+
+    /// The header bits of an intra frame of `video_seq()`: `frame_type` 0 (key) or 2 (intra
+    /// only); a hidden frame is showable; one tile, or two tile columns.
+    fn intra_header(frame_type: u64, show: bool, refresh: u8, two_tiles: bool) -> BitWriter {
+        let mut w = BitWriter::default();
+        w.put(1, 0); // show_existing_frame
+        w.put(2, frame_type);
+        w.put(1, u64::from(show));
+        if !show {
+            w.put(1, 1); // showable_frame
+        }
+        let shown_key = frame_type == 0 && show;
+        if !shown_key {
+            w.put(1, 0); // error_resilient_mode
+        }
+        w.put(1, 0); // disable_cdf_update
+        w.put(1, 0); // frame_size_override_flag
+        if !shown_key {
+            w.put(8, u64::from(refresh)); // refresh_frame_flags
+        }
+        w.put(1, 0); // render_and_frame_size_different
+        w.put(1, 0); // disable_frame_end_update_cdf
+        w.put(1, 1); // uniform_tile_spacing_flag
+        w.put(1, u64::from(two_tiles)); // increment_tile_cols_log2
+        if two_tiles {
+            w.put(1, 0); // context_update_tile_id
+            w.put(2, 0); // tile_size_bytes_minus_1
+        }
+        w.put(8, 100); // base_q_idx
+        w.put(3, 0); // DeltaQYDc, DeltaQUDc, DeltaQUAc coded
+        w.put(1, 0); // using_qmatrix
+        w.put(1, 0); // segmentation_enabled
+        w.put(1, 0); // delta_q_present
+        w.put(12, 0); // loop_filter_level[0], loop_filter_level[1]
+        w.put(3, 0); // loop_filter_sharpness
+        w.put(1, 0); // loop_filter_delta_enabled
+        w.put(1, 1); // tx_mode_select
+        w.put(1, 0); // reduced_tx_set
+        w
+    }
+
+    /// An `OBU_FRAME` of one tile.
+    fn frame(frame_type: u64, show: bool, refresh: u8) -> Vec<u8> {
+        let mut w = intra_header(frame_type, show, refresh, false);
+        w.align();
+        let mut payload = w.bytes;
+        payload.extend_from_slice(&[1, 2, 3, 4]); // the tile data
+        obu(OBU_FRAME, &payload)
+    }
+
+    /// An `OBU_FRAME_HEADER` with `show_existing_frame` of slot `idx`.
+    fn show_existing(idx: u64) -> Vec<u8> {
+        let mut w = BitWriter::default();
+        w.put(1, 1); // show_existing_frame
+        w.put(3, idx); // frame_to_show_map_idx
+        w.trailing();
+        obu(OBU_FRAME_HEADER, &w.bytes)
+    }
+
+    fn seq_obu() -> Vec<u8> {
+        obu(OBU_SEQUENCE_HEADER, &video_seq())
+    }
+
+    fn read_with(data: &[u8], limits: Limits) -> Result<UnitFacts, Error> {
+        let cancel = AtomicBool::new(false);
+        HeaderReader::new(limits).read_unit(data, Format::Section5, &cancel)
+    }
+
+    fn read(data: &[u8]) -> Result<UnitFacts, Error> {
+        read_with(data, Limits::default())
+    }
+
+    const TIMING: VideoTiming = VideoTiming {
+        timescale: 600,
+        min_gap: Some(20),
+        max_frames_per_second: 30,
+    };
+
+    const COLOR: ColorInfo = ColorInfo {
+        color_primaries: 1,
+        transfer_characteristics: 1,
+        matrix_coefficients: 1,
+        color_range: false,
+        chroma_sample_position: 1,
+    };
+
+    /// A flat 4:2:0 frame encoded as video at the default quality, with `metadata`.
+    fn encode_flat(width: u32, height: u32, bit_depth: u8, metadata: &[Metadata]) -> Encoded {
+        let (w, h) = (width as usize, height as usize);
+        let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
+        let mid = 1u16 << (bit_depth - 1);
+        let y = vec![mid; w * h];
+        let uv = vec![mid; cw * ch];
+        let img = Image {
+            width,
+            height,
+            bit_depth,
+            layout: Layout::Yuv420,
+            planes: [&y, &uv, &uv],
+            strides: [w, cw, cw],
+            color: COLOR,
+        };
+        let opts = EncodeOptions {
+            still_picture: false,
+            video: Some(TIMING),
+            ..EncodeOptions::default()
+        };
+        let cancel = AtomicBool::new(false);
+        encode_with_metadata(&img, &opts, metadata, &Limits::default(), &cancel).unwrap()
+    }
+
+    #[test]
+    fn encoder_video_frame_and_its_config_obus() {
+        let e = encode_flat(640, 360, 8, &[]);
+        let data = e.sample();
+        let u = read(data).unwrap();
+        assert_eq!(u.sequence_headers.len(), 1);
+        assert_eq!(&data[u.sequence_headers[0].clone()], e.sequence_header);
+        let s = u.sequence.unwrap();
+        assert_eq!((s.seq_profile, s.seq_tier[0], s.bit_depth), (0, 0, 8));
+        assert!(!s.still_picture && !s.reduced_still_picture_header);
+        assert_eq!(s.operating_points_cnt_minus_1, 0);
+        let level = choose_level(640, 360, &TIMING, None, &Limits::default()).unwrap();
+        assert_eq!(s.seq_level_idx[0], level);
+        assert!(!s.mono_chrome && s.subsampling_x && s.subsampling_y);
+        assert_eq!(s.color, COLOR);
+        assert_eq!(u.frames.len(), 1);
+        let f = &u.frames[0];
+        assert_eq!(f.info.frame_type, KEY_FRAME);
+        assert!(f.info.show_frame && !f.info.show_existing_frame);
+        assert_eq!(f.refresh_frame_flags, 0xff);
+        assert_eq!((f.base_q_idx, f.superres_denom), (45, 8));
+        assert_eq!(
+            (f.info.width, f.info.height, f.info.frame_width),
+            (640, 360, 640)
+        );
+        assert_eq!(f.mi_col_starts, [0, 160]);
+        assert_eq!(f.mi_row_starts, [0, 90]);
+        assert_eq!(f.obu.end, data.len());
+        assert!(u.sequence_headers[0].start < f.obu.start);
+        assert!(u.metadata.is_empty());
+
+        // The configOBUs of an av1C box alone: the same sequence facts and no frame.
+        let config = read(&e.sequence_header).unwrap();
+        assert_eq!(config.sequence, Some(s));
+        assert_eq!(config.sequence_headers, [0..e.sequence_header.len()]);
+        assert!(config.frames.is_empty());
+    }
+
+    #[test]
+    fn encoder_ten_bit_frame() {
+        let e = encode_flat(640, 360, 10, &[]);
+        let u = read(e.sample()).unwrap();
+        assert_eq!(u.sequence.unwrap().bit_depth, 10);
+        assert_eq!(u.frames[0].base_q_idx, 51);
+    }
+
+    #[test]
+    fn encoder_metadata_in_order() {
+        let mdcv: Vec<u8> = (0..24).collect();
+        let items = [
+            Metadata {
+                metadata_type: METADATA_TYPE_HDR_MDCV,
+                payload: mdcv,
+            },
+            Metadata {
+                metadata_type: METADATA_TYPE_HDR_CLL,
+                payload: vec![0x03, 0xe8, 0x01, 0x90],
+            },
+            Metadata {
+                metadata_type: 6,
+                payload: b"private".to_vec(),
+            },
+        ];
+        let e = encode_flat(64, 64, 8, &items);
+        let u = read(e.sample()).unwrap();
+        assert_eq!(u.metadata, items);
+        assert_eq!(u.frames.len(), 1);
+    }
+
+    #[test]
+    fn encoder_tile_starts() {
+        let (width, height) = (2112, 512);
+        let e = encode_flat(width, height, 8, &[]);
+        let u = read(e.sample()).unwrap();
+        let f = &u.frames[0];
+        // Uniform spacing (spec 5.9.15) of the encoder's layout, 64x64 superblocks.
+        let t = tile_layout(width, height);
+        assert!(t.cols_log2 + t.rows_log2 > 0);
+        let starts = |sb: u32, log2: u8, mi: u32| -> Vec<u32> {
+            let step = (sb + (1 << log2) - 1) >> log2;
+            (0..sb)
+                .step_by(step as usize)
+                .map(|s| s << 4)
+                .chain([mi])
+                .collect()
+        };
+        assert_eq!(f.mi_col_starts, starts(width / 64, t.cols_log2, width / 4));
+        assert_eq!(
+            f.mi_row_starts,
+            starts(height / 64, t.rows_log2, height / 4)
+        );
+    }
+
+    #[test]
+    fn hidden_intra_only_then_show_existing() {
+        let data = [seq_obu(), frame(2, false, 0x01), show_existing(0)].concat();
+        let u = read(&data).unwrap();
+        assert_eq!(u.frames.len(), 2);
+        let hidden = &u.frames[0];
+        assert_eq!(hidden.info.frame_type, INTRA_ONLY_FRAME);
+        assert!(!hidden.info.show_frame);
+        assert_eq!((hidden.refresh_frame_flags, hidden.base_q_idx), (0x01, 100));
+        assert_eq!(hidden.mi_col_starts, [0, 32]);
+        assert_eq!(hidden.mi_row_starts, [0, 8]);
+        let shown = &u.frames[1];
+        assert_eq!(shown.info.frame_type, INTRA_ONLY_FRAME);
+        assert!(shown.info.show_existing_frame);
+        assert_eq!((shown.refresh_frame_flags, shown.base_q_idx), (0, 0));
+        assert_eq!((shown.info.width, shown.info.height), (128, 32));
+        assert!(shown.mi_col_starts.is_empty() && shown.mi_row_starts.is_empty());
+        assert_eq!(shown.obu.end, data.len());
+        assert_eq!(hidden.obu.end, shown.obu.start);
+    }
+
+    #[test]
+    fn hidden_key_frame_then_show_existing() {
+        let data = [seq_obu(), frame(0, false, 0x01), show_existing(0)].concat();
+        let u = read(&data).unwrap();
+        assert_eq!(u.frames.len(), 2);
+        assert_eq!(u.frames[0].refresh_frame_flags, 0x01);
+        let shown = &u.frames[1];
+        assert_eq!(shown.info.frame_type, KEY_FRAME);
+        assert!(shown.info.show_existing_frame);
+        assert_eq!(shown.refresh_frame_flags, 0xff);
+    }
+
+    #[test]
+    fn frame_header_copy_is_not_a_frame() {
+        // Two tiles in two tile groups, with a copy of the frame header between them.
+        let mut w = intra_header(0, true, 0, true);
+        w.trailing();
+        let header = obu(OBU_FRAME_HEADER, &w.bytes);
+        let tile_group = |tile: u64| {
+            let mut w = BitWriter::default();
+            w.put(1, 1); // tile_start_and_end_present_flag
+            w.put(1, tile); // tg_start
+            w.put(1, tile); // tg_end
+            w.align();
+            let mut payload = w.bytes;
+            payload.extend_from_slice(&[1, 2, 3, 4]);
+            obu(OBU_TILE_GROUP, &payload)
+        };
+        let data = [
+            seq_obu(),
+            header.clone(),
+            tile_group(0),
+            header.clone(),
+            tile_group(1),
+        ]
+        .concat();
+        let u = read(&data).unwrap();
+        assert_eq!(u.frames.len(), 1);
+        let f = &u.frames[0];
+        assert_eq!(f.obu, seq_obu().len()..seq_obu().len() + header.len());
+        assert_eq!(f.mi_col_starts, [0, 16, 32]);
+        assert_eq!(f.mi_row_starts, [0, 8]);
+    }
+
+    #[test]
+    fn sequence_carries_over_to_the_next_unit() {
+        let mut r = HeaderReader::new(Limits::default());
+        let cancel = AtomicBool::new(false);
+        let first = [seq_obu(), frame(0, true, 0)].concat();
+        let a = r.read_unit(&first, Format::Section5, &cancel).unwrap();
+        let second = frame(0, true, 0);
+        let b = r.read_unit(&second, Format::Section5, &cancel).unwrap();
+        assert!(a.sequence.is_some());
+        assert_eq!(b.sequence, a.sequence);
+        assert!(b.sequence_headers.is_empty());
+        assert_eq!(b.frames.len(), 1);
+    }
+
+    #[test]
+    fn shown_intra_only_frame_refreshing_nothing() {
+        let u = read(&[seq_obu(), frame(2, true, 0)].concat()).unwrap();
+        let f = &u.frames[0];
+        assert_eq!(f.info.frame_type, INTRA_ONLY_FRAME);
+        assert!(f.info.show_frame);
+        assert_eq!(f.refresh_frame_flags, 0);
+    }
+
+    #[test]
+    fn annex_b_unit() {
+        let obus = [seq_obu(), frame(0, true, 0)];
+        let mut frame_unit = Vec::new();
+        for o in &obus {
+            frame_unit.push(o.len() as u8); // obu_length
+            frame_unit.extend_from_slice(o);
+        }
+        let mut unit = vec![frame_unit.len() as u8]; // frame_unit_size
+        unit.extend_from_slice(&frame_unit);
+        let cancel = AtomicBool::new(false);
+        let mut r = HeaderReader::new(Limits::default());
+        let u = r.read_unit(&unit, Format::AnnexB, &cancel).unwrap();
+        let seq_start = 2;
+        let frame_start = seq_start + obus[0].len() + 1;
+        assert_eq!(u.sequence_headers, [seq_start..seq_start + obus[0].len()]);
+        assert_eq!(u.frames[0].obu, frame_start..unit.len());
+    }
+
+    #[test]
+    fn broken_units() {
+        let seq = seq_obu();
+        let truncated = obu(OBU_SEQUENCE_HEADER, &video_seq()[..3]);
+        assert_eq!(read(&truncated), Err(Error::Truncated));
+        assert!(matches!(read(&frame(0, true, 0)), Err(Error::Invalid(_))));
+        let mut w = BitWriter::default();
+        w.put(1, 0); // show_existing_frame
+        w.put(2, u64::from(INTER_FRAME));
+        w.trailing();
+        let inter = [seq.clone(), obu(OBU_FRAME_HEADER, &w.bytes)].concat();
+        assert_eq!(read(&inter), Err(Error::InterFrame));
+        let empty_slot = [seq.clone(), show_existing(0)].concat();
+        assert!(matches!(read(&empty_slot), Err(Error::Invalid(_))));
+        let mut past_end = seq.clone();
+        past_end[1] += 5;
+        assert_eq!(read(&past_end), Err(Error::Truncated));
+        let tile_list = obu(OBU_TILE_LIST, &[0]);
+        assert!(matches!(read(&tile_list), Err(Error::Unsupported(_))));
+        let mut w = intra_header(0, true, 0, false);
+        w.trailing();
+        let no_tiles = [seq.clone(), obu(OBU_FRAME_HEADER, &w.bytes)].concat();
+        assert_eq!(
+            read(&no_tiles),
+            Err(Error::Invalid("temporal unit ends inside a frame"))
+        );
+        assert_eq!(read(&obu(OBU_METADATA, &[])), Err(Error::Truncated));
+    }
+
+    #[test]
+    fn limits_and_cancel() {
+        let data = [seq_obu(), frame(0, true, 0)].concat();
+        let narrow = Limits {
+            max_width: 64,
+            ..Limits::default()
+        };
+        assert_eq!(read_with(&data, narrow), Err(Error::WidthLimit));
+        let none = Limits {
+            max_alloc: 0,
+            ..Limits::default()
+        };
+        assert_eq!(read_with(&data, none), Err(Error::AllocLimit));
+        let meta = obu(OBU_METADATA, &[6, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 0x80]);
+        let small = Limits {
+            max_metadata: 8,
+            ..Limits::default()
+        };
+        assert_eq!(read_with(&meta, small), Err(Error::MetadataLimit));
+        let cancel = AtomicBool::new(true);
+        let mut r = HeaderReader::new(Limits::default());
+        let e = r.read_unit(&data, Format::Section5, &cancel);
+        assert_eq!(e, Err(Error::Cancelled));
+    }
+
+    #[test]
+    fn each_call_gives_its_charges_back() {
+        // Room for one unit's facts and metadata, far from room for a hundred.
+        let limits = Limits {
+            max_alloc: crate::ledger::SMALL + 1024,
+            ..Limits::default()
+        };
+        let meta = obu(OBU_METADATA, &[6, 1, 2, 3, 0x80]);
+        let unit = [seq_obu(), meta, frame(0, true, 0)].concat();
+        let broken = [
+            seq_obu(),
+            obu(OBU_METADATA, &[6, 1, 0x80]),
+            show_existing(0),
+        ]
+        .concat();
+        let cancel = AtomicBool::new(false);
+        let mut r = HeaderReader::new(limits);
+        for _ in 0..100 {
+            let u = r.read_unit(&unit, Format::Section5, &cancel).unwrap();
+            assert_eq!((u.frames.len(), u.metadata.len()), (1, 1));
+            assert!(r.read_unit(&broken, Format::Section5, &cancel).is_err());
+        }
+    }
+}

@@ -72,6 +72,18 @@ window and the kernels' working arrays (about 100 KB, `lr::LrScratch`) are charg
 `lr_frame` call, or per stripe item when threaded, taken from the ledger pool and not cleared
 between blocks.
 
+## Header reader
+
+`HeaderReader` is a probe-mode decoder: it parses headers only and allocates no pixel buffer.
+`max_width`, `max_height` and `max_pixels` apply to every frame header, `max_metadata` to the
+metadata OBUs of one unit, and `max_alloc` to what one `read_unit` call builds: each frame's
+facts (two `FrameFacts` slots, for a growing `Vec`) and its tile start lists
+(`4 * (TileCols + TileRows + 2)` bytes), two `Range` slots per sequence header OBU, and each
+metadata OBU (payload plus `size_of::<Metadata>()`). They are charged as they are built and
+given back when the call returns, on success or error; the returned `UnitFacts` are not counted.
+`max_threads` is unused. Between calls the reader keeps the active sequence header and the
+reference slot state, both fixed size, so memory does not grow with the stream.
+
 ## Batches
 
 `Decoder::decode_temporal_units` (and so `decode`) keeps the output frames of all its units

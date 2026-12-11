@@ -42,6 +42,8 @@ impl ObuHeader {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Obu<'a> {
     pub header: ObuHeader,
+    /// Offset of the OBU header from the start of the temporal unit data.
+    pub start: usize,
     /// The `obu_size` bytes after the header and the size field.
     pub payload: &'a [u8],
     /// Offset of `payload` from the start of the temporal unit data.
@@ -91,6 +93,7 @@ fn read_obu(data: &[u8], base: usize, sz: Option<usize>) -> Result<(Obu<'_>, usi
     };
     let obu = Obu {
         header,
+        start: base,
         payload,
         payload_start: base + start,
     };
@@ -335,6 +338,7 @@ mod tests {
         assert_eq!(obus[1].header.obu_type, OBU_SEQUENCE_HEADER);
         assert_eq!(obus[1].payload, &data[4..]);
         assert_eq!(obus[1].payload_start, 4);
+        assert_eq!((obus[0].start, obus[1].start), (0, 2));
         assert!(!obus[1].header.obu_extension_flag);
     }
 

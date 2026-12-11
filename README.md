@@ -53,6 +53,16 @@ frames in 1 s) sets `seq_level_idx` in the sequence header and `av1C` to the lev
 A.3, Main tier; `LevelLimit` when no level up to 6.3 fits), the same for every frame of the
 stream; without it the level follows the picture size only.
 
+## Header facts
+
+`av1::probe` lists the frame headers of a whole stream. `av1::HeaderReader::read_unit` takes
+one temporal unit at a time (an ISOBMFF sample or `av1C` configOBUs) and returns its
+`UnitFacts` without decoding any tile: the sequence header fields (`SequenceFacts`), the byte
+ranges of its sequence header and frame OBUs, each frame's type, sizes, `refresh_frame_flags`,
+`base_q_idx`, superres denominator and tile starts (`FrameFacts`), and its metadata OBUs. It
+stops at an inter frame with `Error::InterFrame`, and a unit that ends inside a frame is
+`Invalid`.
+
 ## Docs
 
 - [docs/design.md](docs/design.md): method (spec-literal), modules, pipeline
