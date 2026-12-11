@@ -6,7 +6,7 @@ its temporal units. Seeds: the parity corpus (`run.sh seeds`).
 
 | Target | Entry point |
 |---|---|
-| `probe` | `av1::probe`: OBU framing, sequence, frame and tile group headers |
+| `probe` | `av1::probe`: OBU framing, sequence, frame and tile group headers; then one `HeaderReader::read_unit` per temporal unit (IVF frames, or the units `split_temporal_units` cuts) until the first error |
 | `avif` | `av1::decode_avif`: isobmff-rs item graph, av1C, grid assembly, alpha (option bits: 2 threads, `apply_transforms`) |
 | `decode` | `Decoder::decode_temporal_unit` on every temporal unit (option bits: Annex B, 2 threads, no film grain) |
 | `frames_threads` | `Decoder::decode_temporal_units` with 1, 2, 3 and 8 threads against a loop of `decode_temporal_unit` on one thread: the same frames and the same error, or, when the ledger refused either side (`AllocLimit`: the batch books more), the same frames up to the refusal (option bits: Annex B, no film grain) |

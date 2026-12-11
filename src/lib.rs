@@ -43,9 +43,24 @@
 //! single-tile frames of the same shape as the previous one allocates nothing; the kept buffers
 //! stay charged to `max_alloc` (docs/limits.md lists what still allocates).
 //!
+//! # Header facts
+//!
+//! [`probe`] lists the frame headers of a whole stream. [`HeaderReader`] reads one temporal unit
+//! at a time (an ISOBMFF sample, say) without decoding any tile, and returns its
+//! [`UnitFacts`]: the sequence header fields (largest frame size, film grain, timing info,
+//! decoder model, frame id and superres flags included), the byte ranges of its sequence header
+//! and frame OBUs, each frame's tile starts, `base_q_idx` and `refresh_frame_flags`, and its
+//! metadata OBUs. Its working memory is charged to `max_alloc` and given back when each call
+//! returns.
+//! Unlike [`decode`] and [`probe`], it refuses with [`Error::Invalid`] a unit that ends inside a
+//! frame or drops one, an `OBU_FRAME_HEADER` while a frame is in progress and an
+//! `OBU_REDUNDANT_FRAME_HEADER` with none (spec 6.8.1), and a temporal delimiter anywhere but
+//! first (spec 7.5).
+//!
 //! # Cancelling
 //!
-//! [`decode`] and [`Decoder::decode_temporal_unit`] take an `&AtomicBool`. Setting it from
+//! [`decode`], [`Decoder::decode_temporal_unit`] and [`HeaderReader::read_unit`] take an
+//! `&AtomicBool`. Setting it from
 //! another thread makes the decode return [`Error::Cancelled`] at the next OBU or tile.
 
 #![deny(
@@ -76,6 +91,7 @@ mod ctx;
 mod decoder;
 mod enc;
 mod error;
+mod facts;
 mod frame;
 mod grain;
 mod header;
@@ -113,6 +129,7 @@ pub use enc::{
     encode_with_metadata,
 };
 pub use error::Error;
+pub use facts::{FrameFacts, HeaderReader, SequenceFacts, UnitFacts};
 pub use isobmff;
 pub use limits::Limits;
 pub use obu::split_temporal_units;
@@ -338,7 +355,7 @@ pub fn probe(data: &[u8], format: Format, limits: &Limits) -> Result<Probe, Erro
         unit?;
     }
     Ok(Probe {
-        frames: decoder.take_infos(),
+        frames: decoder.take_facts().into_iter().map(|f| f.info).collect(),
         stopped,
     })
 }

@@ -10,7 +10,7 @@ mod coefw;
 mod cost;
 pub(crate) mod fdct;
 mod filters;
-mod headers;
+pub(crate) mod headers;
 mod mode;
 mod partition;
 pub(crate) mod quantize;

@@ -10,6 +10,7 @@ use crate::cdef::{cdef_alloc, cdef_on, cdef_planes, cdef_rows};
 use crate::cdf::CdfContext;
 use crate::consts::*;
 use crate::error::Error;
+use crate::facts::{FrameFacts, SequenceFacts, UnitFacts};
 use crate::frame::{FrameState, Plane as WorkPlane, View};
 use crate::grain::{GrainInput, apply_film_grain};
 use crate::header::{FrameHeader, RefInfo, RefState, TileRange, parse_tile_group};
@@ -23,6 +24,7 @@ use crate::seq::SequenceHeader;
 use crate::superres::{upscale, upscale_rows};
 use crate::tile::TileDecoder;
 use crate::{ColorInfo, Format, Frame, FrameInfo, Metadata, Options, Plane, PlaneData};
+use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
@@ -176,14 +178,18 @@ pub struct Decoder {
     metadata: Vec<Metadata>,
     metadata_bytes: usize,
     /// Charge the kept metadata to `ledger` (set with a shared ledger, so `max_metadata` is not
-    /// counted per frame and per decoder on top of it).
+    /// counted per frame and per decoder on top of it). Also set for the decoder of a
+    /// [`HeaderReader`](crate::HeaderReader), which charges its frame facts too.
     charge_metadata: bool,
     /// Output frames of the current temporal unit, before the layer selection.
     ready: Vec<Frame>,
     /// Ledger bytes held by the planes built for `ready` (and by a frame that failed half-built),
     /// given back when the unit's frames are handed out.
     ready_bytes: usize,
-    infos: Vec<FrameInfo>,
+    /// The frame facts collected in probe mode.
+    facts: Vec<FrameFacts>,
+    /// Ledger bytes held by `facts` (only with `charge_metadata`).
+    facts_bytes: usize,
     /// The frame state of the last frame (mode-info arrays, tile buffers, frame CDFs; its planes
     /// are in the ledger's pool), reused by the next frame of the same shape.
     spare: Option<FrameState>,
@@ -227,6 +233,14 @@ impl Decoder {
         Self::build(Options::default(), limits, true)
     }
 
+    /// The decoder of a [`HeaderReader`](crate::HeaderReader): a probe-mode decoder that charges
+    /// what it collects to its ledger.
+    pub(crate) fn header_reader(limits: Limits) -> Decoder {
+        let mut d = Self::probing(limits);
+        d.charge_metadata = true;
+        d
+    }
+
     /// Books `bytes` of the caller's own buffers on the ledger for the life of the decoder.
     pub(crate) fn book(&self, bytes: usize) -> Result<(), Error> {
         self.ledger.reserve(bytes)
@@ -252,7 +266,8 @@ impl Decoder {
             charge_metadata: false,
             ready: Vec::new(),
             ready_bytes: 0,
-            infos: Vec::new(),
+            facts: Vec::new(),
+            facts_bytes: 0,
             spare: None,
             tile_buf: Vec::new(),
             spare_planes: Vec::new(),
@@ -306,11 +321,19 @@ impl Decoder {
         self.release_ready();
         self.clear_metadata();
         self.batch_done.clear();
-        for obu in ObuIter::new(data, format) {
+        for (i, obu) in ObuIter::new(data, format).enumerate() {
             if cancel.load(Ordering::Relaxed) {
                 return Err(Error::Cancelled);
             }
-            if let Err(e) = obu.and_then(|o| self.handle_obu(data, o, cancel)) {
+            let r = obu.and_then(|o| {
+                // Spec 7.5: a temporal unit starts with its temporal delimiter. A header reader
+                // refuses one anywhere else in the unit.
+                if i > 0 && o.header.obu_type == OBU_TEMPORAL_DELIMITER && self.header_reading() {
+                    return Err(Error::Invalid("temporal delimiter inside a temporal unit"));
+                }
+                self.handle_obu(data, o, cancel)
+            });
+            if let Err(e) = r {
                 // After an error the decoder keeps no frame state, only pooled buffers.
                 self.spare = None;
                 return Err(e);
@@ -809,9 +832,114 @@ impl Decoder {
         frames
     }
 
-    /// The frame facts collected in probe mode.
-    pub(crate) fn take_infos(&mut self) -> Vec<FrameInfo> {
-        std::mem::take(&mut self.infos)
+    /// The frame facts collected in probe mode; their ledger bytes are given back.
+    pub(crate) fn take_facts(&mut self) -> Vec<FrameFacts> {
+        self.ledger.release(std::mem::take(&mut self.facts_bytes));
+        std::mem::take(&mut self.facts)
+    }
+
+    /// [`HeaderReader::read_unit`](crate::HeaderReader::read_unit) on a probe-mode decoder:
+    /// parses one temporal unit and returns its facts. What the call charged to the ledger (the
+    /// frame facts, the sequence header ranges, the metadata) is given back when it returns, on
+    /// success and on error.
+    pub(crate) fn read_facts(
+        &mut self,
+        data: &[u8],
+        format: Format,
+        cancel: &AtomicBool,
+    ) -> Result<UnitFacts, Error> {
+        let mut held = 0;
+        let r = self.unit_facts(data, format, cancel, &mut held);
+        self.ledger.release(held);
+        let _ = self.take_facts();
+        self.clear_metadata();
+        r
+    }
+
+    /// [`Decoder::read_facts`] up to the release; `held` gets the bytes it books itself.
+    fn unit_facts(
+        &mut self,
+        data: &[u8],
+        format: Format,
+        cancel: &AtomicBool,
+        held: &mut usize,
+    ) -> Result<UnitFacts, Error> {
+        self.decode_obus(data, format, cancel)?;
+        if self.pending.is_some() {
+            return Err(Error::Invalid("temporal unit ends inside a frame"));
+        }
+        // The framing parsed above, so this pass finds no error.
+        let mut sequence_headers = Vec::new();
+        for obu in ObuIter::new(data, format) {
+            let obu = obu?;
+            if obu.header.obu_type != OBU_SEQUENCE_HEADER {
+                continue;
+            }
+            // Two slots (a growing `Vec` doubles).
+            let cost = 2 * size_of::<Range<usize>>();
+            self.ledger.reserve(cost)?;
+            *held += cost;
+            sequence_headers
+                .try_reserve(1)
+                .map_err(|_| Error::OutOfMemory)?;
+            sequence_headers.push(obu.start..obu.payload_start + obu.payload.len());
+        }
+        Ok(UnitFacts {
+            sequence: self.seq.as_ref().map(SequenceFacts::of),
+            sequence_headers,
+            frames: std::mem::take(&mut self.facts),
+            metadata: std::mem::take(&mut self.metadata),
+        })
+    }
+
+    /// Collects the facts of a frame header in probe mode: for a `show_existing_frame` the frame
+    /// shown comes from its slot, before the reference update the header causes.
+    fn push_facts(&mut self, h: &FrameHeader, obu: &Obu<'_>) -> Result<(), Error> {
+        let seq = self
+            .seq
+            .as_ref()
+            .ok_or(Error::Invalid("frame header before the sequence header"))?;
+        let s = if h.show_existing_frame {
+            Shown::of_slot(&self.refs.slots[h.frame_to_show_map_idx])
+        } else {
+            Shown::of_header(h, seq)
+        };
+        let ti = &h.tile_info;
+        let starts = ti.mi_col_starts.len() + ti.mi_row_starts.len();
+        if self.charge_metadata {
+            // Two slots of `facts` (a growing `Vec` doubles) and the start lists.
+            let cost = 2 * size_of::<FrameFacts>() + starts.saturating_mul(size_of::<u32>());
+            self.ledger.reserve(cost)?;
+            self.facts_bytes += cost;
+        }
+        // `probe` reports only `info`: it keeps no start lists, so its frames hold no heap.
+        let keep = self.charge_metadata;
+        let list = |v: &[u32]| -> Result<Vec<u32>, Error> {
+            let mut out = Vec::new();
+            if !keep {
+                return Ok(out);
+            }
+            out.try_reserve_exact(v.len())
+                .map_err(|_| Error::OutOfMemory)?;
+            out.extend_from_slice(v);
+            Ok(out)
+        };
+        let f = FrameFacts {
+            info: frame_info(&s, h, seq.mono_chrome),
+            obu: obu.start..obu.payload_start + obu.payload.len(),
+            refresh_frame_flags: h.refresh_frame_flags,
+            base_q_idx: h.base_q_idx,
+            superres_denom: if h.use_superres {
+                h.superres_denom as u8
+            } else {
+                SUPERRES_NUM as u8
+            },
+            mi_col_starts: list(&ti.mi_col_starts)?,
+            mi_row_starts: list(&ti.mi_row_starts)?,
+        };
+        self.facts.try_reserve(1).map_err(|_| Error::OutOfMemory)?;
+        self.facts.push(f);
+        Ok(())
     }
 
     /// The layer selection of spec 7.18.1: frames of the highest spatial layer only, when the
@@ -848,7 +976,7 @@ impl Decoder {
             OBU_SEQUENCE_HEADER => self.sequence_header(obu.payload),
             OBU_TEMPORAL_DELIMITER => {
                 // `SeenFrameHeader = 0`: an unfinished frame is abandoned.
-                self.pending = None;
+                self.abandon_pending()?;
                 self.clear_metadata();
                 Ok(())
             }
@@ -873,13 +1001,29 @@ impl Decoder {
             .as_ref()
             .is_some_and(|old| !same_sequence(old, &new))
         {
+            self.abandon_pending()?;
             self.refs = RefState::default();
             self.store = Default::default();
-            self.pending = None;
             self.state = None;
         }
         self.seq = Some(new);
         Ok(())
+    }
+
+    /// Drops the frame in progress. A [`HeaderReader`](crate::HeaderReader) refuses to: a frame
+    /// whose tile groups never came is not reported as a frame.
+    fn abandon_pending(&mut self) -> Result<(), Error> {
+        if self.header_reading() && self.pending.is_some() {
+            return Err(Error::Invalid("frame abandoned before its tile groups"));
+        }
+        self.pending = None;
+        Ok(())
+    }
+
+    /// True for the decoder of a [`HeaderReader`](crate::HeaderReader), which refuses some
+    /// non-conformant units that decode and probe accept.
+    fn header_reading(&self) -> bool {
+        self.probe_only && self.charge_metadata
     }
 
     /// `frame_header_obu()` and, for an `OBU_FRAME`, the tile group that follows the header.
@@ -890,12 +1034,25 @@ impl Decoder {
         is_frame: bool,
         cancel: &AtomicBool,
     ) -> Result<(), Error> {
+        // Spec 6.8.1: `OBU_FRAME_HEADER` and `OBU_FRAME` need `SeenFrameHeader == 0`,
+        // `OBU_REDUNDANT_FRAME_HEADER` needs `SeenFrameHeader == 1`. A header reader enforces both.
+        let redundant = obu.header.obu_type == OBU_REDUNDANT_FRAME_HEADER;
         if self.pending.is_some() {
             if is_frame {
                 return Err(Error::Invalid("frame OBU while a frame is unfinished"));
             }
+            if !redundant && self.header_reading() {
+                return Err(Error::Invalid(
+                    "frame header OBU while a frame is unfinished",
+                ));
+            }
             // `frame_header_copy()`: a repeat of the header of the frame in progress.
             return Ok(());
+        }
+        if redundant && self.header_reading() {
+            return Err(Error::Invalid(
+                "redundant frame header without a frame in progress",
+            ));
         }
         let seq = self
             .seq
@@ -913,13 +1070,14 @@ impl Decoder {
             if is_frame {
                 return Err(Error::Invalid("show_existing_frame in a frame OBU"));
             }
+            if self.probe_only {
+                self.push_facts(&h, obu)?;
+            }
             return self.show_existing(h, cancel);
         }
         self.check_limits(&h)?;
         if self.probe_only {
-            let mono = seq.mono_chrome;
-            let s = Shown::of_header(&h, seq);
-            self.infos.push(frame_info(&s, &h, mono));
+            self.push_facts(&h, obu)?;
         }
         let mut tiles = std::mem::take(&mut self.tile_buf);
         tiles.clear();
@@ -955,11 +1113,8 @@ impl Decoder {
     /// the reference frame loading and update processes (7.21, 7.20), which copy it to every slot.
     fn show_existing(&mut self, h: FrameHeader, cancel: &AtomicBool) -> Result<(), Error> {
         let idx = h.frame_to_show_map_idx;
-        let s = Shown::of_slot(&self.refs.slots[idx]);
-        if self.probe_only {
-            let mono = self.seq.as_ref().is_some_and(|q| q.mono_chrome);
-            self.infos.push(frame_info(&s, &h, mono));
-        } else {
+        if !self.probe_only {
+            let s = Shown::of_slot(&self.refs.slots[idx]);
             let planes = self.store[idx].clone().ok_or(Error::Invalid(
                 "show_existing_frame of a slot without a decoded frame",
             ))?;
