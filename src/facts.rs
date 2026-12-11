@@ -86,7 +86,7 @@ pub struct UnitFacts {
     pub metadata: Vec<Metadata>,
 }
 
-/// The fields of a sequence header (spec 5.5.1, 5.5.2, semantics 6.4) that describe the
+/// The fields of a sequence header (spec 5.5.1 to 5.5.4, semantics 6.4) that describe the
 /// stream, for comparing the sequence headers of a stream with each other and with a
 /// configuration record.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -99,6 +99,18 @@ pub struct SequenceFacts {
     pub operating_point_idc: [u16; MAX_OPERATING_POINTS],
     pub seq_level_idx: [u8; MAX_OPERATING_POINTS],
     pub seq_tier: [u8; MAX_OPERATING_POINTS],
+    /// `timing_info_present_flag`; always false with `reduced_still_picture_header`.
+    pub timing_info_present_flag: bool,
+    /// `decoder_model_info_present_flag`; false when `timing_info_present_flag` is.
+    pub decoder_model_info_present_flag: bool,
+    /// `max_frame_width_minus_1 + 1`: the largest `frame_width` of the sequence.
+    pub max_frame_width: u32,
+    /// `max_frame_height_minus_1 + 1`: the largest `frame_height` of the sequence.
+    pub max_frame_height: u32,
+    /// `frame_id_numbers_present_flag`; always false with `reduced_still_picture_header`.
+    pub frame_id_numbers_present_flag: bool,
+    /// `enable_superres`: frame headers may carry `use_superres` (spec 5.9.8).
+    pub enable_superres: bool,
     /// `BitDepth`: 8, 10 or 12 (`high_bitdepth` is `bit_depth > 8`, `twelve_bit` is
     /// `bit_depth == 12`).
     pub bit_depth: u8,
@@ -106,6 +118,8 @@ pub struct SequenceFacts {
     pub subsampling_x: bool,
     pub subsampling_y: bool,
     pub color: ColorInfo,
+    /// `film_grain_params_present`: frame headers may carry `film_grain_params()` (spec 5.9.30).
+    pub film_grain_params_present: bool,
 }
 
 impl SequenceFacts {
@@ -118,6 +132,12 @@ impl SequenceFacts {
             operating_point_idc: s.operating_point_idc,
             seq_level_idx: s.seq_level_idx,
             seq_tier: s.seq_tier,
+            timing_info_present_flag: s.timing_info_present_flag,
+            decoder_model_info_present_flag: s.decoder_model_info_present_flag,
+            max_frame_width: s.max_frame_width_minus_1 + 1,
+            max_frame_height: s.max_frame_height_minus_1 + 1,
+            frame_id_numbers_present_flag: s.frame_id_numbers_present_flag,
+            enable_superres: s.enable_superres,
             bit_depth: s.bit_depth,
             mono_chrome: s.mono_chrome,
             subsampling_x: s.subsampling_x != 0,
@@ -129,6 +149,7 @@ impl SequenceFacts {
                 color_range: s.color_range,
                 chroma_sample_position: s.chroma_sample_position,
             },
+            film_grain_params_present: s.film_grain_params_present,
         }
     }
 }
@@ -335,6 +356,11 @@ mod tests {
         assert_eq!(s.seq_level_idx[0], level);
         assert!(!s.mono_chrome && s.subsampling_x && s.subsampling_y);
         assert_eq!(s.color, COLOR);
+        // The encoder codes the picture size as the largest and sets none of these flags.
+        assert_eq!((s.max_frame_width, s.max_frame_height), (640, 360));
+        assert!(!s.timing_info_present_flag && !s.decoder_model_info_present_flag);
+        assert!(!s.frame_id_numbers_present_flag && !s.enable_superres);
+        assert!(!s.film_grain_params_present);
         assert_eq!(u.frames.len(), 1);
         let f = &u.frames[0];
         assert_eq!(f.info.frame_type, KEY_FRAME);
@@ -395,6 +421,8 @@ mod tests {
         let (width, height) = (2112, 512);
         let e = encode_flat(width, height, 8, &[]);
         let u = read(e.sample()).unwrap();
+        let s = u.sequence.unwrap();
+        assert_eq!((s.max_frame_width, s.max_frame_height), (width, height));
         let f = &u.frames[0];
         // Uniform spacing (spec 5.9.15) of the encoder's layout, 64x64 superblocks.
         let t = tile_layout(width, height);
@@ -550,7 +578,13 @@ mod tests {
         let a = r.read_unit(&first, Format::Section5, &cancel).unwrap();
         let second = frame(0, true, 0);
         let b = r.read_unit(&second, Format::Section5, &cancel).unwrap();
-        assert!(a.sequence.is_some());
+        // `video_seq()`: max_frame_width_minus_1 127, max_frame_height_minus_1 31, and the
+        // timing info, frame id, superres and film grain flags all 0.
+        let s = a.sequence.unwrap();
+        assert_eq!((s.max_frame_width, s.max_frame_height), (128, 32));
+        assert!(!s.timing_info_present_flag && !s.decoder_model_info_present_flag);
+        assert!(!s.frame_id_numbers_present_flag && !s.enable_superres);
+        assert!(!s.film_grain_params_present);
         assert_eq!(b.sequence, a.sequence);
         assert!(b.sequence_headers.is_empty());
         assert_eq!(b.frames.len(), 1);

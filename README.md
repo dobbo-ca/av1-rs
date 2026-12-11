@@ -57,9 +57,10 @@ stream; without it the level follows the picture size only.
 
 `av1::probe` lists the frame headers of a whole stream. `av1::HeaderReader::read_unit` takes
 one temporal unit at a time (an ISOBMFF sample or `av1C` configOBUs) and returns its
-`UnitFacts` without decoding any tile: the sequence header fields (`SequenceFacts`), the byte
-ranges of its sequence header and frame OBUs, each frame's type, sizes, `refresh_frame_flags`,
-`base_q_idx`, superres denominator and tile starts (`FrameFacts`), and its metadata OBUs. It
+`UnitFacts` without decoding any tile: the sequence header fields (`SequenceFacts`: profile,
+level, tier, bit depth, subsampling, color, largest frame size, and the timing info, frame id,
+superres and film grain flags), the byte ranges of its sequence header and frame OBUs, each
+frame's type, sizes, `refresh_frame_flags`, `base_q_idx`, superres denominator and tile starts (`FrameFacts`), and its metadata OBUs. It
 stops at an inter frame with `Error::InterFrame`. Unlike `decode` and `probe`, it refuses as
 `Invalid`:
 
