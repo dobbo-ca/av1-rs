@@ -341,7 +341,7 @@ pub(crate) mod tests {
     #[derive(Default)]
     pub(crate) struct BitWriter {
         pub bytes: Vec<u8>,
-        n: usize,
+        pub n: usize,
     }
 
     impl BitWriter {

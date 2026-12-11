@@ -7,12 +7,12 @@
 #                              --threads 1 vs default threads, and the lower SIMD tiers vs the
 #                              best tier (AV1_SIMD; scalar and AVX2 on x86_64, scalar on
 #                              aarch64, where the best tier is NEON)
+#   run.sh info <report-dir>   the header pass: every frame header of every stream
+#                              vs the size of dav1d's y4m and the libaom frame counts
 #   run.sh seeds <dst>         the corpus as fuzz seeds, one option byte (0x00) appended
-# PARITY_MODE (default: the word in tests/parity/mode): `info` (headers only: frame sizes and counts against dav1d's y4m) or `pixels`
-# (every output plane byte-exact). Exit status 0 only when every gate passes.
+# Exit status 0 only when every gate passes.
 set -u
 W=/work
-MODE=${PARITY_MODE:-$(cat tests/parity/mode)}
 TIERS="scalar avx2"; [ "$(uname -m)" = aarch64 ] && TIERS=scalar
 
 # inputs <dst> [pattern]: link the corpus files into <dst>, flattened (/ -> __). A file whose
@@ -106,25 +106,19 @@ full() {
   [ "$nav" -ge 151 ] || { echo "corpus has $nav AVIF files, want at least 151" >&2; bad=1; }
   nst=$(grep -vc '\.avif$' /data.list)
   [ "$nst" -ge 289 ] || { echo "corpus has $nst streams, want at least 289" >&2; bad=1; }
-  flag=; [ "$MODE" = info ] && flag=--info
-  av1-oracle $flag --threads 1 $W/in $W/r1 || bad=1
-  av1-oracle $flag $W/in $W/rn || bad=1
+  av1-oracle --threads 1 $W/in $W/r1 || bad=1
+  av1-oracle $W/in $W/rn || bad=1
   # Every lower SIMD tier (src/simd) must give the output of the best tier (r1), byte for byte.
   for t in $TIERS; do
-    AV1_SIMD=$t av1-oracle $flag --threads 1 $W/in $W/t-$t || bad=1
+    AV1_SIMD=$t av1-oracle --threads 1 $W/in $W/t-$t || bad=1
   done
   : > $W/d-dav1d; : > $W/d-aom; : > $W/d-md5; : > $W/d-err; : > $W/d-avif
   frames=0 cmpd=0 itemd=0 aomd=0 md5d=0 avifd=0 avnd=0
   for p in $W/in/*; do
     f=$(basename "$p"); s=$(stem "$f")
-    if [ "$MODE" = info ]; then out=$W/r1/$s.info; else out=$W/r1/$s.frames; fi
+    out=$W/r1/$s.frames
     [ -f "$out" ] || : > "$out"
-    if [ "$MODE" = info ]; then
-      # shown frames: column 2 is show (1) for an output frame
-      N=$(awk '$2 == 1' "$out" | wc -l)
-    else
-      N=$(wc -l < "$out")
-    fi
+    N=$(wc -l < "$out")
     # Known oracle differences (docs/parity.md, "Known oracle differences"):
     # - libavif poc_* files are security reproducers (hostile input): fuzz seeds, no oracle.
     case $f in libavif__poc_*) continue ;; esac
@@ -158,17 +152,6 @@ full() {
       continue ;;
     esac
     frames=$((frames + N))
-    if [ "$MODE" = info ]; then
-      dav1d -q --threads 1 --limit "$N" -i "$p" -o $W/dav/$s.y4m 2>/dev/null || { echo "$f: dav1d failed" >> $W/d-dav1d; continue; }
-      set -- $(awk '$2 == 1 { print $3, $4, $6, $7; exit }' "$out")
-      hdr=$(head -c 200 $W/dav/$s.y4m | head -n 1)
-      want=$(stat -c %s $W/dav/$s.y4m)
-      got=$((${#hdr} + 1 + N * (6 + $(fsize "$1" "$2" "$3" "$4"))))
-      case "$hdr" in *" W$1 H$2 "*) ;; *) echo "$f: y4m '$hdr', av1-rs $1x$2" >> $W/d-dav1d ;; esac
-      [ "$want" = "$got" ] || echo "$f: dav1d y4m $want bytes, av1-rs frames give $got" >> $W/d-dav1d
-      case $f in *.item[0-9]*.obu) itemd=$((itemd + 1)) ;; *) cmpd=$((cmpd + 1)) ;; esac
-      continue
-    fi
     dav1d -q --threads 1 --filmgrain 1 --limit "$N" -i "$p" -o $W/dav/$s.yuv 2>$W/stderr \
       || echo "$f: dav1d failed: $(head -c 160 $W/stderr | tr '\n' ' ')" >> $W/d-dav1d
     cmp -s $W/dav/$s.yuv $W/r1/$s.yuv || echo "$f: differs from dav1d ($N frames): $(mismatch $W/dav/$s.yuv $W/r1/$s.yuv $W/r1/$s.frames)" >> $W/d-dav1d
@@ -218,7 +201,7 @@ full() {
   : > $W/d-tiers
   for t in $TIERS; do diff -r $W/r1 $W/t-$t >> $W/d-tiers; done
   {
-    echo "## av1-rs parity ($MODE)"
+    echo "## av1-rs parity (pixels)"
     echo
     echo "$n inputs (streams, AVIF files and their extracted items), $frames frames compared; $cmpd streams and $itemd AVIF items vs dav1d, $aomd vs aomdec, $md5d vs the published md5, $avifd AVIF files vs avifdec, $avnd vs avifdec-new."
     echo
@@ -235,6 +218,80 @@ full() {
   [ -f "$REP/avifdec-new-failed.txt" ] && echo "avifdec-new (libavif 1.4.2) could not decode $(wc -l < "$REP/avifdec-new-failed.txt") AVIF files (avifdec-new-failed.txt)." >> "$REP/summary.md"
   echo "Stop classes (av1-rs .err, one thread): $(for e in $W/r1/*.err; do [ -f "$e" ] && printf '%s\n' "$(cat "$e")"; done | sort | uniq -c | tr -s ' \n' ' ')" >> "$REP/summary.md"
   cat "$REP/summary.md"
+  return $bad
+}
+
+# info <report-dir>: the header pass (docs/parity.md, "Header pass") over every stream and AVIF
+# item. av1-oracle --info (av1::HeaderReader) must read every header, inter frames too; the sizes
+# of the shown frames must add up to the size of dav1d's y4m of the whole stream, and a libaom
+# vector must show as many frames as its published .md5 has lines. Appends to the summary.md of
+# `full` and writes the frame counts of every input to stream-counts.txt.
+info() {
+  REP=$1 bad=0
+  rm -rf $W; mkdir -p "$REP" $W/in
+  inputs $W/in
+  av1-avifx $W/in $W/in/*.avif > "$REP/info-avifx.log" 2>&1 || bad=1
+  rm -f $W/in/*.avif
+  av1-oracle --info $W/in $W/r1 || bad=1
+  : > $W/d-err; : > $W/d-dav1d; : > $W/d-md5
+  cmpd=0 itemd=0 md5d=0 frames=0
+  echo "# file profile coded-frames shown-frames units-with-a-shown-frame shown-before-inter" > "$REP/stream-counts.txt"
+  for p in $W/in/*; do
+    f=$(basename "$p"); s=$(stem "$f")
+    case $f in libavif__poc_*) continue ;; esac
+    [ -f $W/r1/$s.err ] && echo "$f: av1-rs error $(cat $W/r1/$s.err) ($(cat $W/r1/$s.why)) after $(wc -l < $W/r1/$s.info) frames" >> $W/d-err
+    awk -v name="$f $(cut -d' ' -f1 $W/r1/$s.seq 2>/dev/null)" '
+      $1 == 1 || $1 == 3 { inter = 1 }
+      $8 == 0 { coded++ }
+      $2 == 1 { shown++; if (!($9 in unit)) { unit[$9]; units++ }; if (!inter) before++ }
+      END { print name, coded + 0, shown + 0, units + 0, before + 0 }' $W/r1/$s.info >> "$REP/stream-counts.txt"
+    awk '$2 == 1 { print $3, $4, $6, $7 }' $W/r1/$s.info > $W/shown
+    N=$(wc -l < $W/shown)
+    [ "$N" -gt 0 ] || continue
+    frames=$((frames + N))
+    if dav1d -q --threads 1 -i "$p" -o $W/x.y4m 2>$W/stderr; then
+      hdr=$(head -n 1 $W/x.y4m)
+      read -r w h bd lay < $W/shown
+      case "$hdr" in *" W$w H$h "*) ;; *) echo "$f: y4m '$hdr', av1-rs ${w}x$h" >> $W/d-dav1d ;; esac
+      want=$((${#hdr} + 1))
+      while read -r w h bd lay; do
+        want=$((want + 6 + $(fsize "$w" "$h" "$bd" "$lay")))
+      done < $W/shown
+      got=$(wc -c < $W/x.y4m)
+      [ "$got" -eq "$want" ] || echo "$f: dav1d y4m $got bytes, the $N shown frames of av1-rs give $want" >> $W/d-dav1d
+      case $f in *.item[0-9]*.obu) itemd=$((itemd + 1)) ;; *) cmpd=$((cmpd + 1)) ;; esac
+    else
+      echo "$f: dav1d failed: $(head -c 160 $W/stderr | tr '\n' ' ')" >> $W/d-dav1d
+    fi
+    rm -f $W/x.y4m
+    # Two spatial layers: libaom outputs one frame per temporal unit, not every layer.
+    case $f in *svc-L2*) continue ;; aom__*) ;; *) continue ;; esac
+    lines=$(wc -l < "/data/aom/${f#aom__}.md5")
+    [ "$lines" = "$N" ] || echo "$f: $N shown frames, the published md5 has $lines" >> $W/d-md5
+    md5d=$((md5d + 1))
+  done
+  [ "$cmpd" -ge 289 ] || echo "only $cmpd streams compared against dav1d, want at least 289" >> $W/d-err
+  [ "$itemd" -ge 238 ] || echo "only $itemd AVIF items compared against dav1d, want at least 238" >> $W/d-err
+  [ "$md5d" -ge 238 ] || echo "only $md5d frame counts compared against the md5, want at least 238" >> $W/d-err
+  {
+    echo
+    echo "## av1-rs headers (info)"
+    echo
+    echo "$frames shown frames; the sizes of $cmpd streams and $itemd AVIF items vs dav1d, the frame counts of $md5d vectors vs the published md5."
+    echo
+    echo "| gate | result |"
+    echo "|---|---|"
+  } > $W/info.md
+  for g in err dav1d md5; do
+    l=$(wc -l < $W/d-$g)
+    if [ "$l" -eq 0 ]; then echo "| info-$g | ok |" >> $W/info.md
+    else echo "| info-$g | FAIL, $l lines |" >> $W/info.md; bad=1; head -n 300 $W/d-$g > "$REP/info-$g.diff"; fi
+  done
+  {
+    echo
+    echo "operating_point_idc[0] of the layered inputs: $(for o in $W/r1/*svc-L2*.seq $W/r1/av1-avif__Xiph__*.seq; do [ -f "$o" ] && printf '%s ' "$(basename "$o" .seq)=$(cut -d' ' -f2 "$o")"; done)"
+  } >> $W/info.md
+  tee -a "$REP/summary.md" < $W/info.md
   return $bad
 }
 
@@ -258,6 +315,7 @@ seeds() {
 
 case ${1:-} in
   full) full "$2" ;;
+  info) info "$2" ;;
   seeds) seeds "$2" ;;
-  *) echo "usage: run.sh full|seeds <dir>" >&2; exit 2 ;;
+  *) echo "usage: run.sh full|info|seeds <dir>" >&2; exit 2 ;;
 esac

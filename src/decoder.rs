@@ -1075,6 +1075,9 @@ impl Decoder {
             }
             return self.show_existing(h, cancel);
         }
+        if !h.frame_is_intra && !self.probe_only {
+            return Err(Error::InterFrame);
+        }
         self.check_limits(&h)?;
         if self.probe_only {
             self.push_facts(&h, obu)?;

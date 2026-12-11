@@ -12,8 +12,11 @@ pub enum Error {
     Invalid(&'static str),
     /// Valid data that this decoder does not handle (for example large scale tile decoding).
     Unsupported(&'static str),
-    /// The stream contains an inter frame (`INTER_FRAME` or `SWITCH_FRAME`). This decoder only
-    /// handles intra frames. [`Decoder`](crate::Decoder) keeps the frames before it.
+    /// The stream contains an inter frame (`INTER_FRAME` or `SWITCH_FRAME`), which this decoder
+    /// does not decode. [`Decoder`](crate::Decoder) keeps the frames before it.
+    /// [`probe`](crate::probe) and [`HeaderReader`](crate::HeaderReader) never return this: they
+    /// report the header of an inter frame like any other, with its type in
+    /// [`FrameInfo::frame_type`](crate::FrameInfo::frame_type).
     InterFrame,
     /// The working memory would pass [`Limits::max_alloc`](crate::Limits::max_alloc).
     AllocLimit,

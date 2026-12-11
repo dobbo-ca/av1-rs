@@ -1,10 +1,10 @@
-//! The frame header OBU (spec 5.9) for intra frames, the reference slot state it reads and
+//! The frame header OBU (spec 5.9) for every frame type, the reference slot state it reads and
 //! updates (7.20, 7.21), and the tile group header (5.11.1).
 //!
-//! Only `KEY_FRAME` and `INTRA_ONLY_FRAME` are parsed. An `INTER_FRAME` or `SWITCH_FRAME` is
-//! `Error::InterFrame` as soon as `frame_type` is known. Because an intra frame always has
-//! `primary_ref_frame == PRIMARY_REF_NONE`, `load_previous()` never runs: the loop filter deltas
-//! and segmentation features start from the `setup_past_independence()` defaults.
+//! The header of an `INTER_FRAME` or `SWITCH_FRAME` is parsed in full, with the checks on its
+//! references (6.8.2, 6.8.6); the decoder refuses the frame after the parse
+//! (`Error::InterFrame`), while [`probe`](crate::probe) and
+//! [`HeaderReader`](crate::HeaderReader) go on.
 #![allow(dead_code)]
 
 use crate::bits::BitReader;
@@ -76,6 +76,22 @@ pub(crate) const SEGMENTATION_FEATURE_MAX: [i32; SEG_LVL_MAX] = [
 /// frame (`INTRA_FRAME` first).
 const DEFAULT_LOOP_FILTER_REF_DELTAS: [i8; TOTAL_REFS_PER_FRAME] = [1, 0, 0, 0, -1, 0, -1, -1];
 
+/// `Ref_Frame_List` of the set frame refs process (spec 7.8).
+const REF_FRAME_LIST: [usize; REFS_PER_FRAME - 2] = [
+    LAST2_FRAME,
+    LAST3_FRAME,
+    BWDREF_FRAME,
+    ALTREF2_FRAME,
+    ALTREF_FRAME,
+];
+
+/// The warp model without motion: `gm_params` of a reference whose `GmType` is `IDENTITY`, and
+/// `PrevGmParams` of every reference after `setup_past_independence()`.
+const GM_IDENTITY: [i32; 6] = {
+    let one = 1 << WARPEDMODEL_PREC_BITS;
+    [0, 0, one, 0, 0, one]
+};
+
 /// `MiColStarts` or `MiRowStarts`: at most 65 entries (64 tiles and the end), kept inline so a
 /// frame header allocates nothing. Reads as a slice of the entries pushed so far.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -138,9 +154,9 @@ pub(crate) struct TileInfo {
     pub tile_size_bytes: u32,
 }
 
-/// A parsed `frame_header_obu()` of an intra frame, or of a `show_existing_frame`. Names are the
-/// spec's in snake case. For a `show_existing_frame` only the first group of fields (up to
-/// `film_grain`, as loaded) is meaningful; the rest is zero.
+/// A parsed `frame_header_obu()`. Names are the spec's in snake case. For a `show_existing_frame`
+/// only the first group of fields (up to `film_grain`, as loaded) is meaningful; the rest is
+/// zero.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct FrameHeader {
     pub temporal_id: u8,
@@ -230,10 +246,31 @@ pub(crate) struct FrameHeader {
     /// `TxMode`.
     pub tx_mode: u8,
     pub reduced_tx_set: bool,
+
+    /// `ref_frame_idx[ i ]`: the slot of reference `LAST_FRAME + i` (all 0 in an intra frame).
+    pub ref_frame_idx: [usize; REFS_PER_FRAME],
+    pub allow_high_precision_mv: bool,
+    /// `EIGHTTAP` to `BILINEAR`, or `SWITCHABLE`.
+    pub interpolation_filter: u8,
+    pub is_motion_mode_switchable: bool,
+    pub use_ref_frame_mvs: bool,
+    /// `OrderHints[ refFrame ]`, from `LAST_FRAME` on (all 0 in an intra frame).
+    pub order_hints: [u32; TOTAL_REFS_PER_FRAME],
+    /// `RefFrameSignBias[ refFrame ]`, from `LAST_FRAME` on.
+    pub ref_frame_sign_bias: [bool; TOTAL_REFS_PER_FRAME],
+    pub reference_select: bool,
+    pub skip_mode_present: bool,
+    /// `SkipModeFrame`, only set when `skip_mode_present` was read.
+    pub skip_mode_frame: [usize; 2],
+    pub allow_warped_motion: bool,
+    /// `GmType[ refFrame ]`: `IDENTITY` to `AFFINE`.
+    pub gm_type: [usize; TOTAL_REFS_PER_FRAME],
+    /// `gm_params[ refFrame ]`, from `LAST_FRAME` on.
+    pub gm_params: [[i32; 6]; TOTAL_REFS_PER_FRAME],
 }
 
-/// What the decoder remembers about one reference slot: the `Ref*` and `Saved*` arrays of spec
-/// 7.20 that an intra-only decoder can use. (The pixels are kept by the decoder.)
+/// What the decoder remembers about one reference slot: the header half of the `Ref*` and
+/// `Saved*` arrays of spec 7.20. (The pixels are kept by the decoder.)
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct RefInfo {
     pub ref_valid: bool,
@@ -251,6 +288,8 @@ pub(crate) struct RefInfo {
     pub ref_subsampling_y: u8,
     pub ref_bit_depth: u8,
     pub ref_order_hint: u32,
+    pub saved_order_hints: [u32; TOTAL_REFS_PER_FRAME],
+    pub saved_gm_params: [[i32; 6]; TOTAL_REFS_PER_FRAME],
     pub saved_film_grain: FilmGrainParams,
     pub saved_loop_filter_ref_deltas: [i8; TOTAL_REFS_PER_FRAME],
     pub saved_loop_filter_mode_deltas: [i8; 2],
@@ -288,6 +327,8 @@ impl RefState {
                 ref_subsampling_y: seq.subsampling_y,
                 ref_bit_depth: seq.bit_depth,
                 ref_order_hint: h.order_hint,
+                saved_order_hints: h.order_hints,
+                saved_gm_params: h.gm_params,
                 saved_film_grain: if seq.film_grain_params_present {
                     h.film_grain
                 } else {
@@ -328,20 +369,109 @@ fn read_delta_q(r: &mut BitReader<'_>) -> Result<i8, Error> {
     if r.flag()? { Ok(r.su(7)? as i8) } else { Ok(0) }
 }
 
+/// `get_relative_dist( a, b )` (spec 5.9.3): the signed distance between two order hints, which
+/// wrap at `OrderHintBits` (at most 8).
+pub(crate) fn get_relative_dist(seq: &SequenceHeader, a: u32, b: u32) -> i32 {
+    if !seq.enable_order_hint {
+        return 0;
+    }
+    let diff = a as i32 - b as i32;
+    let m = (1i32 << seq.order_hint_bits) >> 1;
+    (diff & (m - 1)) - (diff & m)
+}
+
+/// `decode_subexp( numSyms )` (spec 5.9.28), `num_syms` above 0: a value below it.
+fn decode_subexp(r: &mut BitReader<'_>, num_syms: u32) -> Result<u32, Error> {
+    let mut mk = 0;
+    let mut b2 = 3;
+    loop {
+        let a = 1u32 << b2;
+        if num_syms <= mk + 3 * a {
+            return Ok(r.ns(num_syms - mk)? + mk); // subexp_final_bits
+        }
+        let subexp_more_bits = r.flag()?;
+        if !subexp_more_bits {
+            return Ok(r.f(b2)? + mk); // subexp_bits
+        }
+        // b2 is k = 3 for i = 0 and 1, then k + i - 1.
+        if mk > 0 {
+            b2 += 1;
+        }
+        mk += a;
+    }
+}
+
+/// `inverse_recenter( r, v )` (spec 5.9.29).
+fn inverse_recenter(r: i32, v: i32) -> i32 {
+    if v > 2 * r {
+        v
+    } else if v & 1 != 0 {
+        r - ((v + 1) >> 1)
+    } else {
+        r + (v >> 1)
+    }
+}
+
+/// `decode_signed_subexp_with_ref( low, high, r )` (spec 5.9.26) with
+/// `decode_unsigned_subexp_with_ref()` (5.9.27): a value in `low..high`, coded relative to
+/// `reference`.
+fn decode_signed_subexp_with_ref(
+    r: &mut BitReader<'_>,
+    low: i32,
+    high: i32,
+    reference: i32,
+) -> Result<i32, Error> {
+    let (mx, reference) = (high - low, reference - low);
+    let v = decode_subexp(r, mx as u32)? as i32;
+    let x = if reference << 1 <= mx {
+        inverse_recenter(reference, v)
+    } else {
+        mx - 1 - inverse_recenter(mx - 1 - reference, v)
+    };
+    Ok(x + low)
+}
+
+/// `read_global_param( type, ref, idx )` (spec 5.9.25): the new `gm_params[ ref ][ idx ]`, coded
+/// relative to `prev`, the `PrevGmParams[ ref ]` of the reference.
+fn read_global_param(
+    r: &mut BitReader<'_>,
+    gm_type: usize,
+    allow_high_precision_mv: bool,
+    prev: &[i32; 6],
+    idx: usize,
+) -> Result<i32, Error> {
+    let (abs_bits, prec_bits) = if idx >= 2 {
+        (GM_ABS_ALPHA_BITS, GM_ALPHA_PREC_BITS)
+    } else if gm_type == TRANSLATION {
+        let low = usize::from(!allow_high_precision_mv);
+        (GM_ABS_TRANS_ONLY_BITS - low, GM_TRANS_ONLY_PREC_BITS - low)
+    } else {
+        (GM_ABS_TRANS_BITS, GM_TRANS_PREC_BITS)
+    };
+    let prec_diff = WARPEDMODEL_PREC_BITS - prec_bits;
+    let round = GM_IDENTITY[idx];
+    let sub = round >> prec_diff;
+    let mx = 1i32 << abs_bits;
+    let reference = (prev[idx] >> prec_diff) - sub;
+    let x = decode_signed_subexp_with_ref(r, -mx, mx + 1, reference)?;
+    Ok((x << prec_diff) + round)
+}
+
 impl FrameHeader {
     /// Parses `uncompressed_header()` (spec 5.9.2) from `r`, which stands at the first bit of the
     /// frame header. `seq` is the active sequence header, `refs` the reference slot state, which
-    /// this changes where the spec does (`RefValid`, `RefOrderHint` on a shown key frame).
+    /// this changes where the spec does (`RefValid` and `RefOrderHint` on a shown key frame,
+    /// `RefValid` from the frame ids and from `ref_order_hint`).
     /// `temporal_id` and `spatial_id` come from the OBU extension header.
     ///
     /// The reader is left right after the last header bit; the caller does `byte_alignment()`
     /// for an `OBU_FRAME`.
     ///
     /// # Errors
-    /// `InterFrame` for `INTER_FRAME` and `SWITCH_FRAME`, `Truncated` if the data ends early,
-    /// `Invalid` for values the spec forbids: a frame larger than the sequence maximum, an intra
-    /// only frame refreshing all slots, too many tiles, a `show_existing_frame` of an empty or
-    /// not showable slot.
+    /// `Truncated` if the data ends early, `Invalid` for values the spec forbids: a frame larger
+    /// than the sequence maximum, an intra only frame refreshing all slots, too many tiles, a
+    /// `show_existing_frame` of an empty or not showable slot, an inter frame whose references are
+    /// not valid (6.8.2) or outside the scale limits (6.8.6).
     pub(crate) fn parse(
         r: &mut BitReader<'_>,
         seq: &SequenceHeader,
@@ -400,10 +530,7 @@ impl FrameHeader {
                 return Ok(h);
             }
             h.frame_type = r.f(2)? as u8;
-            if h.frame_type == INTER_FRAME || h.frame_type == SWITCH_FRAME {
-                return Err(Error::InterFrame);
-            }
-            h.frame_is_intra = true;
+            h.frame_is_intra = h.frame_type == INTRA_ONLY_FRAME || h.frame_type == KEY_FRAME;
             h.show_frame = r.flag()?;
             if h.show_frame && seq.decoder_model_info_present_flag && !seq.equal_picture_interval {
                 r.f(u32::from(seq.frame_presentation_time_length_minus_1) + 1)?;
@@ -413,11 +540,9 @@ impl FrameHeader {
             } else {
                 r.flag()?
             };
-            h.error_resilient_mode = if h.frame_type == KEY_FRAME && h.show_frame {
-                true
-            } else {
-                r.flag()?
-            };
+            h.error_resilient_mode = h.frame_type == SWITCH_FRAME
+                || (h.frame_type == KEY_FRAME && h.show_frame)
+                || r.flag()?;
         }
         if h.frame_type == KEY_FRAME && h.show_frame {
             for slot in refs.slots.iter_mut() {
@@ -433,20 +558,25 @@ impl FrameHeader {
         } else {
             seq.seq_force_screen_content_tools != 0
         };
-        if h.allow_screen_content_tools && seq.seq_force_integer_mv == SELECT_INTEGER_MV as u8 {
-            r.flag()?; // force_integer_mv; an intra frame has it equal to 1 whatever is coded
+        if h.allow_screen_content_tools {
+            h.force_integer_mv = if seq.seq_force_integer_mv == SELECT_INTEGER_MV as u8 {
+                r.flag()?
+            } else {
+                seq.seq_force_integer_mv != 0
+            };
         }
-        h.force_integer_mv = true;
+        // An intra frame has it equal to 1 whatever is coded.
+        h.force_integer_mv |= h.frame_is_intra;
         if seq.frame_id_numbers_present_flag {
             h.current_frame_id = r.f(id_len)?;
             mark_ref_frames(refs, h.current_frame_id, id_len, seq);
         }
-        h.frame_size_override_flag = if seq.reduced_still_picture_header {
-            false
-        } else {
-            r.flag()?
-        };
+        h.frame_size_override_flag =
+            h.frame_type == SWITCH_FRAME || (!seq.reduced_still_picture_header && r.flag()?);
         h.order_hint = r.f(u32::from(seq.order_hint_bits))?;
+        if !h.frame_is_intra && !h.error_resilient_mode {
+            h.primary_ref_frame = r.f(3)? as usize;
+        }
         if seq.decoder_model_info_present_flag {
             let buffer_removal_time_present_flag = r.flag()?;
             if buffer_removal_time_present_flag {
@@ -463,7 +593,9 @@ impl FrameHeader {
                 }
             }
         }
-        h.refresh_frame_flags = if h.frame_type == KEY_FRAME && h.show_frame {
+        h.refresh_frame_flags = if h.frame_type == SWITCH_FRAME
+            || (h.frame_type == KEY_FRAME && h.show_frame)
+        {
             all_frames
         } else {
             r.f(8)? as u8
@@ -471,7 +603,10 @@ impl FrameHeader {
         if h.frame_type == INTRA_ONLY_FRAME && h.refresh_frame_flags == all_frames {
             return Err(Error::Invalid("intra only frame refreshes every slot"));
         }
-        if h.refresh_frame_flags != all_frames && h.error_resilient_mode && seq.enable_order_hint {
+        if (!h.frame_is_intra || h.refresh_frame_flags != all_frames)
+            && h.error_resilient_mode
+            && seq.enable_order_hint
+        {
             for slot in refs.slots.iter_mut() {
                 let ref_order_hint = r.f(u32::from(seq.order_hint_bits))?;
                 if ref_order_hint != slot.ref_order_hint {
@@ -479,10 +614,14 @@ impl FrameHeader {
                 }
             }
         }
-        h.frame_size(r, seq)?;
-        h.render_size(r)?;
-        if h.allow_screen_content_tools && h.upscaled_width == h.frame_width {
-            h.allow_intrabc = r.flag()?;
+        if h.frame_is_intra {
+            h.frame_size(r, seq)?;
+            h.render_size(r)?;
+            if h.allow_screen_content_tools && h.upscaled_width == h.frame_width {
+                h.allow_intrabc = r.flag()?;
+            }
+        } else {
+            h.inter_params(r, seq, refs, id_len)?;
         }
         h.disable_frame_end_update_cdf = if seq.reduced_still_picture_header || h.disable_cdf_update
         {
@@ -490,6 +629,16 @@ impl FrameHeader {
         } else {
             r.flag()?
         };
+        let mut prev_gm_params = [GM_IDENTITY; TOTAL_REFS_PER_FRAME];
+        if h.primary_ref_frame != PRIMARY_REF_NONE {
+            // load_previous(): the slot was checked with the references.
+            let prev = &refs.slots[h.ref_frame_idx[h.primary_ref_frame]];
+            prev_gm_params = prev.saved_gm_params;
+            h.loop_filter_ref_deltas = prev.saved_loop_filter_ref_deltas;
+            h.loop_filter_mode_deltas = prev.saved_loop_filter_mode_deltas;
+            h.feature_enabled = prev.saved_feature_enabled;
+            h.feature_data = prev.saved_feature_data;
+        }
         h.tile_info = tile_info(r, seq, h.mi_cols as usize, h.mi_rows as usize)?;
         h.quantization_params(r, seq)?;
         h.segmentation_params(r)?;
@@ -506,15 +655,270 @@ impl FrameHeader {
         } else {
             TX_MODE_LARGEST
         };
-        // frame_reference_mode, skip_mode_params, global_motion_params and allow_warped_motion
-        // read nothing in an intra frame.
+        h.reference_select = !h.frame_is_intra && r.flag()?;
+        h.skip_mode_params(r, seq)?;
+        h.allow_warped_motion =
+            !h.frame_is_intra && !h.error_resilient_mode && seq.enable_warped_motion && r.flag()?;
         h.reduced_tx_set = r.flag()?;
+        h.global_motion_params(r, &prev_gm_params)?;
         h.film_grain_params(r, seq, refs)?;
         Ok(h)
     }
 
-    /// `frame_size()` with `superres_params()` and `compute_image_size()` (spec 5.9.5, 5.9.8,
-    /// 5.9.9).
+    /// The `FrameIsIntra == 0` branch of `uncompressed_header()` (spec 5.9.2): the references, the
+    /// frame size and the motion vector elements, with the conformance requirements of 6.8.2 and
+    /// 6.8.6 on all seven references, used by a block or not.
+    fn inter_params(
+        &mut self,
+        r: &mut BitReader<'_>,
+        seq: &SequenceHeader,
+        refs: &RefState,
+        id_len: u32,
+    ) -> Result<(), Error> {
+        let frame_refs_short_signaling = seq.enable_order_hint && r.flag()?;
+        if frame_refs_short_signaling {
+            let last_frame_idx = r.f(3)? as usize;
+            let gold_frame_idx = r.f(3)? as usize;
+            self.set_frame_refs(seq, refs, last_frame_idx, gold_frame_idx)?;
+        }
+        for i in 0..REFS_PER_FRAME {
+            if !frame_refs_short_signaling {
+                self.ref_frame_idx[i] = r.f(3)? as usize;
+            }
+            let slot = &refs.slots[self.ref_frame_idx[i]];
+            if !slot.ref_valid {
+                return Err(Error::Invalid("reference to an empty or invalid slot"));
+            }
+            if slot.ref_bit_depth != seq.bit_depth
+                || slot.ref_subsampling_x != seq.subsampling_x
+                || slot.ref_subsampling_y != seq.subsampling_y
+            {
+                return Err(Error::Invalid("reference of another sample format"));
+            }
+            if seq.frame_id_numbers_present_flag {
+                // `id_len` is at most 25 and above the bit count of `DeltaFrameId`.
+                let delta_frame_id = r.f(u32::from(seq.delta_frame_id_length_minus_2) + 2)? + 1;
+                let ids = 1u32 << id_len;
+                let expected_frame_id = (self.current_frame_id + ids - delta_frame_id) % ids;
+                if expected_frame_id != slot.ref_frame_id {
+                    return Err(Error::Invalid("reference with another frame id"));
+                }
+            }
+        }
+        if self.frame_size_override_flag && !self.error_resilient_mode {
+            self.frame_size_with_refs(r, seq, refs)?;
+        } else {
+            self.frame_size(r, seq)?;
+            self.render_size(r)?;
+        }
+        for idx in self.ref_frame_idx {
+            let slot = &refs.slots[idx];
+            if 2 * self.frame_width < slot.ref_upscaled_width
+                || 2 * self.frame_height < slot.ref_frame_height
+                || self.frame_width > 16 * slot.ref_upscaled_width
+                || self.frame_height > 16 * slot.ref_frame_height
+            {
+                return Err(Error::Invalid("reference size outside the scale limits"));
+            }
+        }
+        self.allow_high_precision_mv = !self.force_integer_mv && r.flag()?;
+        // read_interpolation_filter() (5.9.10)
+        let is_filter_switchable = r.flag()?;
+        self.interpolation_filter = if is_filter_switchable {
+            SWITCHABLE
+        } else {
+            r.f(2)? as u8
+        };
+        self.is_motion_mode_switchable = r.flag()?;
+        self.use_ref_frame_mvs =
+            !self.error_resilient_mode && seq.enable_ref_frame_mvs && r.flag()?;
+        for i in 0..REFS_PER_FRAME {
+            let hint = refs.slots[self.ref_frame_idx[i]].ref_order_hint;
+            self.order_hints[LAST_FRAME + i] = hint;
+            self.ref_frame_sign_bias[LAST_FRAME + i] =
+                get_relative_dist(seq, hint, self.order_hint) > 0;
+        }
+        Ok(())
+    }
+
+    /// The set frame refs process (spec 7.8): `ref_frame_idx` from the slots of `LAST_FRAME` and
+    /// `GOLDEN_FRAME` and the order hints of all slots.
+    fn set_frame_refs(
+        &mut self,
+        seq: &SequenceHeader,
+        refs: &RefState,
+        last_frame_idx: usize,
+        gold_frame_idx: usize,
+    ) -> Result<(), Error> {
+        // `shiftedOrderHints` less `curFrameHint`: below 0 for a forward reference.
+        let mut hints = [0; NUM_REF_FRAMES];
+        for i in 0..NUM_REF_FRAMES {
+            hints[i] = get_relative_dist(seq, refs.slots[i].ref_order_hint, self.order_hint);
+        }
+        if hints[last_frame_idx] >= 0 || hints[gold_frame_idx] >= 0 {
+            return Err(Error::Invalid("LAST or GOLDEN is not a forward reference"));
+        }
+        let mut idx = [None; REFS_PER_FRAME];
+        idx[0] = Some(last_frame_idx);
+        idx[GOLDEN_FRAME - LAST_FRAME] = Some(gold_frame_idx);
+        let mut used_frame = [false; NUM_REF_FRAMES];
+        used_frame[last_frame_idx] = true;
+        used_frame[gold_frame_idx] = true;
+        // `max_by_key` picks the last slot of equal hints and `min_by_key` the first, as the
+        // `>=` and `<` of the spec do.
+        for ref_frame in [ALTREF_FRAME, BWDREF_FRAME, ALTREF2_FRAME] {
+            let backward = (0..NUM_REF_FRAMES).filter(|&i| !used_frame[i] && hints[i] >= 0);
+            // find_latest_backward() for ALTREF_FRAME, else find_earliest_backward()
+            let slot = if ref_frame == ALTREF_FRAME {
+                backward.max_by_key(|&i| hints[i])
+            } else {
+                backward.min_by_key(|&i| hints[i])
+            };
+            if let Some(i) = slot {
+                idx[ref_frame - LAST_FRAME] = Some(i);
+                used_frame[i] = true;
+            }
+        }
+        for ref_frame in REF_FRAME_LIST {
+            if idx[ref_frame - LAST_FRAME].is_some() {
+                continue;
+            }
+            // find_latest_forward()
+            let slot = (0..NUM_REF_FRAMES)
+                .filter(|&i| !used_frame[i] && hints[i] < 0)
+                .max_by_key(|&i| hints[i]);
+            if let Some(i) = slot {
+                idx[ref_frame - LAST_FRAME] = Some(i);
+                used_frame[i] = true;
+            }
+        }
+        // The references left take the slot with the smallest output order.
+        let earliest = (0..NUM_REF_FRAMES)
+            .min_by_key(|&i| hints[i])
+            .unwrap_or_default();
+        self.ref_frame_idx = idx.map(|i| i.unwrap_or(earliest));
+        Ok(())
+    }
+
+    /// `frame_size_with_refs()` (spec 5.9.7).
+    fn frame_size_with_refs(
+        &mut self,
+        r: &mut BitReader<'_>,
+        seq: &SequenceHeader,
+        refs: &RefState,
+    ) -> Result<(), Error> {
+        for idx in self.ref_frame_idx {
+            let found_ref = r.flag()?;
+            if found_ref {
+                let slot = &refs.slots[idx];
+                self.frame_width = slot.ref_upscaled_width;
+                self.frame_height = slot.ref_frame_height;
+                self.render_width = slot.ref_render_width;
+                self.render_height = slot.ref_render_height;
+                return self.superres_params(r, seq);
+            }
+        }
+        self.frame_size(r, seq)?;
+        self.render_size(r)
+    }
+
+    /// `skip_mode_params()` (spec 5.9.22). `RefOrderHint[ ref_frame_idx[ i ] ]` is
+    /// `OrderHints[ LAST_FRAME + i ]`.
+    fn skip_mode_params(
+        &mut self,
+        r: &mut BitReader<'_>,
+        seq: &SequenceHeader,
+    ) -> Result<(), Error> {
+        if self.frame_is_intra || !self.reference_select || !seq.enable_order_hint {
+            return Ok(());
+        }
+        let dist = |a: u32, b: u32| get_relative_dist(seq, a, b);
+        // (reference frame, its hint)
+        let mut forward: Option<(usize, u32)> = None;
+        let mut backward: Option<(usize, u32)> = None;
+        for ref_frame in LAST_FRAME..=ALTREF_FRAME {
+            let ref_hint = self.order_hints[ref_frame];
+            if dist(ref_hint, self.order_hint) < 0 {
+                if forward.is_none_or(|(_, hint)| dist(ref_hint, hint) > 0) {
+                    forward = Some((ref_frame, ref_hint));
+                }
+            } else if dist(ref_hint, self.order_hint) > 0
+                && backward.is_none_or(|(_, hint)| dist(ref_hint, hint) < 0)
+            {
+                backward = Some((ref_frame, ref_hint));
+            }
+        }
+        let Some((forward_frame, forward_hint)) = forward else {
+            return Ok(());
+        };
+        let mut second = backward;
+        if backward.is_none() {
+            for ref_frame in LAST_FRAME..=ALTREF_FRAME {
+                let ref_hint = self.order_hints[ref_frame];
+                if dist(ref_hint, forward_hint) < 0
+                    && second.is_none_or(|(_, hint)| dist(ref_hint, hint) > 0)
+                {
+                    second = Some((ref_frame, ref_hint));
+                }
+            }
+        }
+        // `skipModeAllowed` is 1 when there are two.
+        if let Some((second_frame, _)) = second {
+            self.skip_mode_frame = [
+                forward_frame.min(second_frame),
+                forward_frame.max(second_frame),
+            ];
+            self.skip_mode_present = r.flag()?;
+        }
+        Ok(())
+    }
+
+    /// `global_motion_params()` (spec 5.9.24).
+    fn global_motion_params(
+        &mut self,
+        r: &mut BitReader<'_>,
+        prev_gm_params: &[[i32; 6]; TOTAL_REFS_PER_FRAME],
+    ) -> Result<(), Error> {
+        self.gm_type = [IDENTITY; TOTAL_REFS_PER_FRAME];
+        self.gm_params = [GM_IDENTITY; TOTAL_REFS_PER_FRAME];
+        if self.frame_is_intra {
+            return Ok(());
+        }
+        for ref_frame in LAST_FRAME..=ALTREF_FRAME {
+            // is_global, is_rot_zoom, is_translation
+            let gm_type = if !r.flag()? {
+                IDENTITY
+            } else if r.flag()? {
+                ROTZOOM
+            } else if r.flag()? {
+                TRANSLATION
+            } else {
+                AFFINE
+            };
+            self.gm_type[ref_frame] = gm_type;
+            let hp = self.allow_high_precision_mv;
+            let prev = &prev_gm_params[ref_frame];
+            let gm = &mut self.gm_params[ref_frame];
+            if gm_type >= ROTZOOM {
+                gm[2] = read_global_param(r, gm_type, hp, prev, 2)?;
+                gm[3] = read_global_param(r, gm_type, hp, prev, 3)?;
+                if gm_type == AFFINE {
+                    gm[4] = read_global_param(r, gm_type, hp, prev, 4)?;
+                    gm[5] = read_global_param(r, gm_type, hp, prev, 5)?;
+                } else {
+                    gm[4] = -gm[3];
+                    gm[5] = gm[2];
+                }
+            }
+            if gm_type >= TRANSLATION {
+                gm[0] = read_global_param(r, gm_type, hp, prev, 0)?;
+                gm[1] = read_global_param(r, gm_type, hp, prev, 1)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// `frame_size()` (spec 5.9.5).
     fn frame_size(&mut self, r: &mut BitReader<'_>, seq: &SequenceHeader) -> Result<(), Error> {
         if self.frame_size_override_flag {
             let frame_width_minus_1 = r.f(u32::from(seq.frame_width_bits_minus_1) + 1)?;
@@ -530,7 +934,15 @@ impl FrameHeader {
             self.frame_width = seq.max_frame_width_minus_1 + 1;
             self.frame_height = seq.max_frame_height_minus_1 + 1;
         }
-        // superres_params()
+        self.superres_params(r, seq)
+    }
+
+    /// `superres_params()` and `compute_image_size()` (spec 5.9.8, 5.9.9) on `FrameWidth`.
+    fn superres_params(
+        &mut self,
+        r: &mut BitReader<'_>,
+        seq: &SequenceHeader,
+    ) -> Result<(), Error> {
         self.use_superres = seq.enable_superres && r.flag()?;
         self.superres_denom = if self.use_superres {
             r.f(SUPERRES_DENOM_BITS as u32)? + SUPERRES_DENOM_MIN as u32
@@ -595,14 +1007,22 @@ impl FrameHeader {
         Ok(())
     }
 
-    /// `segmentation_params()` (spec 5.9.14) for a frame with `primary_ref_frame` equal to
-    /// `PRIMARY_REF_NONE`: when enabled, the map and the data are always updated.
+    /// `segmentation_params()` (spec 5.9.14). The features start from `load_previous()` or the
+    /// `setup_past_independence()` defaults.
     fn segmentation_params(&mut self, r: &mut BitReader<'_>) -> Result<(), Error> {
         self.segmentation_enabled = r.flag()?;
-        if self.segmentation_enabled {
+        if !self.segmentation_enabled {
+            self.feature_enabled = [[false; SEG_LVL_MAX]; MAX_SEGMENTS];
+            self.feature_data = [[0; SEG_LVL_MAX]; MAX_SEGMENTS];
+        } else if self.primary_ref_frame == PRIMARY_REF_NONE {
             self.segmentation_update_map = true;
-            self.segmentation_temporal_update = false;
             self.segmentation_update_data = true;
+        } else {
+            self.segmentation_update_map = r.flag()?;
+            self.segmentation_temporal_update = self.segmentation_update_map && r.flag()?;
+            self.segmentation_update_data = r.flag()?;
+        }
+        if self.segmentation_update_data {
             for i in 0..MAX_SEGMENTS {
                 for j in 0..SEG_LVL_MAX {
                     let feature_enabled = r.flag()?;
@@ -856,8 +1276,12 @@ impl FrameHeader {
         };
         if !g.update_grain {
             g.film_grain_params_ref_idx = r.f(3)? as u8;
+            let ref_idx = usize::from(g.film_grain_params_ref_idx);
+            if !self.ref_frame_idx.contains(&ref_idx) {
+                return Err(Error::Invalid("film grain of a slot that is no reference"));
+            }
             let temp_grain_seed = g.grain_seed;
-            g = refs.slots[usize::from(g.film_grain_params_ref_idx)].saved_film_grain;
+            g = refs.slots[ref_idx].saved_film_grain;
             g.grain_seed = temp_grain_seed;
             self.film_grain = g;
             return Ok(());
@@ -1388,16 +1812,720 @@ pub(crate) mod tests {
         assert_eq!(refs.slots[3].ref_upscaled_width, 64);
     }
 
-    #[test]
-    fn inter_frame_stops_the_parse() {
+    /// `seq()` as a video sequence: order hints of 7 bits, motion field and warped motion on,
+    /// screen content tools, CDEF and loop restoration off.
+    fn inter_seq() -> SequenceHeader {
         let mut s = seq(false);
+        s.still_picture = false;
         s.reduced_still_picture_header = false;
+        s.seq_force_screen_content_tools = 0;
+        s.enable_order_hint = true;
+        s.order_hint_bits = 7;
+        s.enable_ref_frame_mvs = true;
+        s.enable_warped_motion = true;
+        s.enable_cdef = false;
+        s.enable_restoration = false;
+        s
+    }
+
+    /// Eight 64x32 intra frames with these order hints.
+    fn filled(s: &SequenceHeader, hints: [u32; NUM_REF_FRAMES]) -> RefState {
+        let mut refs = RefState::default();
+        for (i, order_hint) in hints.into_iter().enumerate() {
+            let h = FrameHeader {
+                refresh_frame_flags: 1 << i,
+                order_hint,
+                frame_width: 64,
+                frame_height: 32,
+                upscaled_width: 64,
+                render_width: 64,
+                render_height: 32,
+                loop_filter_ref_deltas: DEFAULT_LOOP_FILTER_REF_DELTAS,
+                gm_params: [GM_IDENTITY; TOTAL_REFS_PER_FRAME],
+                ..FrameHeader::default()
+            };
+            refs.update(&h, s);
+        }
+        refs
+    }
+
+    /// The order hints of `filled()` in most tests; the frame itself has 20.
+    const HINTS: [u32; NUM_REF_FRAMES] = [10, 11, 12, 13, 14, 15, 16, 17];
+
+    /// The header of a shown `INTER_FRAME` of `inter_seq()` that is not error resilient, up to
+    /// `refresh_frame_flags` (0).
+    fn put_inter_start(
+        w: &mut BitWriter,
+        s: &SequenceHeader,
+        size_override: bool,
+        primary_ref_frame: usize,
+    ) {
+        w.put(1, 0); // show_existing_frame
+        w.put(2, 1); // frame_type
+        w.put(1, 1); // show_frame
+        w.put(1, 0); // error_resilient_mode
+        w.put(1, 0); // disable_cdf_update
+        if s.frame_id_numbers_present_flag {
+            w.put(5, 20); // current_frame_id
+        }
+        w.put(1, u64::from(size_override)); // frame_size_override_flag
+        w.put(7, 20); // order_hint
+        w.put(3, primary_ref_frame as u64);
+        w.put(8, 0); // refresh_frame_flags
+    }
+
+    /// The references coded one by one: slot `i` for reference `LAST_FRAME + i`.
+    fn put_refs(w: &mut BitWriter) {
+        w.put(1, 0); // frame_refs_short_signaling
+        for i in 0..7 {
+            w.put(3, i); // ref_frame_idx[i]
+        }
+    }
+
+    /// From `allow_high_precision_mv` to `disable_frame_end_update_cdf`.
+    fn put_mv_params(w: &mut BitWriter) {
+        w.put(1, 1); // allow_high_precision_mv
+        w.put(1, 1); // is_filter_switchable
+        w.put(1, 0); // is_motion_mode_switchable
+        w.put(1, 1); // use_ref_frame_mvs
+        w.put(1, 0); // disable_frame_end_update_cdf
+    }
+
+    /// From `tile_info()` to `tx_mode_select`, for a frame of one superblock without CDEF or loop
+    /// restoration: 31 bits and `segmentation_params()`, given as a bit count and its value.
+    fn put_quant_to_tx(w: &mut BitWriter, segmentation: (u32, u64)) {
+        w.put(1, 1); // uniform_tile_spacing_flag
+        w.put(8, 100); // base_q_idx
+        w.put(3, 0); // DeltaQYDc, DeltaQUDc, DeltaQUAc coded
+        w.put(1, 0); // using_qmatrix
+        w.put(segmentation.0, segmentation.1);
+        w.put(1, 0); // delta_q_present
+        w.put(12, 0); // loop_filter_level[0], loop_filter_level[1]
+        w.put(3, 0); // loop_filter_sharpness
+        w.put(1, 0); // loop_filter_delta_enabled
+        w.put(1, 1); // tx_mode_select
+    }
+
+    /// From `reference_select` to the end, without skip mode, global motion or film grain.
+    fn put_inter_end(w: &mut BitWriter) {
+        w.put(1, 0); // reference_select
+        w.put(1, 1); // allow_warped_motion
+        w.put(1, 0); // reduced_tx_set
+        w.put(7, 0); // is_global
+    }
+
+    /// Parses `w` and checks that the header ends at its last bit: the reader then stands on the
+    /// byte written after it.
+    fn parse_all(
+        mut w: BitWriter,
+        s: &SequenceHeader,
+        refs: &mut RefState,
+    ) -> Result<FrameHeader, Error> {
+        let end = w.n;
+        w.put(8, 0xa5);
+        let mut r = BitReader::new(&w.bytes);
+        let h = FrameHeader::parse(&mut r, s, refs, 0, 0)?;
+        assert_eq!(r.get_position(), end);
+        assert_eq!(r.f(8), Ok(0xa5));
+        Ok(h)
+    }
+
+    #[test]
+    fn switch_frame_header() {
+        let s = inter_seq();
+        let mut refs = filled(&s, HINTS);
+        let mut w = BitWriter::default();
+        w.put(1, 0); // show_existing_frame
+        w.put(2, 3); // frame_type = SWITCH_FRAME
+        w.put(1, 1); // show_frame
+        // error_resilient_mode, frame_size_override_flag, primary_ref_frame and
+        // refresh_frame_flags are implied.
+        w.put(1, 0); // disable_cdf_update
+        w.put(7, 20); // order_hint
+        for hint in HINTS {
+            w.put(7, u64::from(hint)); // ref_order_hint[i]
+        }
+        put_refs(&mut w);
+        w.put(8, 31); // frame_width_minus_1
+        w.put(7, 15); // frame_height_minus_1
+        w.put(1, 0); // render_and_frame_size_different
+        w.put(1, 1); // allow_high_precision_mv
+        w.put(1, 1); // is_filter_switchable
+        w.put(1, 1); // is_motion_mode_switchable
+        w.put(1, 0); // disable_frame_end_update_cdf
+        put_quant_to_tx(&mut w, (1, 0));
+        w.put(1, 0); // reference_select
+        w.put(1, 1); // reduced_tx_set
+        w.put(7, 0); // is_global
+        assert_eq!(w.n, 151);
+        let h = parse_all(w, &s, &mut refs).unwrap();
+        assert_eq!(h.frame_type, SWITCH_FRAME);
+        assert!(h.error_resilient_mode && h.frame_size_override_flag && !h.frame_is_intra);
+        assert_eq!(h.primary_ref_frame, PRIMARY_REF_NONE);
+        assert_eq!(h.refresh_frame_flags, 0xff);
+        assert_eq!((h.frame_width, h.frame_height), (32, 16));
+        assert_eq!((h.render_width, h.mi_cols, h.mi_rows), (32, 8, 4));
+        assert_eq!(h.ref_frame_idx, [0, 1, 2, 3, 4, 5, 6]);
+        assert_eq!(h.order_hints, [0, 10, 11, 12, 13, 14, 15, 16]);
+        assert_eq!(h.interpolation_filter, SWITCHABLE);
+        assert!(h.allow_high_precision_mv && h.is_motion_mode_switchable);
+        assert!(!h.use_ref_frame_mvs && !h.allow_warped_motion && !h.reference_select);
+        assert!(h.reduced_tx_set);
+        assert_eq!(h.gm_params, [GM_IDENTITY; 8]);
+        refs.update(&h, &s);
+        for slot in &refs.slots {
+            assert_eq!((slot.ref_frame_type, slot.ref_order_hint), (3, 20));
+            assert_eq!(slot.saved_order_hints, h.order_hints);
+            assert_eq!(slot.saved_gm_params, h.gm_params);
+        }
+    }
+
+    /// An error resilient `INTER_FRAME` that refreshes every slot and codes `ref_order_hint`.
+    fn error_resilient_inter(ref_order_hints: [u32; NUM_REF_FRAMES]) -> BitWriter {
         let mut w = BitWriter::default();
         w.put(1, 0); // show_existing_frame
         w.put(2, 1); // frame_type = INTER_FRAME
+        w.put(1, 1); // show_frame
+        w.put(1, 1); // error_resilient_mode
+        w.put(1, 0); // disable_cdf_update
+        w.put(1, 0); // frame_size_override_flag
+        w.put(7, 20); // order_hint
+        w.put(8, 0xff); // refresh_frame_flags
+        for hint in ref_order_hints {
+            w.put(7, u64::from(hint)); // ref_order_hint[i]
+        }
+        put_refs(&mut w);
+        w.put(1, 0); // render_and_frame_size_different
+        w.put(1, 0); // allow_high_precision_mv
+        w.put(1, 0); // is_filter_switchable
+        w.put(2, 2); // interpolation_filter
+        w.put(1, 0); // is_motion_mode_switchable
+        w.put(1, 1); // disable_frame_end_update_cdf
+        put_quant_to_tx(&mut w, (1, 0));
+        w.put(1, 1); // reference_select
+        w.put(1, 1); // skip_mode_present
+        w.put(1, 0); // reduced_tx_set
+        w.put(7, 0); // is_global
+        w
+    }
+
+    #[test]
+    fn error_resilient_inter_frame_refreshing_every_slot() {
+        let s = inter_seq();
+        let mut refs = filled(&s, HINTS);
+        let w = error_resilient_inter(HINTS);
+        assert_eq!(w.n, 149);
+        let h = parse_all(w, &s, &mut refs).unwrap();
+        assert_eq!((h.frame_type, h.refresh_frame_flags), (INTER_FRAME, 0xff));
+        assert!(h.error_resilient_mode && h.disable_frame_end_update_cdf);
+        assert_eq!(h.primary_ref_frame, PRIMARY_REF_NONE);
+        assert_eq!((h.frame_width, h.frame_height), (64, 32));
+        assert_eq!(h.interpolation_filter, EIGHTTAP_SHARP);
+        assert!(!h.allow_high_precision_mv && !h.is_motion_mode_switchable);
+        // No reference is after the frame: the two nearest before it, hints 16 and 15.
+        assert!(h.reference_select && h.skip_mode_present);
+        assert_eq!(h.skip_mode_frame, [ALTREF2_FRAME, ALTREF_FRAME]);
+        assert_eq!(h.ref_frame_sign_bias, [false; 8]);
+    }
+
+    #[test]
+    fn ref_order_hint_empties_a_slot_with_another_hint() {
+        let s = inter_seq();
+        // Slot 7 is no reference, slot 6 is one.
+        let mut refs = filled(&s, HINTS);
+        let mut coded = HINTS;
+        coded[7] = 99;
+        let h = parse_all(error_resilient_inter(coded), &s, &mut refs);
+        assert!(h.is_ok());
+        let valid: Vec<bool> = refs.slots.iter().map(|slot| slot.ref_valid).collect();
+        assert_eq!(valid, [true, true, true, true, true, true, true, false]);
+        coded[6] = 99;
+        assert_eq!(
+            parse_all(error_resilient_inter(coded), &s, &mut refs),
+            Err(Error::Invalid("reference to an empty or invalid slot"))
+        );
+    }
+
+    /// A plain `INTER_FRAME` of `inter_seq()` at the sequence size.
+    fn plain_inter(s: &SequenceHeader, primary_ref_frame: usize) -> BitWriter {
+        let mut w = BitWriter::default();
+        put_inter_start(&mut w, s, false, primary_ref_frame);
+        put_refs(&mut w);
+        w.put(1, 0); // render_and_frame_size_different
+        put_mv_params(&mut w);
+        put_quant_to_tx(&mut w, (1, 0));
+        put_inter_end(&mut w);
+        w
+    }
+
+    #[test]
+    fn inter_header_ends_at_the_exact_bit() {
+        let s = inter_seq();
+        // Slots 4 to 6 (BWDREF, ALTREF2 and ALTREF) are after the frame.
+        let mut refs = filled(&s, [10, 11, 12, 13, 24, 25, 26, 17]);
+        let h = parse_all(plain_inter(&s, 7), &s, &mut refs).unwrap();
+        assert_eq!((h.frame_type, h.refresh_frame_flags), (INTER_FRAME, 0));
+        assert!(h.show_frame && h.showable_frame && !h.error_resilient_mode);
+        assert!(!h.force_integer_mv && h.allow_high_precision_mv);
+        assert_eq!(h.interpolation_filter, SWITCHABLE);
+        assert!(h.use_ref_frame_mvs && h.allow_warped_motion);
+        assert!(!h.is_motion_mode_switchable && !h.reference_select && !h.skip_mode_present);
+        assert_eq!(h.order_hints, [0, 10, 11, 12, 13, 24, 25, 26]);
+        let bias = [false, false, false, false, false, true, true, true];
+        assert_eq!(h.ref_frame_sign_bias, bias);
+    }
+
+    #[test]
+    fn force_integer_mv_has_three_sources() {
+        // seq_force_screen_content_tools, seq_force_integer_mv, the coded bit, force_integer_mv
+        let select = SELECT_INTEGER_MV as u8;
+        for (tools, seq_force, coded, want) in [
+            (1, select, Some(1), true),
+            (1, select, Some(0), false),
+            (1, 1, None, true),
+            (1, 0, None, false),
+            (0, select, None, false),
+        ] {
+            let mut s = inter_seq();
+            s.seq_force_screen_content_tools = tools;
+            s.seq_force_integer_mv = seq_force;
+            let mut w = BitWriter::default();
+            w.put(1, 0); // show_existing_frame
+            w.put(2, 1); // frame_type
+            w.put(1, 1); // show_frame
+            w.put(1, 0); // error_resilient_mode
+            w.put(1, 0); // disable_cdf_update
+            if let Some(bit) = coded {
+                w.put(1, bit); // force_integer_mv
+            }
+            w.put(1, 0); // frame_size_override_flag
+            w.put(7, 20); // order_hint
+            w.put(3, 7); // primary_ref_frame
+            w.put(8, 0); // refresh_frame_flags
+            put_refs(&mut w);
+            w.put(1, 0); // render_and_frame_size_different
+            if !want {
+                w.put(1, 1); // allow_high_precision_mv
+            }
+            w.put(1, 0); // is_filter_switchable
+            w.put(2, 3); // interpolation_filter
+            w.put(1, 1); // is_motion_mode_switchable
+            w.put(1, 0); // use_ref_frame_mvs
+            w.put(1, 0); // disable_frame_end_update_cdf
+            put_quant_to_tx(&mut w, (1, 0));
+            put_inter_end(&mut w);
+            let h = parse_all(w, &s, &mut filled(&s, HINTS)).unwrap();
+            assert_eq!(h.force_integer_mv, want);
+            assert_eq!(h.allow_high_precision_mv, !want);
+            assert_eq!(h.interpolation_filter, BILINEAR);
+            assert!(h.is_motion_mode_switchable && !h.use_ref_frame_mvs);
+        }
+    }
+
+    #[test]
+    fn references_must_be_usable() {
+        let s = inter_seq();
+        let invalid = |message: &'static str, change: fn(&mut RefInfo)| {
+            let mut refs = filled(&s, HINTS);
+            change(&mut refs.slots[3]);
+            assert_eq!(
+                parse_all(plain_inter(&s, 7), &s, &mut refs),
+                Err(Error::Invalid(message))
+            );
+        };
+        invalid("reference to an empty or invalid slot", |slot| {
+            slot.ref_valid = false;
+        });
+        invalid("reference of another sample format", |slot| {
+            slot.ref_bit_depth = 10;
+        });
+        invalid("reference of another sample format", |slot| {
+            slot.ref_subsampling_y = 0;
+        });
+        // 6.8.6: at most twice as large, at most 16 times as small.
+        let scale = "reference size outside the scale limits";
+        invalid(scale, |slot| slot.ref_upscaled_width = 129);
+        invalid(scale, |slot| slot.ref_frame_height = 65);
+        invalid(scale, |slot| slot.ref_upscaled_width = 3);
+        invalid(scale, |slot| slot.ref_frame_height = 1);
+        for (width, height) in [(128, 64), (4, 2)] {
+            let mut refs = filled(&s, HINTS);
+            refs.slots[3].ref_upscaled_width = width;
+            refs.slots[3].ref_frame_height = height;
+            assert!(parse_all(plain_inter(&s, 7), &s, &mut refs).is_ok());
+        }
+    }
+
+    #[test]
+    fn frame_ids_name_the_references() {
+        let mut s = inter_seq();
+        s.frame_id_numbers_present_flag = true;
+        s.delta_frame_id_length_minus_2 = 2; // 4 bits; the ids have 5
+        for last_delta in [6, 5] {
+            let mut refs = filled(&s, HINTS);
+            for (i, slot) in refs.slots.iter_mut().enumerate() {
+                slot.ref_frame_id = 19 - i as u32;
+            }
+            let mut w = BitWriter::default();
+            put_inter_start(&mut w, &s, false, 7);
+            w.put(1, 0); // frame_refs_short_signaling
+            for i in 0..7 {
+                w.put(3, i); // ref_frame_idx[i]
+                w.put(4, if i == 6 { last_delta } else { i }); // delta_frame_id_minus_1
+            }
+            w.put(1, 0); // render_and_frame_size_different
+            put_mv_params(&mut w);
+            put_quant_to_tx(&mut w, (1, 0));
+            put_inter_end(&mut w);
+            let h = parse_all(w, &s, &mut refs);
+            if last_delta == 6 {
+                assert_eq!(h.unwrap().current_frame_id, 20);
+            } else {
+                assert_eq!(h, Err(Error::Invalid("reference with another frame id")));
+            }
+        }
+    }
+
+    #[test]
+    fn frame_size_comes_from_a_reference() {
+        let mut s = inter_seq();
+        s.enable_superres = true;
+        let mut refs = filled(&s, HINTS);
+        refs.slots[1].ref_upscaled_width = 48;
+        refs.slots[1].ref_frame_width = 24; // not used: the size is the upscaled one
+        refs.slots[1].ref_frame_height = 24;
+        refs.slots[1].ref_render_width = 40;
+        refs.slots[1].ref_render_height = 20;
+        let mut w = BitWriter::default();
+        put_inter_start(&mut w, &s, true, 7);
+        put_refs(&mut w);
+        w.put(2, 0b01); // found_ref
+        w.put(1, 1); // use_superres
+        w.put(3, 3); // coded_denom
+        put_mv_params(&mut w);
+        put_quant_to_tx(&mut w, (1, 0));
+        put_inter_end(&mut w);
+        let h = parse_all(w, &s, &mut refs).unwrap();
+        assert_eq!(
+            (h.upscaled_width, h.frame_width, h.frame_height),
+            (48, 32, 24)
+        );
+        assert_eq!((h.render_width, h.render_height), (40, 20));
+        assert_eq!((h.mi_cols, h.mi_rows), (8, 6));
+
+        // No reference has the size: it is coded.
+        let mut w = BitWriter::default();
+        put_inter_start(&mut w, &s, true, 7);
+        put_refs(&mut w);
+        w.put(7, 0); // found_ref
+        w.put(8, 39); // frame_width_minus_1
+        w.put(7, 29); // frame_height_minus_1
+        w.put(1, 0); // use_superres
+        w.put(1, 1); // render_and_frame_size_different
+        w.put(16, 9); // render_width_minus_1
+        w.put(16, 8); // render_height_minus_1
+        put_mv_params(&mut w);
+        put_quant_to_tx(&mut w, (1, 0));
+        put_inter_end(&mut w);
+        let h = parse_all(w, &s, &mut refs).unwrap();
+        assert_eq!(
+            (h.upscaled_width, h.frame_width, h.frame_height),
+            (40, 40, 30)
+        );
+        assert_eq!((h.render_width, h.render_height), (10, 9));
+    }
+
+    #[test]
+    fn global_motion_starts_from_prev_gm_params() {
+        let s = inter_seq();
+        let mut refs = filled(&s, HINTS);
+        let prev = &mut refs.slots[2];
+        prev.saved_loop_filter_ref_deltas = [1, 2, 3, 4, 5, 6, 7, 8];
+        prev.saved_loop_filter_mode_deltas = [9, -9];
+        prev.saved_feature_enabled[1][SEG_LVL_ALT_Q] = true;
+        prev.saved_feature_data[1][SEG_LVL_ALT_Q] = -5;
+        prev.saved_gm_params[LAST_FRAME][3] = 200;
+        // primary_ref_frame 2 is reference LAST3_FRAME, in slot 2.
+        let inter = |primary_ref_frame, segmentation| {
+            let mut w = BitWriter::default();
+            put_inter_start(&mut w, &s, false, primary_ref_frame);
+            put_refs(&mut w);
+            w.put(1, 0); // render_and_frame_size_different
+            put_mv_params(&mut w);
+            put_quant_to_tx(&mut w, segmentation);
+            w.put(1, 0); // reference_select
+            w.put(1, 0); // allow_warped_motion
+            w.put(1, 0); // reduced_tx_set
+            w.put(2, 0b11); // is_global, is_rot_zoom of LAST_FRAME
+            for _ in 0..4 {
+                w.put(4, 0); // gm_params 2, 3, 0 and 1 equal to the previous ones
+            }
+            w.put(6, 0); // is_global of the others
+            w
+        };
+        // segmentation_enabled, update_map, temporal_update, no update_data.
+        let h = parse_all(inter(2, (4, 0b1110)), &s, &mut refs).unwrap();
+        assert_eq!(h.primary_ref_frame, 2);
+        assert_eq!(h.loop_filter_ref_deltas, [1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(h.loop_filter_mode_deltas, [9, -9]);
+        assert!(h.segmentation_update_map && h.segmentation_temporal_update);
+        assert!(!h.segmentation_update_data);
+        assert!(h.feature_enabled[1][SEG_LVL_ALT_Q]);
+        assert_eq!(h.feature_data[1][SEG_LVL_ALT_Q], -5);
+        assert_eq!(h.last_active_seg_id, 1);
+        assert_eq!(h.gm_type[LAST_FRAME], ROTZOOM);
+        let one = 1 << WARPEDMODEL_PREC_BITS;
+        assert_eq!(h.gm_params[LAST_FRAME], [0, 0, one, 200, -200, one]);
+        assert_eq!(h.gm_params[LAST2_FRAME], GM_IDENTITY);
+
+        // segmentation_enabled, no update_map (so no temporal_update), no update_data.
+        let h = parse_all(inter(2, (3, 0b100)), &s, &mut refs).unwrap();
+        assert!(h.segmentation_enabled && !h.segmentation_update_map);
+        assert!(!h.segmentation_temporal_update);
+        // Without segmentation the features are cleared (5.9.14).
+        let h = parse_all(inter(2, (1, 0)), &s, &mut refs).unwrap();
+        assert!(!h.feature_enabled[1][SEG_LVL_ALT_Q]);
+        assert_eq!(h.feature_data[1][SEG_LVL_ALT_Q], 0);
+        // Without a primary reference everything starts from the defaults.
+        let h = parse_all(inter(7, (1, 0)), &s, &mut refs).unwrap();
+        assert_eq!(h.loop_filter_ref_deltas, DEFAULT_LOOP_FILTER_REF_DELTAS);
+        assert_eq!(h.loop_filter_mode_deltas, [0, 0]);
+        assert_eq!(h.gm_params[LAST_FRAME], GM_IDENTITY);
+    }
+
+    #[test]
+    fn film_grain_of_a_reference() {
+        let mut s = inter_seq();
+        s.film_grain_params_present = true;
+        let mut refs = filled(&s, HINTS);
+        refs.slots[4].saved_film_grain = FilmGrainParams {
+            apply_grain: true,
+            grain_seed: 1,
+            update_grain: true,
+            grain_scaling_minus_8: 3,
+            ..FilmGrainParams::default()
+        };
+        let inter = |idx| {
+            let mut w = plain_inter(&s, 7);
+            w.put(1, 1); // apply_grain
+            w.put(16, 0x1234); // grain_seed
+            w.put(1, 0); // update_grain
+            w.put(3, idx); // film_grain_params_ref_idx
+            w
+        };
+        let h = parse_all(inter(4), &s, &mut refs).unwrap();
+        let want = FilmGrainParams {
+            grain_seed: 0x1234,
+            ..refs.slots[4].saved_film_grain
+        };
+        assert_eq!(h.film_grain, want);
+        assert_eq!(
+            parse_all(inter(7), &s, &mut refs),
+            Err(Error::Invalid("film grain of a slot that is no reference"))
+        );
+    }
+
+    #[test]
+    fn relative_dist_wraps() {
+        let mut s = inter_seq();
+        assert_eq!(get_relative_dist(&s, 3, 1), 2);
+        assert_eq!(get_relative_dist(&s, 1, 3), -2);
+        assert_eq!(get_relative_dist(&s, 1, 127), 2);
+        assert_eq!(get_relative_dist(&s, 127, 1), -2);
+        assert_eq!(get_relative_dist(&s, 64, 0), -64);
+        s.enable_order_hint = false;
+        assert_eq!(get_relative_dist(&s, 3, 1), 0);
+    }
+
+    #[test]
+    fn set_frame_refs_fills_the_references() {
+        let s = inter_seq();
+        // `ref_frame_idx` with LAST in slot 0.
+        let idx = |order_hint, hints, gold_frame_idx| {
+            let mut h = FrameHeader {
+                order_hint,
+                ..FrameHeader::default()
+            };
+            h.set_frame_refs(&s, &filled(&s, hints), 0, gold_frame_idx)
+                .unwrap();
+            h.ref_frame_idx
+        };
+        // Backward references: the latest is ALTREF, the earliest BWDREF.
+        assert_eq!(
+            idx(20, [18, 16, 14, 12, 22, 24, 28, 10], 1),
+            [0, 2, 3, 1, 4, 5, 6]
+        );
+        // Only forward references: the latest first.
+        assert_eq!(
+            idx(20, [18, 16, 14, 12, 10, 8, 6, 4], 1),
+            [0, 2, 3, 1, 4, 5, 6]
+        );
+        // Equal hints: the last slot of the latest, the first of the earliest.
+        assert_eq!(
+            idx(20, [18, 16, 22, 22, 22, 12, 12, 12], 1),
+            [0, 7, 6, 1, 2, 3, 4]
+        );
+        // Too few forward references: the earliest slot fills up.
+        assert_eq!(
+            idx(20, [18, 22, 23, 24, 25, 26, 27, 28], 0),
+            [0, 0, 0, 0, 1, 2, 7]
+        );
+        // The hints wrap: 122 to 126 are before 2.
+        assert_eq!(
+            idx(2, [126, 125, 124, 123, 4, 5, 6, 122], 1),
+            [0, 2, 3, 1, 4, 5, 6]
+        );
+        // LAST and GOLDEN must be before the frame.
+        let refs = filled(&s, [18, 20, 14, 12, 22, 24, 28, 10]);
+        let mut h = FrameHeader {
+            order_hint: 20,
+            ..FrameHeader::default()
+        };
+        for (last, gold) in [(1, 0), (0, 1), (0, 4)] {
+            assert!(h.set_frame_refs(&s, &refs, last, gold).is_err());
+        }
+    }
+
+    #[test]
+    fn short_signaling_matches_the_worked_case() {
+        let s = inter_seq();
+        let mut refs = filled(&s, [18, 16, 14, 12, 22, 24, 28, 10]);
+        let mut w = BitWriter::default();
+        put_inter_start(&mut w, &s, false, 7);
+        w.put(1, 1); // frame_refs_short_signaling
+        w.put(3, 0); // last_frame_idx
+        w.put(3, 1); // gold_frame_idx
+        w.put(1, 0); // render_and_frame_size_different
+        put_mv_params(&mut w);
+        put_quant_to_tx(&mut w, (1, 0));
+        put_inter_end(&mut w);
+        let h = parse_all(w, &s, &mut refs).unwrap();
+        assert_eq!(h.ref_frame_idx, [0, 2, 3, 1, 4, 5, 6]);
+        assert_eq!(h.order_hints, [0, 18, 14, 12, 16, 22, 24, 28]);
+    }
+
+    #[test]
+    fn skip_mode_takes_the_nearest_references() {
+        let s = inter_seq();
+        // `SkipModeFrame` when skip_mode_present is coded, for the hints of LAST to ALTREF.
+        let skip_mode = |s: &SequenceHeader, reference_select: bool, hints: [u32; 7]| {
+            let mut h = FrameHeader {
+                order_hint: 20,
+                reference_select,
+                ..FrameHeader::default()
+            };
+            h.order_hints[LAST_FRAME..].copy_from_slice(&hints);
+            let mut r = BitReader::new(&[0x80]);
+            h.skip_mode_params(&mut r, s).unwrap();
+            assert_eq!(r.get_position(), usize::from(h.skip_mode_present));
+            h.skip_mode_present.then_some(h.skip_mode_frame)
+        };
+        // The nearest before and the nearest after the frame.
+        let both = [18, 16, 14, 12, 22, 24, 28];
+        assert_eq!(skip_mode(&s, true, both), Some([LAST_FRAME, BWDREF_FRAME]));
+        let after_first = [22, 16, 14, 18, 12, 24, 28];
+        let want = Some([LAST_FRAME, GOLDEN_FRAME]);
+        assert_eq!(skip_mode(&s, true, after_first), want);
+        // None after it: the two nearest before it.
+        let forward = [12, 16, 18, 14, 10, 8, 18];
+        let want = Some([LAST2_FRAME, LAST3_FRAME]);
+        assert_eq!(skip_mode(&s, true, forward), want);
+        // One hint only, nothing before the frame, or no compound reference.
+        assert_eq!(skip_mode(&s, true, [18; 7]), None);
+        assert_eq!(skip_mode(&s, true, [22; 7]), None);
+        assert_eq!(skip_mode(&s, false, both), None);
+        let mut no_hints = s.clone();
+        no_hints.enable_order_hint = false;
+        assert_eq!(skip_mode(&no_hints, true, both), None);
+    }
+
+    /// The value `read` gives for the `bits` low bits of `value`, all of them read.
+    fn read_bits<T>(
+        bits: u32,
+        value: u64,
+        read: impl Fn(&mut BitReader<'_>) -> Result<T, Error>,
+    ) -> T {
+        let mut w = BitWriter::default();
+        w.put(bits, value);
         let mut r = BitReader::new(&w.bytes);
-        let e = FrameHeader::parse(&mut r, &s, &mut RefState::default(), 0, 0).unwrap_err();
-        assert_eq!(e, Error::InterFrame);
+        let x = read(&mut r).unwrap();
+        assert_eq!(r.get_position(), bits as usize);
+        x
+    }
+
+    #[test]
+    fn subexp_values() {
+        let subexp = |n, bits, value| read_bits(bits, value, |r| decode_subexp(r, n));
+        // subexp_more_bits 0, then 3 bits; twice 3 bits, then 4.
+        assert_eq!(subexp(8193, 4, 0b0101), 5);
+        assert_eq!(subexp(8193, 5, 0b10011), 11);
+        assert_eq!(subexp(8193, 7, 0b1101001), 25);
+        // subexp_final_bits: ns(10) at once, and ns(22) after one more bit.
+        assert_eq!(subexp(10, 3, 0b010), 2);
+        assert_eq!(subexp(10, 4, 0b1111), 9);
+        assert_eq!(subexp(30, 5, 0b10011), 11);
+    }
+
+    #[test]
+    fn recentered_values() {
+        let got = [0, 1, 2, 19, 20, 21].map(|v| inverse_recenter(10, v));
+        assert_eq!(got, [10, 9, 11, 0, 20, 21]);
+        assert_eq!(inverse_recenter(0, 0), 0);
+        assert_eq!(inverse_recenter(0, 1), 1);
+    }
+
+    #[test]
+    fn global_parameters_are_relative_to_the_reference() {
+        // 0, 1 and 2 are the reference, one step below and one step above; the order turns when
+        // the reference is above the middle of the range.
+        let param = |gm_type, hp, idx: usize, prev: i32, coded: u64| {
+            let mut gm = GM_IDENTITY;
+            gm[idx] = prev;
+            read_bits(4, coded, |r| read_global_param(r, gm_type, hp, &gm, idx))
+        };
+        let alpha = |prev| [0, 1, 2].map(|coded| param(ROTZOOM, true, 3, prev, coded));
+        assert_eq!(alpha(0), [0, -2, 2]);
+        assert_eq!(alpha(200), [200, 202, 198]);
+        assert_eq!(alpha(-200), [-200, -202, -198]);
+        // Diagonal parameters are coded less 1 << WARPEDMODEL_PREC_BITS.
+        let diagonal = [0, 1, 2].map(|coded| param(AFFINE, true, 5, 65536, coded));
+        assert_eq!(diagonal, [65536, 65534, 65538]);
+        // Translations: 6 bits after the point, or 3 and 2 in a TRANSLATION model.
+        assert_eq!(param(ROTZOOM, false, 0, 0, 2), 1 << 10);
+        assert_eq!(param(TRANSLATION, true, 1, 0, 2), 1 << 13);
+        assert_eq!(param(TRANSLATION, false, 1, 0, 2), 1 << 14);
+        // The largest alpha parameter: ten times subexp_more_bits 1, then ns(4097) of 4096.
+        let read = |r: &mut BitReader<'_>| read_global_param(r, ROTZOOM, true, &GM_IDENTITY, 3);
+        assert_eq!(read_bits(23, (1 << 23) - 1, read), 4096 << 1);
+    }
+
+    #[test]
+    fn global_motion_models() {
+        let mut w = BitWriter::default();
+        w.put(1, 0); // LAST: IDENTITY
+        w.put(2, 0b11); // LAST2: is_global, is_rot_zoom
+        w.put(8, 0x12); // gm_params 2 and 3
+        w.put(8, 0x43); // gm_params 0 and 1
+        w.put(3, 0b101); // LAST3: is_global, no is_rot_zoom, is_translation
+        w.put(8, 0x21); // gm_params 0 and 1
+        w.put(3, 0b100); // GOLDEN: is_global, neither of the two
+        w.put(8, 0x12); // gm_params 2 and 3
+        w.put(8, 0x21); // gm_params 4 and 5
+        w.put(8, 0x02); // gm_params 0 and 1
+        w.put(3, 0); // BWDREF, ALTREF2, ALTREF: IDENTITY
+        let mut h = FrameHeader {
+            allow_high_precision_mv: true,
+            ..FrameHeader::default()
+        };
+        let mut r = BitReader::new(&w.bytes);
+        h.global_motion_params(&mut r, &[GM_IDENTITY; 8]).unwrap();
+        assert_eq!(r.get_position(), w.n);
+        let (id, rz, tr, af) = (IDENTITY, ROTZOOM, TRANSLATION, AFFINE);
+        assert_eq!(h.gm_type, [id, id, rz, tr, af, id, id, id]);
+        assert_eq!(h.gm_params[1], GM_IDENTITY);
+        assert_eq!(h.gm_params[2], [2048, -2048, 65534, 2, -2, 65534]);
+        assert_eq!(h.gm_params[3], [8192, -8192, 65536, 0, 0, 65536]);
+        assert_eq!(h.gm_params[4], [0, 1024, 65534, 2, 2, 65534]);
     }
 
     #[test]
