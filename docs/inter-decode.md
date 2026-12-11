@@ -1,8 +1,8 @@
 # Inter frame decoding: design and plan
 
-Status: design note. Steps 1 and 2 are implemented (what step 2 keeps for inter frames only with
-the hidden feature `unstable-inter`); the later steps are not. Section numbers are those of the AV1
-Bitstream & Decoding Process Specification (https://aomediacodec.github.io/av1-spec/).
+Status: design note. Steps 1 to 3 are implemented (what steps 2 and 3 keep for inter frames only
+with the hidden feature `unstable-inter`); the later steps are not. Section numbers are those of the
+AV1 Bitstream & Decoding Process Specification (https://aomediacodec.github.io/av1-spec/).
 
 Goal: decode every inter stream of profile 0 (Main: 8- and 10-bit 4:2:0, and monochrome, which
 the intra decoder already handles) bit-exactly against dav1d and aomdec and against the per-frame
