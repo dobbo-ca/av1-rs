@@ -8,7 +8,7 @@ description = "AV1 intra-only decoder (AVIF stills and key frames), bit-exact to
 publish = false
 
 [dependencies]
-isobmff = { git = "https://github.com/dobbo-ca/isobmff-rs", rev = "4da7b292b6e3879706e98449e86b685f4edd97e8" }
+isobmff = { git = "https://github.com/dobbo-ca/isobmff-rs", rev = "28f0bfe6d298a929f3e0c0ae89dd1b1683a1adc3" }
 
 # The tests decode whole frames, so they run optimised; this crate keeps its own overflow checks
 # and debug assertions in dev builds.
