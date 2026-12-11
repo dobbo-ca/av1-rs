@@ -3,7 +3,7 @@
 # natively for the runner's architecture). The one git dependency, isobmff-rs, is fetched in
 # `toolchain`; every later stage builds offline. The fuzz crate's
 # dependency (libfuzzer-sys from crates.io) is fetched in `toolchain`, before the source is copied.
-FROM rust:1.99.1-bookworm AS toolchain
+FROM mirror.gcr.io/library/rust:1.99.1-bookworm@sha256:e6f2cff35d0f309acf8433b4f05878ed77092602c5065cc81801177da0bb3a9c AS toolchain
 RUN rustup component add rustfmt clippy
 WORKDIR /src
 COPY tests/fuzz/Cargo.toml tests/fuzz/Cargo.lock tests/fuzz/
@@ -58,7 +58,7 @@ RUN --mount=type=cache,id=av1-rs-target-arm64,sharing=locked,target=/src/target 
 # 1.0.0). The apps need libargparse at the pin of libavif's cmake/Modules/LocalLibargparse.cmake,
 # fetched into ext/ beside it; the build runs without network. Based on the rust image only
 # because that image is already pulled: nothing of the crate is copied.
-FROM rust:1.99.1-bookworm AS avifdec-new
+FROM mirror.gcr.io/library/rust:1.99.1-bookworm@sha256:e6f2cff35d0f309acf8433b4f05878ed77092602c5065cc81801177da0bb3a9c AS avifdec-new
 RUN apt-get update && apt-get install -y --no-install-recommends cmake libdav1d-dev libpng-dev libjpeg-dev zlib1g-dev pkg-config \
     && rm -rf /var/lib/apt/lists/*
 RUN git clone -q --depth 1 --branch v1.4.2 https://github.com/AOMediaCodec/libavif.git /libavif \
@@ -130,7 +130,7 @@ COPY --from=enc-oracle /report /
 # gate (CI only, never linked into the crate). Only that tool is built, static, with highway,
 # brotli and skcms from the submodules at the commits libjxl pins; it reads the PPM files that
 # examples/encq.rs writes, so no image library is needed.
-FROM debian:bookworm AS ssimulacra2
+FROM mirror.gcr.io/library/debian:bookworm@sha256:1d04200c2ece1d4d75a2a6f8e11ebce7d86a2ae28b34bb2c9cbb3ee9f4953e75 AS ssimulacra2
 RUN apt-get update && apt-get install -y --no-install-recommends build-essential cmake git ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 RUN git clone -q --depth 1 --branch v0.11.2 https://github.com/libjxl/libjxl.git /libjxl \
@@ -168,7 +168,7 @@ COPY --from=quality /report /
 # no other codec. Only transform_oracle.c is copied, after the library build, so a change to it
 # does not rebuild libheif. The -dev packages ship static libraries; the runtime package of dav1d
 # is installed in `transform` (`oracles`) in case the link falls back to the shared one.
-FROM debian:bookworm AS c-oracle
+FROM mirror.gcr.io/library/debian:bookworm@sha256:1d04200c2ece1d4d75a2a6f8e11ebce7d86a2ae28b34bb2c9cbb3ee9f4953e75 AS c-oracle
 RUN apt-get update && apt-get install -y --no-install-recommends build-essential cmake git ca-certificates pkg-config libdav1d-dev \
     && rm -rf /var/lib/apt/lists/*
 RUN git clone -q --depth 1 --branch v1.23.7 https://github.com/strukturag/libheif /src/libheif \
@@ -340,7 +340,7 @@ RUN --mount=type=cache,id=av1-rs-data,target=/data,sharing=locked \
 
 # v4-diag.yml: which false-deps target features this rustc knows (tests/parity/v4-diag.sh).
 # Needs no crate source.
-FROM rust:1.99.1-bookworm AS v4-diag
+FROM mirror.gcr.io/library/rust:1.99.1-bookworm@sha256:e6f2cff35d0f309acf8433b4f05878ed77092602c5065cc81801177da0bb3a9c AS v4-diag
 ARG DIAG_RUN=0
 COPY tests/parity/v4-diag.sh /v4-diag.sh
 RUN echo "run $DIAG_RUN" && mkdir -p /report && sh /v4-diag.sh > /report/v4-diag.txt 2>&1; echo 0 > /report/status
