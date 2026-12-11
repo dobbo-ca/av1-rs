@@ -1601,9 +1601,10 @@ impl Decoder {
 /// `refs` has the references of an inter frame and is `None` for an intra frame. The frame CDFs
 /// are those saved with the reference `primary_ref_frame` names, or the defaults for
 /// `base_q_idx` ([`init_frame_cdfs`]; an intra frame names none). With [`UNSTABLE_INTER`]
-/// `fs.saved` gets what a later frame inherits: the frame-end CDFs and the segment map. Without
-/// it the exit CDFs of the tiles are dropped, as no intra frame loads them. An inter frame is
-/// refused where its tiles would decode, once its inherited state is set up.
+/// `fs.saved` gets what a later frame inherits: the frame-end CDFs, the segment map and, for an
+/// inter frame, the MV field of 7.19. Without it the exit CDFs of the tiles are dropped, as no
+/// intra frame loads them. An inter frame is refused where its tiles would decode, once its
+/// inherited state and its motion field (7.9, with `use_ref_frame_mvs`) are set up.
 ///
 /// With one thread ([`team_size`]) the tiles decode in order straight into `fs` and
 /// [`wrapup`] runs on the whole frame, spawning nothing. Otherwise one team of threads
@@ -1632,6 +1633,10 @@ fn decode_frame(
     init_frame_cdfs(&mut frame_cdf, h, prev.map(|(_, f)| &f.saved))?;
     fs.prev_segment_ids = load_previous_segment_ids(h, prev);
     fs.prepare_saved(h, &frame_cdf)?;
+    #[cfg(feature = "unstable-inter")]
+    if let Some(r) = refs {
+        motion_field(&mut fs, h, seq, r, cancel)?;
+    }
     if refs.is_some() {
         // Inter tiles are not decoded yet (docs/inter-decode.md).
         return Err(Error::InterFrame);
@@ -1649,6 +1654,8 @@ fn decode_frame(
         fs.lr_frame = wrapup(&mut fs, seq, h, cancel)?;
         fs.frame_cdf = Some(frame_cdf);
         fs.finish_saved(h);
+        #[cfg(feature = "unstable-inter")]
+        crate::mfmv::motion_field_storage(&mut fs, h, seq);
         return Ok(fs);
     }
     let w = Wrap {
@@ -1699,7 +1706,39 @@ fn decode_frame(
     fs.lr_frame = planes;
     fs.frame_cdf = Some(w.frame_cdf);
     fs.finish_saved(h);
+    #[cfg(feature = "unstable-inter")]
+    crate::mfmv::motion_field_storage(&mut fs, h, seq);
     Ok(fs)
+}
+
+/// Spec 7.9 motion field estimation, a frame stage before the tiles of a frame with
+/// `use_ref_frame_mvs`: fills `fs.motion_field`, which is reused for a frame of the same size.
+///
+/// # Errors
+/// `Cancelled`, `AllocLimit`, `OutOfMemory`, and `Invalid` from
+/// [`crate::mfmv::motion_field_estimation`].
+#[cfg(feature = "unstable-inter")]
+fn motion_field(
+    fs: &mut FrameState,
+    h: &FrameHeader,
+    seq: &SequenceHeader,
+    refs: &RefSnapshot,
+    cancel: &AtomicBool,
+) -> Result<(), Error> {
+    if !h.use_ref_frame_mvs {
+        return Ok(());
+    }
+    let n = ((fs.mi_rows >> 1) * (fs.mi_cols >> 1))
+        .checked_mul(REFS_PER_FRAME)
+        .ok_or(Error::AllocLimit)?;
+    if fs.motion_field.as_ref().is_none_or(|m| m.v.len() != n) {
+        fs.motion_field = None;
+        fs.motion_field = Some(crate::frame::Booked::zeroed(n, &fs.ledger)?);
+    }
+    if let Some(mf) = &mut fs.motion_field {
+        crate::mfmv::motion_field_estimation(h, seq, &refs.info, &refs.frames, &mut mf.v, cancel)?;
+    }
+    Ok(())
 }
 
 /// The pixel work of a queued frame: its frame state (on the arrays of `spare` when the shape
@@ -3530,8 +3569,8 @@ mod tests {
         let frame = Arc::new(RefFrame {
             planes: Vec::new(),
             saved: Saved {
-                cdfs: None,
                 segment_ids: Some(map.clone()),
+                ..Saved::default()
             },
         });
         let info = RefInfo {

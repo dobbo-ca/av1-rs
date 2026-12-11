@@ -4,10 +4,12 @@
 #![allow(dead_code)]
 
 use crate::cdf::CdfContext;
-use crate::consts::{MI_SIZE, RESTORE_NONE};
+use crate::consts::{MI_SIZE, NONE, RESTORE_NONE};
 use crate::error::Error;
 use crate::header::FrameHeader;
 use crate::ledger::{Ledger, zeroed};
+#[cfg(feature = "unstable-inter")]
+use crate::mfmv::MvField;
 use crate::seq::SequenceHeader;
 use crate::tile::TileScratch;
 use std::sync::Arc;
@@ -161,6 +163,39 @@ pub(crate) struct Booked<T> {
     _charged: Charged,
 }
 
+#[cfg(feature = "unstable-inter")]
+impl<T: Copy + Default> Booked<Vec<T>> {
+    /// A zeroed buffer of `n` elements, charged to `ledger`.
+    ///
+    /// # Errors
+    /// `AllocLimit` or `OutOfMemory`.
+    pub(crate) fn zeroed(n: usize, ledger: &Arc<Ledger>) -> Result<Self, Error> {
+        let mut charged = Charged::new(ledger);
+        let v = charged.vec(n)?;
+        Ok(Booked {
+            v,
+            _charged: charged,
+        })
+    }
+}
+
+#[cfg(feature = "unstable-inter")]
+impl Booked<MvField> {
+    /// A zeroed MV field of `n` 8x8 units, charged to `ledger`.
+    ///
+    /// # Errors
+    /// `AllocLimit` or `OutOfMemory`.
+    pub(crate) fn mv_field(n: usize, ledger: &Arc<Ledger>) -> Result<Self, Error> {
+        let mut charged = Charged::new(ledger);
+        let ref_frames = charged.vec(n)?;
+        let mvs = charged.vec(n)?;
+        Ok(Booked {
+            v: MvField { ref_frames, mvs },
+            _charged: charged,
+        })
+    }
+}
+
 /// `SegmentIds` of a whole frame, one per mode info unit.
 pub(crate) type SegmentMap = Booked<Vec<u8>>;
 
@@ -174,6 +209,10 @@ pub(crate) struct Saved {
     /// `SavedSegmentIds`; `None` when they are all 0 because segmentation is off (an `Arc`
     /// around an empty `Vec` would still allocate).
     pub segment_ids: Option<Arc<SegmentMap>>,
+    /// `SavedRefFrames` and `SavedMvs` (spec 7.19, 7.20) of an inter frame; `None` for a frame
+    /// with `FrameIsIntra`, which the motion field estimation (7.9.2) never projects from.
+    #[cfg(feature = "unstable-inter")]
+    pub mv_field: Option<Booked<MvField>>,
 }
 
 /// What a reference slot keeps of a decoded frame beyond its `RefInfo` (spec 7.20). The slots
@@ -248,6 +287,9 @@ pub(crate) struct FrameState {
     pub uv_modes: Vec<u8>,
     /// `RefFrames[ row ][ col ][ 0 ]` (`INTRA_FRAME` = 0 in an intra frame).
     pub ref_frames0: Vec<i8>,
+    /// `RefFrames[ row ][ col ][ 1 ]`. Empty in an intra frame, where it is `NONE` everywhere
+    /// ([`FrameState::ref_frame`] reads it so).
+    pub ref_frames1: Vec<i8>,
     /// `TxSizes`. In an intra frame `InterTxSizes` holds the same values, so the tx size
     /// context (9.3 `get_above_tx_width`) reads this array too.
     pub tx_sizes: Vec<u8>,
@@ -255,10 +297,10 @@ pub(crate) struct FrameState {
     /// differ from `tx_sizes`, so it is allocated (and written) only for such a frame; empty
     /// otherwise.
     pub inter_tx_sizes: Vec<u8>,
-    /// `Mvs[ row ][ col ][ 0 ]` (`[ row, col ]` component order as in the spec), written for the
-    /// intra block copy blocks only (`RefFrames[ ][ ][ 1 ]` is `NONE` in an intra frame).
-    /// Empty unless `allow_intrabc`.
-    pub mvs: Vec<[i32; 2]>,
+    /// `Mvs[ row ][ col ][ list ]` (`[ row, col ]` component order as in the spec), each within
+    /// `(-2^14, 2^14)` (`assign_mv` checks it). In an intra frame only the first vector of the
+    /// intra block copy blocks is written. Empty in an intra frame without `allow_intrabc`.
+    pub mvs: Vec<[[i16; 2]; 2]>,
     /// `TxTypes` of the inter (intra block copy) blocks, which chroma and the next transform
     /// blocks read back. Empty unless `allow_intrabc`.
     pub tx_types: Vec<u8>,
@@ -327,6 +369,11 @@ pub(crate) struct FrameState {
     /// What the frame leaves for later ones, and before the decode the buffers of an earlier
     /// frame to fill again (see [`FrameState::prepare_saved`]). Empty in a tile state.
     pub saved: Saved,
+    /// `MotionFieldMvs` (spec 7.9) of a frame with `use_ref_frame_mvs`, kept for the next frame
+    /// of the same size: `REFS_PER_FRAME` fields of `MiRows >> 1` x `MiCols >> 1`, from
+    /// `LAST_FRAME` on. `None` until such a frame, and in a tile state.
+    #[cfg(feature = "unstable-inter")]
+    pub motion_field: Option<Booked<Vec<[i16; 2]>>>,
     /// Tiles decoded, and those that failed the padding check of the symbol decoder's exit process
     /// (spec 8.2.4), which does not stop the decode.
     pub tile_exits: (u64, u64),
@@ -344,6 +391,8 @@ struct Shape {
     subsampling: (usize, usize),
     palette: bool,
     intrabc: bool,
+    /// Not `FrameIsIntra`: the arrays only inter blocks write are allocated.
+    inter: bool,
     lr_unit_rows: [usize; 3],
     lr_unit_cols: [usize; 3],
 }
@@ -395,6 +444,7 @@ impl Shape {
             subsampling,
             palette: h.allow_screen_content_tools,
             intrabc: h.allow_intrabc,
+            inter: !h.frame_is_intra,
             lr_unit_rows,
             lr_unit_cols,
         }
@@ -446,9 +496,10 @@ impl FrameState {
         self.y_modes.fill(0);
         self.uv_modes.fill(0);
         self.ref_frames0.fill(0);
+        self.ref_frames1.fill(0);
         self.tx_sizes.fill(0);
         self.inter_tx_sizes.fill(0);
-        self.mvs.fill([0; 2]);
+        self.mvs.fill([[0; 2]; 2]);
         self.tx_types.fill(0);
         for i in 0..2 {
             self.palette_sizes[i].fill(0);
@@ -567,6 +618,7 @@ impl FrameState {
         copy_rect(&mut self.y_modes, ds, at, &t.y_modes, ss, dims);
         copy_rect(&mut self.uv_modes, ds, at, &t.uv_modes, ss, dims);
         copy_rect(&mut self.ref_frames0, ds, at, &t.ref_frames0, ss, dims);
+        copy_rect(&mut self.ref_frames1, ds, at, &t.ref_frames1, ss, dims);
         copy_rect(&mut self.tx_sizes, ds, at, &t.tx_sizes, ss, dims);
         copy_rect(
             &mut self.inter_tx_sizes,
@@ -704,6 +756,22 @@ impl FrameState {
                 }));
             }
         }
+        // The MV field of 7.19, one entry per 8x8, for an inter frame only.
+        #[cfg(feature = "unstable-inter")]
+        {
+            let n8 = if h.frame_is_intra {
+                0
+            } else {
+                (self.mi_rows >> 1) * (self.mi_cols >> 1)
+            };
+            let field = &mut self.saved.mv_field;
+            if field.as_ref().is_none_or(|f| f.v.mvs.len() != n8) {
+                *field = None;
+                if n8 > 0 {
+                    *field = Some(Booked::mv_field(n8, &self.ledger)?);
+                }
+            }
+        }
         Ok(())
     }
 
@@ -751,10 +819,12 @@ impl FrameState {
         let y_modes = charged.vec(n)?;
         let uv_modes = charged.vec(n)?;
         let ref_frames0 = charged.vec(n)?;
+        let inter_n = if h.frame_is_intra { 0 } else { n };
+        let ref_frames1 = charged.vec(inter_n)?;
         let tx_sizes = charged.vec(n)?;
         let ibc_n = if h.allow_intrabc { n } else { 0 };
         let inter_tx_sizes = charged.vec(ibc_n)?;
-        let mvs = charged.vec(ibc_n)?;
+        let mvs = charged.vec(ibc_n.max(inter_n))?;
         let tx_types = charged.vec(ibc_n)?;
         let palette_sizes = [charged.vec(n)?, charged.vec(planes_n(1))?];
         let palette_colors = [
@@ -801,6 +871,7 @@ impl FrameState {
             y_modes,
             uv_modes,
             ref_frames0,
+            ref_frames1,
             tx_sizes,
             inter_tx_sizes,
             mvs,
@@ -846,9 +917,29 @@ impl FrameState {
             tile_scratch: None,
             frame_cdf: None,
             saved: Saved::default(),
+            #[cfg(feature = "unstable-inter")]
+            motion_field: None,
             tile_exits: (0, 0),
             shape,
         })
+    }
+
+    /// `RefFrames[ row ][ col ][ list ]` at mode info index `idx`; `NONE` for list 1 of an intra
+    /// frame, which does not allocate it.
+    pub(crate) fn ref_frame(&self, idx: usize, list: usize) -> i8 {
+        let v = if list == 0 {
+            &self.ref_frames0
+        } else {
+            &self.ref_frames1
+        };
+        v.get(idx).copied().unwrap_or(NONE)
+    }
+
+    /// `Mvs[ row ][ col ][ list ]` at mode info index `idx`; 0 where `Mvs` is not allocated.
+    pub(crate) fn mv(&self, idx: usize, list: usize) -> [i32; 2] {
+        self.mvs
+            .get(idx)
+            .map_or([0; 2], |m| m[list & 1].map(i32::from))
     }
 }
 
@@ -973,6 +1064,36 @@ mod tests {
         };
         let w = FrameState::reuse(Some(r), &wide, &seq, &ledger).unwrap();
         assert_eq!(w.mi_sizes.len(), 8 * 32);
+    }
+
+    /// A tile's `RefFrames[ ][ ][ 1 ]` and `Mvs` land at its origin in the frame.
+    #[test]
+    fn merged_tile_brings_second_references_and_vectors() {
+        let seq = SequenceHeader::parse(&crate::seq::tests::still_sequence_header(), 0).unwrap();
+        let header = |mi: u32| FrameHeader {
+            frame_width: mi * 4,
+            frame_height: mi * 4,
+            upscaled_width: mi * 4,
+            mi_cols: mi,
+            mi_rows: mi,
+            ..FrameHeader::default()
+        };
+        let ledger = Arc::new(Ledger::default());
+        ledger.reset(64 << 20, 0).unwrap();
+        let mut frame = FrameState::new(&header(16), &seq, &ledger).unwrap();
+        let mut tile = FrameState::new(&header(8), &seq, &ledger).unwrap();
+        (tile.mi_row0, tile.mi_col0) = (8, 0);
+        tile.ref_frames1.fill(5);
+        tile.mvs.fill([[1, 2], [3, 4]]);
+        frame.merge_tile(&tile, 64);
+        for (i, (&r, &m)) in frame.ref_frames1.iter().zip(&frame.mvs).enumerate() {
+            let want = if i / 16 >= 8 && i % 16 < 8 {
+                (5, [[1, 2], [3, 4]])
+            } else {
+                (0, [[0; 2]; 2])
+            };
+            assert_eq!((r, m), want, "{i}");
+        }
     }
 
     #[test]

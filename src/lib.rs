@@ -105,6 +105,9 @@ mod ledger;
 mod lf;
 mod limits;
 mod lr;
+#[cfg(feature = "unstable-inter")]
+mod mfmv;
+mod mvpred;
 mod obu;
 mod parallel;
 mod predict;

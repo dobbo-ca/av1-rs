@@ -147,8 +147,9 @@ pub(crate) struct TileDecoder<'a> {
     pub color_map_uv: Box<[[u8; 64]; 64]>,
     /// `TxSize`.
     pub tx_size: usize,
-    /// `Mv[ 0 ]` of an intra block copy block, `[ row, col ]` in 1/8 sample units.
-    pub mv: [i32; 2],
+    /// `Mv[ 0 ]` of an intra block copy block, `[ row, col ]` in 1/8 sample units, each within
+    /// (-2^14, 2^14).
+    pub mv: [i16; 2],
     /// `CurrentQIndex`.
     pub current_q_index: i32,
     /// `DeltaLF[ i ]`.
@@ -860,7 +861,8 @@ impl<'a> TileDecoder<'a> {
             INTRA_FRAME as i8,
         );
         if self.is_inter {
-            fill_rows(&mut self.fs.mvs, mi_cols, r, c, rows, cols, self.mv);
+            let mvs = [self.mv, [0; 2]];
+            fill_rows(&mut self.fs.mvs, mi_cols, r, c, rows, cols, mvs);
             self.compute_prediction()?;
         }
         // compute_prediction( ) is a no-op for an intra block: prediction runs per transform
@@ -989,7 +991,7 @@ impl<'a> TileDecoder<'a> {
             self.uv_mode = DC_PRED;
             self.palette_size_y = 0;
             self.palette_size_uv = 0;
-            self.intrabc_mode_info();
+            self.intrabc_mode_info()?;
             return Ok(());
         }
         self.is_inter = false;
