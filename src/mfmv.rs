@@ -111,10 +111,7 @@ pub(crate) fn motion_field_estimation(
     if dist(hints[ALTREF2_FRAME]) > 0 && p.project(ALTREF2_FRAME, 1, mf, cancel)? {
         ref_stamp -= 1;
     }
-    if dist(hints[ALTREF_FRAME]) > 0
-        && ref_stamp >= 0
-        && p.project(ALTREF_FRAME, 1, mf, cancel)?
-    {
+    if dist(hints[ALTREF_FRAME]) > 0 && ref_stamp >= 0 && p.project(ALTREF_FRAME, 1, mf, cancel)? {
         ref_stamp -= 1;
     }
     if ref_stamp >= 0 {
@@ -398,6 +395,9 @@ mod tests {
         let mut refs = all.clone();
         refs[ALTREF2_FRAME - LAST_FRAME].ref_mi_rows = 18;
         let want = [LAST_FRAME, BWDREF_FRAME, ALTREF_FRAME];
+        assert_eq!(projected(&s, &h, &refs), want);
+        let mut refs = all.clone();
+        refs[ALTREF2_FRAME - LAST_FRAME].ref_mi_cols = 18;
         assert_eq!(projected(&s, &h, &refs), want);
         // Nor do intra frame types: LAST2_FRAME comes in.
         let mut refs = all;

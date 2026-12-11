@@ -695,9 +695,8 @@ fn clamp_mv_col(b: &Block<'_>, mvec: i32, border: i32) -> i32 {
 #[cfg(feature = "unstable-inter")]
 pub(crate) fn has_overlappable_candidates(b: &Block<'_>) -> bool {
     let (r, c) = (b.mi_row as isize, b.mi_col as isize);
-    let inter = |row: usize, col: usize| {
-        b.fs.ref_frame(row * b.fs.mi_cols + col, 0) > INTRA_FRAME as i8
-    };
+    let inter =
+        |row: usize, col: usize| b.fs.ref_frame(row * b.fs.mi_cols + col, 0) > INTRA_FRAME as i8;
     if b.pos(r - 1, c).is_some() {
         let end = b.fs.mi_cols.min(b.mi_col + NUM_4X4_BLOCKS_WIDE[b.mi_size]);
         for x4 in (b.mi_col..end).step_by(2) {
@@ -1120,8 +1119,13 @@ mod tests {
         let mut frame = state(&h);
         put(&mut frame, (36, 40), B16, true, last, up, NEWMV);
         put(&mut frame, (40, 36), B16, true, last, left, GLOBALMV);
-        let mut tile = state(&header(32));
-        (tile.mi_row0, tile.mi_col0) = (32, 32);
+        h.tile_info.mi_row_starts = crate::header::Starts::of(&[0, 32, 64]);
+        h.tile_info.mi_col_starts = crate::header::Starts::of(&[0, 32, 64]);
+        let seq = SequenceHeader::parse(&crate::seq::tests::still_sequence_header(), 0).unwrap();
+        let ledger = Arc::new(Ledger::default());
+        ledger.reset(64 << 20, 0).unwrap();
+        let mut tile = FrameState::new_tile(&h, &seq, &ledger, 1, 1).unwrap();
+        assert_eq!((tile.mi_row0, tile.mi_col0, tile.mi_rows), (32, 32, 32));
         put(&mut tile, (4, 8), B16, true, last, up, NEWMV);
         put(&mut tile, (8, 4), B16, true, last, left, GLOBALMV);
         let in_frame = Block {

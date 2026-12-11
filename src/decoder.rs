@@ -2953,6 +2953,8 @@ mod tests {
         assert_eq!(a.y_modes, b.y_modes);
         assert_eq!(a.uv_modes, b.uv_modes);
         assert_eq!(a.ref_frames0, b.ref_frames0);
+        assert_eq!(a.ref_frames1, b.ref_frames1);
+        assert_eq!(a.mvs, b.mvs);
         assert_eq!(a.tx_sizes, b.tx_sizes);
         assert_eq!(a.palette_sizes, b.palette_sizes);
         assert_eq!(a.delta_lfs, b.delta_lfs);
