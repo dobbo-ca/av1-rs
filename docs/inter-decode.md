@@ -725,6 +725,16 @@ aomdec and dav1d only, as now), aomdec and dav1d, with `svc-L2*` compared as sec
 profile 0 dav1d-test-data streams whole against dav1d and aomdec, the profile 1 and 2 ones to
 their first inter frame; the frame floor of each stream and item as section 4 says; the OBMC and
 warp tile origin tests; `--threads 1` equal to default threads; `tiers` and `parity-arm64` green.
+Two limits that step 2 left behind the feature (`docs/limits.md`, "Reference slots") are closed
+before the feature goes, each with its test:
+- `batch_estimate_counts_saved_cdfs_and_segment_maps`: the batch estimate of a frame includes its
+  saved frame-end CDFs and, with segmentation on, its saved segment map; the ledger peak of a
+  parallel batch stays within `max_alloc`, and a batch of frames that do not fit together decodes
+  one frame at a time with the output of a loop, at every `max_alloc` the test steps through.
+- `refused_inter_frame_leaves_no_readable_slot`: after an inter frame is refused (a tile group
+  error, `AllocLimit` or cancel), each slot it refreshes is invalid; a later frame or a
+  `show_existing_frame` that names such a slot gets `Invalid`, never a panic or the slot's old
+  data, in the loop and in a batch.
 
 **Step 8. SIMD motion compensation.**
 Scope: section 3.12; `av1::fuzzing::mc` and the `simd_mc` target; `docs/fuzzing.md`,
