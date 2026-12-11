@@ -321,11 +321,19 @@ impl Decoder {
         self.release_ready();
         self.clear_metadata();
         self.batch_done.clear();
-        for obu in ObuIter::new(data, format) {
+        for (i, obu) in ObuIter::new(data, format).enumerate() {
             if cancel.load(Ordering::Relaxed) {
                 return Err(Error::Cancelled);
             }
-            if let Err(e) = obu.and_then(|o| self.handle_obu(data, o, cancel)) {
+            let r = obu.and_then(|o| {
+                // Spec 7.5: a temporal unit starts with its temporal delimiter. A header reader
+                // refuses one anywhere else in the unit.
+                if i > 0 && o.header.obu_type == OBU_TEMPORAL_DELIMITER && self.header_reading() {
+                    return Err(Error::Invalid("temporal delimiter inside a temporal unit"));
+                }
+                self.handle_obu(data, o, cancel)
+            });
+            if let Err(e) = r {
                 // After an error the decoder keeps no frame state, only pooled buffers.
                 self.spare = None;
                 return Err(e);
@@ -1005,11 +1013,17 @@ impl Decoder {
     /// Drops the frame in progress. A [`HeaderReader`](crate::HeaderReader) refuses to: a frame
     /// whose tile groups never came is not reported as a frame.
     fn abandon_pending(&mut self) -> Result<(), Error> {
-        if self.probe_only && self.charge_metadata && self.pending.is_some() {
+        if self.header_reading() && self.pending.is_some() {
             return Err(Error::Invalid("frame abandoned before its tile groups"));
         }
         self.pending = None;
         Ok(())
+    }
+
+    /// True for the decoder of a [`HeaderReader`](crate::HeaderReader), which refuses some
+    /// non-conformant units that decode and probe accept.
+    fn header_reading(&self) -> bool {
+        self.probe_only && self.charge_metadata
     }
 
     /// `frame_header_obu()` and, for an `OBU_FRAME`, the tile group that follows the header.
@@ -1020,12 +1034,25 @@ impl Decoder {
         is_frame: bool,
         cancel: &AtomicBool,
     ) -> Result<(), Error> {
+        // Spec 6.8.1: `OBU_FRAME_HEADER` and `OBU_FRAME` need `SeenFrameHeader == 0`,
+        // `OBU_REDUNDANT_FRAME_HEADER` needs `SeenFrameHeader == 1`. A header reader enforces both.
+        let redundant = obu.header.obu_type == OBU_REDUNDANT_FRAME_HEADER;
         if self.pending.is_some() {
             if is_frame {
                 return Err(Error::Invalid("frame OBU while a frame is unfinished"));
             }
+            if !redundant && self.header_reading() {
+                return Err(Error::Invalid(
+                    "frame header OBU while a frame is unfinished",
+                ));
+            }
             // `frame_header_copy()`: a repeat of the header of the frame in progress.
             return Ok(());
+        }
+        if redundant && self.header_reading() {
+            return Err(Error::Invalid(
+                "redundant frame header without a frame in progress",
+            ));
         }
         let seq = self
             .seq

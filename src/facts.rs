@@ -16,9 +16,18 @@ use std::sync::atomic::AtomicBool;
 /// keeps only the active sequence header and the reference slot state (spec 7.20) that the
 /// frame headers read, so the units of one stream go through one reader in order.
 ///
-/// It reports what the stream holds and enforces no rule beyond the parse: a hidden key frame,
-/// a `show_existing_frame` of a key frame or several frames in one unit are reported. Like
-/// [`crate::Decoder`], it stops at the first inter frame with [`Error::InterFrame`].
+/// It reports what the stream holds: a hidden key frame, a `show_existing_frame` of a key frame
+/// or several frames in one unit are reported. Beyond the parse it refuses, with
+/// [`Error::Invalid`], units that [`crate::Decoder`] and [`crate::probe`] accept:
+/// - a unit that ends while a frame still waits for tile groups, or where a temporal delimiter
+///   or a new sequence drops such a frame;
+/// - an `OBU_FRAME_HEADER` while a frame is in progress (spec 6.8.1: `SeenFrameHeader` must be
+///   0; only `OBU_REDUNDANT_FRAME_HEADER` repeats the header);
+/// - an `OBU_REDUNDANT_FRAME_HEADER` with no frame in progress, including after a
+///   `show_existing_frame` (spec 6.8.1: `SeenFrameHeader` must be 1);
+/// - a temporal delimiter anywhere but first in the unit (spec 7.5).
+///
+/// Like [`crate::Decoder`], it stops at the first inter frame with [`Error::InterFrame`].
 #[derive(Debug)]
 pub struct HeaderReader {
     dec: Decoder,
@@ -33,7 +42,7 @@ impl HeaderReader {
     }
 
     /// Parses one temporal unit: for [`Format::Section5`] a run of OBUs (an ISOBMFF sample, or
-    /// the OBUs between temporal delimiters; a delimiter at the start is fine), for
+    /// the OBUs between temporal delimiters; a delimiter may come first and nowhere else), for
     /// [`Format::AnnexB`] one `temporal_unit( sz )` payload without its leading size, as
     /// [`crate::Decoder::decode_temporal_unit`] takes it.
     ///
@@ -43,9 +52,8 @@ impl HeaderReader {
     /// built and given back when the call returns; the returned facts are not counted.
     ///
     /// # Errors
-    /// `Truncated` or `Invalid` for a broken unit, including a unit that ends while a frame
-    /// still waits for tile groups, or where a temporal delimiter or a new sequence drops such a
-    /// frame (`Invalid`); `Unsupported` for a tile list OBU;
+    /// `Truncated` or `Invalid` for a broken unit, including the units [`HeaderReader`] refuses
+    /// beyond the parse (`Invalid`); `Unsupported` for a tile list OBU;
     /// `InterFrame` at an inter frame; `WidthLimit`, `HeightLimit`, `PixelLimit`,
     /// `MetadataLimit`, `AllocLimit`, `OutOfMemory` from the limits; `Cancelled` when `cancel`
     /// is set (checked before every OBU). After an error the reader's state is unspecified:
@@ -70,9 +78,8 @@ pub struct UnitFacts {
     /// Every `OBU_SEQUENCE_HEADER` of the unit, in order.
     pub sequence_headers: Vec<Range<usize>>,
     /// Each new frame header (`OBU_FRAME` or `OBU_FRAME_HEADER`, `show_existing_frame`
-    /// included), in order. A `frame_header_copy()` (spec 5.9.1) is not a new frame; an
-    /// `OBU_REDUNDANT_FRAME_HEADER` is one only when no frame is in progress, as the spec
-    /// parses it.
+    /// included), in order. An `OBU_REDUNDANT_FRAME_HEADER` (a `frame_header_copy()`, spec
+    /// 5.9.1) is not a new frame.
     pub frames: Vec<FrameFacts>,
     /// Every metadata OBU of the unit (spec 5.8), in order, as [`crate::Frame::metadata`] keeps
     /// them.
@@ -456,11 +463,12 @@ mod tests {
             payload.extend_from_slice(&[1, 2, 3, 4]);
             obu(OBU_TILE_GROUP, &payload)
         };
+        let copy = obu(OBU_REDUNDANT_FRAME_HEADER, &w.bytes);
         let data = [
             seq_obu(),
             header.clone(),
             tile_group(0),
-            header.clone(),
+            copy.clone(),
             tile_group(1),
         ]
         .concat();
@@ -470,6 +478,68 @@ mod tests {
         assert_eq!(f.obu, seq_obu().len()..seq_obu().len() + header.len());
         assert_eq!(f.mi_col_starts, [0, 16, 32]);
         assert_eq!(f.mi_row_starts, [0, 8]);
+
+        // Spec 6.8.1: only a redundant frame header repeats the header of a frame in progress.
+        let twice = [
+            seq_obu(),
+            header.clone(),
+            tile_group(0),
+            header,
+            tile_group(1),
+        ]
+        .concat();
+        assert_eq!(
+            read(&twice),
+            Err(Error::Invalid(
+                "frame header OBU while a frame is unfinished"
+            ))
+        );
+        // And a redundant frame header needs a frame in progress.
+        let alone = [seq_obu(), copy, tile_group(0), tile_group(1)].concat();
+        assert_eq!(
+            read(&alone),
+            Err(Error::Invalid(
+                "redundant frame header without a frame in progress"
+            ))
+        );
+    }
+
+    #[test]
+    fn redundant_frame_header_after_a_finished_frame() {
+        let mut redundant = show_existing(0);
+        redundant[0] = (OBU_REDUNDANT_FRAME_HEADER << 3) | 2;
+        let after_frame = [seq_obu(), frame(2, false, 0x01), redundant.clone()].concat();
+        let after_shown = [
+            seq_obu(),
+            frame(2, false, 0x01),
+            show_existing(0),
+            redundant,
+        ]
+        .concat();
+        for data in [after_frame, after_shown] {
+            assert_eq!(
+                read(&data),
+                Err(Error::Invalid(
+                    "redundant frame header without a frame in progress"
+                ))
+            );
+        }
+    }
+
+    #[test]
+    fn temporal_delimiter_only_first() {
+        let td = obu(OBU_TEMPORAL_DELIMITER, &[]);
+        let meta = obu(OBU_METADATA, &[6, 1, 2, 3, 0x80]);
+        let leading = [td.clone(), seq_obu(), frame(0, true, 0)].concat();
+        assert_eq!(read(&leading).unwrap().frames.len(), 1);
+        let after_frame = [seq_obu(), frame(0, true, 0), meta.clone(), td.clone()].concat();
+        let before_frame = [seq_obu(), meta, td, frame(0, true, 0)].concat();
+        for data in [after_frame, before_frame] {
+            assert_eq!(
+                read(&data),
+                Err(Error::Invalid("temporal delimiter inside a temporal unit"))
+            );
+        }
     }
 
     #[test]
@@ -541,15 +611,18 @@ mod tests {
             read(&no_tiles),
             Err(Error::Invalid("temporal unit ends inside a frame"))
         );
-        // A delimiter or another sequence does not hide the frame without its tiles.
+        // Another sequence does not hide the frame without its tiles; a delimiter there is
+        // refused for being past the start of the unit.
         let mut other_seq = seq.clone();
         other_seq[5] ^= 0x08; // seq_level_idx[0] 4 -> 5
-        for drop in [obu(OBU_TEMPORAL_DELIMITER, &[]), other_seq] {
-            assert_eq!(
-                read(&[no_tiles.clone(), drop].concat()),
-                Err(Error::Invalid("frame abandoned before its tile groups"))
-            );
-        }
+        assert_eq!(
+            read(&[no_tiles.clone(), other_seq].concat()),
+            Err(Error::Invalid("frame abandoned before its tile groups"))
+        );
+        assert_eq!(
+            read(&[no_tiles.clone(), obu(OBU_TEMPORAL_DELIMITER, &[])].concat()),
+            Err(Error::Invalid("temporal delimiter inside a temporal unit"))
+        );
         assert_eq!(read(&obu(OBU_METADATA, &[])), Err(Error::Truncated));
     }
 
