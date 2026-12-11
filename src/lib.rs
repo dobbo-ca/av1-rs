@@ -47,9 +47,11 @@
 //!
 //! [`probe`] lists the frame headers of a whole stream. [`HeaderReader`] reads one temporal unit
 //! at a time (an ISOBMFF sample, say) without decoding any tile, and returns its
-//! [`UnitFacts`]: the sequence header fields (largest frame size and film grain flag included),
-//! the byte ranges of its sequence header and frame OBUs, each frame's tile starts, `base_q_idx`
-//! and `refresh_frame_flags`, and its metadata OBUs. Its working memory is charged to `max_alloc` and given back when each call returns.
+//! [`UnitFacts`]: the sequence header fields (largest frame size, film grain, timing info,
+//! decoder model, frame id and superres flags included), the byte ranges of its sequence header
+//! and frame OBUs, each frame's tile starts, `base_q_idx` and `refresh_frame_flags`, and its
+//! metadata OBUs. Its working memory is charged to `max_alloc` and given back when each call
+//! returns.
 //! Unlike [`decode`] and [`probe`], it refuses with [`Error::Invalid`] a unit that ends inside a
 //! frame or drops one, an `OBU_FRAME_HEADER` while a frame is in progress and an
 //! `OBU_REDUNDANT_FRAME_HEADER` with none (spec 6.8.1), and a temporal delimiter anywhere but
