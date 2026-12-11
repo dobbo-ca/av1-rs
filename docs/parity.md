@@ -29,6 +29,23 @@ tier and with the scalar tier.
 `examples/oracle.rs` also takes `.avif` files (`av1::decode_avif`; the alpha image goes to `<stem>.alpha.yuv`).
 `examples/avifx.rs` is a CI-only extraction tool, not part of the library: `avifx <out-dir> <file.avif>...` writes every AV1 coded item reachable from the primary image (itself, its grid tiles, its alpha item and the alpha's tiles) as `<out-dir>/<stem>.item<id>.obu`, the `av1C` configOBUs followed by the item data, a Section 5 stream that dav1d and aomdec read.
 
+## Tile exit report
+
+The exit process of the symbol decoder (spec 8.2.4) requires a trailing one bit and zero padding
+after the last symbol of each tile. av1-rs does not refuse a tile that breaks it, because dav1d
+1.0.0 decodes such a stream: it only refuses a read well past the end of a tile
+(`src/decode.c`). libaom v3.6.0 enforces the check (`check_trailing_bits_after_symbol_coder` in
+`av1/decoder/decodeframe.c`), and the frame fails with "Failed to decode tile data".
+
+`run.sh full` reports it. The parity stage also builds `examples/oracle.rs` with the hidden
+feature `unstable-inter` (`av1-oracle-inter`, its own target dir), which writes `<stem>.exits`:
+`tiles failed`, the tiles of the frames it decoded and how many of them failed the check. Gate
+`exits`, for every stream and AVIF item that the pixel gate compares: the frames equal those of
+`av1-oracle`, at least one tile was counted, and no tile failed. For a stream with a failed
+tile, the gate runs aomdec on the whole stream (no `--limit`) and says whether it decodes it (a
+bug of av1-rs) or rejects it too. Only a stream that aomdec rejects may become an exception;
+there is none, so the gate has no exception list. `summary.md` has the totals.
+
 ## Header pass
 
 `run.sh full` compares pixels, so it ends at the first inter frame of a stream. `run.sh info`, run

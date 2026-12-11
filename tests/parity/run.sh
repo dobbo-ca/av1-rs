@@ -1,12 +1,13 @@
 #!/bin/sh
 # Parity gates of av1-rs (docs/parity.md). CI only, called by .github/ci/Dockerfile; needs
-# av1-oracle (examples/oracle.rs), av1-avifx, dav1d, aomdec, avifdec and avifdec-new on PATH and
-# the corpus in /data (/data.list).
+# av1-oracle (examples/oracle.rs), av1-oracle-inter (the same, feature unstable-inter), av1-avifx,
+# dav1d, aomdec, avifdec and avifdec-new on PATH and the corpus in /data (/data.list).
 #   run.sh full <report-dir>   av1-rs vs dav1d (every stream), aomdec and the published per-frame
 #                              md5 (libaom vectors), the AVIF files vs avifdec and avifdec-new,
 #                              --threads 1 vs default threads, and the lower SIMD tiers vs the
 #                              best tier (AV1_SIMD; scalar and AVX2 on x86_64, scalar on
-#                              aarch64, where the best tier is NEON)
+#                              aarch64, where the best tier is NEON), and the tile exit report of
+#                              av1-oracle-inter (the oracle built with unstable-inter)
 #   run.sh info <report-dir>   the header pass: every frame header of every stream
 #                              vs the size of dav1d's y4m and the libaom frame counts
 #   run.sh seeds <dst>         the corpus as fuzz seeds, one option byte (0x00) appended
@@ -94,7 +95,7 @@ avifcmp() {
 
 full() {
   REP=$1 bad=0
-  rm -rf $W; mkdir -p "$REP" $W/in $W/r1 $W/rn $W/dav $W/aom $W/avd $W/avn
+  rm -rf $W; mkdir -p "$REP" $W/in $W/r1 $W/rn $W/rx $W/dav $W/aom $W/avd $W/avn
   rm -f "$REP/avifdec-failed.txt" "$REP/avifdec-new-failed.txt"
   inputs $W/in
   # AVIF: every coded item (av1C config OBUs + item bytes) becomes a Section 5 stream in the same
@@ -109,12 +110,14 @@ full() {
   [ "$nst" -ge 289 ] || { echo "corpus has $nst streams, want at least 289" >&2; bad=1; }
   av1-oracle --threads 1 $W/in $W/r1 || bad=1
   av1-oracle $W/in $W/rn || bad=1
+  av1-oracle-inter --null $W/in $W/rx || bad=1
   # Every lower SIMD tier (src/simd) must give the output of the best tier (r1), byte for byte.
   for t in $TIERS; do
     AV1_SIMD=$t av1-oracle --threads 1 $W/in $W/t-$t || bad=1
   done
   : > $W/d-dav1d; : > $W/d-aom; : > $W/d-md5; : > $W/d-err; : > $W/d-avif
-  frames=0 cmpd=0 itemd=0 aomd=0 md5d=0 avifd=0 avnd=0
+  : > $W/d-exits
+  frames=0 cmpd=0 itemd=0 aomd=0 md5d=0 avifd=0 avnd=0 xtiles=0 xfailed=0
   for p in $W/in/*; do
     f=$(basename "$p"); s=$(stem "$f")
     out=$W/r1/$s.frames
@@ -152,6 +155,23 @@ full() {
       avifcmp avifdec-new $W/avn && avnd=$((avnd + 1))
       continue ;;
     esac
+    # Tile exit report (docs/parity.md): the oracle built with unstable-inter outputs the same
+    # frames, and every tile it decoded passes the exit check of spec 8.2.4, which libaom
+    # enforces. A stream that fails is an av1-rs bug unless aomdec rejects it too.
+    cmp -s $W/rx/$s.frames "$out" || echo "$f: av1-oracle-inter output other frames" >> $W/d-exits
+    xt=0 xf=0
+    [ -f $W/rx/$s.exits ] && read -r xt xf < $W/rx/$s.exits
+    [ "$xt" -gt 0 ] || echo "$f: no tile in the exit report" >> $W/d-exits
+    xtiles=$((xtiles + xt)) xfailed=$((xfailed + xf))
+    if [ "$xf" -gt 0 ]; then
+      ab=; case $f in *.annexb) ab=--annexb ;; esac
+      if aomdec $ab --rawvideo -o /dev/null "$p" >/dev/null 2>&1; then
+        v="aomdec decodes the whole stream: an av1-rs bug"
+      else
+        v="aomdec rejects the whole stream too: it may become an exception"
+      fi
+      echo "$f: $xf of $xt tiles fail the exit check; $v" >> $W/d-exits
+    fi
     frames=$((frames + N))
     dav1d -q --threads 1 --filmgrain 1 --limit "$N" -i "$p" -o $W/dav/$s.yuv 2>$W/stderr \
       || echo "$f: dav1d failed: $(head -c 160 $W/stderr | tr '\n' ' ')" >> $W/d-dav1d
@@ -209,7 +229,7 @@ full() {
     echo "| gate | result |"
     echo "|---|---|"
   } > "$REP/summary.md"
-  for g in err dav1d aom md5 avif threads tiers; do
+  for g in err dav1d aom md5 avif threads tiers exits; do
     l=$(wc -l < $W/d-$g)
     if [ "$l" -eq 0 ]; then echo "| $g | ok |" >> "$REP/summary.md"
     else echo "| $g | FAIL, $l lines |" >> "$REP/summary.md"; bad=1; head -n 300 $W/d-$g > "$REP/$g.diff"; fi
@@ -217,6 +237,7 @@ full() {
   echo >> "$REP/summary.md"
   [ -f "$REP/avifdec-failed.txt" ] && echo "avifdec (libavif 0.11) could not decode $(wc -l < "$REP/avifdec-failed.txt") AVIF files; av1-rs output for them is checked through their items only (avifdec-failed.txt)." >> "$REP/summary.md"
   [ -f "$REP/avifdec-new-failed.txt" ] && echo "avifdec-new (libavif 1.4.2) could not decode $(wc -l < "$REP/avifdec-new-failed.txt") AVIF files (avifdec-new-failed.txt)." >> "$REP/summary.md"
+  echo "Tile exit report (av1-oracle-inter): $xtiles tiles, $xfailed failed the exit check of spec 8.2.4." >> "$REP/summary.md"
   echo "Stop classes (av1-rs .err, one thread): $(for e in $W/r1/*.err; do [ -f "$e" ] && printf '%s\n' "$(cat "$e")"; done | sort | uniq -c | tr -s ' \n' ' ')" >> "$REP/summary.md"
   cat "$REP/summary.md"
   return $bad

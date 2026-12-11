@@ -1,6 +1,7 @@
 # Inter frame decoding: design and plan
 
-Status: design note. Nothing here is implemented yet. Section numbers are those of the AV1
+Status: design note. Steps 1 and 2 are implemented (step 2 behind the hidden feature
+`unstable-inter`); the later steps are not. Section numbers are those of the AV1
 Bitstream & Decoding Process Specification (https://aomediacodec.github.io/av1-spec/).
 
 Goal: decode every inter stream of profile 0 (Main: 8- and 10-bit 4:2:0, and monochrome, which

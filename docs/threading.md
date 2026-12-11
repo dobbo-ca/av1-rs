@@ -56,7 +56,11 @@ crate denies `unsafe` outside `src/simd` (docs/safety.md).
   (`run_parallel`, with every frame's result kept so the frames below a failure still commit).
   Results are then committed in stream order: slots, output frame (film grain, the `u8`
   conversion), the layer selection per unit. Barriers flush first: a `show_existing_frame` (it
-  reads a slot's planes) and a sequence header that changes the sequence (it empties the slots).
+  reads a slot's planes), an inter or switch frame (it predicts from the slots; the first byte
+  of its header in an `OBU_FRAME`, `OBU_FRAME_HEADER` or `OBU_REDUNDANT_FRAME_HEADER` tells), and
+  a sequence header that changes the sequence (it empties the slots). An inter frame is also
+  flushed right after it is queued, so it decodes alone, from the snapshot of its references
+  taken when it was queued (`RefSnapshot`).
   The frame that fails first in stream order wins: its error is returned, the `RefState` is the
   copy taken right after its header was parsed (what a loop of `decode_temporal_unit` calls
   leaves), the slots it refreshes are empty, and the frames after it are dropped; the frames
