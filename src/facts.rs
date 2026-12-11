@@ -26,9 +26,9 @@ pub struct HeaderReader {
 
 impl HeaderReader {
     /// A reader with its own working memory budget (`limits.max_alloc`).
-    pub fn new(limits: Limits) -> HeaderReader {
+    pub fn new(limits: &Limits) -> HeaderReader {
         HeaderReader {
-            dec: Decoder::header_reader(limits),
+            dec: Decoder::header_reader(*limits),
         }
     }
 
@@ -44,7 +44,8 @@ impl HeaderReader {
     ///
     /// # Errors
     /// `Truncated` or `Invalid` for a broken unit, including a unit that ends while a frame
-    /// still waits for tile groups (`Invalid`); `Unsupported` for a tile list OBU;
+    /// still waits for tile groups, or where a temporal delimiter or a new sequence drops such a
+    /// frame (`Invalid`); `Unsupported` for a tile list OBU;
     /// `InterFrame` at an inter frame; `WidthLimit`, `HeightLimit`, `PixelLimit`,
     /// `MetadataLimit`, `AllocLimit`, `OutOfMemory` from the limits; `Cancelled` when `cancel`
     /// is set (checked before every OBU). After an error the reader's state is unspecified:
@@ -266,7 +267,7 @@ mod tests {
 
     fn read_with(data: &[u8], limits: Limits) -> Result<UnitFacts, Error> {
         let cancel = AtomicBool::new(false);
-        HeaderReader::new(limits).read_unit(data, Format::Section5, &cancel)
+        HeaderReader::new(&limits).read_unit(data, Format::Section5, &cancel)
     }
 
     fn read(data: &[u8]) -> Result<UnitFacts, Error> {
@@ -346,7 +347,8 @@ mod tests {
         // The configOBUs of an av1C box alone: the same sequence facts and no frame.
         let config = read(&e.sequence_header).unwrap();
         assert_eq!(config.sequence, Some(s));
-        assert_eq!(config.sequence_headers, [0..e.sequence_header.len()]);
+        assert_eq!(config.sequence_headers.len(), 1);
+        assert_eq!(config.sequence_headers[0], 0..e.sequence_header.len());
         assert!(config.frames.is_empty());
     }
 
@@ -472,7 +474,7 @@ mod tests {
 
     #[test]
     fn sequence_carries_over_to_the_next_unit() {
-        let mut r = HeaderReader::new(Limits::default());
+        let mut r = HeaderReader::new(&Limits::default());
         let cancel = AtomicBool::new(false);
         let first = [seq_obu(), frame(0, true, 0)].concat();
         let a = r.read_unit(&first, Format::Section5, &cancel).unwrap();
@@ -504,11 +506,12 @@ mod tests {
         let mut unit = vec![frame_unit.len() as u8]; // frame_unit_size
         unit.extend_from_slice(&frame_unit);
         let cancel = AtomicBool::new(false);
-        let mut r = HeaderReader::new(Limits::default());
+        let mut r = HeaderReader::new(&Limits::default());
         let u = r.read_unit(&unit, Format::AnnexB, &cancel).unwrap();
         let seq_start = 2;
         let frame_start = seq_start + obus[0].len() + 1;
-        assert_eq!(u.sequence_headers, [seq_start..seq_start + obus[0].len()]);
+        assert_eq!(u.sequence_headers.len(), 1);
+        assert_eq!(u.sequence_headers[0], seq_start..seq_start + obus[0].len());
         assert_eq!(u.frames[0].obu, frame_start..unit.len());
     }
 
@@ -538,6 +541,15 @@ mod tests {
             read(&no_tiles),
             Err(Error::Invalid("temporal unit ends inside a frame"))
         );
+        // A delimiter or another sequence does not hide the frame without its tiles.
+        let mut other_seq = seq.clone();
+        other_seq[5] ^= 0x08; // seq_level_idx[0] 4 -> 5
+        for drop in [obu(OBU_TEMPORAL_DELIMITER, &[]), other_seq] {
+            assert_eq!(
+                read(&[no_tiles.clone(), drop].concat()),
+                Err(Error::Invalid("frame abandoned before its tile groups"))
+            );
+        }
         assert_eq!(read(&obu(OBU_METADATA, &[])), Err(Error::Truncated));
     }
 
@@ -561,7 +573,7 @@ mod tests {
         };
         assert_eq!(read_with(&meta, small), Err(Error::MetadataLimit));
         let cancel = AtomicBool::new(true);
-        let mut r = HeaderReader::new(Limits::default());
+        let mut r = HeaderReader::new(&Limits::default());
         let e = r.read_unit(&data, Format::Section5, &cancel);
         assert_eq!(e, Err(Error::Cancelled));
     }
@@ -582,7 +594,7 @@ mod tests {
         ]
         .concat();
         let cancel = AtomicBool::new(false);
-        let mut r = HeaderReader::new(limits);
+        let mut r = HeaderReader::new(&limits);
         for _ in 0..100 {
             let u = r.read_unit(&unit, Format::Section5, &cancel).unwrap();
             assert_eq!((u.frames.len(), u.metadata.len()), (1, 1));

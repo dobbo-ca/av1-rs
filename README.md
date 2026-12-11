@@ -60,8 +60,8 @@ one temporal unit at a time (an ISOBMFF sample or `av1C` configOBUs) and returns
 `UnitFacts` without decoding any tile: the sequence header fields (`SequenceFacts`), the byte
 ranges of its sequence header and frame OBUs, each frame's type, sizes, `refresh_frame_flags`,
 `base_q_idx`, superres denominator and tile starts (`FrameFacts`), and its metadata OBUs. It
-stops at an inter frame with `Error::InterFrame`, and a unit that ends inside a frame is
-`Invalid`.
+stops at an inter frame with `Error::InterFrame`, and a unit that ends inside a frame, or drops
+one with a temporal delimiter or a new sequence, is `Invalid`.
 
 ## Docs
 

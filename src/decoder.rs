@@ -904,8 +904,13 @@ impl Decoder {
             self.ledger.reserve(cost)?;
             self.facts_bytes += cost;
         }
+        // `probe` reports only `info`: it keeps no start lists, so its frames hold no heap.
+        let keep = self.charge_metadata;
         let list = |v: &[u32]| -> Result<Vec<u32>, Error> {
             let mut out = Vec::new();
+            if !keep {
+                return Ok(out);
+            }
             out.try_reserve_exact(v.len())
                 .map_err(|_| Error::OutOfMemory)?;
             out.extend_from_slice(v);
@@ -963,7 +968,7 @@ impl Decoder {
             OBU_SEQUENCE_HEADER => self.sequence_header(obu.payload),
             OBU_TEMPORAL_DELIMITER => {
                 // `SeenFrameHeader = 0`: an unfinished frame is abandoned.
-                self.pending = None;
+                self.abandon_pending()?;
                 self.clear_metadata();
                 Ok(())
             }
@@ -988,12 +993,22 @@ impl Decoder {
             .as_ref()
             .is_some_and(|old| !same_sequence(old, &new))
         {
+            self.abandon_pending()?;
             self.refs = RefState::default();
             self.store = Default::default();
-            self.pending = None;
             self.state = None;
         }
         self.seq = Some(new);
+        Ok(())
+    }
+
+    /// Drops the frame in progress. A [`HeaderReader`](crate::HeaderReader) refuses to: a frame
+    /// whose tile groups never came is not reported as a frame.
+    fn abandon_pending(&mut self) -> Result<(), Error> {
+        if self.probe_only && self.charge_metadata && self.pending.is_some() {
+            return Err(Error::Invalid("frame abandoned before its tile groups"));
+        }
+        self.pending = None;
         Ok(())
     }
 

@@ -11,7 +11,7 @@ mod common;
 /// One `HeaderReader` over the units of a stream, until the first error.
 fn read_units(units: &[&[u8]], format: av1::Format, limits: &av1::Limits) {
     let cancel = AtomicBool::new(false);
-    let mut reader = av1::HeaderReader::new(*limits);
+    let mut reader = av1::HeaderReader::new(limits);
     for u in units {
         if reader.read_unit(u, format, &cancel).is_err() {
             return;
