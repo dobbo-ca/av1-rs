@@ -5,10 +5,10 @@
 //! (5.11.40), `get_tx_set( )` (5.11.48), the CDF selection of `coeffs( )` (9.3) and the
 //! prediction inputs `haveAboveRt`, `haveBelowLft` and `get_filter_type` are in `crate::ctx`.
 //!
-//! The only inter blocks of the frames this decoder handles are intra block copy blocks
-//! (`is_inter` 1, spec 5.11.7), so the inter branches of the spec are the ones an intrabc
-//! block takes: `transform_tree` (5.11.36), the inter transform sets and `inter_tx_type`. Their
-//! prediction is done by `compute_prediction( )` (`src/intrabc.rs`) before `residual( )`.
+//! The inter branches of the spec (`is_inter` 1) are taken by intra block copy blocks (spec
+//! 5.11.7) and, with the feature `unstable-inter`, by the blocks of an inter frame:
+//! `transform_tree` (5.11.36), the inter transform sets and `inter_tx_type`. Their prediction is
+//! done by `compute_prediction( )` (`src/intrabc.rs`) before `residual( )`.
 //! `TxTypes` is only kept as a frame array (`FrameState::tx_types`) for inter blocks, whose
 //! chroma reads the luma type back; an intra block's luma type is only read back by the same
 //! transform block, and its chroma derives it from `UVMode`.

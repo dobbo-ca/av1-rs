@@ -172,11 +172,16 @@ So a tile decode can run on private storage:
   arrays and the planes (rounded up to 128) are the tile's own, the tile starts at (0, 0) of it, and
   `mi_row0`/`mi_col0` hold its place in the frame. `TileDecoder` runs on it unchanged, as tile row 0,
   tile column 0 (`read_lr` adds `mi_row0`/`mi_col0`, because loop restoration units are numbered in
-  the frame). Everything the decode takes from frame position is the same in tile coordinates:
+  the frame). Everything an intra tile takes from frame position is the same in tile coordinates:
   tile origins are multiples of 16 mode-info units, so parities, 64x64 alignments and subsampled
   positions do not change, and an interior tile edge is a superblock edge, so `has_rows`, `has_cols`,
   `onscreen` sizes and the `max_x`/`max_y` clamps only differ where no block reaches them. The
   loop restoration arrays are the frame's (a few bytes per unit) with every unit marked unset.
+  An inter tile (feature `unstable-inter`) is not: the motion vector clamps, the global motion
+  vectors, the indices into `MotionFieldMvs` and `PrevSegmentIds` and the warp positions take the
+  frame position (`mi_row0 + MiRow`, `mi_col0 + MiCol`) and the frame's `MiRows` and `MiCols`
+  from the frame header (docs/inter-decode.md, section 3.11). The two maps are the frame's, shared
+  read-only with every tile state.
 - `FrameState::merge_tile` copies the tile's rectangle of each mode-info array, the loop restoration
   units the tile set, and the samples of the tile's superblocks into the frame state, under a
   `Mutex` (a copy of a few rows per array; the decode itself runs unlocked). Rectangles are

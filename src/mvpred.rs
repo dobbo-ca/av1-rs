@@ -14,8 +14,8 @@
 //! What only an inter frame uses (the temporal scan, the compound candidates, the contexts of
 //! the inter syntax, 7.10.3 and 7.10.4) is built with the hidden feature `unstable-inter` only.
 
-// The inter syntax that reads the contexts and calls 7.10.3 and 7.10.4 comes with step 4 of
-// docs/inter-decode.md.
+// The inter syntax (src/inter.rs) reads only `NumSamples` of 7.10.4; the warp of step 7 of
+// docs/inter-decode.md reads the rest.
 #![cfg_attr(feature = "unstable-inter", allow(dead_code))]
 
 use crate::consts::*;
