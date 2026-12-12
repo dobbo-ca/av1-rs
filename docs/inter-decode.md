@@ -1,8 +1,8 @@
 # Inter frame decoding: design and plan
 
-Status: design note. Steps 1 and 2 are implemented (what step 2 keeps for inter frames only with
-the hidden feature `unstable-inter`); the later steps are not. Section numbers are those of the AV1
-Bitstream & Decoding Process Specification (https://aomediacodec.github.io/av1-spec/).
+Status: design note. Steps 1 to 3 are implemented (what steps 2 and 3 keep for inter frames only
+with the hidden feature `unstable-inter`); the later steps are not. Section numbers are those of the
+AV1 Bitstream & Decoding Process Specification (https://aomediacodec.github.io/av1-spec/).
 
 Goal: decode every inter stream of profile 0 (Main: 8- and 10-bit 4:2:0, and monochrome, which
 the intra decoder already handles) bit-exactly against dav1d and aomdec and against the per-frame
@@ -164,6 +164,8 @@ store: [Option<Arc<RefFrame>>; NUM_REF_FRAMES]
   only `row = 2 * y8 + 1`, `col = 2 * x8 + 1`, and the note at the end of 7.19 says that only odd
   rows and columns affect decoding. `MiRows` and `MiCols` are even, so one entry per 8x8 is exact
   and four times smaller.
+- An intra frame (`FrameIsIntra`) stores no MV field: 7.9.2 never projects from a `KEY_FRAME` or
+  `INTRA_ONLY_FRAME` reference, so its field would never be read.
 - MVs are stored as `i16`. `|Mv| < 2^14` is a conformance requirement (`is_mv_valid` in the
   assign MV semantics), not something the syntax guarantees, so `assign_mv` checks it and returns
   `Error::Invalid` before the value is narrowed: no wrap and no clamp on hostile input. Saved MVs
@@ -192,7 +194,7 @@ that `primary_ref_frame` names is one of them, `ref_frame_idx[ primary_ref_frame
   correct (`Arc::get_mut` fails while the snapshot holds it, so a new allocation is made).
 
 Reuse. `tests/alloc.rs` (`second_unit_after_recycle_allocates_nothing`) requires that a repeated
-intra unit allocates nothing, and every stored frame now has a CDF copy, an MV field and perhaps a
+intra unit allocates nothing, and every stored frame now has a CDF copy, perhaps an MV field and a
 segment map. So `empty_slots`, which recovers only the planes and their `Arc` today, hands back the
 whole `RefFrame` when nobody else holds it, and the new frame fills it in place: the CDFs are
 copied into the same box (`save_cdfs`, `src/cdf.rs:194`, makes a new one), and the MV field and an
@@ -323,10 +325,11 @@ interpolation filters (dual filter when `enable_dual_filter`).
   `INTRABC_DELAY_PIXELS`) and calls the general `find_mv_stack` with `INTRA_FRAME`. The intra
   parity gate (the intrabc vector `av1-1-b8-16-intra_only-intrabc-extreme-dv` and the
   screen content AVIF files) proves the move changes nothing.
-- 7.19 runs at the end of every frame (in the wrapup, before the slots are updated) and fills
-  the `RefFrame` MV field. 7.9 (projection from `LAST_FRAME`, `BWDREF_FRAME`, `ALTREF2_FRAME`,
-  `ALTREF_FRAME`, `LAST2_FRAME` with `MFMV_STACK_SIZE`, `MAX_OFFSET_*`, `MAX_FRAME_DISTANCE`)
-  runs as a frame stage before the tiles when `use_ref_frame_mvs` is 1, writing
+- 7.19 runs at the end of every inter frame (in the wrapup, before the slots are updated) and
+  fills the `RefFrame` MV field; intra frames skip it (section 3.1). 7.9 (projection from
+  `LAST_FRAME`, `BWDREF_FRAME`, `ALTREF2_FRAME`, `ALTREF_FRAME`, `LAST2_FRAME` with
+  `MFMV_STACK_SIZE`, `MAX_OFFSET_*`, `MAX_FRAME_DISTANCE`) runs as a frame stage
+  before the tiles when `use_ref_frame_mvs` is 1, writing
   `MotionFieldMvs[ ref ][ y8 ][ x8 ]` (first filled with the invalid value `-1 << 15`), which
   tiles read shared. A source whose `RefMiRows` or `RefMiCols` differ from the frame's, or whose
   type is `KEY_FRAME` or `INTRA_ONLY_FRAME`, is not projected and does not count against

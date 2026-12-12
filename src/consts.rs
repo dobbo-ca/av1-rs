@@ -561,6 +561,21 @@ pub const SMOOTH_H_PRED: usize = 11;
 pub const PAETH_PRED: usize = 12;
 pub const UV_CFL_PRED: usize = 13;
 
+// Inter prediction modes: the `YMode` values of an inter block (inter block mode info
+// semantics).
+pub const NEARESTMV: usize = 14;
+pub const NEARMV: usize = 15;
+pub const GLOBALMV: usize = 16;
+pub const NEWMV: usize = 17;
+pub const NEAREST_NEARESTMV: usize = 18;
+pub const NEAR_NEARMV: usize = 19;
+pub const NEAREST_NEWMV: usize = 20;
+pub const NEW_NEARESTMV: usize = 21;
+pub const NEAR_NEWMV: usize = 22;
+pub const NEW_NEARMV: usize = 23;
+pub const GLOBAL_GLOBALMV: usize = 24;
+pub const NEW_NEWMV: usize = 25;
+
 // Filter intra modes (6.10.23).
 pub const FILTER_DC_PRED: usize = 0;
 pub const FILTER_V_PRED: usize = 1;
