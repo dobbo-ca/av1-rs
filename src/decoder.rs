@@ -307,6 +307,12 @@ pub struct Decoder {
     /// Tiles of the frames decoded so far, and those whose exit check failed
     /// ([`FrameState::tile_exits`]).
     tile_exits: (u64, u64),
+    /// The census of the syntax pass: per frame decoded since [`Decoder::take_census`], its
+    /// tiles and its `FrameState::tools`, with `census_bytes` booked in the ledger.
+    #[cfg(feature = "unstable-inter")]
+    census: Vec<(u64, u16)>,
+    #[cfg(feature = "unstable-inter")]
+    census_bytes: usize,
     /// True while [`Decoder::decode_temporal_units`] runs frames in parallel: a finished frame
     /// is queued in `jobs` instead of decoded.
     batching: bool,
@@ -384,6 +390,10 @@ impl Decoder {
             spare_planes: Vec::new(),
             reuse: true,
             tile_exits: (0, 0),
+            #[cfg(feature = "unstable-inter")]
+            census: Vec::new(),
+            #[cfg(feature = "unstable-inter")]
+            census_bytes: 0,
             batching: false,
             jobs: Vec::new(),
             parse_unit: 0,
@@ -897,10 +907,23 @@ impl Decoder {
 
     /// The slot entry of the decoded frame `fs`, which gives up its final planes and what it
     /// saved, in the allocation `spare` ([`Decoder::empty_slots`]) when there is one. Counts the
-    /// frame's tile exits.
+    /// frame's tile exits, and with the feature adds it to the census (an entry the ledger cannot
+    /// book is left out).
     fn ref_frame(&mut self, spare: Option<Arc<RefFrame>>, fs: &mut FrameState) -> Arc<RefFrame> {
         self.tile_exits.0 += fs.tile_exits.0;
         self.tile_exits.1 += fs.tile_exits.1;
+        #[cfg(feature = "unstable-inter")]
+        {
+            let cost = size_of::<(u64, u16)>();
+            if self.ledger.reserve(cost).is_ok() {
+                if self.census.try_reserve(1).is_ok() {
+                    self.census.push((fs.tile_exits.0, fs.tools));
+                    self.census_bytes += cost;
+                } else {
+                    self.ledger.release(cost);
+                }
+            }
+        }
         let frame = RefFrame {
             planes: std::mem::take(&mut fs.lr_frame),
             saved: std::mem::take(&mut fs.saved),
@@ -925,6 +948,32 @@ impl Decoder {
     #[doc(hidden)]
     pub fn tile_exits(&self) -> (u64, u64) {
         self.tile_exits
+    }
+
+    /// The census of the syntax pass, for this repository's oracle only (docs/inter-decode.md,
+    /// section 4): one line per frame decoded since the last call, in decode order, `tiles
+    /// tools`, where `tools` lists the coding tools its blocks used (`scaled`, `average`,
+    /// `distance`, `skip-mode`, `wedge`, `diffwtd`, `interintra`, `obmc`, `localwarp`,
+    /// `globalwarp`) separated by commas, or is `-`.
+    #[cfg(feature = "unstable-inter")]
+    #[doc(hidden)]
+    pub fn take_census(&mut self) -> Vec<String> {
+        self.ledger.release(std::mem::take(&mut self.census_bytes));
+        let line = |&(tiles, tools): &(u64, u16)| {
+            let names = crate::inter::TOOLS
+                .iter()
+                .enumerate()
+                .filter(|&(i, _)| (tools >> i) & 1 != 0)
+                .map(|(_, &name)| name)
+                .collect::<Vec<_>>();
+            let names = if names.is_empty() {
+                "-".to_string()
+            } else {
+                names.join(",")
+            };
+            format!("{tiles} {names}")
+        };
+        std::mem::take(&mut self.census).iter().map(line).collect()
     }
 
     /// Hands frames returned by this decoder back for reuse: their sample buffers, the plane
@@ -1225,8 +1274,9 @@ impl Decoder {
             }
             return self.show_existing(h, cancel);
         }
-        // With `UNSTABLE_INTER` the frame goes on, up to `decode_frame`.
-        if !h.frame_is_intra && !self.probe_only && !UNSTABLE_INTER {
+        // With `UNSTABLE_INTER` the inter frame of a profile 0 stream decodes; the parity gates
+        // of the inter steps cover only those (docs/inter-decode.md, section 4).
+        if !h.frame_is_intra && !self.probe_only && (!UNSTABLE_INTER || seq.seq_profile != 0) {
             return Err(Error::InterFrame);
         }
         self.check_limits(&h)?;
@@ -1603,8 +1653,9 @@ impl Decoder {
 /// `base_q_idx` ([`init_frame_cdfs`]; an intra frame names none). With [`UNSTABLE_INTER`]
 /// `fs.saved` gets what a later frame inherits: the frame-end CDFs, the segment map and, for an
 /// inter frame, the MV field of 7.19. Without it the exit CDFs of the tiles are dropped, as no
-/// intra frame loads them. An inter frame is refused where its tiles would decode, once its
-/// inherited state and its motion field (7.9, with `use_ref_frame_mvs`) are set up.
+/// intra frame loads them. An inter frame (only with the feature) sets up its motion field (7.9,
+/// with `use_ref_frame_mvs`) before its tiles, which read it, and the previous segment map, from
+/// the frame state; a tile state shares both.
 ///
 /// With one thread ([`team_size`]) the tiles decode in order straight into `fs` and
 /// [`wrapup`] runs on the whole frame, spawning nothing. Otherwise one team of threads
@@ -1637,10 +1688,6 @@ fn decode_frame(
     if let Some(r) = refs {
         motion_field(&mut fs, h, seq, r, cancel)?;
     }
-    if refs.is_some() {
-        // Inter tiles are not decoded yet (docs/inter-decode.md).
-        return Err(Error::InterFrame);
-    }
     let threads = team_size(max_threads, &fs, tiles.len());
     if threads <= 1 {
         let tile_cols = h.tile_info.tile_cols.max(1);
@@ -1667,6 +1714,9 @@ fn decode_frame(
         ledger,
         frame_cdf,
         threads,
+        prev_segment_ids: fs.prev_segment_ids.clone(),
+        #[cfg(feature = "unstable-inter")]
+        motion_field: fs.motion_field.clone(),
         tiles_fs: Mutex::new(Some(fs)),
         fs: OnceLock::new(),
         curr: RwLock::new(Vec::new()),
@@ -1689,6 +1739,10 @@ fn decode_frame(
             // Cost: a refused frame decodes its tiles twice (the filters changed CurrFrame in
             // place); that costs time only near the limit.
             drop((w.curr, w.cdef, w.up_cdef, w.up_curr, w.out));
+            // The tile states are gone: the motion field is the frame state's alone again.
+            drop(w.prev_segment_ids);
+            #[cfg(feature = "unstable-inter")]
+            drop(w.motion_field);
             let spare =
                 w.fs.into_inner()
                     .or_else(|| w.tiles_fs.into_inner().unwrap_or_else(|e| e.into_inner()));
@@ -1731,11 +1785,17 @@ fn motion_field(
     let n = ((fs.mi_rows >> 1) * (fs.mi_cols >> 1))
         .checked_mul(REFS_PER_FRAME)
         .ok_or(Error::AllocLimit)?;
-    if fs.motion_field.as_ref().is_none_or(|m| m.v.len() != n) {
+    // A field the tile states of an earlier frame shared is free again: they are gone.
+    let fits = fs
+        .motion_field
+        .as_mut()
+        .and_then(Arc::get_mut)
+        .is_some_and(|m| m.v.len() == n);
+    if !fits {
         fs.motion_field = None;
-        fs.motion_field = Some(crate::frame::Booked::zeroed(n, &fs.ledger)?);
+        fs.motion_field = Some(Arc::new(crate::frame::Booked::zeroed(n, &fs.ledger)?));
     }
-    if let Some(mf) = &mut fs.motion_field {
+    if let Some(mf) = fs.motion_field.as_mut().and_then(Arc::get_mut) {
         crate::mfmv::motion_field_estimation(h, seq, &refs.info, &refs.frames, &mut mf.v, cancel)?;
     }
     Ok(())
@@ -1831,6 +1891,10 @@ struct Wrap<'a> {
     ledger: &'a Arc<Ledger>,
     frame_cdf: Box<CdfContext>,
     threads: usize,
+    /// `PrevSegmentIds` and `MotionFieldMvs` of the frame, which the tile states share.
+    prev_segment_ids: Option<Arc<SegmentMap>>,
+    #[cfg(feature = "unstable-inter")]
+    motion_field: Option<Arc<crate::frame::MotionField>>,
     /// The frame state while the tiles merge into it.
     tiles_fs: Mutex<Option<FrameState>>,
     /// The frame state after the tiles: mode info, read only. Its `curr_frame` is in `curr`.
@@ -1976,6 +2040,9 @@ impl Wrap<'_> {
         let tile_cols = h.tile_info.tile_cols.max(1);
         let (row, col) = (t.tile_num / tile_cols, t.tile_num % tile_cols);
         let mut local = FrameState::new_tile(h, seq, self.ledger, row, col)?;
+        local.prev_segment_ids = self.prev_segment_ids.clone();
+        #[cfg(feature = "unstable-inter")]
+        local.motion_field = self.motion_field.clone();
         decode_tile(
             &mut local,
             &self.frame_cdf,
@@ -2871,11 +2938,12 @@ mod tests {
         );
     }
 
-    /// A 192x128 4:2:0 frame header with 3 x 2 tiles of 64x64, loop restoration on, and the
+    /// A 192x128 4:2:0 intra frame header with 3 x 2 tiles of 64x64, loop restoration on, and the
     /// bytes of its tiles: pseudo-random data, which the symbol decoder reads as some valid
     /// syntax (or a syntax error, the same for every thread count).
     fn six_tiles(seed: u64) -> (FrameHeader, Vec<u8>, Vec<TileRange>) {
         let h = FrameHeader {
+            frame_is_intra: true,
             frame_width: 192,
             frame_height: 128,
             upscaled_width: 192,
@@ -2956,6 +3024,12 @@ mod tests {
         assert_eq!(a.ref_frames1, b.ref_frames1);
         assert_eq!(a.mvs, b.mvs);
         assert_eq!(a.tx_sizes, b.tx_sizes);
+        assert_eq!(a.inter_tx_sizes, b.inter_tx_sizes);
+        assert_eq!(a.tx_types, b.tx_types);
+        assert_eq!(a.interp_filters, b.interp_filters);
+        assert_eq!(a.comp_group_idxs, b.comp_group_idxs);
+        assert_eq!(a.compound_idxs, b.compound_idxs);
+        assert_eq!(a.skip_modes, b.skip_modes);
         assert_eq!(a.palette_sizes, b.palette_sizes);
         assert_eq!(a.delta_lfs, b.delta_lfs);
         assert_eq!(a.loopfilter_tx_sizes, b.loopfilter_tx_sizes);
@@ -2969,6 +3043,15 @@ mod tests {
         assert!(cdfs(a) == cdfs(b));
         let map = |s: &FrameState| s.saved.segment_ids.as_ref().map(|m| m.v.clone());
         assert_eq!(map(a), map(b));
+        #[cfg(feature = "unstable-inter")]
+        {
+            assert_eq!(a.tools, b.tools);
+            let field = |s: &FrameState| {
+                let f = s.saved.mv_field.as_ref().map(|f| &f.v);
+                f.map(|f| (f.ref_frames.clone(), f.mvs.clone()))
+            };
+            assert_eq!(field(a), field(b));
+        }
         for (x, y) in [(&a.curr_frame, &b.curr_frame), (&a.lr_frame, &b.lr_frame)] {
             assert_eq!(x.len(), y.len());
             for (p, q) in x.iter().zip(y) {
@@ -3011,6 +3094,159 @@ mod tests {
         }
         // Most random tile data is valid syntax; this guards against a test that compares nothing.
         assert!(decoded > 0);
+    }
+
+    /// The sequence header of [`inter_tiles`]: order hints of 7 bits and every inter tool the
+    /// syntax reads.
+    #[cfg(feature = "unstable-inter")]
+    fn inter_sequence_header() -> SequenceHeader {
+        let mut seq = SequenceHeader::parse(&still_sequence_header(), 0).unwrap();
+        seq.enable_order_hint = true;
+        seq.order_hint_bits = 7;
+        seq.enable_interintra_compound = true;
+        seq.enable_masked_compound = true;
+        seq.enable_dual_filter = true;
+        seq.enable_jnt_comp = true;
+        seq
+    }
+
+    /// The header of [`six_tiles`] as an inter frame with `use_ref_frame_mvs`, a temporally
+    /// predicted segment map, skip mode, compound references, switchable filters and motion
+    /// modes, one scaled reference, and the CDFs and the segment map of its primary reference
+    /// (slot 0); and its references: frames of the same size, each with a segment map, a motion
+    /// field towards its `LAST_FRAME` and the default CDFs.
+    #[cfg(feature = "unstable-inter")]
+    fn inter_tiles(
+        seed: u64,
+        ledger: &Arc<Ledger>,
+    ) -> (FrameHeader, Vec<u8>, Vec<TileRange>, RefSnapshot) {
+        let seq = inter_sequence_header();
+        let (mut h, data, tiles) = six_tiles(seed);
+        h.frame_is_intra = false;
+        h.order_hint = 10;
+        h.order_hints = [0, 8, 6, 4, 2, 12, 14, 16];
+        h.ref_frame_sign_bias = [false, false, false, false, false, true, true, true];
+        h.use_ref_frame_mvs = true;
+        h.reference_select = true;
+        h.skip_mode_present = true;
+        h.skip_mode_frame = [LAST_FRAME, BWDREF_FRAME];
+        h.interpolation_filter = SWITCHABLE;
+        h.is_motion_mode_switchable = true;
+        h.allow_warped_motion = true;
+        h.allow_high_precision_mv = true;
+        h.ref_scaled[GOLDEN_FRAME] = true;
+        h.segmentation_enabled = true;
+        h.segmentation_update_map = true;
+        h.segmentation_temporal_update = true;
+        h.last_active_seg_id = 7;
+        h.primary_ref_frame = 0;
+        let mut donor = FrameState::new(&h, &seq, ledger).unwrap();
+        let mut cdf = CdfContext::new_boxed();
+        init_frame_cdfs(&mut cdf, &h, None).unwrap();
+        donor.prepare_saved(&h, &cdf).unwrap();
+        let mut saved = std::mem::take(&mut donor.saved);
+        let map = Arc::get_mut(saved.segment_ids.as_mut().unwrap()).unwrap();
+        for (i, s) in map.v.iter_mut().enumerate() {
+            *s = ((i / 3 + i / 144) % 8) as u8;
+        }
+        let field = &mut saved.mv_field.as_mut().unwrap().v;
+        field.ref_frames.fill(LAST_FRAME as i8);
+        for (i, mv) in field.mvs.iter_mut().enumerate() {
+            *mv = [(i % 9) as i16 * 8 - 32, (i % 7) as i16 * 16 - 48];
+        }
+        let frame = Arc::new(RefFrame {
+            planes: Vec::new(),
+            saved,
+        });
+        let info = std::array::from_fn(|i| {
+            let mut saved_order_hints = [0; TOTAL_REFS_PER_FRAME];
+            saved_order_hints[LAST_FRAME] = (h.order_hints[i + LAST_FRAME] + 127) % 128;
+            RefInfo {
+                ref_mi_rows: h.mi_rows,
+                ref_mi_cols: h.mi_cols,
+                ref_frame_type: INTER_FRAME,
+                saved_order_hints,
+                ..RefInfo::default()
+            }
+        });
+        let refs = RefSnapshot {
+            info,
+            frames: std::array::from_fn(|_| frame.clone()),
+        };
+        (h, data, tiles, refs)
+    }
+
+    /// Tile origin test of step 4 (docs/inter-decode.md, section 4): the inter frame of
+    /// [`inter_tiles`] decodes the same at every thread count as on one thread, where every
+    /// tile decodes on the frame state: the tile states share the previous segment map and the
+    /// motion field and read them at the position in the frame.
+    #[cfg(feature = "unstable-inter")]
+    #[test]
+    fn inter_tiles_decode_the_same_for_every_thread_count() {
+        let seq = inter_sequence_header();
+        let (mut decoded, mut inter, mut segmented) = (0, 0, 0);
+        for seed in 1..=8 {
+            let run = |threads: usize| {
+                let ledger = Arc::new(Ledger::default());
+                ledger.reset(64 << 20, 0).unwrap();
+                let (h, data, tiles, refs) = inter_tiles(seed, &ledger);
+                let fs = FrameState::new(&h, &seq, &ledger).unwrap();
+                let go = cancel();
+                decode_frame(fs, &ledger, threads, &h, &seq, Some(&refs), &data, &tiles, &go)
+            };
+            let serial = run(1);
+            for threads in [2, 3, 6, 8] {
+                match (&serial, &run(threads)) {
+                    (Ok(a), Ok(b)) => assert_same_state(a, b),
+                    (Err(a), Err(b)) => assert_eq!(a, b),
+                    _ => panic!("serial and {threads} threads differ in Ok or Err"),
+                }
+            }
+            if let Ok(fs) = &serial {
+                decoded += 1;
+                inter += fs.ref_frames0.iter().filter(|&&r| r > INTRA_FRAME as i8).count();
+                // A frame whose blocks took segment ids other than 0.
+                segmented += usize::from(fs.segment_ids.iter().any(|&s| s > 0));
+            }
+        }
+        // Random tile data is mostly valid syntax; this guards against comparing nothing.
+        assert!(decoded > 0 && inter > 0 && segmented > 0);
+    }
+
+    /// The motion field stage (7.9) of a frame without `use_ref_frame_mvs` does nothing: it
+    /// reads no reference and leaves the kept field as it is.
+    #[cfg(feature = "unstable-inter")]
+    #[test]
+    fn motion_field_stage_without_use_ref_frame_mvs_does_nothing() {
+        let seq = inter_sequence_header();
+        let ledger = Arc::new(Ledger::default());
+        ledger.reset(64 << 20, 0).unwrap();
+        let (mut h, _, _, _) = inter_tiles(1, &ledger);
+        h.use_ref_frame_mvs = false;
+        // References without a motion field, which a projection refuses.
+        let refs = RefSnapshot {
+            info: std::array::from_fn(|_| RefInfo {
+                ref_mi_rows: h.mi_rows,
+                ref_mi_cols: h.mi_cols,
+                ref_frame_type: INTER_FRAME,
+                ..RefInfo::default()
+            }),
+            frames: std::array::from_fn(|_| Arc::default()),
+        };
+        let mut fs = FrameState::new(&h, &seq, &ledger).unwrap();
+        assert_eq!(motion_field(&mut fs, &h, &seq, &refs, &cancel()), Ok(()));
+        assert!(fs.motion_field.is_none());
+        let kept = Arc::new(crate::frame::Booked::zeroed(7, &ledger).unwrap());
+        fs.motion_field = Some(kept.clone());
+        assert_eq!(motion_field(&mut fs, &h, &seq, &refs, &cancel()), Ok(()));
+        assert!(Arc::ptr_eq(fs.motion_field.as_ref().unwrap(), &kept));
+        assert_eq!(kept.v, [[0; 2]; 7]);
+        // With use_ref_frame_mvs the same references are refused.
+        h.use_ref_frame_mvs = true;
+        assert!(matches!(
+            motion_field(&mut fs, &h, &seq, &refs, &cancel()),
+            Err(Error::Invalid(_))
+        ));
     }
 
     /// What a frame of several tiles leaves booked (its state, without the pool) is the same at

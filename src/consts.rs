@@ -576,6 +576,19 @@ pub const NEW_NEARMV: usize = 23;
 pub const GLOBAL_GLOBALMV: usize = 24;
 pub const NEW_NEWMV: usize = 25;
 
+// `comp_mode` and `comp_ref_type` (ref frames semantics).
+pub const SINGLE_REFERENCE: usize = 0;
+pub const COMPOUND_REFERENCE: usize = 1;
+pub const UNIDIR_COMP_REFERENCE: usize = 0;
+pub const BIDIR_COMP_REFERENCE: usize = 1;
+
+// `compound_type` (compound type semantics).
+pub const COMPOUND_WEDGE: usize = 0;
+pub const COMPOUND_DIFFWTD: usize = 1;
+pub const COMPOUND_AVERAGE: usize = 2;
+pub const COMPOUND_INTRA: usize = 3;
+pub const COMPOUND_DISTANCE: usize = 4;
+
 // Filter intra modes (6.10.23).
 pub const FILTER_DC_PRED: usize = 0;
 pub const FILTER_V_PRED: usize = 1;

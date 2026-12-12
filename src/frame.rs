@@ -199,6 +199,10 @@ impl Booked<MvField> {
 /// `SegmentIds` of a whole frame, one per mode info unit.
 pub(crate) type SegmentMap = Booked<Vec<u8>>;
 
+/// `MotionFieldMvs` of a whole frame (see [`FrameState::motion_field`]).
+#[cfg(feature = "unstable-inter")]
+pub(crate) type MotionField = Booked<Vec<[i16; 2]>>;
+
 /// What an inter frame inherits from a reference slot beyond the slot's `RefInfo` and planes.
 #[derive(Debug, Default)]
 pub(crate) struct Saved {
@@ -266,8 +270,14 @@ const LR_UNSET: u8 = 255;
 /// own coordinates: `mi_rows`, `mi_cols`, the arrays and the planes are the tile's, its origin
 /// in the frame is `mi_row0` / `mi_col0`, and the tile decode runs on it unchanged (tile row 0,
 /// tile column 0 of its own `mi_row_starts` / `mi_col_starts`). Tiles start on superblock
-/// boundaries and read nothing outside themselves, so this is the same decode as on the frame
-/// state; [`FrameState::merge_tile`] copies the result into the frame state.
+/// boundaries and read nothing of the frame being decoded outside themselves, so the neighbour
+/// scans, `is_inside`, the parities and the tile's own arrays and samples are the same in tile
+/// coordinates. What an inter frame takes from the position in the frame is not: the MV clamps,
+/// the global MVs, the indices into `MotionFieldMvs` and `PrevSegmentIds` (whose stride is the
+/// frame's `MiCols`) use `mi_row0 + row`, `mi_col0 + col` and the `MiRows` and `MiCols` of the
+/// `FrameHeader` (docs/inter-decode.md, section 3.11). `prev_segment_ids` and `motion_field` are
+/// the frame's, shared read only. [`FrameState::merge_tile`] copies the result into the frame
+/// state.
 #[derive(Debug)]
 pub(crate) struct FrameState {
     /// `MiSizes`.
@@ -279,7 +289,7 @@ pub(crate) struct FrameState {
     /// `SegmentIds`.
     pub segment_ids: Vec<u8>,
     /// `PrevSegmentIds` of the whole frame, shared with the slot it comes from; `None` when they
-    /// are all 0, as in every intra frame. Always `None` in a tile state.
+    /// are all 0, as in every intra frame. A tile state shares the frame's.
     pub prev_segment_ids: Option<Arc<SegmentMap>>,
     /// `YModes`.
     pub y_modes: Vec<u8>,
@@ -379,9 +389,13 @@ pub(crate) struct FrameState {
     pub saved: Saved,
     /// `MotionFieldMvs` (spec 7.9) of a frame with `use_ref_frame_mvs`, kept for the next frame
     /// of the same size: `REFS_PER_FRAME` fields of `MiRows >> 1` x `MiCols >> 1`, from
-    /// `LAST_FRAME` on. `None` until such a frame, and in a tile state.
+    /// `LAST_FRAME` on. `None` until such a frame. A tile state shares the frame's, read only.
     #[cfg(feature = "unstable-inter")]
-    pub motion_field: Option<Booked<Vec<[i16; 2]>>>,
+    pub motion_field: Option<Arc<MotionField>>,
+    /// The coding tools the blocks of the frame used, for the census of the syntax pass
+    /// (`crate::inter::TOOLS`, one bit each).
+    #[cfg(feature = "unstable-inter")]
+    pub tools: u16,
     /// Tiles decoded, and those that failed the padding check of the symbol decoder's exit process
     /// (spec 8.2.4), which does not stop the decode.
     pub tile_exits: (u64, u64),
@@ -501,6 +515,8 @@ impl FrameState {
         self.segment_ids.fill(0);
         self.prev_segment_ids = None;
         self.tile_exits = (0, 0);
+        #[cfg(feature = "unstable-inter")]
+        self.tools = 0;
         self.y_modes.fill(0);
         self.uv_modes.fill(0);
         self.ref_frames0.fill(0);
@@ -619,6 +635,8 @@ impl FrameState {
     pub(crate) fn merge_tile(&mut self, t: &FrameState, sb_size: usize) {
         self.tile_exits.0 += t.tile_exits.0;
         self.tile_exits.1 += t.tile_exits.1;
+        #[cfg(feature = "unstable-inter")]
+        self.tools |= t.tools;
         let (r0, c0, rows, cols) = (t.mi_row0, t.mi_col0, t.mi_rows, t.mi_cols);
         let (dst_stride, src_stride) = (self.mi_cols, t.mi_cols);
         let (at, dims) = ((r0, c0), (rows, cols));
@@ -957,6 +975,8 @@ impl FrameState {
             saved: Saved::default(),
             #[cfg(feature = "unstable-inter")]
             motion_field: None,
+            #[cfg(feature = "unstable-inter")]
+            tools: 0,
             tile_exits: (0, 0),
             shape,
         })

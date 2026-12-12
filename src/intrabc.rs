@@ -1,12 +1,13 @@
 //! Intra block copy (spec 5.11.7 `use_intrabc` branch of `intra_frame_mode_info( )`): the motion
 //! vector prediction of `find_mv_stack( 0 )` (7.10.2, the general one of `src/mvpred.rs` with
-//! `RefFrame` equal to `INTRA_FRAME`, `NONE`), `assign_mv( 0 )` (5.11.26) with `read_mv` and
-//! `read_mv_component` (5.11.31, 5.11.32), and `compute_prediction( )` (5.11.33) with the inter
-//! prediction process (7.11.3) for a block predicted from the current frame.
+//! `RefFrame` equal to `INTRA_FRAME`, `NONE`), `assign_mv( 0 )` (5.11.26), and
+//! `compute_prediction( )` (5.11.33) with the inter prediction process (7.11.3) for a block
+//! predicted from the current frame. `read_mv` and `read_mv_component` (5.11.31, 5.11.32) are
+//! the ones of every inter block (`src/inter.rs` has the rest of the inter syntax).
 //!
 //! What an intra frame lets this module leave out of the spec text: `force_integer_mv` is 1 and
-//! `allow_high_precision_mv` is 0, so `read_mv_component` reads no fractional bits, and `Mvs`
-//! and the neighbours' `IsInters` are only set for intrabc blocks.
+//! `allow_high_precision_mv` is 0, so `read_mv_component` reads no fractional bits there, and
+//! `Mvs` and the neighbours' `IsInters` are only set for intrabc blocks.
 
 use crate::consts::*;
 use crate::error::Error;
@@ -16,13 +17,9 @@ use crate::tables::{NUM_4X4_BLOCKS_HIGH, NUM_4X4_BLOCKS_WIDE, SUBSAMPLED_SIZE};
 use crate::tile::TileDecoder;
 
 impl TileDecoder<'_> {
-    /// The `use_intrabc` part of spec 5.11.7: `find_mv_stack( 0 )` then `assign_mv( 0 )`. Sets
-    /// `Mv[ 0 ]` (`self.mv`).
-    ///
-    /// # Errors
-    /// `Invalid` for a vector outside the range of `is_mv_valid( )`.
-    pub(crate) fn intrabc_mode_info(&mut self) -> Result<(), Error> {
-        let st = find_mv_stack(&Block {
+    /// This block, with `RefFrame` (`self.ref_frame`), for the processes of `src/mvpred.rs`.
+    pub(crate) fn block(&self) -> Block<'_> {
+        Block {
             fs: self.fs,
             fh: self.fh,
             rows: self.mi_row_start..self.mi_row_end,
@@ -30,10 +27,19 @@ impl TileDecoder<'_> {
             mi_row: self.mi_row,
             mi_col: self.mi_col,
             mi_size: self.mi_size,
-            ref_frame: [INTRA_FRAME as i8, NONE],
+            ref_frame: self.ref_frame,
             #[cfg(feature = "unstable-inter")]
-            motion_field: &[],
-        });
+            motion_field: self.fs.motion_field.as_ref().map_or(&[][..], |m| m.v.as_slice()),
+        }
+    }
+
+    /// The `use_intrabc` part of spec 5.11.7: `find_mv_stack( 0 )` then `assign_mv( 0 )`. Sets
+    /// `Mv[ 0 ]` (`self.mv`).
+    ///
+    /// # Errors
+    /// `Invalid` for a vector outside the range of `is_mv_valid( )`.
+    pub(crate) fn intrabc_mode_info(&mut self) -> Result<(), Error> {
+        let st = find_mv_stack(&self.block());
         self.assign_mv(&st)
     }
 
@@ -57,47 +63,78 @@ impl TileDecoder<'_> {
                 pred_mv = [-((sb_size4 * MI_SIZE * 8) as i32), 0];
             }
         }
-        self.read_mv(pred_mv)
-    }
-
-    /// Spec 5.11.31 `read_mv( 0 )` with `MvCtx` equal to `MV_INTRABC_CONTEXT`: sets `Mv[ 0 ]`,
-    /// after the range check of the assign mv semantics, before the vector is narrowed to the
-    /// `i16` of `Mvs`.
-    fn read_mv(&mut self, pred_mv: [i32; 2]) -> Result<(), Error> {
-        let mut diff_mv = [0i32; 2];
-        let mv_joint = self
-            .sd
-            .read_cdf(&mut self.cdf.mv_joint_cdf[MV_INTRABC_CONTEXT]);
-        if mv_joint == MV_JOINT_HZVNZ || mv_joint == MV_JOINT_HNZVNZ {
-            diff_mv[0] = self.read_mv_component(0);
-        }
-        if mv_joint == MV_JOINT_HNZVZ || mv_joint == MV_JOINT_HNZVNZ {
-            diff_mv[1] = self.read_mv_component(1);
-        }
-        self.mv = narrow_mv([pred_mv[0] + diff_mv[0], pred_mv[1] + diff_mv[1]])?;
+        self.mv = [self.read_mv(pred_mv)?, [0; 2]];
         Ok(())
     }
 
-    /// Spec 5.11.32 `read_mv_component( comp )`. `force_integer_mv` is 1 (`mv_class0_fr` and
-    /// `mv_fr` are 3, not read) and `allow_high_precision_mv` is 0 (`mv_class0_hp` and `mv_hp`
-    /// are 1, not read) in an intra frame.
-    fn read_mv_component(&mut self, comp: usize) -> i32 {
-        const MV_CTX: usize = MV_INTRABC_CONTEXT;
-        let mv_sign = self.sd.read_cdf(&mut self.cdf.mv_sign_cdf[MV_CTX][comp]) != 0;
-        let mv_class = self.sd.read_cdf(&mut self.cdf.mv_class_cdf[MV_CTX][comp]);
-        let mag = if mv_class == MV_CLASS_0 {
-            let mv_class0_bit =
-                self.sd
-                    .read_cdf(&mut self.cdf.mv_class0_bit_cdf[MV_CTX][comp]) as i32;
-            ((mv_class0_bit << 3) | (3 << 1) | 1) + 1
+    /// Spec 5.11.31 `read_mv( ref )` for the prediction `pred_mv` (`PredMv[ ref ]`), with `MvCtx`
+    /// equal to `MV_INTRABC_CONTEXT` for an intra block copy block, else 0: returns `Mv[ ref ]`,
+    /// after the range check of the assign mv semantics, narrowed to the `i16` of `Mvs`.
+    ///
+    /// # Errors
+    /// `Invalid` for a component outside `(-2^14, 2^14)`.
+    pub(crate) fn read_mv(&mut self, pred_mv: [i32; 2]) -> Result<[i16; 2], Error> {
+        let ctx = if self.use_intrabc {
+            MV_INTRABC_CONTEXT
         } else {
-            let mut d = 0i32;
+            0
+        };
+        let mut diff_mv = [0i32; 2];
+        let mv_joint = self.sd.read_cdf(&mut self.cdf.mv_joint_cdf[ctx]);
+        if mv_joint == MV_JOINT_HZVNZ || mv_joint == MV_JOINT_HNZVNZ {
+            diff_mv[0] = self.read_mv_component(ctx, 0);
+        }
+        if mv_joint == MV_JOINT_HNZVZ || mv_joint == MV_JOINT_HNZVNZ {
+            diff_mv[1] = self.read_mv_component(ctx, 1);
+        }
+        // A difference is below 2^15; the sum saturates, and narrow_mv refuses it.
+        narrow_mv([
+            pred_mv[0].saturating_add(diff_mv[0]),
+            pred_mv[1].saturating_add(diff_mv[1]),
+        ])
+    }
+
+    /// Spec 5.11.32 `read_mv_component( comp )` with `MvCtx` equal to `ctx`. Without
+    /// `force_integer_mv` it reads `mv_class0_fr` or `mv_fr` (else 3), with
+    /// `allow_high_precision_mv` `mv_class0_hp` or `mv_hp` (else 1).
+    fn read_mv_component(&mut self, ctx: usize, comp: usize) -> i32 {
+        let (force_integer_mv, high_precision) =
+            (self.fh.force_integer_mv, self.fh.allow_high_precision_mv);
+        let mv_sign = self.sd.read_cdf(&mut self.cdf.mv_sign_cdf[ctx][comp]) != 0;
+        let mv_class = self.sd.read_cdf(&mut self.cdf.mv_class_cdf[ctx][comp]);
+        let mag = if mv_class == MV_CLASS_0 {
+            let bit = self.sd.read_cdf(&mut self.cdf.mv_class0_bit_cdf[ctx][comp]);
+            let fr = if force_integer_mv {
+                3
+            } else {
+                self.sd
+                    .read_cdf(&mut self.cdf.mv_class0_fr_cdf[ctx][comp][bit & 1])
+            };
+            let hp = if high_precision {
+                self.sd.read_cdf(&mut self.cdf.mv_class0_hp_cdf[ctx][comp])
+            } else {
+                1
+            };
+            (((bit << 3) | (fr << 1) | hp) + 1) as i32
+        } else {
+            let mut d = 0usize;
             for i in 0..mv_class {
-                let mv_bit = self.sd.read_cdf(&mut self.cdf.mv_bit_cdf[MV_CTX][comp][i]) as i32;
+                let mv_bit = self.sd.read_cdf(&mut self.cdf.mv_bit_cdf[ctx][comp][i]);
                 d |= mv_bit << i;
             }
-            let mag = (CLASS0_SIZE as i32) << (mv_class + 2);
-            mag + (((d << 3) | (3 << 1) | 1) + 1)
+            let mag = CLASS0_SIZE << (mv_class + 2);
+            let fr = if force_integer_mv {
+                3
+            } else {
+                self.sd.read_cdf(&mut self.cdf.mv_fr_cdf[ctx][comp])
+            };
+            let hp = if high_precision {
+                self.sd.read_cdf(&mut self.cdf.mv_hp_cdf[ctx][comp])
+            } else {
+                1
+            };
+            // mv_class is at most 10: below 2^15.
+            (mag + ((d << 3) | (fr << 1) | hp) + 1) as i32
         };
         if mv_sign { -mag } else { mag }
     }
@@ -110,6 +147,9 @@ impl TileDecoder<'_> {
     /// whole plane block (`predW`, `predH` are `num4x4W * 4`, `num4x4H * 4`) with the motion
     /// vector of this block (`candRow`, `candCol` are `MiRow`, `MiCol`). For the chroma of a
     /// block narrower than 8 luma samples that is the 4x4 chroma block with this block's vector.
+    ///
+    /// An inter block of an inter frame (hidden feature `unstable-inter`) is not predicted yet:
+    /// each plane block is set to mid-grey (`predict_mid_grey`, `src/inter.rs`).
     ///
     /// # Errors
     /// `Invalid` if the chroma block size is `BLOCK_INVALID` (a 4:2:2 stream the spec forbids).
@@ -129,6 +169,11 @@ impl TileDecoder<'_> {
             let num4x4_h = NUM_4X4_BLOCKS_HIGH[plane_sz];
             let base_x = (self.mi_col >> sub_x) * MI_SIZE;
             let base_y = (self.mi_row >> sub_y) * MI_SIZE;
+            #[cfg(feature = "unstable-inter")]
+            if !self.use_intrabc {
+                self.predict_mid_grey(plane, base_x, base_y, num4x4_w * 4, num4x4_h * 4);
+                continue;
+            }
             self.predict_inter(plane, base_x, base_y, num4x4_w * 4, num4x4_h * 4);
         }
         Ok(())
@@ -151,7 +196,7 @@ impl TileDecoder<'_> {
         let scale = 1i64 << REF_SCALE_SHIFT;
         let half_sample = 1i64 << (SUBPEL_BITS - 1);
         let off = (1i64 << (SCALE_SUBPEL_BITS - SUBPEL_BITS)) / 2;
-        let mv = self.mv;
+        let mv = self.mv[0];
         let orig_x = ((x as i64) << SUBPEL_BITS) + ((2 * i64::from(mv[1])) >> sub_x) + half_sample;
         let orig_y = ((y as i64) << SUBPEL_BITS) + ((2 * i64::from(mv[0])) >> sub_y) + half_sample;
         let base_x = orig_x * scale - (half_sample << REF_SCALE_SHIFT);

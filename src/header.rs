@@ -267,6 +267,8 @@ pub(crate) struct FrameHeader {
     pub gm_type: [usize; TOTAL_REFS_PER_FRAME],
     /// `gm_params[ refFrame ]`, from `LAST_FRAME` on.
     pub gm_params: [[i32; 6]; TOTAL_REFS_PER_FRAME],
+    /// `is_scaled( refFrame )` (read motion mode syntax), from `LAST_FRAME` on.
+    pub ref_scaled: [bool; TOTAL_REFS_PER_FRAME],
 }
 
 /// What the decoder remembers about one reference slot: the header half of the `Ref*` and
@@ -711,7 +713,7 @@ impl FrameHeader {
             self.frame_size(r, seq)?;
             self.render_size(r)?;
         }
-        for idx in self.ref_frame_idx {
+        for (i, idx) in self.ref_frame_idx.into_iter().enumerate() {
             let slot = &refs.slots[idx];
             if 2 * self.frame_width < slot.ref_upscaled_width
                 || 2 * self.frame_height < slot.ref_frame_height
@@ -720,6 +722,15 @@ impl FrameHeader {
             {
                 return Err(Error::Invalid("reference size outside the scale limits"));
             }
+            // xScale and yScale of is_scaled( ); the frame size is at least 1.
+            let scale = |r: u32, f: u32| {
+                let f = u64::from(f.max(1));
+                ((u64::from(r) << REF_SCALE_SHIFT) + f / 2) / f
+            };
+            let no_scale = 1u64 << REF_SCALE_SHIFT;
+            self.ref_scaled[LAST_FRAME + i] = scale(slot.ref_upscaled_width, self.frame_width)
+                != no_scale
+                || scale(slot.ref_frame_height, self.frame_height) != no_scale;
         }
         self.allow_high_precision_mv = !self.force_integer_mv && r.flag()?;
         // read_interpolation_filter() (5.9.10)

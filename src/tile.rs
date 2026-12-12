@@ -1,14 +1,15 @@
-//! Tile and block syntax of an intra frame (`KEY_FRAME` / `INTRA_ONLY_FRAME`), spec 5.11:
+//! Tile and block syntax, spec 5.11, as an intra frame (`KEY_FRAME` / `INTRA_ONLY_FRAME`) has it:
 //! `decode_tile`, `decode_partition`, `decode_block`, `intra_frame_mode_info`, the segment id,
 //! `read_cdef`, the delta q / delta lf syntax, intra modes, CFL alphas, palette mode info and
 //! tokens, filter intra, the transform size, `read_lr` / `read_lr_unit`, with the CDF selection
-//! process of spec 9.3 for each syntax element.
+//! process of spec 9.3 for each syntax element. The mode info of an inter frame
+//! (`inter_frame_mode_info( )`, hidden feature `unstable-inter`) is in `src/inter.rs`.
 //!
 //! The residual (`residual( )`, transform blocks, coefficients, transform type) is not here:
 //! `decode_block` calls `self.residual( )`, which `src/coef.rs` implements as an
 //! `impl TileDecoder<'_>` method. Intra prediction happens per transform block inside it, so
-//! `compute_prediction( )` is only called for an intra block copy block (`src/intrabc.rs`, which
-//! also has the motion vector syntax and prediction of such a block).
+//! `compute_prediction( )` is only called for an inter block (`src/intrabc.rs`, which also has
+//! the motion vector syntax and the prediction of an intra block copy block).
 //!
 //! # Entry point
 //!
@@ -147,9 +148,18 @@ pub(crate) struct TileDecoder<'a> {
     pub color_map_uv: Box<[[u8; 64]; 64]>,
     /// `TxSize`.
     pub tx_size: usize,
-    /// `Mv[ 0 ]` of an intra block copy block, `[ row, col ]` in 1/8 sample units, each within
-    /// (-2^14, 2^14).
-    pub mv: [i16; 2],
+    /// `RefFrame[ 0 ]` and `RefFrame[ 1 ]`.
+    pub ref_frame: [i8; 2],
+    /// `Mv[ list ]` of an inter block, `[ row, col ]` in 1/8 sample units, each within
+    /// (-2^14, 2^14); `Mv[ 1 ]` is 0 for a single reference.
+    pub mv: [[i16; 2]; 2],
+    /// `interp_filter[ dir ]`.
+    pub interp_filter: [u8; 2],
+    pub motion_mode: usize,
+    pub compound_type: usize,
+    pub interintra: bool,
+    pub comp_group_idx: bool,
+    pub compound_idx: bool,
     /// `CurrentQIndex`.
     pub current_q_index: i32,
     /// `DeltaLF[ i ]`.
@@ -551,7 +561,14 @@ impl<'a> TileDecoder<'a> {
             color_map_y: s.color_map_y,
             color_map_uv: s.color_map_uv,
             tx_size: TX_4X4,
-            mv: [0; 2],
+            ref_frame: [INTRA_FRAME as i8, NONE],
+            mv: [[0; 2]; 2],
+            interp_filter: [EIGHTTAP; 2],
+            motion_mode: SIMPLE,
+            compound_type: COMPOUND_AVERAGE,
+            interintra: false,
+            comp_group_idx: false,
+            compound_idx: false,
             current_q_index: i32::from(fh.base_q_idx),
             delta_lf: [0; FRAME_LF_COUNT],
             read_deltas: false,
@@ -796,7 +813,7 @@ impl<'a> TileDecoder<'a> {
         self.sd.read_symbol(&mut tmp) != 0
     }
 
-    /// Spec 5.11.5 `decode_block( r, c, subSize )` for an intra frame.
+    /// Spec 5.11.5 `decode_block( r, c, subSize )`.
     fn decode_block(&mut self, r: usize, c: usize, sub_size: usize) -> Result<(), Error> {
         self.mi_row = r;
         self.mi_col = c;
@@ -822,6 +839,13 @@ impl<'a> TileDecoder<'a> {
             self.avail_u_chroma = false;
             self.avail_l_chroma = false;
         }
+        #[cfg(feature = "unstable-inter")]
+        if self.fh.frame_is_intra {
+            self.intra_frame_mode_info()?;
+        } else {
+            self.inter_frame_mode_info()?;
+        }
+        #[cfg(not(feature = "unstable-inter"))]
         self.intra_frame_mode_info()?;
         self.palette_tokens();
         self.read_block_tx_size();
@@ -840,7 +864,7 @@ impl<'a> TileDecoder<'a> {
             cols,
             self.y_mode as u8,
         );
-        if self.has_chroma {
+        if self.ref_frame[0] == INTRA_FRAME as i8 && self.has_chroma {
             fill_rows(
                 &mut self.fs.uv_modes,
                 mi_cols,
@@ -851,18 +875,19 @@ impl<'a> TileDecoder<'a> {
                 self.uv_mode as u8,
             );
         }
-        fill_rows(
-            &mut self.fs.ref_frames0,
-            mi_cols,
-            r,
-            c,
-            rows,
-            cols,
-            INTRA_FRAME as i8,
-        );
+        let fs = &mut *self.fs;
+        let [ref0, ref1] = self.ref_frame;
+        fill_rows(&mut fs.ref_frames0, mi_cols, r, c, rows, cols, ref0);
+        fill_rows(&mut fs.ref_frames1, mi_cols, r, c, rows, cols, ref1);
         if self.is_inter {
-            let mvs = [self.mv, [0; 2]];
-            fill_rows(&mut self.fs.mvs, mi_cols, r, c, rows, cols, mvs);
+            if !self.use_intrabc {
+                let (g, i) = (self.comp_group_idx, self.compound_idx);
+                fill_rows(&mut fs.comp_group_idxs, mi_cols, r, c, rows, cols, g);
+                fill_rows(&mut fs.compound_idxs, mi_cols, r, c, rows, cols, i);
+            }
+            let f = self.interp_filter;
+            fill_rows(&mut fs.interp_filters, mi_cols, r, c, rows, cols, f);
+            fill_rows(&mut fs.mvs, mi_cols, r, c, rows, cols, self.mv);
             self.compute_prediction()?;
         }
         // compute_prediction( ) is a no-op for an intra block: prediction runs per transform
@@ -870,6 +895,7 @@ impl<'a> TileDecoder<'a> {
         self.residual()?;
         let fs = &mut *self.fs;
         fill_rows(&mut fs.is_inters, mi_cols, r, c, rows, cols, self.is_inter);
+        fill_rows(&mut fs.skip_modes, mi_cols, r, c, rows, cols, self.skip_mode);
         fill_rows(&mut fs.skips, mi_cols, r, c, rows, cols, self.skip);
         fill_rows(
             &mut fs.tx_sizes,
@@ -962,7 +988,7 @@ impl<'a> TileDecoder<'a> {
     }
 
     /// `seg_feature_active( feature )` (spec 5.11.14).
-    fn seg_feature_active(&self, feature: usize) -> bool {
+    pub(crate) fn seg_feature_active(&self, feature: usize) -> bool {
         self.fh.segmentation_enabled && self.fh.feature_enabled[self.segment_id][feature]
     }
 
@@ -981,6 +1007,7 @@ impl<'a> TileDecoder<'a> {
         self.read_delta_qindex();
         self.read_delta_lf();
         self.read_deltas = false;
+        self.ref_frame = [INTRA_FRAME as i8, NONE];
         self.use_intrabc =
             self.fh.allow_intrabc && self.sd.read_cdf(&mut self.cdf.intrabc_cdf) != 0;
         if self.use_intrabc {
@@ -1005,6 +1032,14 @@ impl<'a> TileDecoder<'a> {
         self.y_mode = self
             .sd
             .read_cdf(&mut self.cdf.intra_frame_y_mode_cdf[above_ctx][left_ctx]);
+        self.intra_modes();
+        Ok(())
+    }
+
+    /// What `intra_frame_mode_info( )` (spec 5.11.7) and `intra_block_mode_info( )` (5.11.22)
+    /// read after `YMode`: the angle deltas, the chroma mode and CFL alphas, palette and filter
+    /// intra.
+    pub(crate) fn intra_modes(&mut self) {
         self.intra_angle_info_y();
         if self.has_chroma {
             let (ssx, ssy) = (self.fs.subsampling_x, self.fs.subsampling_y);
@@ -1030,7 +1065,6 @@ impl<'a> TileDecoder<'a> {
             self.palette_mode_info();
         }
         self.filter_intra_mode_info();
-        Ok(())
     }
 
     /// Spec 5.11.8 `intra_segment_id( )`.
@@ -1045,7 +1079,7 @@ impl<'a> TileDecoder<'a> {
     }
 
     /// Spec 5.11.9 `read_segment_id( )`.
-    fn read_segment_id(&mut self) -> Result<(), Error> {
+    pub(crate) fn read_segment_id(&mut self) -> Result<(), Error> {
         let (r, c) = (self.mi_row, self.mi_col);
         let seg = |row: usize, col: usize| i32::from(self.fs.segment_ids[self.mi_idx(row, col)]);
         let prev_ul = if self.avail_u && self.avail_l {
@@ -1084,7 +1118,7 @@ impl<'a> TileDecoder<'a> {
     }
 
     /// Spec 5.11.11 `read_skip( )`.
-    fn read_skip(&mut self) {
+    pub(crate) fn read_skip(&mut self) {
         if self.fh.seg_id_pre_skip && self.seg_feature_active(SEG_LVL_SKIP) {
             self.skip = true;
         } else {
@@ -1100,7 +1134,7 @@ impl<'a> TileDecoder<'a> {
     }
 
     /// Spec 5.11.56 `read_cdef( )`.
-    fn read_cdef(&mut self) {
+    pub(crate) fn read_cdef(&mut self) {
         if self.skip || self.fh.coded_lossless || !self.seq.enable_cdef || self.fh.allow_intrabc {
             return;
         }
@@ -1124,7 +1158,7 @@ impl<'a> TileDecoder<'a> {
     }
 
     /// Spec 5.11.12 `read_delta_qindex( )`.
-    fn read_delta_qindex(&mut self) {
+    pub(crate) fn read_delta_qindex(&mut self) {
         let sb_size = if self.seq.use_128x128_superblock {
             BLOCK_128X128
         } else {
@@ -1150,7 +1184,7 @@ impl<'a> TileDecoder<'a> {
     }
 
     /// Spec 5.11.13 `read_delta_lf( )`.
-    fn read_delta_lf(&mut self) {
+    pub(crate) fn read_delta_lf(&mut self) {
         let sb_size = if self.seq.use_128x128_superblock {
             BLOCK_128X128
         } else {

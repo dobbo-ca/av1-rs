@@ -100,6 +100,8 @@ mod facts;
 mod frame;
 mod grain;
 mod header;
+#[cfg(feature = "unstable-inter")]
+mod inter;
 mod intrabc;
 mod ledger;
 mod lf;
