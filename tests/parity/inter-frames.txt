@@ -1,0 +1,10 @@
+# Format only: no values yet. CI writes the values (`run.sh full` puts inter-frames.txt in the
+# report directory, from the census of the syntax pass, docs/inter-decode.md section 4); they are
+# copied here from a green run, never written by hand.
+# One line per profile 0 stream and AVIF item, in decode order of its coded frames:
+#   step5-output  output frames before the first frame that needs a tool of step 6 or 7
+#   step5-inter   inter frames decoded before that frame
+#   step6-output  output frames before the first frame that needs a tool of step 7
+#   step6-inter   inter frames decoded before that frame
+#   multi-tile-inter  inter frames of several tiles in the whole stream
+# file step5-output step5-inter step6-output step6-inter multi-tile-inter

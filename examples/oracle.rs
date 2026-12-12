@@ -31,7 +31,10 @@
 //!
 //! Built with the hidden feature `unstable-inter` (CI only, docs/parity.md), a stream decode also
 //! writes `<stem>.exits`: `tiles failed`, the tiles of the frames it decoded and how many of them
-//! failed the padding check of the symbol decoder's exit process (spec 8.2.4).
+//! failed the padding check of the symbol decoder's exit process (spec 8.2.4). It decodes the inter
+//! frames of profile 0 with mid-grey prediction, and `<stem>.census` has one line per decoded
+//! frame, in decode order: its tiles and the inter tools its blocks used, `tiles tools` (tools
+//! separated by commas, or `-`; docs/inter-decode.md, section 4).
 //!
 //! With `--info` the decode is replaced by `av1::HeaderReader`, which reads a stream to its end,
 //! inter frames included. `<stem>.info` has one line per frame: `type show W H frameW bitdepth
@@ -331,10 +334,17 @@ fn run_file(
     let mut decoder = Decoder::new(options, *limits);
     let mut frames = Vec::new();
     let mut stopped = None;
+    #[cfg(feature = "unstable-inter")]
+    let mut census = String::new();
     // Groups of `max_threads` units: the frames of a group decode in parallel, and the output of
     // a group stays booked only until the group is done.
     for group in units.chunks(limits.max_threads.max(1)) {
-        match decoder.decode_temporal_units(group, format, &cancel) {
+        let decoded = decoder.decode_temporal_units(group, format, &cancel);
+        #[cfg(feature = "unstable-inter")]
+        for line in decoder.take_census() {
+            let _ = writeln!(census, "{line}");
+        }
+        match decoded {
             Ok(f) => frames.extend(f),
             Err(e) => {
                 frames.extend(decoder.take_frames());
@@ -348,6 +358,7 @@ fn run_file(
     {
         let (tiles, failed) = decoder.tile_exits();
         fs::write(out(&stem, "exits"), format!("{tiles} {failed}\n"))?;
+        fs::write(out(&stem, "census"), census)?;
     }
     match stopped {
         Some(e) => write_err(&stem, &e),

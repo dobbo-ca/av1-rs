@@ -41,10 +41,22 @@ after the last symbol of each tile. av1-rs does not refuse a tile that breaks it
 feature `unstable-inter` (`av1-oracle-inter`, its own target dir), which writes `<stem>.exits`:
 `tiles failed`, the tiles of the frames it decoded and how many of them failed the check. Gate
 `exits`, for every stream and AVIF item that the pixel gate compares: the frames equal those of
-`av1-oracle`, at least one tile was counted, and no tile failed. For a stream with a failed
+`av1-oracle` (for profile 0, the first ones: `av1-oracle-inter` goes on through the inter
+frames), at least one tile was counted, and no tile failed. For a stream with a failed
 tile, the gate runs aomdec on the whole stream (no `--limit`) and says whether it decodes it (a
 bug of av1-rs) or rejects it too. Only a stream that aomdec rejects may become an exception;
 there is none, so the gate has no exception list. `summary.md` has the totals.
+
+## Syntax pass
+
+`av1-oracle-inter` decodes the inter frames of profile 0 with mid-grey prediction
+(docs/inter-decode.md, section 4) and writes `<stem>.census`: per decoded frame, its tiles and the
+inter tools its blocks used. Gate `syntax`, for every profile 0 stream and AVIF item of
+`tests/parity/stream-counts.txt` that the pixel gate compares: no error, as many census lines as
+coded frames, and the same output and reports with `--threads 1` as with default threads. From the
+census and the frame types of `oracle --info`, `run.sh full` writes `inter-frames.txt` in the
+report directory (format in `tests/parity/inter-frames.txt`), and `summary.md` names the first
+stream with an inter frame of several tiles, or says that none has one.
 
 ## Header pass
 
