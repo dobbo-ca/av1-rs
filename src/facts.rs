@@ -188,6 +188,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::consts::*;
     use crate::enc::headers::tile_layout;
+    use crate::frame::UNSTABLE_INTER;
     use crate::seq::tests::BitWriter;
     use crate::{
         EncodeOptions, Encoded, Image, Layout, Options, VideoTiming, choose_level, decode,
@@ -712,8 +713,16 @@ pub(crate) mod tests {
         let p = probe(&stream, Format::Section5, &limits).unwrap();
         assert_eq!((p.frames.len(), p.stopped), (3, None));
         let options = Options::default();
+        // Without unstable-inter the inter frame is refused; with it, profile 0, it decodes.
+        let inter = |err: Option<Error>| {
+            if UNSTABLE_INTER {
+                assert_ne!(err, Some(Error::InterFrame));
+            } else {
+                assert_eq!(err, Some(Error::InterFrame));
+            }
+        };
         let all = decode(&stream, Format::Section5, &options, &limits, &cancel);
-        assert_eq!(all.err(), Some(Error::InterFrame));
+        inter(all.err());
         let all = decode(&alone, Format::Section5, &options, &limits, &cancel);
         assert_eq!(
             all.err(),
@@ -722,7 +731,7 @@ pub(crate) mod tests {
         let mut d = Decoder::new(options.clone(), limits);
         let mut unit = |i: usize| d.decode_temporal_unit(&units[i], Format::Section5, &cancel);
         assert_eq!(unit(0).unwrap().len(), 1);
-        assert_eq!(unit(1).err(), Some(Error::InterFrame));
+        inter(unit(1).err());
         for max_threads in [1, 3] {
             let limits = Limits {
                 max_threads,
@@ -731,8 +740,10 @@ pub(crate) mod tests {
             let mut d = Decoder::new(options.clone(), limits);
             let batch: Vec<&[u8]> = units.iter().map(Vec::as_slice).collect();
             let all = d.decode_temporal_units(&batch, Format::Section5, &cancel);
-            assert_eq!(all.err(), Some(Error::InterFrame));
-            assert_eq!(d.take_frames().len(), 1);
+            inter(all.err());
+            if !UNSTABLE_INTER {
+                assert_eq!(d.take_frames().len(), 1);
+            }
         }
     }
 

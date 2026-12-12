@@ -3594,20 +3594,28 @@ mod tests {
     }
 
     /// The frames before an inter frame are flushed before it is parsed, and with
-    /// `unstable-inter` it is flushed alone. Its refusal leaves what a loop of units leaves.
+    /// `unstable-inter` it is flushed alone. Without the feature it is refused; with it, as a
+    /// profile 0 frame, it decodes. Either way a batch leaves what a loop of units leaves.
     #[test]
     fn an_inter_frame_is_alone_in_its_flush_in_every_header_obu() {
         for units in inter_units() {
             let (want, want_err, want_d) = run_loop(&units, 64 << 20);
-            assert_eq!((want.len(), want_err), (2, Some(Error::InterFrame)));
+            if UNSTABLE_INTER {
+                assert_ne!(want_err, Some(Error::InterFrame));
+            } else {
+                assert_eq!((want.len(), want_err), (2, Some(Error::InterFrame)));
+            }
             for threads in [2, 4, 8] {
                 let (got, err, d) = run_batch(&units, threads, 64 << 20);
                 assert_eq!(got, want, "{threads} threads");
-                assert_eq!(err, Some(Error::InterFrame), "{threads} threads");
+                assert_eq!(err, want_err, "{threads} threads");
                 assert_eq!(d.refs, want_d.refs, "{threads} threads");
                 let mut flushes = vec![vec![KEY_FRAME; 2]];
                 if UNSTABLE_INTER {
                     flushes.push(vec![INTER_FRAME]);
+                    if want_err.is_none() {
+                        flushes.push(vec![KEY_FRAME]);
+                    }
                 }
                 assert_eq!(d.flushes, flushes, "{threads} threads");
             }

@@ -668,3 +668,94 @@ impl TileDecoder<'_> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cdf::CdfContext;
+    use crate::frame::{Booked, FrameState};
+    use crate::header::{FrameHeader, Starts, TileInfo};
+    use crate::ledger::Ledger;
+    use crate::seq::SequenceHeader;
+    use std::sync::Arc;
+
+    /// A 48 x 32 mode info frame of 3 x 2 tiles of 16 x 16.
+    fn header() -> FrameHeader {
+        FrameHeader {
+            frame_width: 192,
+            frame_height: 128,
+            upscaled_width: 192,
+            mi_cols: 48,
+            mi_rows: 32,
+            tile_info: TileInfo {
+                tile_cols: 3,
+                tile_rows: 2,
+                mi_col_starts: Starts::of(&[0, 16, 32, 48]),
+                mi_row_starts: Starts::of(&[0, 16, 32]),
+                ..Default::default()
+            },
+            ..FrameHeader::default()
+        }
+    }
+
+    /// `get_segment_id( )` of a `size` block at `MiRow`, `MiCol` (frame positions) of the
+    /// frame, decoded by the frame state and by the state of tile (`tile_row`, `tile_col`).
+    fn segment_ids(
+        map: &[u8],
+        (tile_row, tile_col): (usize, usize),
+        (row, col, size): (usize, usize, usize),
+    ) -> (usize, usize) {
+        let h = header();
+        let seq = SequenceHeader::parse(&crate::seq::tests::still_sequence_header(), 0).unwrap();
+        let ledger = Arc::new(Ledger::default());
+        ledger.reset(64 << 20, 0).unwrap();
+        let mut prev = Booked::zeroed(map.len(), &ledger).unwrap();
+        prev.v.copy_from_slice(map);
+        let prev = Some(Arc::new(prev));
+        let frame_cdf = CdfContext::new_boxed();
+        let data = [0u8; 8];
+        let mut fs = FrameState::new(&h, &seq, &ledger).unwrap();
+        fs.prev_segment_ids = prev.clone();
+        let mut ts = FrameState::new_tile(&h, &seq, &ledger, tile_row, tile_col).unwrap();
+        ts.prev_segment_ids = prev;
+        let (row0, col0) = (ts.mi_row0, ts.mi_col0);
+        let mut f =
+            TileDecoder::new(&data, tile_row, tile_col, &frame_cdf, &mut fs, &h, &seq).unwrap();
+        (f.mi_row, f.mi_col, f.mi_size) = (row, col, size);
+        let mut t = TileDecoder::new(&data, 0, 0, &frame_cdf, &mut ts, &h, &seq).unwrap();
+        (t.mi_row, t.mi_col, t.mi_size) = (row - row0, col - col0, size);
+        (f.get_segment_id(), t.get_segment_id())
+    }
+
+    /// The tile state of a frame of tiles reads `PrevSegmentIds` at the frame position of the
+    /// block, as the frame state does, and only inside the frame.
+    #[test]
+    fn the_predicted_segment_id_is_read_at_the_frame_position() {
+        let mut x = 0x2545_f491_u32;
+        let map: Vec<u8> = (0..48 * 32)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                (x >> 24) as u8 & 7
+            })
+            .collect();
+        for row in 16..32 {
+            for col in 16..32 {
+                let want = map[row * 48 + col];
+                let got = segment_ids(&map, (1, 1), (row, col, BLOCK_4X4));
+                assert_eq!(got, (usize::from(want), usize::from(want)), "{row}, {col}");
+            }
+        }
+        let cells = [20 * 48 + 20, 20 * 48 + 21, 21 * 48 + 20, 21 * 48 + 21];
+        let want = usize::from(cells.iter().map(|&i| map[i]).min().unwrap_or(7));
+        assert_eq!(segment_ids(&map, (1, 1), (20, 20, BLOCK_8X8)), (want, want));
+        // A 64x64 block at (24, 40) crosses the bottom and right frame edges: only rows 24..32
+        // and columns 40..48 count, not the next rows the stride would wrap into.
+        let mut edge = vec![0; 48 * 32];
+        for row in 24..32 {
+            edge[row * 48 + 40..row * 48 + 48].fill(5);
+        }
+        assert_eq!(segment_ids(&edge, (1, 2), (24, 40, BLOCK_64X64)), (5, 5));
+    }
+}

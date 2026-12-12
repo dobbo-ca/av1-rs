@@ -221,3 +221,63 @@ impl TileDecoder<'_> {
         );
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cdf::CdfContext;
+    use crate::enc::symbol::SymbolEncoder;
+    use crate::frame::FrameState;
+    use crate::header::{FrameHeader, Starts, TileInfo};
+    use crate::ledger::Ledger;
+    use crate::seq::SequenceHeader;
+    use std::sync::Arc;
+
+    /// `read_mv( 0 )` of an intrabc block whose row difference is class 10 with `mv_bit`s
+    /// `bit0`, 1, ..., 1 (so `mag` is 16376 or 16384), on a zero prediction.
+    fn intrabc_row_mv(bit0: usize) -> Result<[i16; 2], Error> {
+        let h = FrameHeader {
+            frame_is_intra: true,
+            allow_intrabc: true,
+            force_integer_mv: true,
+            frame_width: 64,
+            frame_height: 64,
+            upscaled_width: 64,
+            mi_rows: 16,
+            mi_cols: 16,
+            tile_info: TileInfo {
+                tile_cols: 1,
+                tile_rows: 1,
+                mi_col_starts: Starts::of(&[0, 16]),
+                mi_row_starts: Starts::of(&[0, 16]),
+                ..Default::default()
+            },
+            ..FrameHeader::default()
+        };
+        let seq = SequenceHeader::parse(&crate::seq::tests::still_sequence_header(), 0).unwrap();
+        let ledger = Arc::new(Ledger::default());
+        ledger.reset(64 << 20, 0).unwrap();
+        let mut fs = FrameState::new(&h, &seq, &ledger).unwrap();
+        let frame_cdf = CdfContext::new_boxed();
+        let mut c = frame_cdf.init_symbol_cdfs();
+        let ctx = MV_INTRABC_CONTEXT;
+        let mut e = SymbolEncoder::new(false);
+        e.symbol(MV_JOINT_HZVNZ, &mut c.mv_joint_cdf[ctx]);
+        e.symbol(0, &mut c.mv_sign_cdf[ctx][0]);
+        e.symbol(10, &mut c.mv_class_cdf[ctx][0]);
+        for (i, cdf) in c.mv_bit_cdf[ctx][0].iter_mut().enumerate() {
+            e.symbol(if i == 0 { bit0 } else { 1 }, cdf);
+        }
+        let data = e.finish().unwrap();
+        let mut td = TileDecoder::new(&data, 0, 0, &frame_cdf, &mut fs, &h, &seq).unwrap();
+        td.use_intrabc = true;
+        td.read_mv([0, 0])
+    }
+
+    #[test]
+    fn an_intrabc_vector_out_of_range_is_invalid() {
+        assert_eq!(intrabc_row_mv(0), Ok([16376, 0]));
+        let bad = Err(Error::Invalid("motion vector out of range"));
+        assert_eq!(intrabc_row_mv(1), bad);
+    }
+}
