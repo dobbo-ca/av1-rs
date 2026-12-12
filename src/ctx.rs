@@ -22,6 +22,8 @@ use crate::tables::{
     TX_HEIGHT, TX_SIZE_SQR, TX_SIZE_SQR_UP, TX_WIDTH, TX_WIDTH_LOG2,
 };
 use crate::tile::fill_cols;
+#[cfg(feature = "unstable-inter")]
+use std::cmp::Ordering;
 
 /// `Intra_Mode_Context` (spec 9.3, `intra_frame_y_mode`).
 const INTRA_MODE_CONTEXT: [usize; INTRA_MODES] = [0, 1, 2, 3, 4, 4, 4, 4, 3, 0, 1, 2, 0];
@@ -923,6 +925,371 @@ pub(crate) fn set_tx_block_decoded(
     }
 }
 
+/// `Compound_Mode_Ctx_Map` (spec 8.3.2, `compound_mode`).
+#[cfg(feature = "unstable-inter")]
+const COMPOUND_MODE_CTX_MAP: [[usize; COMP_NEWMV_CTXS]; 3] =
+    [[0, 1, 1, 1, 1], [1, 2, 3, 4, 4], [4, 4, 5, 6, 7]];
+
+/// What the CDF selection of the inter syntax reads of the blocks above and to the left (spec
+/// 5.11.18 `inter_frame_mode_info`): `AvailU`, `AvailL`, `AboveRefFrame` and `LeftRefFrame`,
+/// which are `INTRA_FRAME`, `NONE` for a neighbour that is not available.
+#[cfg(feature = "unstable-inter")]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RefNeighbours {
+    pub avail_u: bool,
+    pub avail_l: bool,
+    pub above: [i8; 2],
+    pub left: [i8; 2],
+}
+
+#[cfg(feature = "unstable-inter")]
+impl RefNeighbours {
+    /// The neighbours of the block at (`r`, `c`) of `fs`.
+    pub(crate) fn new(fs: &FrameState, r: usize, c: usize, avail_u: bool, avail_l: bool) -> Self {
+        let at = |i: usize| [fs.ref_frame(i, 0), fs.ref_frame(i, 1)];
+        let none = [INTRA_FRAME as i8, NONE];
+        let above = if avail_u {
+            at(mi_idx(fs, r - 1, c))
+        } else {
+            none
+        };
+        let left = if avail_l {
+            at(mi_idx(fs, r, c - 1))
+        } else {
+            none
+        };
+        RefNeighbours {
+            avail_u,
+            avail_l,
+            above,
+            left,
+        }
+    }
+}
+
+/// `AboveIntra` / `LeftIntra` of the references `refs` of a neighbour.
+#[cfg(feature = "unstable-inter")]
+fn intra(refs: [i8; 2]) -> bool {
+    refs[0] <= INTRA_FRAME as i8
+}
+
+/// `AboveSingle` / `LeftSingle` of the references `refs` of a neighbour.
+#[cfg(feature = "unstable-inter")]
+fn single(refs: [i8; 2]) -> bool {
+    refs[1] <= INTRA_FRAME as i8
+}
+
+/// The `ctx` of `y_mode` (spec 8.3.2).
+#[cfg(feature = "unstable-inter")]
+pub(crate) fn y_mode_ctx(mi_size: usize) -> usize {
+    crate::tables::SIZE_GROUP[mi_size]
+}
+
+/// The `ctx` of `interintra` and `interintra_mode` (spec 8.3.2), for a block of 8x8 or more.
+#[cfg(feature = "unstable-inter")]
+pub(crate) fn interintra_ctx(mi_size: usize) -> usize {
+    crate::tables::SIZE_GROUP[mi_size].saturating_sub(1)
+}
+
+/// The `ctx` of `seg_id_predicted` (spec 8.3.2): `AboveSegPredContext` and
+/// `LeftSegPredContext`, indexed by `MiCol` and `MiRow`.
+#[cfg(feature = "unstable-inter")]
+pub(crate) fn seg_id_predicted_ctx(above: &[u8], left: &[u8], r: usize, c: usize) -> usize {
+    let at = |v: &[u8], i: usize| usize::from(v.get(i).copied().unwrap_or(0));
+    at(left, r) + at(above, c)
+}
+
+/// The `ctx` of `skip_mode` (spec 8.3.2): the skip modes of the block above and to the left.
+#[cfg(feature = "unstable-inter")]
+pub(crate) fn skip_mode_ctx(
+    fs: &FrameState,
+    r: usize,
+    c: usize,
+    avail_u: bool,
+    avail_l: bool,
+) -> usize {
+    let at = |i: usize| usize::from(fs.skip_modes.get(i).is_some_and(|&s| s));
+    let mut ctx = 0;
+    if avail_u {
+        ctx += at(mi_idx(fs, r - 1, c));
+    }
+    if avail_l {
+        ctx += at(mi_idx(fs, r, c - 1));
+    }
+    ctx
+}
+
+/// The `ctx` of `is_inter` (spec 8.3.2).
+#[cfg(feature = "unstable-inter")]
+pub(crate) fn is_inter_ctx(n: &RefNeighbours) -> usize {
+    let (above, left) = (intra(n.above), intra(n.left));
+    if n.avail_u && n.avail_l {
+        if above && left {
+            3
+        } else {
+            usize::from(above || left)
+        }
+    } else if n.avail_u || n.avail_l {
+        2 * usize::from(if n.avail_u { above } else { left })
+    } else {
+        0
+    }
+}
+
+/// The `ctx` of `comp_mode` (spec 8.3.2).
+#[cfg(feature = "unstable-inter")]
+pub(crate) fn comp_mode_ctx(n: &RefNeighbours) -> usize {
+    let backward = |r: i8| (BWDREF_FRAME as i8..=ALTREF_FRAME as i8).contains(&r);
+    let (above_single, left_single) = (single(n.above), single(n.left));
+    let (above_bwd, left_bwd) = (backward(n.above[0]), backward(n.left[0]));
+    if n.avail_u && n.avail_l {
+        if above_single && left_single {
+            usize::from(above_bwd ^ left_bwd)
+        } else if above_single {
+            2 + usize::from(above_bwd || intra(n.above))
+        } else if left_single {
+            2 + usize::from(left_bwd || intra(n.left))
+        } else {
+            4
+        }
+    } else if n.avail_u {
+        if above_single {
+            usize::from(above_bwd)
+        } else {
+            3
+        }
+    } else if n.avail_l {
+        if left_single {
+            usize::from(left_bwd)
+        } else {
+            3
+        }
+    } else {
+        1
+    }
+}
+
+/// The `ctx` of `comp_ref_type` (spec 8.3.2).
+#[cfg(feature = "unstable-inter")]
+pub(crate) fn comp_ref_type_ctx(n: &RefNeighbours) -> usize {
+    const BWD: i8 = BWDREF_FRAME as i8;
+    let samedir = |a: i8, b: i8| (a >= BWD) == (b >= BWD);
+    let (above0, left0) = (n.above[0], n.left[0]);
+    let (above_intra, left_intra) = (intra(n.above), intra(n.left));
+    let above_comp = n.avail_u && !above_intra && !single(n.above);
+    let left_comp = n.avail_l && !left_intra && !single(n.left);
+    let above_uni = above_comp && samedir(above0, n.above[1]);
+    let left_uni = left_comp && samedir(left0, n.left[1]);
+    if n.avail_u && !above_intra && n.avail_l && !left_intra {
+        let same = usize::from(samedir(above0, left0));
+        if !above_comp && !left_comp {
+            1 + 2 * same
+        } else if !above_comp {
+            if left_uni { 3 + same } else { 1 }
+        } else if !left_comp {
+            if above_uni { 3 + same } else { 1 }
+        } else if above_uni && left_uni {
+            3 + usize::from((above0 == BWD) == (left0 == BWD))
+        } else if above_uni || left_uni {
+            2
+        } else {
+            0
+        }
+    } else if n.avail_u && n.avail_l {
+        if above_comp {
+            1 + 2 * usize::from(above_uni)
+        } else if left_comp {
+            1 + 2 * usize::from(left_uni)
+        } else {
+            2
+        }
+    } else if above_comp {
+        4 * usize::from(above_uni)
+    } else if left_comp {
+        4 * usize::from(left_uni)
+    } else {
+        2
+    }
+}
+
+/// `count_refs( frameType )` (spec 8.3.2, `comp_ref`).
+#[cfg(feature = "unstable-inter")]
+fn count_refs(n: &RefNeighbours, frame_type: usize) -> usize {
+    let t = frame_type as i8;
+    let mut c = 0;
+    if n.avail_u {
+        c += n.above.iter().filter(|&&r| r == t).count();
+    }
+    if n.avail_l {
+        c += n.left.iter().filter(|&&r| r == t).count();
+    }
+    c
+}
+
+/// `ref_count_ctx( counts0, counts1 )` (spec 8.3.2, `comp_ref`) of the reference counts of the
+/// frame types `types0` and `types1`.
+#[cfg(feature = "unstable-inter")]
+fn ref_count_ctx(n: &RefNeighbours, types0: &[usize], types1: &[usize]) -> usize {
+    let count = |types: &[usize]| types.iter().map(|&t| count_refs(n, t)).sum::<usize>();
+    match count(types0).cmp(&count(types1)) {
+        Ordering::Less => 0,
+        Ordering::Equal => 1,
+        Ordering::Greater => 2,
+    }
+}
+
+/// The `ctx` of `comp_ref` and `single_ref_p3` (spec 8.3.2).
+#[cfg(feature = "unstable-inter")]
+pub(crate) fn comp_ref_ctx(n: &RefNeighbours) -> usize {
+    ref_count_ctx(n, &[LAST_FRAME, LAST2_FRAME], &[LAST3_FRAME, GOLDEN_FRAME])
+}
+
+/// The `ctx` of `comp_ref_p1` and `single_ref_p4` (spec 8.3.2).
+#[cfg(feature = "unstable-inter")]
+pub(crate) fn comp_ref_p1_ctx(n: &RefNeighbours) -> usize {
+    ref_count_ctx(n, &[LAST_FRAME], &[LAST2_FRAME])
+}
+
+/// The `ctx` of `comp_ref_p2`, `single_ref_p5` and `uni_comp_ref_p2` (spec 8.3.2).
+#[cfg(feature = "unstable-inter")]
+pub(crate) fn comp_ref_p2_ctx(n: &RefNeighbours) -> usize {
+    ref_count_ctx(n, &[LAST3_FRAME], &[GOLDEN_FRAME])
+}
+
+/// The `ctx` of `comp_bwdref` and `single_ref_p2` (spec 8.3.2).
+#[cfg(feature = "unstable-inter")]
+pub(crate) fn comp_bwdref_ctx(n: &RefNeighbours) -> usize {
+    ref_count_ctx(n, &[BWDREF_FRAME, ALTREF2_FRAME], &[ALTREF_FRAME])
+}
+
+/// The `ctx` of `comp_bwdref_p1` and `single_ref_p6` (spec 8.3.2).
+#[cfg(feature = "unstable-inter")]
+pub(crate) fn comp_bwdref_p1_ctx(n: &RefNeighbours) -> usize {
+    ref_count_ctx(n, &[BWDREF_FRAME], &[ALTREF2_FRAME])
+}
+
+/// The `ctx` of `single_ref_p1` and `uni_comp_ref` (spec 8.3.2).
+#[cfg(feature = "unstable-inter")]
+pub(crate) fn single_ref_p1_ctx(n: &RefNeighbours) -> usize {
+    ref_count_ctx(
+        n,
+        &[LAST_FRAME, LAST2_FRAME, LAST3_FRAME, GOLDEN_FRAME],
+        &[BWDREF_FRAME, ALTREF2_FRAME, ALTREF_FRAME],
+    )
+}
+
+/// The `ctx` of `uni_comp_ref_p1` (spec 8.3.2).
+#[cfg(feature = "unstable-inter")]
+pub(crate) fn uni_comp_ref_p1_ctx(n: &RefNeighbours) -> usize {
+    ref_count_ctx(n, &[LAST2_FRAME], &[LAST3_FRAME, GOLDEN_FRAME])
+}
+
+/// The `ctx` of `compound_mode` (spec 8.3.2) from `NewMvContext` and `RefMvContext`.
+#[cfg(feature = "unstable-inter")]
+pub(crate) fn compound_mode_ctx(new_mv_ctx: usize, ref_mv_ctx: usize) -> usize {
+    COMPOUND_MODE_CTX_MAP[(ref_mv_ctx >> 1).min(2)][new_mv_ctx.min(COMP_NEWMV_CTXS - 1)]
+}
+
+/// The `ctx` of `interp_filter[ dir ]` (spec 8.3.2) of the block at (`r`, `c`) with
+/// references `ref_frame`.
+#[cfg(feature = "unstable-inter")]
+pub(crate) fn interp_filter_ctx(
+    fs: &FrameState,
+    n: &RefNeighbours,
+    r: usize,
+    c: usize,
+    ref_frame: [i8; 2],
+    dir: usize,
+) -> usize {
+    // The filter of a neighbour with `RefFrame[ 0 ]` among its references, else 3.
+    let filter = |refs: [i8; 2], i: usize| {
+        if refs.contains(&ref_frame[0]) {
+            fs.interp_filters
+                .get(i)
+                .map_or(3, |f| usize::from(f[dir & 1]))
+        } else {
+            3
+        }
+    };
+    let left = if n.avail_l {
+        filter(n.left, mi_idx(fs, r, c - 1))
+    } else {
+        3
+    };
+    let above = if n.avail_u {
+        filter(n.above, mi_idx(fs, r - 1, c))
+    } else {
+        3
+    };
+    let ty = if left == above {
+        left
+    } else if left == 3 {
+        above
+    } else if above == 3 {
+        left
+    } else {
+        3
+    };
+    ((dir & 1) * 2 + usize::from(ref_frame[1] > INTRA_FRAME as i8)) * 4 + ty
+}
+
+/// The `ctx` of `comp_group_idx` (spec 8.3.2) of the block at (`r`, `c`).
+#[cfg(feature = "unstable-inter")]
+pub(crate) fn comp_group_idx_ctx(fs: &FrameState, n: &RefNeighbours, r: usize, c: usize) -> usize {
+    let at = |i: usize| usize::from(fs.comp_group_idxs.get(i).is_some_and(|&v| v));
+    let mut ctx = 0;
+    if n.avail_u {
+        if !single(n.above) {
+            ctx += at(mi_idx(fs, r - 1, c));
+        } else if n.above[0] == ALTREF_FRAME as i8 {
+            ctx += 3;
+        }
+    }
+    if n.avail_l {
+        if !single(n.left) {
+            ctx += at(mi_idx(fs, r, c - 1));
+        } else if n.left[0] == ALTREF_FRAME as i8 {
+            ctx += 3;
+        }
+    }
+    ctx.min(5)
+}
+
+/// The `ctx` of `compound_idx` (spec 8.3.2) of the block at (`r`, `c`). `fwd` and `bck` are
+/// `get_relative_dist( )` of the order hints of `RefFrame[ 0 ]` and `RefFrame[ 1 ]` and
+/// `OrderHint`.
+#[cfg(feature = "unstable-inter")]
+pub(crate) fn compound_idx_ctx(
+    fs: &FrameState,
+    n: &RefNeighbours,
+    r: usize,
+    c: usize,
+    fwd: i32,
+    bck: i32,
+) -> usize {
+    let at = |i: usize| usize::from(fs.compound_idxs.get(i).is_some_and(|&v| v));
+    let mut ctx = if fwd.unsigned_abs() == bck.unsigned_abs() {
+        3
+    } else {
+        0
+    };
+    if n.avail_u {
+        if !single(n.above) {
+            ctx += at(mi_idx(fs, r - 1, c));
+        } else if n.above[0] == ALTREF_FRAME as i8 {
+            ctx += 1;
+        }
+    }
+    if n.avail_l {
+        if !single(n.left) {
+            ctx += at(mi_idx(fs, r, c - 1));
+        } else if n.left[0] == ALTREF_FRAME as i8 {
+            ctx += 1;
+        }
+    }
+    ctx
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1190,5 +1557,193 @@ mod tests {
                 want
             );
         }
+    }
+}
+
+#[cfg(all(test, feature = "unstable-inter"))]
+mod inter_tests {
+    use super::*;
+    use crate::header::FrameHeader;
+    use crate::ledger::Ledger;
+    use crate::seq::SequenceHeader;
+    use std::sync::Arc;
+
+    const L: i8 = LAST_FRAME as i8;
+    const L2: i8 = LAST2_FRAME as i8;
+    const G: i8 = GOLDEN_FRAME as i8;
+    const B: i8 = BWDREF_FRAME as i8;
+    const A: i8 = ALTREF_FRAME as i8;
+    const INTRA: [i8; 2] = [INTRA_FRAME as i8, NONE];
+
+    /// Neighbours with references `above` and `left`; `None` for one that is not available.
+    fn nb(above: Option<[i8; 2]>, left: Option<[i8; 2]>) -> RefNeighbours {
+        RefNeighbours {
+            avail_u: above.is_some(),
+            avail_l: left.is_some(),
+            above: above.unwrap_or(INTRA),
+            left: left.unwrap_or(INTRA),
+        }
+    }
+
+    /// The state of an 8x8 mode info inter frame.
+    fn state() -> FrameState {
+        let h = FrameHeader {
+            frame_width: 32,
+            frame_height: 32,
+            upscaled_width: 32,
+            mi_rows: 8,
+            mi_cols: 8,
+            ..FrameHeader::default()
+        };
+        let seq = SequenceHeader::parse(&crate::seq::tests::still_sequence_header(), 0).unwrap();
+        let ledger = Arc::new(Ledger::default());
+        ledger.reset(64 << 20, 0).unwrap();
+        FrameState::new(&h, &seq, &ledger).unwrap()
+    }
+
+    /// Sets `RefFrames` at mode info index `i`.
+    fn set_refs(fs: &mut FrameState, i: usize, refs: [i8; 2]) {
+        fs.ref_frames0[i] = refs[0];
+        fs.ref_frames1[i] = refs[1];
+    }
+
+    /// The block at (2, 2): the block above is at index 10, the block on the left at 17.
+    #[test]
+    fn neighbours_read_both_references_or_default_to_intra() {
+        let mut fs = state();
+        set_refs(&mut fs, 10, [L, A]);
+        set_refs(&mut fs, 17, [G, NONE]);
+        let n = RefNeighbours::new(&fs, 2, 2, true, true);
+        assert_eq!((n.above, n.left), ([L, A], [G, NONE]));
+        let n = RefNeighbours::new(&fs, 2, 2, false, false);
+        assert_eq!((n.above, n.left), (INTRA, INTRA));
+    }
+
+    #[test]
+    fn is_inter_ctx_counts_intra_neighbours() {
+        let inter = Some([L, NONE]);
+        assert_eq!(is_inter_ctx(&nb(Some(INTRA), Some(INTRA))), 3);
+        assert_eq!(is_inter_ctx(&nb(Some(INTRA), inter)), 1);
+        assert_eq!(is_inter_ctx(&nb(inter, inter)), 0);
+        assert_eq!(is_inter_ctx(&nb(Some(INTRA), None)), 2);
+        assert_eq!(is_inter_ctx(&nb(None, inter)), 0);
+        assert_eq!(is_inter_ctx(&nb(None, None)), 0);
+    }
+
+    #[test]
+    fn comp_mode_ctx_cases() {
+        let (last, alt, comp) = (Some([L, NONE]), Some([A, NONE]), Some([L, A]));
+        assert_eq!(comp_mode_ctx(&nb(last, alt)), 1);
+        assert_eq!(comp_mode_ctx(&nb(last, last)), 0);
+        assert_eq!(comp_mode_ctx(&nb(Some([B, NONE]), comp)), 3);
+        assert_eq!(comp_mode_ctx(&nb(last, comp)), 2);
+        assert_eq!(comp_mode_ctx(&nb(Some(INTRA), comp)), 3);
+        assert_eq!(comp_mode_ctx(&nb(comp, last)), 2);
+        assert_eq!(comp_mode_ctx(&nb(comp, comp)), 4);
+        assert_eq!(comp_mode_ctx(&nb(alt, None)), 1);
+        assert_eq!(comp_mode_ctx(&nb(None, comp)), 3);
+        assert_eq!(comp_mode_ctx(&nb(None, None)), 1);
+    }
+
+    #[test]
+    fn comp_ref_type_ctx_cases() {
+        let (uni_fwd, uni_bwd, bi) = (Some([L, L2]), Some([B, A]), Some([L, A]));
+        let (last, alt) = (Some([L, NONE]), Some([A, NONE]));
+        assert_eq!(comp_ref_type_ctx(&nb(None, None)), 2);
+        assert_eq!(comp_ref_type_ctx(&nb(uni_fwd, None)), 4);
+        assert_eq!(comp_ref_type_ctx(&nb(bi, None)), 0);
+        assert_eq!(comp_ref_type_ctx(&nb(last, alt)), 1);
+        assert_eq!(comp_ref_type_ctx(&nb(last, last)), 3);
+        assert_eq!(comp_ref_type_ctx(&nb(uni_bwd, alt)), 4);
+        assert_eq!(comp_ref_type_ctx(&nb(bi, alt)), 1);
+        assert_eq!(comp_ref_type_ctx(&nb(uni_bwd, uni_fwd)), 3);
+        assert_eq!(comp_ref_type_ctx(&nb(uni_fwd, uni_fwd)), 4);
+        assert_eq!(comp_ref_type_ctx(&nb(uni_fwd, bi)), 2);
+        assert_eq!(comp_ref_type_ctx(&nb(bi, bi)), 0);
+        assert_eq!(comp_ref_type_ctx(&nb(Some(INTRA), uni_fwd)), 3);
+        assert_eq!(comp_ref_type_ctx(&nb(Some(INTRA), last)), 2);
+    }
+
+    /// Above `LAST_FRAME` and `BWDREF_FRAME`, left `GOLDEN_FRAME`: the reference counts are 1
+    /// for those three and 0 for the others.
+    #[test]
+    fn reference_count_contexts() {
+        let n = nb(Some([L, B]), Some([G, NONE]));
+        assert_eq!(comp_ref_ctx(&n), 1);
+        assert_eq!(comp_ref_p1_ctx(&n), 2);
+        assert_eq!(comp_ref_p2_ctx(&n), 0);
+        assert_eq!(comp_bwdref_ctx(&n), 2);
+        assert_eq!(comp_bwdref_p1_ctx(&n), 2);
+        assert_eq!(single_ref_p1_ctx(&n), 2);
+        assert_eq!(uni_comp_ref_p1_ctx(&n), 0);
+        // A neighbour that is not available counts nothing, whatever its references.
+        let n = RefNeighbours {
+            avail_l: false,
+            ..n
+        };
+        assert_eq!(comp_ref_p2_ctx(&n), 1);
+    }
+
+    #[test]
+    fn skip_mode_ctx_adds_available_neighbours() {
+        let mut fs = state();
+        fs.skip_modes[10] = true;
+        fs.skip_modes[17] = true;
+        assert_eq!(skip_mode_ctx(&fs, 2, 2, true, true), 2);
+        assert_eq!(skip_mode_ctx(&fs, 2, 2, true, false), 1);
+        assert_eq!(skip_mode_ctx(&fs, 2, 2, false, false), 0);
+    }
+
+    #[test]
+    fn comp_group_and_compound_idx_ctx() {
+        let mut fs = state();
+        set_refs(&mut fs, 10, [L, A]);
+        set_refs(&mut fs, 17, [A, NONE]);
+        fs.comp_group_idxs[10] = true;
+        fs.compound_idxs[10] = true;
+        let n = RefNeighbours::new(&fs, 2, 2, true, true);
+        assert_eq!(comp_group_idx_ctx(&fs, &n, 2, 2), 4);
+        assert_eq!(compound_idx_ctx(&fs, &n, 2, 2, -2, 2), 5);
+        assert_eq!(compound_idx_ctx(&fs, &n, 2, 2, 1, 3), 2);
+        set_refs(&mut fs, 10, [A, NONE]);
+        let n = RefNeighbours::new(&fs, 2, 2, true, true);
+        assert_eq!(comp_group_idx_ctx(&fs, &n, 2, 2), 5);
+        let n = RefNeighbours::new(&fs, 2, 2, false, false);
+        assert_eq!(comp_group_idx_ctx(&fs, &n, 2, 2), 0);
+    }
+
+    #[test]
+    fn interp_filter_ctx_cases() {
+        let mut fs = state();
+        set_refs(&mut fs, 10, [G, L]);
+        set_refs(&mut fs, 17, [L, NONE]);
+        fs.interp_filters[10] = [2, 0];
+        fs.interp_filters[17] = [1, 2];
+        let n = RefNeighbours::new(&fs, 2, 2, true, true);
+        // Left 1, above 2: they differ, so 3.
+        assert_eq!(interp_filter_ctx(&fs, &n, 2, 2, [L, NONE], 0), 3);
+        // Compound, direction 1: (2 + 1) * 4, then left 2, above 0.
+        assert_eq!(interp_filter_ctx(&fs, &n, 2, 2, [L, A], 1), 15);
+        // Only the block above uses GOLDEN_FRAME: its filter, 2.
+        assert_eq!(interp_filter_ctx(&fs, &n, 2, 2, [G, NONE], 0), 2);
+        set_refs(&mut fs, 10, [G, NONE]);
+        let n = RefNeighbours::new(&fs, 2, 2, true, true);
+        assert_eq!(interp_filter_ctx(&fs, &n, 2, 2, [L, NONE], 0), 1);
+        let n = RefNeighbours::new(&fs, 2, 2, false, false);
+        assert_eq!(interp_filter_ctx(&fs, &n, 2, 2, [L, NONE], 0), 3);
+    }
+
+    #[test]
+    fn size_and_map_contexts() {
+        assert_eq!(compound_mode_ctx(0, 0), 0);
+        assert_eq!(compound_mode_ctx(9, 5), 7);
+        assert_eq!(compound_mode_ctx(9, 2), 4);
+        assert_eq!(compound_mode_ctx(2, 4), 5);
+        assert_eq!(seg_id_predicted_ctx(&[0, 1, 0], &[1, 0], 0, 1), 2);
+        assert_eq!(seg_id_predicted_ctx(&[0, 1, 0], &[1, 0], 1, 0), 0);
+        assert_eq!(y_mode_ctx(BLOCK_64X64), 3);
+        assert_eq!(y_mode_ctx(BLOCK_8X8), 1);
+        assert_eq!(interintra_ctx(BLOCK_8X8), 0);
+        assert_eq!(interintra_ctx(BLOCK_32X32), 2);
     }
 }

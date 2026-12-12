@@ -2,7 +2,8 @@
 //!
 //! Every row holds the cumulative values in the spec's representation, ending in 32768 and then
 //! the adaptation counter 0, so a row for N symbols has N + 1 entries.
-//! Only the tables intra frames (including intra block copy) use are present.
+//! Every table of the section is present; those after `Default_Skip_Cdf` are used by inter
+//! frames only.
 
 #![allow(dead_code)]
 
@@ -5011,3 +5012,504 @@ pub(crate) static DEFAULT_COEFF_BR_CDF: [[[[[u16; 5]; 21]; 2]; 5]; 4] = [
 /// Spec section 10, `Default_Skip_Cdf`.
 pub(crate) static DEFAULT_SKIP_CDF: [[u16; 3]; 3] =
     [[31671, 32768, 0], [16515, 32768, 0], [4576, 32768, 0]];
+
+/// Spec section 10, `Default_Y_Mode_Cdf`.
+pub(crate) static DEFAULT_Y_MODE_CDF: [[u16; 14]; 4] = [
+    [
+        22801, 23489, 24293, 24756, 25601, 26123, 26606, 27418, 27945, 29228, 29685, 30349, 32768,
+        0,
+    ],
+    [
+        18673, 19845, 22631, 23318, 23950, 24649, 25527, 27364, 28152, 29701, 29984, 30852, 32768,
+        0,
+    ],
+    [
+        19770, 20979, 23396, 23939, 24241, 24654, 25136, 27073, 27830, 29360, 29730, 30659, 32768,
+        0,
+    ],
+    [
+        20155, 21301, 22838, 23178, 23261, 23533, 23703, 24804, 25352, 26575, 27016, 28049, 32768,
+        0,
+    ],
+];
+
+/// Spec section 10, `Default_Segment_Id_Predicted_Cdf`.
+pub(crate) static DEFAULT_SEGMENT_ID_PREDICTED_CDF: [[u16; 3]; 3] = [
+    [128 * 128, 32768, 0],
+    [128 * 128, 32768, 0],
+    [128 * 128, 32768, 0],
+];
+
+/// Spec section 10, `Default_New_Mv_Cdf`.
+pub(crate) static DEFAULT_NEW_MV_CDF: [[u16; 3]; 6] = [
+    [24035, 32768, 0],
+    [16630, 32768, 0],
+    [15339, 32768, 0],
+    [8386, 32768, 0],
+    [12222, 32768, 0],
+    [4676, 32768, 0],
+];
+
+/// Spec section 10, `Default_Zero_Mv_Cdf`.
+pub(crate) static DEFAULT_ZERO_MV_CDF: [[u16; 3]; 2] = [[2175, 32768, 0], [1054, 32768, 0]];
+
+/// Spec section 10, `Default_Ref_Mv_Cdf`.
+pub(crate) static DEFAULT_REF_MV_CDF: [[u16; 3]; 6] = [
+    [23974, 32768, 0],
+    [24188, 32768, 0],
+    [17848, 32768, 0],
+    [28622, 32768, 0],
+    [24312, 32768, 0],
+    [19923, 32768, 0],
+];
+
+/// Spec section 10, `Default_Drl_Mode_Cdf`.
+pub(crate) static DEFAULT_DRL_MODE_CDF: [[u16; 3]; 3] =
+    [[13104, 32768, 0], [24560, 32768, 0], [18945, 32768, 0]];
+
+/// Spec section 10, `Default_Is_Inter_Cdf`.
+pub(crate) static DEFAULT_IS_INTER_CDF: [[u16; 3]; 4] = [
+    [806, 32768, 0],
+    [16662, 32768, 0],
+    [20186, 32768, 0],
+    [26538, 32768, 0],
+];
+
+/// Spec section 10, `Default_Comp_Mode_Cdf`.
+pub(crate) static DEFAULT_COMP_MODE_CDF: [[u16; 3]; 5] = [
+    [26828, 32768, 0],
+    [24035, 32768, 0],
+    [12031, 32768, 0],
+    [10640, 32768, 0],
+    [2901, 32768, 0],
+];
+
+/// Spec section 10, `Default_Skip_Mode_Cdf`.
+pub(crate) static DEFAULT_SKIP_MODE_CDF: [[u16; 3]; 3] =
+    [[32621, 32768, 0], [20708, 32768, 0], [8127, 32768, 0]];
+
+/// Spec section 10, `Default_Comp_Ref_Cdf`.
+pub(crate) static DEFAULT_COMP_REF_CDF: [[[u16; 3]; 3]; 3] = [
+    [[4946, 32768, 0], [9468, 32768, 0], [1503, 32768, 0]],
+    [[19891, 32768, 0], [22441, 32768, 0], [15160, 32768, 0]],
+    [[30731, 32768, 0], [31059, 32768, 0], [27544, 32768, 0]],
+];
+
+/// Spec section 10, `Default_Comp_Bwd_Ref_Cdf`.
+pub(crate) static DEFAULT_COMP_BWD_REF_CDF: [[[u16; 3]; 2]; 3] = [
+    [[2235, 32768, 0], [1423, 32768, 0]],
+    [[17182, 32768, 0], [15175, 32768, 0]],
+    [[30606, 32768, 0], [30489, 32768, 0]],
+];
+
+/// Spec section 10, `Default_Single_Ref_Cdf`.
+pub(crate) static DEFAULT_SINGLE_REF_CDF: [[[u16; 3]; 6]; 3] = [
+    [
+        [4897, 32768, 0],
+        [1555, 32768, 0],
+        [4236, 32768, 0],
+        [8650, 32768, 0],
+        [904, 32768, 0],
+        [1444, 32768, 0],
+    ],
+    [
+        [16973, 32768, 0],
+        [16751, 32768, 0],
+        [19647, 32768, 0],
+        [24773, 32768, 0],
+        [11014, 32768, 0],
+        [15087, 32768, 0],
+    ],
+    [
+        [29744, 32768, 0],
+        [30279, 32768, 0],
+        [31194, 32768, 0],
+        [31895, 32768, 0],
+        [26875, 32768, 0],
+        [30304, 32768, 0],
+    ],
+];
+
+/// Spec section 10, `Default_Compound_Mode_Cdf`.
+pub(crate) static DEFAULT_COMPOUND_MODE_CDF: [[u16; 9]; 8] = [
+    [7760, 13823, 15808, 17641, 19156, 20666, 26891, 32768, 0],
+    [10730, 19452, 21145, 22749, 24039, 25131, 28724, 32768, 0],
+    [10664, 20221, 21588, 22906, 24295, 25387, 28436, 32768, 0],
+    [13298, 16984, 20471, 24182, 25067, 25736, 26422, 32768, 0],
+    [18904, 23325, 25242, 27432, 27898, 28258, 30758, 32768, 0],
+    [10725, 17454, 20124, 22820, 24195, 25168, 26046, 32768, 0],
+    [17125, 24273, 25814, 27492, 28214, 28704, 30592, 32768, 0],
+    [13046, 23214, 24505, 25942, 27435, 28442, 29330, 32768, 0],
+];
+
+/// Spec section 10, `Default_Interp_Filter_Cdf`.
+pub(crate) static DEFAULT_INTERP_FILTER_CDF: [[u16; 4]; 16] = [
+    [31935, 32720, 32768, 0],
+    [5568, 32719, 32768, 0],
+    [422, 2938, 32768, 0],
+    [28244, 32608, 32768, 0],
+    [31206, 31953, 32768, 0],
+    [4862, 32121, 32768, 0],
+    [770, 1152, 32768, 0],
+    [20889, 25637, 32768, 0],
+    [31910, 32724, 32768, 0],
+    [4120, 32712, 32768, 0],
+    [305, 2247, 32768, 0],
+    [27403, 32636, 32768, 0],
+    [31022, 32009, 32768, 0],
+    [2963, 32093, 32768, 0],
+    [601, 943, 32768, 0],
+    [14969, 21398, 32768, 0],
+];
+
+/// Spec section 10, `Default_Motion_Mode_Cdf`.
+pub(crate) static DEFAULT_MOTION_MODE_CDF: [[u16; 4]; 22] = [
+    [10923, 21845, 32768, 0],
+    [10923, 21845, 32768, 0],
+    [10923, 21845, 32768, 0],
+    [7651, 24760, 32768, 0],
+    [4738, 24765, 32768, 0],
+    [5391, 25528, 32768, 0],
+    [19419, 26810, 32768, 0],
+    [5123, 23606, 32768, 0],
+    [11606, 24308, 32768, 0],
+    [26260, 29116, 32768, 0],
+    [20360, 28062, 32768, 0],
+    [21679, 26830, 32768, 0],
+    [29516, 30701, 32768, 0],
+    [28898, 30397, 32768, 0],
+    [30878, 31335, 32768, 0],
+    [32507, 32558, 32768, 0],
+    [10923, 21845, 32768, 0],
+    [10923, 21845, 32768, 0],
+    [28799, 31390, 32768, 0],
+    [26431, 30774, 32768, 0],
+    [28973, 31594, 32768, 0],
+    [29742, 31203, 32768, 0],
+];
+
+/// Spec section 10, `Default_Compound_Idx_Cdf`.
+pub(crate) static DEFAULT_COMPOUND_IDX_CDF: [[u16; 3]; 6] = [
+    [18244, 32768, 0],
+    [12865, 32768, 0],
+    [7053, 32768, 0],
+    [13259, 32768, 0],
+    [9334, 32768, 0],
+    [4644, 32768, 0],
+];
+
+/// Spec section 10, `Default_Comp_Group_Idx_Cdf`.
+pub(crate) static DEFAULT_COMP_GROUP_IDX_CDF: [[u16; 3]; 6] = [
+    [26607, 32768, 0],
+    [22891, 32768, 0],
+    [18840, 32768, 0],
+    [24594, 32768, 0],
+    [19934, 32768, 0],
+    [22674, 32768, 0],
+];
+
+/// Spec section 10, `Default_Compound_Type_Cdf`.
+pub(crate) static DEFAULT_COMPOUND_TYPE_CDF: [[u16; 3]; 22] = [
+    [16384, 32768, 0],
+    [16384, 32768, 0],
+    [16384, 32768, 0],
+    [23431, 32768, 0],
+    [13171, 32768, 0],
+    [11470, 32768, 0],
+    [9770, 32768, 0],
+    [9100, 32768, 0],
+    [8233, 32768, 0],
+    [6172, 32768, 0],
+    [16384, 32768, 0],
+    [16384, 32768, 0],
+    [16384, 32768, 0],
+    [16384, 32768, 0],
+    [16384, 32768, 0],
+    [16384, 32768, 0],
+    [16384, 32768, 0],
+    [16384, 32768, 0],
+    [11820, 32768, 0],
+    [7701, 32768, 0],
+    [16384, 32768, 0],
+    [16384, 32768, 0],
+];
+
+/// Spec section 10, `Default_Inter_Intra_Cdf`.
+pub(crate) static DEFAULT_INTER_INTRA_CDF: [[u16; 3]; 3] =
+    [[26887, 32768, 0], [27597, 32768, 0], [30237, 32768, 0]];
+
+/// Spec section 10, `Default_Inter_Intra_Mode_Cdf`.
+pub(crate) static DEFAULT_INTER_INTRA_MODE_CDF: [[u16; 5]; 3] = [
+    [1875, 11082, 27332, 32768, 0],
+    [2473, 9996, 26388, 32768, 0],
+    [4238, 11537, 25926, 32768, 0],
+];
+
+/// Spec section 10, `Default_Wedge_Index_Cdf`.
+pub(crate) static DEFAULT_WEDGE_INDEX_CDF: [[u16; 17]; 22] = [
+    [
+        2048, 4096, 6144, 8192, 10240, 12288, 14336, 16384, 18432, 20480, 22528, 24576, 26624,
+        28672, 30720, 32768, 0,
+    ],
+    [
+        2048, 4096, 6144, 8192, 10240, 12288, 14336, 16384, 18432, 20480, 22528, 24576, 26624,
+        28672, 30720, 32768, 0,
+    ],
+    [
+        2048, 4096, 6144, 8192, 10240, 12288, 14336, 16384, 18432, 20480, 22528, 24576, 26624,
+        28672, 30720, 32768, 0,
+    ],
+    [
+        2438, 4440, 6599, 8663, 11005, 12874, 15751, 18094, 20359, 22362, 24127, 25702, 27752,
+        29450, 31171, 32768, 0,
+    ],
+    [
+        806, 3266, 6005, 6738, 7218, 7367, 7771, 14588, 16323, 17367, 18452, 19422, 22839, 26127,
+        29629, 32768, 0,
+    ],
+    [
+        2779, 3738, 4683, 7213, 7775, 8017, 8655, 14357, 17939, 21332, 24520, 27470, 29456, 30529,
+        31656, 32768, 0,
+    ],
+    [
+        1684, 3625, 5675, 7108, 9302, 11274, 14429, 17144, 19163, 20961, 22884, 24471, 26719, 28714,
+        30877, 32768, 0,
+    ],
+    [
+        1142, 3491, 6277, 7314, 8089, 8355, 9023, 13624, 15369, 16730, 18114, 19313, 22521, 26012,
+        29550, 32768, 0,
+    ],
+    [
+        2742, 4195, 5727, 8035, 8980, 9336, 10146, 14124, 17270, 20533, 23434, 25972, 27944, 29570,
+        31416, 32768, 0,
+    ],
+    [
+        1727, 3948, 6101, 7796, 9841, 12344, 15766, 18944, 20638, 22038, 23963, 25311, 26988, 28766,
+        31012, 32768, 0,
+    ],
+    [
+        2048, 4096, 6144, 8192, 10240, 12288, 14336, 16384, 18432, 20480, 22528, 24576, 26624,
+        28672, 30720, 32768, 0,
+    ],
+    [
+        2048, 4096, 6144, 8192, 10240, 12288, 14336, 16384, 18432, 20480, 22528, 24576, 26624,
+        28672, 30720, 32768, 0,
+    ],
+    [
+        2048, 4096, 6144, 8192, 10240, 12288, 14336, 16384, 18432, 20480, 22528, 24576, 26624,
+        28672, 30720, 32768, 0,
+    ],
+    [
+        2048, 4096, 6144, 8192, 10240, 12288, 14336, 16384, 18432, 20480, 22528, 24576, 26624,
+        28672, 30720, 32768, 0,
+    ],
+    [
+        2048, 4096, 6144, 8192, 10240, 12288, 14336, 16384, 18432, 20480, 22528, 24576, 26624,
+        28672, 30720, 32768, 0,
+    ],
+    [
+        2048, 4096, 6144, 8192, 10240, 12288, 14336, 16384, 18432, 20480, 22528, 24576, 26624,
+        28672, 30720, 32768, 0,
+    ],
+    [
+        2048, 4096, 6144, 8192, 10240, 12288, 14336, 16384, 18432, 20480, 22528, 24576, 26624,
+        28672, 30720, 32768, 0,
+    ],
+    [
+        2048, 4096, 6144, 8192, 10240, 12288, 14336, 16384, 18432, 20480, 22528, 24576, 26624,
+        28672, 30720, 32768, 0,
+    ],
+    [
+        154, 987, 1925, 2051, 2088, 2111, 2151, 23033, 23703, 24284, 24985, 25684, 27259, 28883,
+        30911, 32768, 0,
+    ],
+    [
+        1135, 1322, 1493, 2635, 2696, 2737, 2770, 21016, 22935, 25057, 27251, 29173, 30089, 30960,
+        31933, 32768, 0,
+    ],
+    [
+        2048, 4096, 6144, 8192, 10240, 12288, 14336, 16384, 18432, 20480, 22528, 24576, 26624,
+        28672, 30720, 32768, 0,
+    ],
+    [
+        2048, 4096, 6144, 8192, 10240, 12288, 14336, 16384, 18432, 20480, 22528, 24576, 26624,
+        28672, 30720, 32768, 0,
+    ],
+];
+
+/// Spec section 10, `Default_Wedge_Inter_Intra_Cdf`.
+pub(crate) static DEFAULT_WEDGE_INTER_INTRA_CDF: [[u16; 3]; 22] = [
+    [16384, 32768, 0],
+    [16384, 32768, 0],
+    [16384, 32768, 0],
+    [20036, 32768, 0],
+    [24957, 32768, 0],
+    [26704, 32768, 0],
+    [27530, 32768, 0],
+    [29564, 32768, 0],
+    [29444, 32768, 0],
+    [26872, 32768, 0],
+    [16384, 32768, 0],
+    [16384, 32768, 0],
+    [16384, 32768, 0],
+    [16384, 32768, 0],
+    [16384, 32768, 0],
+    [16384, 32768, 0],
+    [16384, 32768, 0],
+    [16384, 32768, 0],
+    [16384, 32768, 0],
+    [16384, 32768, 0],
+    [16384, 32768, 0],
+    [16384, 32768, 0],
+];
+
+/// Spec section 10, `Default_Use_Obmc_Cdf`.
+pub(crate) static DEFAULT_USE_OBMC_CDF: [[u16; 3]; 22] = [
+    [16384, 32768, 0],
+    [16384, 32768, 0],
+    [16384, 32768, 0],
+    [10437, 32768, 0],
+    [9371, 32768, 0],
+    [9301, 32768, 0],
+    [17432, 32768, 0],
+    [14423, 32768, 0],
+    [15142, 32768, 0],
+    [25817, 32768, 0],
+    [22823, 32768, 0],
+    [22083, 32768, 0],
+    [30128, 32768, 0],
+    [31014, 32768, 0],
+    [31560, 32768, 0],
+    [32638, 32768, 0],
+    [16384, 32768, 0],
+    [16384, 32768, 0],
+    [23664, 32768, 0],
+    [20901, 32768, 0],
+    [24008, 32768, 0],
+    [26879, 32768, 0],
+];
+
+/// Spec section 10, `Default_Comp_Ref_Type_Cdf`.
+pub(crate) static DEFAULT_COMP_REF_TYPE_CDF: [[u16; 3]; 5] = [
+    [1198, 32768, 0],
+    [2070, 32768, 0],
+    [9166, 32768, 0],
+    [7499, 32768, 0],
+    [22475, 32768, 0],
+];
+
+/// Spec section 10, `Default_Uni_Comp_Ref_Cdf`.
+pub(crate) static DEFAULT_UNI_COMP_REF_CDF: [[[u16; 3]; 3]; 3] = [
+    [[5284, 32768, 0], [3865, 32768, 0], [3128, 32768, 0]],
+    [[23152, 32768, 0], [14173, 32768, 0], [15270, 32768, 0]],
+    [[31774, 32768, 0], [25120, 32768, 0], [26710, 32768, 0]],
+];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::consts::*;
+
+    /// `rows` has `contexts` rows of `symbols` cumulative values, the last 32768, then the
+    /// counter 0, and no row decreases.
+    fn check<const N: usize>(rows: &[[u16; N]], contexts: usize, symbols: usize) {
+        assert_eq!(rows.len(), contexts);
+        assert_eq!(N, symbols + 1);
+        for row in rows {
+            assert_eq!(row[N - 2..], [32768, 0], "{row:?}");
+            assert!(row[..N - 1].windows(2).all(|w| w[0] <= w[1]), "{row:?}");
+        }
+    }
+
+    #[test]
+    fn inter_tables_have_the_spec_sizes_and_end_at_32768() {
+        check(&DEFAULT_Y_MODE_CDF, BLOCK_SIZE_GROUPS, INTRA_MODES);
+        check(
+            &DEFAULT_SEGMENT_ID_PREDICTED_CDF,
+            SEGMENT_ID_PREDICTED_CONTEXTS,
+            2,
+        );
+        check(&DEFAULT_NEW_MV_CDF, NEW_MV_CONTEXTS, 2);
+        check(&DEFAULT_ZERO_MV_CDF, ZERO_MV_CONTEXTS, 2);
+        check(&DEFAULT_REF_MV_CDF, REF_MV_CONTEXTS, 2);
+        check(&DEFAULT_DRL_MODE_CDF, DRL_MODE_CONTEXTS, 2);
+        check(&DEFAULT_IS_INTER_CDF, IS_INTER_CONTEXTS, 2);
+        check(&DEFAULT_COMP_MODE_CDF, COMP_INTER_CONTEXTS, 2);
+        check(&DEFAULT_SKIP_MODE_CDF, SKIP_MODE_CONTEXTS, 2);
+        check(
+            DEFAULT_COMP_REF_CDF.as_flattened(),
+            REF_CONTEXTS * (FWD_REFS - 1),
+            2,
+        );
+        check(
+            DEFAULT_COMP_BWD_REF_CDF.as_flattened(),
+            REF_CONTEXTS * (BWD_REFS - 1),
+            2,
+        );
+        check(
+            DEFAULT_SINGLE_REF_CDF.as_flattened(),
+            REF_CONTEXTS * (SINGLE_REFS - 1),
+            2,
+        );
+        check(
+            DEFAULT_UNI_COMP_REF_CDF.as_flattened(),
+            REF_CONTEXTS * (UNIDIR_COMP_REFS - 1),
+            2,
+        );
+        check(&DEFAULT_COMP_REF_TYPE_CDF, COMP_REF_TYPE_CONTEXTS, 2);
+        check(
+            &DEFAULT_COMPOUND_MODE_CDF,
+            COMPOUND_MODE_CONTEXTS,
+            COMPOUND_MODES,
+        );
+        check(
+            &DEFAULT_INTERP_FILTER_CDF,
+            INTERP_FILTER_CONTEXTS,
+            INTERP_FILTERS,
+        );
+        check(&DEFAULT_MOTION_MODE_CDF, BLOCK_SIZES, MOTION_MODES);
+        check(&DEFAULT_COMP_GROUP_IDX_CDF, COMP_GROUP_IDX_CONTEXTS, 2);
+        check(&DEFAULT_COMPOUND_IDX_CDF, COMPOUND_IDX_CONTEXTS, 2);
+        check(&DEFAULT_COMPOUND_TYPE_CDF, BLOCK_SIZES, COMPOUND_TYPES);
+        check(&DEFAULT_INTER_INTRA_CDF, BLOCK_SIZE_GROUPS - 1, 2);
+        check(
+            &DEFAULT_INTER_INTRA_MODE_CDF,
+            BLOCK_SIZE_GROUPS - 1,
+            INTERINTRA_MODES,
+        );
+        check(&DEFAULT_WEDGE_INDEX_CDF, BLOCK_SIZES, 16);
+        check(&DEFAULT_WEDGE_INTER_INTRA_CDF, BLOCK_SIZES, 2);
+        check(&DEFAULT_USE_OBMC_CDF, BLOCK_SIZES, 2);
+    }
+
+    #[test]
+    fn inter_tables_spot_values() {
+        assert_eq!(DEFAULT_Y_MODE_CDF[0][0], 22801);
+        assert_eq!(DEFAULT_Y_MODE_CDF[3][11], 28049);
+        assert_eq!(DEFAULT_SEGMENT_ID_PREDICTED_CDF[2][0], 16384);
+        assert_eq!(DEFAULT_NEW_MV_CDF[5][0], 4676);
+        assert_eq!(DEFAULT_ZERO_MV_CDF[1][0], 1054);
+        assert_eq!(DEFAULT_REF_MV_CDF[3][0], 28622);
+        assert_eq!(DEFAULT_DRL_MODE_CDF[1][0], 24560);
+        assert_eq!(DEFAULT_IS_INTER_CDF[0][0], 806);
+        assert_eq!(DEFAULT_COMP_MODE_CDF[4][0], 2901);
+        assert_eq!(DEFAULT_SKIP_MODE_CDF[2][0], 8127);
+        assert_eq!(DEFAULT_COMP_REF_CDF[1][2][0], 15160);
+        assert_eq!(DEFAULT_COMP_BWD_REF_CDF[2][1][0], 30489);
+        assert_eq!(DEFAULT_SINGLE_REF_CDF[1][4][0], 11014);
+        assert_eq!(DEFAULT_UNI_COMP_REF_CDF[1][2][0], 15270);
+        assert_eq!(DEFAULT_COMP_REF_TYPE_CDF[4][0], 22475);
+        assert_eq!(DEFAULT_COMPOUND_MODE_CDF[7][6], 29330);
+        assert_eq!(DEFAULT_INTERP_FILTER_CDF[14], [601, 943, 32768, 0]);
+        assert_eq!(DEFAULT_MOTION_MODE_CDF[21][1], 31203);
+        assert_eq!(DEFAULT_COMP_GROUP_IDX_CDF[5][0], 22674);
+        assert_eq!(DEFAULT_COMPOUND_IDX_CDF[2][0], 7053);
+        assert_eq!(DEFAULT_COMPOUND_TYPE_CDF[19][0], 7701);
+        assert_eq!(DEFAULT_INTER_INTRA_CDF[2][0], 30237);
+        assert_eq!(DEFAULT_INTER_INTRA_MODE_CDF[1][1], 9996);
+        assert_eq!(DEFAULT_WEDGE_INDEX_CDF[4][0], 806);
+        assert_eq!(DEFAULT_WEDGE_INDEX_CDF[19][14], 31933);
+        assert_eq!(DEFAULT_WEDGE_INTER_INTRA_CDF[8][0], 29444);
+        assert_eq!(DEFAULT_USE_OBMC_CDF[15][0], 32638);
+    }
+}

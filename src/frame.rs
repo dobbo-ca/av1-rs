@@ -293,17 +293,25 @@ pub(crate) struct FrameState {
     /// `TxSizes`. In an intra frame `InterTxSizes` holds the same values, so the tx size
     /// context (9.3 `get_above_tx_width`) reads this array too.
     pub tx_sizes: Vec<u8>,
-    /// `InterTxSizes`. Only the intra block copy blocks of a frame with `allow_intrabc` make it
-    /// differ from `tx_sizes`, so it is allocated (and written) only for such a frame; empty
-    /// otherwise.
+    /// `InterTxSizes`. Only inter blocks (intra block copy included) make it differ from
+    /// `tx_sizes`, so it is allocated (and written) only in an inter frame or a frame with
+    /// `allow_intrabc`; empty otherwise.
     pub inter_tx_sizes: Vec<u8>,
     /// `Mvs[ row ][ col ][ list ]` (`[ row, col ]` component order as in the spec), each within
     /// `(-2^14, 2^14)` (`assign_mv` checks it). In an intra frame only the first vector of the
     /// intra block copy blocks is written. Empty in an intra frame without `allow_intrabc`.
     pub mvs: Vec<[[i16; 2]; 2]>,
-    /// `TxTypes` of the inter (intra block copy) blocks, which chroma and the next transform
-    /// blocks read back. Empty unless `allow_intrabc`.
+    /// `TxTypes` of the inter blocks (intra block copy included), which chroma and the next
+    /// transform blocks read back. Empty in an intra frame without `allow_intrabc`.
     pub tx_types: Vec<u8>,
+    /// `InterpFilters[ row ][ col ][ dir ]`. Empty in an intra frame, as are the three below.
+    pub interp_filters: Vec<[u8; 2]>,
+    /// `CompGroupIdxs`.
+    pub comp_group_idxs: Vec<bool>,
+    /// `CompoundIdxs`.
+    pub compound_idxs: Vec<bool>,
+    /// `SkipModes`.
+    pub skip_modes: Vec<bool>,
     /// `PaletteSizes[ plane ]` for plane 0 (Y) and 1 (UV).
     pub palette_sizes: [Vec<u8>; 2],
     /// `PaletteColors[ plane ]` (Y colours; U colours). Empty unless `allow_screen_content_tools`.
@@ -501,6 +509,10 @@ impl FrameState {
         self.inter_tx_sizes.fill(0);
         self.mvs.fill([[0; 2]; 2]);
         self.tx_types.fill(0);
+        self.interp_filters.fill([0; 2]);
+        self.comp_group_idxs.fill(false);
+        self.compound_idxs.fill(false);
+        self.skip_modes.fill(false);
         for i in 0..2 {
             self.palette_sizes[i].fill(0);
             self.palette_colors[i].fill([0; 8]);
@@ -630,6 +642,24 @@ impl FrameState {
         );
         copy_rect(&mut self.mvs, ds, at, &t.mvs, ss, dims);
         copy_rect(&mut self.tx_types, ds, at, &t.tx_types, ss, dims);
+        copy_rect(
+            &mut self.interp_filters,
+            ds,
+            at,
+            &t.interp_filters,
+            ss,
+            dims,
+        );
+        copy_rect(
+            &mut self.comp_group_idxs,
+            ds,
+            at,
+            &t.comp_group_idxs,
+            ss,
+            dims,
+        );
+        copy_rect(&mut self.compound_idxs, ds, at, &t.compound_idxs, ss, dims);
+        copy_rect(&mut self.skip_modes, ds, at, &t.skip_modes, ss, dims);
         copy_rect(&mut self.delta_lfs, ds, at, &t.delta_lfs, ss, dims);
         copy_rect(&mut self.cdef_idx, ds, at, &t.cdef_idx, ss, dims);
         for i in 0..2 {
@@ -822,10 +852,14 @@ impl FrameState {
         let inter_n = if h.frame_is_intra { 0 } else { n };
         let ref_frames1 = charged.vec(inter_n)?;
         let tx_sizes = charged.vec(n)?;
-        let ibc_n = if h.allow_intrabc { n } else { 0 };
-        let inter_tx_sizes = charged.vec(ibc_n)?;
-        let mvs = charged.vec(ibc_n.max(inter_n))?;
-        let tx_types = charged.vec(ibc_n)?;
+        let any_inter_n = if h.allow_intrabc { n } else { inter_n };
+        let inter_tx_sizes = charged.vec(any_inter_n)?;
+        let mvs = charged.vec(any_inter_n)?;
+        let tx_types = charged.vec(any_inter_n)?;
+        let interp_filters = charged.vec(inter_n)?;
+        let comp_group_idxs = charged.vec(inter_n)?;
+        let compound_idxs = charged.vec(inter_n)?;
+        let skip_modes = charged.vec(inter_n)?;
         let palette_sizes = [charged.vec(n)?, charged.vec(planes_n(1))?];
         let palette_colors = [
             charged.vec(palette_n)?,
@@ -876,6 +910,10 @@ impl FrameState {
             inter_tx_sizes,
             mvs,
             tx_types,
+            interp_filters,
+            comp_group_idxs,
+            compound_idxs,
+            skip_modes,
             palette_sizes,
             palette_colors,
             delta_lfs,
@@ -1094,6 +1132,57 @@ mod tests {
             };
             assert_eq!((r, m), want, "{i}");
         }
+    }
+
+    /// The arrays only inter blocks write are allocated in an inter frame only, land at a
+    /// tile's origin in the frame, and are cleared on reuse.
+    #[test]
+    fn inter_syntax_arrays_are_sized_merged_and_cleared() {
+        let seq = SequenceHeader::parse(&crate::seq::tests::still_sequence_header(), 0).unwrap();
+        let header = |mi: u32| FrameHeader {
+            frame_width: mi * 4,
+            frame_height: mi * 4,
+            upscaled_width: mi * 4,
+            mi_cols: mi,
+            mi_rows: mi,
+            ..FrameHeader::default()
+        };
+        let ledger = Arc::new(Ledger::default());
+        ledger.reset(64 << 20, 0).unwrap();
+        let intra_h = FrameHeader {
+            frame_is_intra: true,
+            ..header(8)
+        };
+        let intra = FrameState::new(&intra_h, &seq, &ledger).unwrap();
+        assert!(intra.inter_tx_sizes.is_empty());
+        assert!(intra.tx_types.is_empty());
+        assert!(intra.interp_filters.is_empty());
+        assert!(intra.skip_modes.is_empty());
+        let mut frame = FrameState::new(&header(16), &seq, &ledger).unwrap();
+        assert_eq!(frame.inter_tx_sizes.len(), 256);
+        assert_eq!(frame.tx_types.len(), 256);
+        let mut tile = FrameState::new(&header(8), &seq, &ledger).unwrap();
+        (tile.mi_row0, tile.mi_col0) = (0, 8);
+        tile.interp_filters.fill([1, 2]);
+        tile.comp_group_idxs.fill(true);
+        tile.compound_idxs.fill(true);
+        tile.skip_modes.fill(true);
+        frame.merge_tile(&tile, 64);
+        for i in 0..256 {
+            let inside = i / 16 < 8 && i % 16 >= 8;
+            let want = if inside { [1, 2] } else { [0; 2] };
+            assert_eq!(frame.interp_filters[i], want, "{i}");
+            assert_eq!(frame.comp_group_idxs[i], inside, "{i}");
+            assert_eq!(frame.compound_idxs[i], inside, "{i}");
+            assert_eq!(frame.skip_modes[i], inside, "{i}");
+        }
+        let before = ledger.left();
+        let r = FrameState::reuse(Some(frame), &header(16), &seq, &ledger).unwrap();
+        assert_eq!(ledger.left(), before);
+        assert!(r.interp_filters.iter().all(|&f| f == [0; 2]));
+        assert!(r.comp_group_idxs.iter().all(|&v| !v));
+        assert!(r.compound_idxs.iter().all(|&v| !v));
+        assert!(r.skip_modes.iter().all(|&v| !v));
     }
 
     #[test]

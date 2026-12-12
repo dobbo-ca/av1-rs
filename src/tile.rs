@@ -1513,8 +1513,8 @@ impl<'a> TileDecoder<'a> {
         }
     }
 
-    /// Spec 5.11.16 `read_block_tx_size( )`. `InterTxSizes` is only kept for a frame with
-    /// `allow_intrabc` (see `FrameState::inter_tx_sizes`): without intra block copy it equals
+    /// Spec 5.11.16 `read_block_tx_size( )`. `InterTxSizes` is only kept for an inter frame or
+    /// a frame with `allow_intrabc` (see `FrameState::inter_tx_sizes`): otherwise it equals
     /// `TxSizes`, which the `tx_depth` CDF selection reads instead.
     fn read_block_tx_size(&mut self) {
         let bw4 = NUM_4X4_BLOCKS_WIDE[self.mi_size];
