@@ -96,7 +96,7 @@ avifcmp() {
 
 full() {
   REP=$1 bad=0
-  rm -rf $W; mkdir -p "$REP" $W/in $W/r1 $W/rn $W/rx $W/rx1 $W/ri $W/dav $W/aom $W/avd $W/avn
+  rm -rf $W; mkdir -p "$REP" $W/in $W/r1 $W/rn $W/rx $W/rx1 $W/inp $W/ri $W/dav $W/aom $W/avd $W/avn
   rm -f "$REP/avifdec-failed.txt" "$REP/avifdec-new-failed.txt"
   inputs $W/in
   # AVIF: every coded item (av1C config OBUs + item bytes) becomes a Section 5 stream in the same
@@ -111,9 +111,15 @@ full() {
   [ "$nst" -ge 289 ] || { echo "corpus has $nst streams, want at least 289" >&2; bad=1; }
   av1-oracle --threads 1 $W/in $W/r1 || bad=1
   av1-oracle $W/in $W/rn || bad=1
-  av1-oracle-inter --null $W/in $W/rx || bad=1
+  av1-oracle-inter --syntax --null $W/in $W/rx || bad=1
   # The syntax pass with one thread, and the frame types in decode order for the census.
-  av1-oracle-inter --null --threads 1 $W/in $W/rx1 || bad=1
+  av1-oracle-inter --syntax --null --threads 1 $W/in $W/rx1 || bad=1
+  # The pixel pass, every layer (as dav1d), with one thread and with default threads.
+  grep -v "^#" tests/parity/inter-frames.txt | while read -r f rest; do
+    ln -sf "$W/in/$f" "$W/inp/$f"
+  done
+  av1-oracle-inter --all-layers --threads 1 $W/inp $W/rp || bad=1
+  av1-oracle-inter --all-layers $W/inp $W/rpn || bad=1
   av1-oracle --info $W/in $W/ri || bad=1
   # Every lower SIMD tier (src/simd) must give the output of the best tier (r1), byte for byte.
   for t in $TIERS; do
@@ -159,10 +165,10 @@ full() {
       avifcmp avifdec-new $W/avn && avnd=$((avnd + 1))
       continue ;;
     esac
-    # Tile exit report (docs/parity.md): the oracle built with unstable-inter outputs the same
-    # frames (for profile 0 they come first, before its mid-grey inter output), and every tile it
-    # decoded passes the exit check of spec 8.2.4, which libaom enforces. A stream that fails is
-    # an av1-rs bug unless aomdec rejects it too.
+    # Tile exit report (docs/parity.md): the syntax pass of the oracle built with unstable-inter
+    # outputs the same frames (for profile 0 they come first, before its inter output), and every
+    # tile it decoded passes the exit check of spec 8.2.4, which libaom enforces. A stream that
+    # fails is an av1-rs bug unless aomdec rejects it too.
     pc=$(awk -v f="$f" '$1 == f { print $2, $3 }' tests/parity/stream-counts.txt)
     [ -n "$pc" ] || { echo "$f: not in stream-counts.txt" >> $W/d-syntax; pc="- 0"; }
     prof=${pc% *} coded=${pc#* }
@@ -246,6 +252,57 @@ full() {
         ;;
     esac
   done
+  # Pixel pass (docs/parity.md): the inter frames of step 5, av1-oracle-inter without --syntax on
+  # the streams of tests/parity/inter-frames.txt. Each must output its step5-output frames, stop
+  # on nothing but `inter`, and match dav1d, aomdec and the published md5 on them.
+  : > $W/d-pixel
+  pstreams=0 pframes=0 pinter=0 pdav=0 paom=0 pmd5=0
+  while read -r f o5 i5 rest; do
+    case $f in '#'*|'') continue ;; esac
+    s=$(stem "$f") p=$W/inp/$f
+    got=0; [ -f $W/rp/$s.frames ] && got=$(wc -l < $W/rp/$s.frames)
+    if [ "$got" -ne "$o5" ]; then
+      echo "$f: pixel pass output $got frames, inter-frames.txt has $o5" >> $W/d-pixel
+    else
+      pframes=$((pframes + got)) pinter=$((pinter + i5))
+    fi
+    [ "$i5" -gt 0 ] && pstreams=$((pstreams + 1))
+    if [ -f $W/rp/$s.err ] && [ "$(cat $W/rp/$s.err)" != inter ]; then
+      echo "$f: pixel pass error $(cat $W/rp/$s.err) ($(cat $W/rp/$s.why 2>/dev/null))" >> $W/d-pixel
+    fi
+    [ "$got" -gt 0 ] || continue
+    ab=; case $f in *.annexb) ab=--annexb ;; esac
+    dav1d -q --threads 1 --filmgrain 1 --limit "$got" -i "$p" -o $W/dav/$s.p.yuv 2>$W/stderr \
+      || echo "$f: dav1d failed: $(head -c 160 $W/stderr | tr '\n' ' ')" >> $W/d-pixel
+    cmp -s $W/dav/$s.p.yuv $W/rp/$s.yuv || echo "$f: differs from dav1d ($got frames): $(mismatch $W/dav/$s.p.yuv $W/rp/$s.yuv $W/rp/$s.frames)" >> $W/d-pixel
+    pdav=$((pdav + 1))
+    # A layered input: aomdec outputs the upper layer of each unit, the oracle every layer
+    # (--all-layers, as dav1d); checked against dav1d only.
+    opidc=$(cut -d' ' -f2 $W/ri/$s.seq 2>/dev/null)
+    case $f in *svc-L2*|av1-avif__Xiph__*) continue ;; esac
+    [ "${opidc:-0x0}" = 0x0 ] || continue
+    aomdec $ab --rawvideo --limit="$got" -o $W/aom/$s.p.yuv "$p" 2>$W/stderr || echo "$f: aomdec failed: $(head -c 160 $W/stderr | tr '\n' ' ')" >> $W/d-pixel
+    cmp -s $W/aom/$s.p.yuv $W/rp/$s.yuv || echo "$f: differs from aomdec ($got frames): $(mismatch $W/aom/$s.p.yuv $W/rp/$s.yuv $W/rp/$s.frames)" >> $W/d-pixel
+    paom=$((paom + 1))
+    m=/data/aom/${f#aom__}.md5
+    if [ "${f#aom__}" != "$f" ] && [ -f "$m" ] && ! grep -q ' 400$' $W/rp/$s.frames; then
+      i=0 off=0
+      while read -r w h bd lay; do
+        i=$((i + 1)); sz=$(fsize "$w" "$h" "$bd" "$lay")
+        g=$(tail -c +$((off + 1)) $W/rp/$s.yuv | head -c "$sz" | md5sum | cut -d' ' -f1)
+        want=$(sed -n "${i}p" "$m" | cut -d' ' -f1)
+        [ "$g" = "$want" ] || echo "$f: frame $i md5 $g, published $want" >> $W/d-pixel
+        off=$((off + sz))
+      done < $W/rp/$s.frames
+      pmd5=$((pmd5 + 1))
+    fi
+  done < tests/parity/inter-frames.txt
+  # The 16 streams with inter frames of step 5, their 65 inter frames and the 522 output frames
+  # of every stream of inter-frames.txt.
+  [ "$pstreams" -ge 16 ] || echo "only $pstreams pixel pass streams with inter frames, want 16" >> $W/d-pixel
+  [ "$pinter" -ge 65 ] || echo "only $pinter pixel pass inter frames, want 65" >> $W/d-pixel
+  [ "$pframes" -ge 522 ] || echo "only $pframes pixel pass frames, want 522" >> $W/d-pixel
+  diff -r $W/rp $W/rpn >> $W/d-pixel
   # Floors: a gate that compared (almost) nothing must not pass. Pin these from a green run.
   # A listed avifdec failure that decoded after all is a stale entry.
   for o in avifdec avifdec-new; do
@@ -282,7 +339,7 @@ full() {
     echo "| gate | result |"
     echo "|---|---|"
   } > "$REP/summary.md"
-  for g in err dav1d aom md5 avif threads tiers exits syntax; do
+  for g in err dav1d aom md5 avif threads tiers exits syntax pixel; do
     l=$(wc -l < $W/d-$g)
     if [ "$l" -eq 0 ]; then echo "| $g | ok |" >> "$REP/summary.md"
     else echo "| $g | FAIL, $l lines |" >> "$REP/summary.md"; bad=1; head -n 300 $W/d-$g > "$REP/$g.diff"; fi
@@ -292,6 +349,7 @@ full() {
   [ -f "$REP/avifdec-new-failed.txt" ] && echo "avifdec-new (libavif 1.4.2) could not decode $(wc -l < "$REP/avifdec-new-failed.txt") AVIF files (avifdec-new-failed.txt)." >> "$REP/summary.md"
   echo "Tile exit report (av1-oracle-inter): $xtiles tiles, $xfailed failed the exit check of spec 8.2.4." >> "$REP/summary.md"
   echo "Syntax pass (av1-oracle-inter): $sframes frames of $syn profile 0 streams and items." >> "$REP/summary.md"
+  echo "Pixel pass (av1-oracle-inter): $pframes frames of $pstreams streams with inter frames of step 5 ($pinter inter frames); $pdav streams vs dav1d, $paom vs aomdec, $pmd5 vs the published md5." >> "$REP/summary.md"
   if [ "${multi% *}" -gt 0 ]; then
     echo "Multi-tile inter frames: in ${multi% *} profile 0 streams, the first $(printf '%s' "${multi#* }")." >> "$REP/summary.md"
   else

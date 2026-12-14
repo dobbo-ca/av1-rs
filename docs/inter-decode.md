@@ -1,6 +1,6 @@
 # Inter frame decoding: design and plan
 
-Status: design note. Steps 1 to 3 are implemented (what steps 2 and 3 keep for inter frames only
+Status: design note. Steps 1 to 5 are implemented (what steps 2 to 5 keep for inter frames only
 with the hidden feature `unstable-inter`); the later steps are not. Section numbers are those of the
 AV1 Bitstream & Decoding Process Specification (https://aomediacodec.github.io/av1-spec/).
 
@@ -108,7 +108,7 @@ Tile and block decode:
   Its module doc (`:1-19`) lists what an intra frame lets it leave out.
 - `predict_intrabc` (`src/predict.rs:685`) is a scalar separable 8-tap filter with the bilinear
   table (`:649`) on a stack buffer of `(IBC_MAX + 7) * IBC_MAX` `i32`, `IBC_MAX = 128`
-  (`:669`), reading and writing `CurrFrame`.
+  (`:669`), reading and writing `CurrFrame`. Step 5 removed it (section 3.6).
 - `FrameState` (`src/frame.rs:191`) has one reference (`ref_frames0`) and one MV per 4x4
   (`mvs`, only with `allow_intrabc`), and `prev_segment_ids` deliberately empty (`:200`).
 - CDFs: the MV CDFs exist with an MV context dimension of 2 (`src/cdf.rs:116-124`), as do the
@@ -548,7 +548,8 @@ Checks added over the series:
   stream that aomdec decodes to the end is a bug of av1-rs. `run.sh` may list a stream as an
   exception only if aomdec rejects it too, run on the whole stream, and the list is expected to be
   empty. The first run is on the intra frames that decode today.
-- Syntax pass (step 4): the same oracle decodes inter frames with prediction set to mid-grey.
+- Syntax pass (step 4): the same oracle decodes inter frames with prediction set to mid-grey
+  (from step 5, with `--syntax`, only the blocks with a tool of a later step; section 5).
   AV1 parsing does not depend on sample values, only on syntax state (MVs, refs, segment map,
   CDFs), so a clean exit on every tile is a strong desync test. Gate: the number of frames decoded
   in each profile 0 stream equals its coded frames in `stream-counts.txt` (so the expected value is
@@ -708,6 +709,33 @@ step at least one inter frame on a named stream (the `svc-*` and `resize/*` stre
 ones, to be confirmed by the census). If it gives none, the pixel gate runs on the `aomenc` streams
 of section 4 instead, and the PR says so. If OBMC and warp open more frames than masks do, steps 6
 and 7 swap their tools.
+
+As built (step 5), where the text above left it open:
+- Refusal. A block refuses with `InterFrame` on the census bits of section 4 (`wedge`,
+  `diffwtd`, `interintra`, `obmc`, `localwarp`, `globalwarp`; `inter::LATER_STEPS`), so the
+  frames refused are exactly those `inter-frames.txt` counts out of step 5. `localwarp` is
+  `motion_mode` `LOCALWARP` without the `LocalValid` and shear checks, and `globalwarp` a
+  `GLOBALMV` or `GLOBAL_GLOBALMV` block of at least 8x8 on an unscaled reference with a model
+  above `TRANSLATION`, without the `globalValid` check: a block that 7.11.3.1 would predict
+  without warp after those checks is refused too, until step 7.
+- Syntax pass. The oracle's `--syntax` (`Decoder::set_syntax_pass`, hidden) keeps the step 4
+  pass: such a block is predicted mid-grey and the decode goes on; every other block gets the
+  real prediction. Without it the frame stops with `InterFrame` at the first such block. The
+  flag travels in the reference snapshot (`RefSnapshot::syntax_pass`) to `FrameState`.
+- References. `FrameState::refs` holds the `Arc` of each of the 7 references while the tiles
+  decode (each tile state too) and is cleared after them. Their planes are the stored
+  `LrFrame`, exactly the reference's size, so `lastX` and `lastY` are the plane's last column and
+  row; `RefUpscaledWidth` and `RefFrameHeight` are the luma plane's size.
+- Scratch. Each tile decoder has one charged prediction scratch (`mc::SCRATCH_LEN` `i32`), made
+  only for a frame with `allow_intrabc` or an inter frame (docs/limits.md).
+- `someUseIntra` bounds its scan by the tile state's `mi_rows` and `mi_cols` only to keep the
+  reads in the arrays: `MiRows` and `MiCols` are even, and so is every tile edge inside the
+  frame, so the 8x8 luma area of a sub8x8 chroma block is always inside the tile.
+- Intra block copy takes the same path (`predict_inter` with `CurrFrame`, the bilinear filter
+  and `lastX`, `lastY` from `MiCols` and `MiRows`); its output is the one of the removed
+  `predict_intrabc`, which the intra gate checks.
+- The loop filter level table is `[ segment ][ ref ][ modeType ]` as planned; a reference below
+  `INTRA_FRAME` reads as `INTRA_FRAME` (no decoded block has one).
 
 **Step 6. Masked compound and inter-intra.**
 Scope: 7.11.3.11 to 7.11.3.14, wedge tables, inter-intra with the intra predictors.
