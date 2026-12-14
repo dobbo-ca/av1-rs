@@ -75,8 +75,13 @@ fn measured<T>(f: impl FnOnce() -> T) -> (T, usize, isize) {
 }
 
 /// Heap the decoder uses without charging it: the frame and tile CDFs (about 13 KB each), the
-/// two palette colour maps (4 KB each), the tile and plane lists and the output `Vec`s.
-const UNCHARGED: isize = 64 << 10;
+/// two palette colour maps (4 KB each), the tile and plane lists and the output `Vec`s. The
+/// inter CDFs of `unstable-inter` make each CDF set about 16 KB.
+const UNCHARGED: isize = if cfg!(feature = "unstable-inter") {
+    72 << 10
+} else {
+    64 << 10
+};
 
 /// Writes bits high first.
 #[derive(Default)]
