@@ -6,8 +6,9 @@
 #                              md5 (libaom vectors), the AVIF files vs avifdec and avifdec-new,
 #                              --threads 1 vs default threads, and the lower SIMD tiers vs the
 #                              best tier (AV1_SIMD; scalar and AVX2 on x86_64, scalar on
-#                              aarch64, where the best tier is NEON), and the tile exit report of
-#                              av1-oracle-inter (the oracle built with unstable-inter)
+#                              aarch64, where the best tier is NEON), and the tile exit report,
+#                              syntax pass and tool census of av1-oracle-inter (the oracle built
+#                              with unstable-inter; inter-frames.txt in the report directory)
 #   run.sh info <report-dir>   the header pass: every frame header of every stream
 #                              vs the size of dav1d's y4m and the libaom frame counts
 #   run.sh seeds <dst>         the corpus as fuzz seeds, one option byte (0x00) appended
@@ -95,7 +96,7 @@ avifcmp() {
 
 full() {
   REP=$1 bad=0
-  rm -rf $W; mkdir -p "$REP" $W/in $W/r1 $W/rn $W/rx $W/dav $W/aom $W/avd $W/avn
+  rm -rf $W; mkdir -p "$REP" $W/in $W/r1 $W/rn $W/rx $W/rx1 $W/ri $W/dav $W/aom $W/avd $W/avn
   rm -f "$REP/avifdec-failed.txt" "$REP/avifdec-new-failed.txt"
   inputs $W/in
   # AVIF: every coded item (av1C config OBUs + item bytes) becomes a Section 5 stream in the same
@@ -111,13 +112,16 @@ full() {
   av1-oracle --threads 1 $W/in $W/r1 || bad=1
   av1-oracle $W/in $W/rn || bad=1
   av1-oracle-inter --null $W/in $W/rx || bad=1
+  # The syntax pass with one thread, and the frame types in decode order for the census.
+  av1-oracle-inter --null --threads 1 $W/in $W/rx1 || bad=1
+  av1-oracle --info $W/in $W/ri || bad=1
   # Every lower SIMD tier (src/simd) must give the output of the best tier (r1), byte for byte.
   for t in $TIERS; do
     AV1_SIMD=$t av1-oracle --threads 1 $W/in $W/t-$t || bad=1
   done
   : > $W/d-dav1d; : > $W/d-aom; : > $W/d-md5; : > $W/d-err; : > $W/d-avif
-  : > $W/d-exits
-  frames=0 cmpd=0 itemd=0 aomd=0 md5d=0 avifd=0 avnd=0 xtiles=0 xfailed=0
+  : > $W/d-exits; : > $W/d-syntax; : > $W/inter-frames
+  frames=0 cmpd=0 itemd=0 aomd=0 md5d=0 avifd=0 avnd=0 xtiles=0 xfailed=0 syn=0 sframes=0
   for p in $W/in/*; do
     f=$(basename "$p"); s=$(stem "$f")
     out=$W/r1/$s.frames
@@ -156,9 +160,48 @@ full() {
       continue ;;
     esac
     # Tile exit report (docs/parity.md): the oracle built with unstable-inter outputs the same
-    # frames, and every tile it decoded passes the exit check of spec 8.2.4, which libaom
-    # enforces. A stream that fails is an av1-rs bug unless aomdec rejects it too.
-    cmp -s $W/rx/$s.frames "$out" || echo "$f: av1-oracle-inter output other frames" >> $W/d-exits
+    # frames (for profile 0 they come first, before its mid-grey inter output), and every tile it
+    # decoded passes the exit check of spec 8.2.4, which libaom enforces. A stream that fails is
+    # an av1-rs bug unless aomdec rejects it too.
+    pc=$(awk -v f="$f" '$1 == f { print $2, $3 }' tests/parity/stream-counts.txt)
+    [ -n "$pc" ] || { echo "$f: not in stream-counts.txt" >> $W/d-syntax; pc="- 0"; }
+    prof=${pc% *} coded=${pc#* }
+    if [ "$prof" = 0 ]; then
+      # A layered input (operating_point_idc[0] != 0) outputs the highest decoded spatial layer
+      # of each temporal unit. Its enhancement layer is often an inter frame, which this oracle
+      # now decodes, so its first frames are other frames by design: no prefix check, but one
+      # output frame per unit with a shown frame (column 5 of stream-counts.txt).
+      opidc=$(cut -d' ' -f2 $W/ri/$s.seq 2>/dev/null)
+      [ "${opidc:-0x0}" != 0x0 ] || head -n "$N" $W/rx/$s.frames 2>/dev/null | cmp -s - "$out" \
+        || echo "$f: av1-oracle-inter output other frames" >> $W/d-exits
+      if [ "${opidc:-0x0}" != 0x0 ]; then
+        units=$(awk -v f="$f" '$1 == f { print $5 }' tests/parity/stream-counts.txt)
+        got=0; [ -f $W/rx/$s.frames ] && got=$(wc -l < $W/rx/$s.frames)
+        [ "$got" -eq "$units" ] \
+          || echo "$f: av1-oracle-inter output $got frames, want $units (one per unit)" >> $W/d-exits
+      fi
+      # Syntax pass (docs/inter-decode.md, section 4): every coded frame decodes, no error. The
+      # census has one line per decoded frame; the coded frames of .info ($8 == 0) are in the
+      # same order and give the frame types.
+      [ -f $W/rx/$s.err ] && echo "$f: syntax pass error $(cat $W/rx/$s.err) ($(cat $W/rx/$s.why 2>/dev/null))" >> $W/d-syntax
+      c=0; [ -f $W/rx/$s.census ] && c=$(wc -l < $W/rx/$s.census)
+      [ "$c" -eq "$coded" ] || echo "$f: syntax pass decoded $c frames, stream-counts.txt has $coded coded frames" >> $W/d-syntax
+      syn=$((syn + 1)) sframes=$((sframes + c))
+      # inter-frames.txt: the frames before the first that needs a tool of step 6 (wedge, diffwtd,
+      # interintra) or of step 7 (obmc, localwarp, globalwarp), and the multi-tile inter frames.
+      [ -f $W/rx/$s.census ] && [ -f $W/ri/$s.info ] && awk -v f="$f" '
+        FILENAME == ARGV[1] { tiles[FNR] = $1; tools[FNR] = $2; next }
+        $8 == 0 {
+          k++
+          if (tools[k] ~ /wedge|diffwtd|interintra|obmc|localwarp|globalwarp/) s6 = 1
+          if (tools[k] ~ /obmc|localwarp|globalwarp/) s7 = 1
+          if ($1 == 1 || $1 == 3) { if (!s6) i5++; if (!s7) i6++; if (tiles[k] > 1) multi++ }
+        }
+        $2 == 1 { if (!s6) o5++; if (!s7) o6++ }
+        END { print f, o5 + 0, i5 + 0, o6 + 0, i6 + 0, multi + 0 }' $W/rx/$s.census $W/ri/$s.info >> $W/inter-frames
+    else
+      cmp -s $W/rx/$s.frames "$out" || echo "$f: av1-oracle-inter output other frames" >> $W/d-exits
+    fi
     xt=0 xf=0
     [ -f $W/rx/$s.exits ] && read -r xt xf < $W/rx/$s.exits
     [ "$xt" -gt 0 ] || echo "$f: no tile in the exit report" >> $W/d-exits
@@ -218,7 +261,17 @@ full() {
   [ "$avifd" -ge 133 ] || echo "only $avifd AVIF files compared against avifdec, want at least 133" >> $W/d-err
   [ "$avnd" -ge 134 ] || echo "only $avnd AVIF files compared against avifdec-new, want at least 134" >> $W/d-err
   [ "$frames" -ge 604 ] || echo "only $frames frames compared against dav1d, want at least 604" >> $W/d-err
+  # The profile 0 entries of stream-counts.txt and their coded frames.
+  [ "$syn" -ge 381 ] || echo "only $syn syntax pass streams, want 381" >> $W/d-syntax
+  [ "$sframes" -ge 1962 ] || echo "only $sframes syntax pass frames, want 1962" >> $W/d-syntax
   diff -r $W/r1 $W/rn > $W/d-threads
+  # The syntax pass and its reports, --threads 1 against default threads.
+  diff -r $W/rx $W/rx1 >> $W/d-syntax
+  {
+    echo "# file step5-output step5-inter step6-output step6-inter multi-tile-inter"
+    cat $W/inter-frames
+  } > "$REP/inter-frames.txt"
+  multi=$(awk '$6 > 0 { s++; if (!first) first = $1 } END { print s + 0, first }' $W/inter-frames)
   : > $W/d-tiers
   for t in $TIERS; do diff -r $W/r1 $W/t-$t >> $W/d-tiers; done
   {
@@ -229,7 +282,7 @@ full() {
     echo "| gate | result |"
     echo "|---|---|"
   } > "$REP/summary.md"
-  for g in err dav1d aom md5 avif threads tiers exits; do
+  for g in err dav1d aom md5 avif threads tiers exits syntax; do
     l=$(wc -l < $W/d-$g)
     if [ "$l" -eq 0 ]; then echo "| $g | ok |" >> "$REP/summary.md"
     else echo "| $g | FAIL, $l lines |" >> "$REP/summary.md"; bad=1; head -n 300 $W/d-$g > "$REP/$g.diff"; fi
@@ -238,6 +291,13 @@ full() {
   [ -f "$REP/avifdec-failed.txt" ] && echo "avifdec (libavif 0.11) could not decode $(wc -l < "$REP/avifdec-failed.txt") AVIF files; av1-rs output for them is checked through their items only (avifdec-failed.txt)." >> "$REP/summary.md"
   [ -f "$REP/avifdec-new-failed.txt" ] && echo "avifdec-new (libavif 1.4.2) could not decode $(wc -l < "$REP/avifdec-new-failed.txt") AVIF files (avifdec-new-failed.txt)." >> "$REP/summary.md"
   echo "Tile exit report (av1-oracle-inter): $xtiles tiles, $xfailed failed the exit check of spec 8.2.4." >> "$REP/summary.md"
+  echo "Syntax pass (av1-oracle-inter): $sframes frames of $syn profile 0 streams and items." >> "$REP/summary.md"
+  if [ "${multi% *}" -gt 0 ]; then
+    echo "Multi-tile inter frames: in ${multi% *} profile 0 streams, the first $(printf '%s' "${multi#* }")." >> "$REP/summary.md"
+  else
+    echo "Multi-tile inter frames: no profile 0 stream has one; the tile origin unit tests are their only cover." >> "$REP/summary.md"
+  fi
+  echo "Inter frames with each tool (census): $(cat $W/rx/*.census 2>/dev/null | awk '{ n = split($2, t, ","); for (i = 1; i <= n; i++) if (t[i] != "-") c[t[i]]++ } END { for (k in c) printf "%s %d, ", k, c[k] }')" >> "$REP/summary.md"
   echo "Stop classes (av1-rs .err, one thread): $(for e in $W/r1/*.err; do [ -f "$e" ] && printf '%s\n' "$(cat "$e")"; done | sort | uniq -c | tr -s ' \n' ' ')" >> "$REP/summary.md"
   cat "$REP/summary.md"
   return $bad

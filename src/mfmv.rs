@@ -419,6 +419,24 @@ mod tests {
         assert_eq!(projected(&seq(3), &header(7, wrap), &infos(3, wrap)), want);
     }
 
+    /// An inter frame reference of the same size that kept no motion field is refused.
+    #[test]
+    fn a_reference_without_a_motion_field_is_invalid() {
+        let hints = [0, 8, 6, 4, 2, 12, 14, 16];
+        let frames = std::array::from_fn(|_| Arc::default());
+        let mut mf = vec![[0; 2]; REFS_PER_FRAME * 64];
+        let cancel = AtomicBool::new(false);
+        let r = motion_field_estimation(
+            &header(10, hints),
+            &seq(7),
+            &infos(7, hints),
+            &frames,
+            &mut mf,
+            &cancel,
+        );
+        assert_eq!(r, Err(Error::Invalid("reference without a motion field")));
+    }
+
     /// The distance limits of 7.9.2: `refOffset` 31 is used, 32, 0 and -1 leave holes; so does
     /// `refToCur` -32, while -31 is used.
     #[test]

@@ -130,13 +130,14 @@ stops allocating after the first frames:
   and the point where an inter frame is refused (after its header, before any buffer of the
   frame) are as they were before reference state was kept. The hidden feature `unstable-inter`
   (unstable, for the inter decode work, not for users) also keeps, per decoded frame, its
-  frame-end CDFs (`size_of::<CdfContext>()`, about 13 KB) and, when segmentation is on, its
+  frame-end CDFs (`size_of::<CdfContext>()`, about 16 KB) and, when segmentation is on, its
   segment map (one byte per 4x4 block). Both are charged before the frame's tiles decode, and
-  stay charged while a slot keeps the frame. With the feature an inter frame is refused later:
-  once its tile groups are in and its inherited state is loaded, where its tiles would decode,
-  so `AllocLimit` or an error in a tile group can come first, and the slots it refreshes are left
-  empty. The in-place reuse of these two buffers holds when frames decode one at a time: a frame
-  of a parallel batch books new ones (not in the batch estimate) while the slots keep the old.
+  stay charged while a slot keeps the frame. With the feature an inter frame of a profile 0
+  stream decodes (the syntax pass, prediction mid-grey), and one of profile 1 or 2 is refused
+  right after its header, as in the default build. The in-place reuse of the CDFs and the
+  segment map holds when frames decode one at a time: a frame of a parallel batch books new ones
+  (not in the batch estimate) while the slots keep the old. The census of the syntax pass (16
+  bytes per decoded frame, its `Vec` capacity charged) stays charged until `take_census`.
 - **Output frames.** `Decoder::recycle(frames)` takes back returned frames: their sample buffers
   go to the pool (charged; a buffer that does not fit is dropped instead), their plane lists and
   the `Vec` itself are reused for the next frames. It cannot fail.

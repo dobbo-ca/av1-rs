@@ -199,6 +199,10 @@ impl Booked<MvField> {
 /// `SegmentIds` of a whole frame, one per mode info unit.
 pub(crate) type SegmentMap = Booked<Vec<u8>>;
 
+/// `MotionFieldMvs` of a whole frame (see [`FrameState::motion_field`]).
+#[cfg(feature = "unstable-inter")]
+pub(crate) type MotionField = Booked<Vec<[i16; 2]>>;
+
 /// What an inter frame inherits from a reference slot beyond the slot's `RefInfo` and planes.
 #[derive(Debug, Default)]
 pub(crate) struct Saved {
@@ -266,8 +270,14 @@ const LR_UNSET: u8 = 255;
 /// own coordinates: `mi_rows`, `mi_cols`, the arrays and the planes are the tile's, its origin
 /// in the frame is `mi_row0` / `mi_col0`, and the tile decode runs on it unchanged (tile row 0,
 /// tile column 0 of its own `mi_row_starts` / `mi_col_starts`). Tiles start on superblock
-/// boundaries and read nothing outside themselves, so this is the same decode as on the frame
-/// state; [`FrameState::merge_tile`] copies the result into the frame state.
+/// boundaries and read nothing of the frame being decoded outside themselves, so the neighbour
+/// scans, `is_inside`, the parities and the tile's own arrays and samples are the same in tile
+/// coordinates. What an inter frame takes from the position in the frame is not: the MV clamps,
+/// the global MVs, the indices into `MotionFieldMvs` and `PrevSegmentIds` (whose stride is the
+/// frame's `MiCols`) use `mi_row0 + row`, `mi_col0 + col` and the `MiRows` and `MiCols` of the
+/// `FrameHeader` (docs/inter-decode.md, section 3.11). `prev_segment_ids` and `motion_field` are
+/// the frame's, shared read only. [`FrameState::merge_tile`] copies the result into the frame
+/// state.
 #[derive(Debug)]
 pub(crate) struct FrameState {
     /// `MiSizes`.
@@ -279,7 +289,7 @@ pub(crate) struct FrameState {
     /// `SegmentIds`.
     pub segment_ids: Vec<u8>,
     /// `PrevSegmentIds` of the whole frame, shared with the slot it comes from; `None` when they
-    /// are all 0, as in every intra frame. Always `None` in a tile state.
+    /// are all 0, as in every intra frame. A tile state shares the frame's.
     pub prev_segment_ids: Option<Arc<SegmentMap>>,
     /// `YModes`.
     pub y_modes: Vec<u8>,
@@ -293,17 +303,25 @@ pub(crate) struct FrameState {
     /// `TxSizes`. In an intra frame `InterTxSizes` holds the same values, so the tx size
     /// context (9.3 `get_above_tx_width`) reads this array too.
     pub tx_sizes: Vec<u8>,
-    /// `InterTxSizes`. Only the intra block copy blocks of a frame with `allow_intrabc` make it
-    /// differ from `tx_sizes`, so it is allocated (and written) only for such a frame; empty
-    /// otherwise.
+    /// `InterTxSizes`. Only inter blocks (intra block copy included) make it differ from
+    /// `tx_sizes`, so it is allocated (and written) only in an inter frame or a frame with
+    /// `allow_intrabc`; empty otherwise.
     pub inter_tx_sizes: Vec<u8>,
     /// `Mvs[ row ][ col ][ list ]` (`[ row, col ]` component order as in the spec), each within
     /// `(-2^14, 2^14)` (`assign_mv` checks it). In an intra frame only the first vector of the
     /// intra block copy blocks is written. Empty in an intra frame without `allow_intrabc`.
     pub mvs: Vec<[[i16; 2]; 2]>,
-    /// `TxTypes` of the inter (intra block copy) blocks, which chroma and the next transform
-    /// blocks read back. Empty unless `allow_intrabc`.
+    /// `TxTypes` of the inter blocks (intra block copy included), which chroma and the next
+    /// transform blocks read back. Empty in an intra frame without `allow_intrabc`.
     pub tx_types: Vec<u8>,
+    /// `InterpFilters[ row ][ col ][ dir ]`. Empty in an intra frame, as are the three below.
+    pub interp_filters: Vec<[u8; 2]>,
+    /// `CompGroupIdxs`.
+    pub comp_group_idxs: Vec<bool>,
+    /// `CompoundIdxs`.
+    pub compound_idxs: Vec<bool>,
+    /// `SkipModes`.
+    pub skip_modes: Vec<bool>,
     /// `PaletteSizes[ plane ]` for plane 0 (Y) and 1 (UV).
     pub palette_sizes: [Vec<u8>; 2],
     /// `PaletteColors[ plane ]` (Y colours; U colours). Empty unless `allow_screen_content_tools`.
@@ -371,9 +389,13 @@ pub(crate) struct FrameState {
     pub saved: Saved,
     /// `MotionFieldMvs` (spec 7.9) of a frame with `use_ref_frame_mvs`, kept for the next frame
     /// of the same size: `REFS_PER_FRAME` fields of `MiRows >> 1` x `MiCols >> 1`, from
-    /// `LAST_FRAME` on. `None` until such a frame, and in a tile state.
+    /// `LAST_FRAME` on. `None` until such a frame. A tile state shares the frame's, read only.
     #[cfg(feature = "unstable-inter")]
-    pub motion_field: Option<Booked<Vec<[i16; 2]>>>,
+    pub motion_field: Option<Arc<MotionField>>,
+    /// The coding tools the blocks of the frame used, for the census of the syntax pass
+    /// (`crate::inter::TOOLS`, one bit each).
+    #[cfg(feature = "unstable-inter")]
+    pub tools: u16,
     /// Tiles decoded, and those that failed the padding check of the symbol decoder's exit process
     /// (spec 8.2.4), which does not stop the decode.
     pub tile_exits: (u64, u64),
@@ -493,6 +515,10 @@ impl FrameState {
         self.segment_ids.fill(0);
         self.prev_segment_ids = None;
         self.tile_exits = (0, 0);
+        #[cfg(feature = "unstable-inter")]
+        {
+            self.tools = 0;
+        }
         self.y_modes.fill(0);
         self.uv_modes.fill(0);
         self.ref_frames0.fill(0);
@@ -501,6 +527,10 @@ impl FrameState {
         self.inter_tx_sizes.fill(0);
         self.mvs.fill([[0; 2]; 2]);
         self.tx_types.fill(0);
+        self.interp_filters.fill([0; 2]);
+        self.comp_group_idxs.fill(false);
+        self.compound_idxs.fill(false);
+        self.skip_modes.fill(false);
         for i in 0..2 {
             self.palette_sizes[i].fill(0);
             self.palette_colors[i].fill([0; 8]);
@@ -607,6 +637,10 @@ impl FrameState {
     pub(crate) fn merge_tile(&mut self, t: &FrameState, sb_size: usize) {
         self.tile_exits.0 += t.tile_exits.0;
         self.tile_exits.1 += t.tile_exits.1;
+        #[cfg(feature = "unstable-inter")]
+        {
+            self.tools |= t.tools;
+        }
         let (r0, c0, rows, cols) = (t.mi_row0, t.mi_col0, t.mi_rows, t.mi_cols);
         let (dst_stride, src_stride) = (self.mi_cols, t.mi_cols);
         let (at, dims) = ((r0, c0), (rows, cols));
@@ -630,6 +664,24 @@ impl FrameState {
         );
         copy_rect(&mut self.mvs, ds, at, &t.mvs, ss, dims);
         copy_rect(&mut self.tx_types, ds, at, &t.tx_types, ss, dims);
+        copy_rect(
+            &mut self.interp_filters,
+            ds,
+            at,
+            &t.interp_filters,
+            ss,
+            dims,
+        );
+        copy_rect(
+            &mut self.comp_group_idxs,
+            ds,
+            at,
+            &t.comp_group_idxs,
+            ss,
+            dims,
+        );
+        copy_rect(&mut self.compound_idxs, ds, at, &t.compound_idxs, ss, dims);
+        copy_rect(&mut self.skip_modes, ds, at, &t.skip_modes, ss, dims);
         copy_rect(&mut self.delta_lfs, ds, at, &t.delta_lfs, ss, dims);
         copy_rect(&mut self.cdef_idx, ds, at, &t.cdef_idx, ss, dims);
         for i in 0..2 {
@@ -822,10 +874,14 @@ impl FrameState {
         let inter_n = if h.frame_is_intra { 0 } else { n };
         let ref_frames1 = charged.vec(inter_n)?;
         let tx_sizes = charged.vec(n)?;
-        let ibc_n = if h.allow_intrabc { n } else { 0 };
-        let inter_tx_sizes = charged.vec(ibc_n)?;
-        let mvs = charged.vec(ibc_n.max(inter_n))?;
-        let tx_types = charged.vec(ibc_n)?;
+        let any_inter_n = if h.allow_intrabc { n } else { inter_n };
+        let inter_tx_sizes = charged.vec(any_inter_n)?;
+        let mvs = charged.vec(any_inter_n)?;
+        let tx_types = charged.vec(any_inter_n)?;
+        let interp_filters = charged.vec(inter_n)?;
+        let comp_group_idxs = charged.vec(inter_n)?;
+        let compound_idxs = charged.vec(inter_n)?;
+        let skip_modes = charged.vec(inter_n)?;
         let palette_sizes = [charged.vec(n)?, charged.vec(planes_n(1))?];
         let palette_colors = [
             charged.vec(palette_n)?,
@@ -876,6 +932,10 @@ impl FrameState {
             inter_tx_sizes,
             mvs,
             tx_types,
+            interp_filters,
+            comp_group_idxs,
+            compound_idxs,
+            skip_modes,
             palette_sizes,
             palette_colors,
             delta_lfs,
@@ -919,6 +979,8 @@ impl FrameState {
             saved: Saved::default(),
             #[cfg(feature = "unstable-inter")]
             motion_field: None,
+            #[cfg(feature = "unstable-inter")]
+            tools: 0,
             tile_exits: (0, 0),
             shape,
         })
@@ -1094,6 +1156,57 @@ mod tests {
             };
             assert_eq!((r, m), want, "{i}");
         }
+    }
+
+    /// The arrays only inter blocks write are allocated in an inter frame only, land at a
+    /// tile's origin in the frame, and are cleared on reuse.
+    #[test]
+    fn inter_syntax_arrays_are_sized_merged_and_cleared() {
+        let seq = SequenceHeader::parse(&crate::seq::tests::still_sequence_header(), 0).unwrap();
+        let header = |mi: u32| FrameHeader {
+            frame_width: mi * 4,
+            frame_height: mi * 4,
+            upscaled_width: mi * 4,
+            mi_cols: mi,
+            mi_rows: mi,
+            ..FrameHeader::default()
+        };
+        let ledger = Arc::new(Ledger::default());
+        ledger.reset(64 << 20, 0).unwrap();
+        let intra_h = FrameHeader {
+            frame_is_intra: true,
+            ..header(8)
+        };
+        let intra = FrameState::new(&intra_h, &seq, &ledger).unwrap();
+        assert!(intra.inter_tx_sizes.is_empty());
+        assert!(intra.tx_types.is_empty());
+        assert!(intra.interp_filters.is_empty());
+        assert!(intra.skip_modes.is_empty());
+        let mut frame = FrameState::new(&header(16), &seq, &ledger).unwrap();
+        assert_eq!(frame.inter_tx_sizes.len(), 256);
+        assert_eq!(frame.tx_types.len(), 256);
+        let mut tile = FrameState::new(&header(8), &seq, &ledger).unwrap();
+        (tile.mi_row0, tile.mi_col0) = (0, 8);
+        tile.interp_filters.fill([1, 2]);
+        tile.comp_group_idxs.fill(true);
+        tile.compound_idxs.fill(true);
+        tile.skip_modes.fill(true);
+        frame.merge_tile(&tile, 64);
+        for i in 0..256 {
+            let inside = i / 16 < 8 && i % 16 >= 8;
+            let want = if inside { [1, 2] } else { [0; 2] };
+            assert_eq!(frame.interp_filters[i], want, "{i}");
+            assert_eq!(frame.comp_group_idxs[i], inside, "{i}");
+            assert_eq!(frame.compound_idxs[i], inside, "{i}");
+            assert_eq!(frame.skip_modes[i], inside, "{i}");
+        }
+        let before = ledger.left();
+        let r = FrameState::reuse(Some(frame), &header(16), &seq, &ledger).unwrap();
+        assert_eq!(ledger.left(), before);
+        assert!(r.interp_filters.iter().all(|&f| f == [0; 2]));
+        assert!(r.comp_group_idxs.iter().all(|&v| !v));
+        assert!(r.compound_idxs.iter().all(|&v| !v));
+        assert!(r.skip_modes.iter().all(|&v| !v));
     }
 
     #[test]

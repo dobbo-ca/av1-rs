@@ -15,7 +15,7 @@ mod mode;
 mod partition;
 pub(crate) mod quantize;
 pub(crate) mod rdo;
-mod symbol;
+pub(crate) mod symbol;
 mod tile;
 mod txfm;
 

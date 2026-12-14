@@ -5,8 +5,9 @@
 //! Every spec CDF array that decoding a KEY_FRAME or INTRA_ONLY_FRAME (including intra block
 //! copy) needs is a field of [`CdfContext`], named after the spec array with CamelCase turned
 //! into snake_case (`TxbSkipCdf` -> `txb_skip_cdf`). Rows keep the spec's representation: the
-//! cumulative values ending in 32768, then the adaptation counter. Inter-only arrays
-//! (`IsInterCdf`, `CompModeCdf`, `YModeCdf`, ...) are not kept.
+//! cumulative values ending in 32768, then the adaptation counter. The arrays only inter frames
+//! use (`IsInterCdf`, `CompModeCdf`, `YModeCdf`, ...) are fields only with the hidden feature
+//! `unstable-inter`.
 //!
 //! Notes on the layout:
 //! - The `Mv*Cdf` arrays have the spec's leading `MV_CONTEXTS` index (`MV_INTRABC_CONTEXT` is 1),
@@ -41,18 +42,22 @@ impl<T: CdfRows, const N: usize> CdfRows for [T; N] {
     }
 }
 
-/// Declares the struct and the methods that walk every field. `non_coeff` fields are reset by
-/// `init_non_coeff_cdfs`; `coeff` fields by `init_coeff_cdfs`, which picks the default table
-/// by the quantizer index class.
+/// Declares the struct and the methods that walk every field. `non_coeff` and `inter` fields
+/// are reset by `init_non_coeff_cdfs`; `coeff` fields by `init_coeff_cdfs`, which picks the
+/// default table by the quantizer index class. `inter` fields exist only with the hidden feature
+/// `unstable-inter`.
 macro_rules! cdf_context {
     (
         non_coeff { $( $(#[$m:meta])* $f:ident : $t:ty = $d:expr; )* }
+        inter { $( $xf:ident : $xt:ty = $xd:expr; )* }
         coeff { $( $(#[$cm:meta])* $cf:ident : $ct:ty = $cd:ident; )* }
     ) => {
-        /// All CDF arrays used by intra frame decoding. Large (about 13 KB): keep it in a `Box`.
+        /// All CDF arrays of the decode. Large (about 13 KB, 16 KB with the inter arrays): keep
+        /// it in a `Box`.
         #[derive(Clone)]
         pub(crate) struct CdfContext {
             $( $(#[$m])* pub(crate) $f: $t, )*
+            $( #[cfg(feature = "unstable-inter")] pub(crate) $xf: $xt, )*
             $( $(#[$cm])* pub(crate) $cf: $ct, )*
         }
 
@@ -61,6 +66,7 @@ macro_rules! cdf_context {
             pub(crate) fn new_boxed() -> Box<CdfContext> {
                 Box::new(CdfContext {
                     $( $f: $d, )*
+                    $( #[cfg(feature = "unstable-inter")] $xf: $xd, )*
                     $( $cf: $cd[0], )*
                 })
             }
@@ -69,6 +75,7 @@ macro_rules! cdf_context {
             /// structure is set to its default.
             pub(crate) fn init_non_coeff_cdfs(&mut self) {
                 $( self.$f = $d; )*
+                $( #[cfg(feature = "unstable-inter")] { self.$xf = $xd; } )*
             }
 
             /// Spec 6.8.2 `init_coeff_cdfs`: the coefficient CDFs are set to the defaults of the
@@ -86,6 +93,7 @@ macro_rules! cdf_context {
             /// Calls `f` on every CDF row of every array.
             fn for_each_row(&mut self, f: &mut dyn FnMut(&mut [u16])) {
                 $( self.$f.for_each_row(f); )*
+                $( #[cfg(feature = "unstable-inter")] self.$xf.for_each_row(f); )*
                 $( self.$cf.for_each_row(f); )*
             }
         }
@@ -153,6 +161,33 @@ cdf_context! {
         use_wiener_cdf: [u16; 3] = DEFAULT_USE_WIENER_CDF;
         use_sgrproj_cdf: [u16; 3] = DEFAULT_USE_SGRPROJ_CDF;
         restoration_type_cdf: [u16; 4] = DEFAULT_RESTORATION_TYPE_CDF;
+    }
+    inter {
+        y_mode_cdf: [[u16; 14]; 4] = DEFAULT_Y_MODE_CDF;
+        segment_id_predicted_cdf: [[u16; 3]; 3] = DEFAULT_SEGMENT_ID_PREDICTED_CDF;
+        new_mv_cdf: [[u16; 3]; 6] = DEFAULT_NEW_MV_CDF;
+        zero_mv_cdf: [[u16; 3]; 2] = DEFAULT_ZERO_MV_CDF;
+        ref_mv_cdf: [[u16; 3]; 6] = DEFAULT_REF_MV_CDF;
+        drl_mode_cdf: [[u16; 3]; 3] = DEFAULT_DRL_MODE_CDF;
+        is_inter_cdf: [[u16; 3]; 4] = DEFAULT_IS_INTER_CDF;
+        comp_mode_cdf: [[u16; 3]; 5] = DEFAULT_COMP_MODE_CDF;
+        skip_mode_cdf: [[u16; 3]; 3] = DEFAULT_SKIP_MODE_CDF;
+        comp_ref_cdf: [[[u16; 3]; 3]; 3] = DEFAULT_COMP_REF_CDF;
+        comp_bwd_ref_cdf: [[[u16; 3]; 2]; 3] = DEFAULT_COMP_BWD_REF_CDF;
+        single_ref_cdf: [[[u16; 3]; 6]; 3] = DEFAULT_SINGLE_REF_CDF;
+        compound_mode_cdf: [[u16; 9]; 8] = DEFAULT_COMPOUND_MODE_CDF;
+        interp_filter_cdf: [[u16; 4]; 16] = DEFAULT_INTERP_FILTER_CDF;
+        motion_mode_cdf: [[u16; 4]; 22] = DEFAULT_MOTION_MODE_CDF;
+        compound_idx_cdf: [[u16; 3]; 6] = DEFAULT_COMPOUND_IDX_CDF;
+        comp_group_idx_cdf: [[u16; 3]; 6] = DEFAULT_COMP_GROUP_IDX_CDF;
+        compound_type_cdf: [[u16; 3]; 22] = DEFAULT_COMPOUND_TYPE_CDF;
+        inter_intra_cdf: [[u16; 3]; 3] = DEFAULT_INTER_INTRA_CDF;
+        inter_intra_mode_cdf: [[u16; 5]; 3] = DEFAULT_INTER_INTRA_MODE_CDF;
+        wedge_index_cdf: [[u16; 17]; 22] = DEFAULT_WEDGE_INDEX_CDF;
+        wedge_inter_intra_cdf: [[u16; 3]; 22] = DEFAULT_WEDGE_INTER_INTRA_CDF;
+        use_obmc_cdf: [[u16; 3]; 22] = DEFAULT_USE_OBMC_CDF;
+        comp_ref_type_cdf: [[u16; 3]; 5] = DEFAULT_COMP_REF_TYPE_CDF;
+        uni_comp_ref_cdf: [[[u16; 3]; 3]; 3] = DEFAULT_UNI_COMP_REF_CDF;
     }
     coeff {
         txb_skip_cdf: [[[u16; 3]; 13]; 5] = DEFAULT_TXB_SKIP_CDF;
@@ -388,5 +423,21 @@ mod tests {
             assert_eq!(cdf.palette_y_color_cdf(size, 4).len(), size + 1);
             assert_eq!(cdf.palette_uv_color_cdf(size, 0).len(), size + 1);
         }
+    }
+
+    #[cfg(feature = "unstable-inter")]
+    #[test]
+    fn inter_arrays_are_loaded_saved_and_reset() {
+        let mut saved = CdfContext::new_boxed();
+        saved.is_inter_cdf[3] = [100, 32768, 9];
+        saved.wedge_index_cdf[21][16] = 7;
+        let mut cdf = CdfContext::new_boxed();
+        cdf.load_cdfs(&saved);
+        assert_eq!(cdf.is_inter_cdf[3], [100, 32768, 0]);
+        assert_eq!(cdf.wedge_index_cdf[21][16], 0);
+        assert_eq!(cdf.init_symbol_cdfs().is_inter_cdf[3][0], 100);
+        assert_eq!(saved.save_cdfs().wedge_index_cdf[21][16], 7);
+        cdf.init_non_coeff_cdfs();
+        assert_eq!(cdf.is_inter_cdf, DEFAULT_IS_INTER_CDF);
     }
 }
