@@ -108,6 +108,9 @@ mod lf;
 mod limits;
 mod lr;
 #[cfg(feature = "unstable-inter")]
+#[allow(dead_code)] // not called yet: the inter block prediction of src/tile.rs comes next
+mod mc;
+#[cfg(feature = "unstable-inter")]
 mod mfmv;
 mod mvpred;
 mod obu;
