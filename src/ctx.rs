@@ -792,7 +792,11 @@ fn is_smooth(fs: &FrameState, row: isize, col: isize, plane: usize) -> bool {
     let mode = if plane == 0 {
         fs.y_modes.get(i)
     } else {
-        if fs.ref_frames0.get(i).is_some_and(|&r| r > INTRA_FRAME as i8) {
+        if fs
+            .ref_frames0
+            .get(i)
+            .is_some_and(|&r| r > INTRA_FRAME as i8)
+        {
             return false;
         }
         fs.uv_modes.get(i)

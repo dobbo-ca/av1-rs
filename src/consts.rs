@@ -758,12 +758,8 @@ pub const SUBPEL_FILTERS: [[[i32; 8]; 16]; 6] = [
 ];
 
 /// `Quant_Dist_Weight` (spec 7.11.3.15).
-pub const QUANT_DIST_WEIGHT: [[i32; 2]; 4] = [
-    [2, 3],
-    [2, 5],
-    [2, 7],
-    [1, MAX_FRAME_DISTANCE as i32],
-];
+pub const QUANT_DIST_WEIGHT: [[i32; 2]; 4] =
+    [[2, 3], [2, 5], [2, 7], [1, MAX_FRAME_DISTANCE as i32]];
 
 /// `Quant_Dist_Lookup` (spec 7.11.3.15): `[ FwdWeight, BckWeight ]` pairs, by `order`.
 pub const QUANT_DIST_LOOKUP: [[i32; 2]; 4] = [[9, 7], [11, 5], [12, 4], [13, 3]];

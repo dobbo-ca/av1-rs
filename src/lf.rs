@@ -767,6 +767,7 @@ pub(crate) fn random_blocks(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::consts::NEW_NEWMV;
     use crate::ledger::Ledger;
     use std::sync::Arc;
 
@@ -782,7 +783,14 @@ pub(crate) mod tests {
         let mi = |row: usize, col: usize| {
             let i = row * fs.mi_cols + col;
             let (size, skip, ref0) = (fs.mi_sizes[i], fs.skips[i], fs.ref_frames0[i]);
-            (size, skip, ref0, fs.y_modes[i], fs.segment_ids[i], fs.delta_lfs[i])
+            (
+                size,
+                skip,
+                ref0,
+                fs.y_modes[i],
+                fs.segment_ids[i],
+                fs.delta_lfs[i],
+            )
         };
         for plane in 0..fs.num_planes {
             let (sx, sy) = if plane == 0 {
