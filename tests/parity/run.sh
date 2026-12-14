@@ -177,6 +177,8 @@ full() {
       # of each temporal unit. Its enhancement layer is often an inter frame, which this oracle
       # now decodes, so its first frames are other frames by design: no prefix check, but one
       # output frame per unit with a shown frame (column 5 of stream-counts.txt).
+      # TEMPORARY: put the full check back for layered inputs once the inter build outputs the
+      # selected operating point the same way as av1-oracle (step 7 at the latest).
       opidc=$(cut -d' ' -f2 $W/ri/$s.seq 2>/dev/null)
       [ "${opidc:-0x0}" != 0x0 ] || head -n "$N" $W/rx/$s.frames 2>/dev/null | cmp -s - "$out" \
         || echo "$f: av1-oracle-inter output other frames" >> $W/d-exits
