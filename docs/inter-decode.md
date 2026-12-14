@@ -1,6 +1,6 @@
 # Inter frame decoding: design and plan
 
-Status: design note. Steps 1 to 5 are implemented (what steps 2 to 5 keep for inter frames only
+Status: design note. Steps 1 to 6 are implemented (what steps 2 to 6 keep for inter frames only
 with the hidden feature `unstable-inter`); the later steps are not. Section numbers are those of the
 AV1 Bitstream & Decoding Process Specification (https://aomediacodec.github.io/av1-spec/).
 
@@ -742,6 +742,26 @@ Scope: 7.11.3.11 to 7.11.3.14, wedge tables, inter-intra with the intra predicto
 Files: `src/mc.rs`, `src/predict.rs`, `src/consts.rs`.
 Must pass: the pixel pass with exactly the frames of this step's column, under the same rule as
 step 5; unit tests for each mask.
+
+
+As built (step 6):
+- Wedge table. `WedgeMasks` (100352 bytes) is a `static` built by const evaluation of
+  `initialise_wedge_mask_table( )` (`mc::wedge_mask`), as planned: about a million evaluation
+  steps, no run time setup, no per-`Decoder` copy and nothing to charge.
+- Mask. The prediction scratch gains a 128x128 `i32` `Mask` (`mc::SCRATCH_LEN`, about 330 KB in
+  all): the wedge and difference weight masks are made on the luma plane and read subsampled by
+  the chroma planes that follow, as 7.11.3.1 has it; the intra mode variant mask is made per plane.
+- Inter-intra. `compute_prediction` predicts the intra part with `predict_intra_simd` and
+  `haveAboveRt`, `haveBelowLft` and the filter type set to 0: `DC_PRED`, `V_PRED`, `H_PRED` and
+  `SMOOTH_PRED` read none of them (no edge past the block, no edge filter or upsampling at the
+  angles 90 and 180). The `Round2( preds[ 0 ], InterPostRound )` of the blend is the prediction
+  itself: a single prediction has `InterPostRound` 0 at every bit depth.
+- Refusal. `inter::LATER_STEPS` keeps `obmc`, `localwarp` and `globalwarp`, so the refused frames
+  are those `inter-frames.txt` leaves out of the `step6` columns. Its `alt6` columns (for the
+  record) count the frames that OBMC and warp first would open, and `summary.md` gives both totals.
+- Files. Also `src/intrabc.rs` (the prediction), `src/inter.rs` and `src/tile.rs`
+  (`interintra_mode`, `wedge_index`, `wedge_sign` and `mask_type`, which step 4 read and dropped),
+  `tests/parity/run.sh`; `src/predict.rs` needs no change.
 
 **Step 7. OBMC and warp; inter on by default.**
 Scope: 7.11.3.5 to 7.11.3.10, `Div_Lut` and `Warped_Filters`, global warp; the `unstable-inter`
