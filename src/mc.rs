@@ -1,6 +1,7 @@
-//! Translational motion compensation (hidden feature `unstable-inter`): spec 7.11.3.2 rounding
-//! variables, 7.11.3.3 motion vector scaling, 7.11.3.4 block inter prediction, the compound
-//! average and distance steps of 7.11.3.1 and 7.11.3.15 distance weights.
+//! Translational motion compensation: spec 7.11.3.2 rounding variables, 7.11.3.3 motion vector
+//! scaling, 7.11.3.4 block inter prediction, the compound average and distance steps of
+//! 7.11.3.1 and 7.11.3.15 distance weights. The inter prediction of a block (`src/intrabc.rs`)
+//! calls them, for intra block copy as for the blocks of an inter frame.
 //!
 //! Free functions on plain arguments (planes, strides, sizes, MV, filter, rounding), so an
 //! encoder can call them too. The block's position in the frame, which the scaling takes, and the
@@ -23,6 +24,13 @@ const MAX_STEP: i64 = 2 << SCALE_SUBPEL_BITS;
 /// The length of the `tmp` scratch of [`block_inter_prediction`] that every block fits:
 /// `intermediateHeight * w` for `h` and `w` of 128 and `yStep` of [`MAX_STEP`].
 pub(crate) const INTERMEDIATE_LEN: usize = (2 * (MAX_SB_SIZE - 1) + 8) * MAX_SB_SIZE;
+
+/// The length of a prediction `pred` of [`block_inter_prediction`] that every block fits.
+pub(crate) const PRED_LEN: usize = MAX_SB_SIZE * MAX_SB_SIZE;
+
+/// The prediction scratch of a tile decoder: two predictions (one per reference of a compound
+/// block), then the `tmp` of [`block_inter_prediction`].
+pub(crate) const SCRATCH_LEN: usize = 2 * PRED_LEN + INTERMEDIATE_LEN;
 
 /// The rounding variables of 7.11.3.2.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

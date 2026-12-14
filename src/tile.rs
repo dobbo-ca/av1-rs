@@ -9,7 +9,7 @@
 //! `decode_block` calls `self.residual( )`, which `src/coef.rs` implements as an
 //! `impl TileDecoder<'_>` method. Intra prediction happens per transform block inside it, so
 //! `compute_prediction( )` is only called for an inter block (`src/intrabc.rs`, which also has
-//! the motion vector syntax and the prediction of an intra block copy block).
+//! the motion vector syntax; the inter prediction itself is in `src/mc.rs`).
 //!
 //! # Entry point
 //!
@@ -38,6 +38,7 @@ use crate::ctx::LEVELS_LEN;
 use crate::error::Error;
 use crate::frame::{Charged, FrameState};
 use crate::header::FrameHeader;
+use crate::mc::SCRATCH_LEN;
 use crate::recon::ItxScratch;
 use crate::seq::SequenceHeader;
 use crate::symbol::SymbolDecoder;
@@ -198,14 +199,19 @@ pub(crate) struct TileDecoder<'a> {
     /// The levels of the current transform block, padded so that the context reads need no
     /// bounds checks; see `ctx::TX_PAD`.
     pub levels: Box<[u8; LEVELS_LEN]>,
+    /// The scratch of the inter prediction (`mc::SCRATCH_LEN` entries: two predictions and the
+    /// filter intermediate) in a frame with inter blocks (an inter frame, or `allow_intrabc`);
+    /// empty otherwise. Kept in the [`TileScratch`].
+    pub pred_scratch: Vec<i32>,
 
     _charged: Charged,
 }
 
 /// The buffers of a [`TileDecoder`] that do not depend on the tile, kept in
 /// [`FrameState::tile_scratch`] between the tiles and frames decoded on that state so a tile
-/// allocates nothing: the CDF copy, the colour maps and the above and left context arrays
-/// (charged to the ledger while they live) and the reconstruction scratch.
+/// allocates nothing: the CDF copy, the colour maps, the above and left context arrays and the
+/// inter prediction scratch (charged to the ledger while they live) and the reconstruction
+/// scratch.
 #[derive(Debug)]
 pub(crate) struct TileScratch {
     pub cdf: Box<CdfContext>,
@@ -214,6 +220,7 @@ pub(crate) struct TileScratch {
     itx: Box<ItxScratch>,
     quant: Box<[i32; QUANT_LEN]>,
     levels: Box<[u8; LEVELS_LEN]>,
+    pred_scratch: Vec<i32>,
     above_level_context: [Vec<u8>; 3],
     above_dc_context: [Vec<u8>; 3],
     above_seg_pred_context: Vec<u8>,
@@ -242,6 +249,7 @@ impl TileScratch {
             itx: ItxScratch::new(),
             quant: Box::new([0; QUANT_LEN]),
             levels: Box::new([0; LEVELS_LEN]),
+            pred_scratch: Vec::new(),
             above_level_context: [
                 charged.vec(pn(cols, 0))?,
                 charged.vec(pn(cols, 1))?,
@@ -512,7 +520,7 @@ impl<'a> TileDecoder<'a> {
             .tile_scratch
             .take()
             .filter(|s| s.dims == (cols, rows, np));
-        let s = match old {
+        let mut s = match old {
             Some(mut s) => {
                 frame_cdf.init_symbol_cdfs_into(&mut s.cdf);
                 *s.color_map_y = [[0; 64]; 64];
@@ -521,6 +529,9 @@ impl<'a> TileDecoder<'a> {
             }
             None => TileScratch::new(frame_cdf, &fs.ledger, (cols, rows, np))?,
         };
+        if (fh.allow_intrabc || !fh.frame_is_intra) && s.pred_scratch.is_empty() {
+            s.pred_scratch = s.charged.vec(SCRATCH_LEN)?;
+        }
         Ok(TileDecoder {
             sd,
             cdf: s.cdf,
@@ -584,6 +595,7 @@ impl<'a> TileDecoder<'a> {
             itx: s.itx,
             quant: s.quant,
             levels: s.levels,
+            pred_scratch: s.pred_scratch,
             _charged: s.charged,
         })
     }
@@ -641,6 +653,7 @@ impl<'a> TileDecoder<'a> {
             itx,
             quant,
             levels,
+            pred_scratch,
             above_level_context,
             above_dc_context,
             above_seg_pred_context,
@@ -671,6 +684,7 @@ impl<'a> TileDecoder<'a> {
             itx,
             quant,
             levels,
+            pred_scratch,
             above_level_context,
             above_dc_context,
             above_seg_pred_context,
