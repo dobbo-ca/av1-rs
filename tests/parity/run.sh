@@ -250,6 +250,9 @@ full() {
   [ "$avifd" -ge 133 ] || echo "only $avifd AVIF files compared against avifdec, want at least 133" >> $W/d-err
   [ "$avnd" -ge 134 ] || echo "only $avnd AVIF files compared against avifdec-new, want at least 134" >> $W/d-err
   [ "$frames" -ge 604 ] || echo "only $frames frames compared against dav1d, want at least 604" >> $W/d-err
+  # The profile 0 entries of stream-counts.txt and their coded frames.
+  [ "$syn" -ge 381 ] || echo "only $syn syntax pass streams, want 381" >> $W/d-syntax
+  [ "$sframes" -ge 1962 ] || echo "only $sframes syntax pass frames, want 1962" >> $W/d-syntax
   diff -r $W/r1 $W/rn > $W/d-threads
   # The syntax pass and its reports, --threads 1 against default threads.
   diff -r $W/rx $W/rx1 >> $W/d-syntax

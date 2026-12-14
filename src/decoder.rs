@@ -914,9 +914,12 @@ impl Decoder {
         self.tile_exits.1 += fs.tile_exits.1;
         #[cfg(feature = "unstable-inter")]
         {
-            let cost = size_of::<(u64, u16)>();
+            // The whole capacity is charged: it grows by doubling, from 4 entries.
+            let cap = self.census.capacity();
+            let grow = if self.census.len() < cap { 0 } else { cap.max(4) };
+            let cost = grow * size_of::<(u64, u16)>();
             if self.ledger.reserve(cost).is_ok() {
-                if self.census.try_reserve(1).is_ok() {
+                if self.census.try_reserve_exact(grow).is_ok() {
                     self.census.push((fs.tile_exits.0, fs.tools));
                     self.census_bytes += cost;
                 } else {
@@ -1436,8 +1439,8 @@ impl Decoder {
     /// what the frame saves for later ones are described at [`decode_frame`].
     ///
     /// # Errors
-    /// `Truncated` and `Invalid` from the symbol decoder, `InterFrame` for an inter frame,
-    /// `Cancelled`, `AllocLimit`, `OutOfMemory`.
+    /// `Truncated` and `Invalid` from the symbol decoder, `Cancelled`, `AllocLimit`,
+    /// `OutOfMemory`.
     fn decode_frame_tiles(
         &mut self,
         h: &FrameHeader,

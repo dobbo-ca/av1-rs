@@ -295,8 +295,8 @@ interpolation filters (dual filter when `enable_dual_filter`).
   predicted CDF. Partition needs nothing new: the spec has one set
   (`Default_Partition_W8_Cdf` to `Default_Partition_W128_Cdf`) for every frame type.
 - `FrameState` gains `ref_frames1` and `mvs: Vec<[[i16; 2]; 2]>` in step 3, whose scans and 7.19
-  read them, and in step 4 `interp_filters`, `motion_modes`, `comp_group_idxs`, `compound_idxs`,
-  `is_inter_intras`, `skip_modes`, written by `fill_rows` (`src/tile.rs:418`) like the others.
+  read them, and in step 4 `interp_filters`, `comp_group_idxs`, `compound_idxs`, `skip_modes`,
+  written by `fill_rows` (`src/tile.rs:418`) like the others.
   `Shape` (`src/frame.rs:292`) gains an `inter: bool`, so an intra frame allocates none of them
   but `mvs`, and that only with `allow_intrabc`. The previous segment map is the frame's, shared
   read-only by its tiles (section 3.11). Where `ref_frames1` is not allocated (every intra frame),
