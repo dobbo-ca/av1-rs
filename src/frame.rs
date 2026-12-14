@@ -516,7 +516,9 @@ impl FrameState {
         self.prev_segment_ids = None;
         self.tile_exits = (0, 0);
         #[cfg(feature = "unstable-inter")]
-        self.tools = 0;
+        {
+            self.tools = 0;
+        }
         self.y_modes.fill(0);
         self.uv_modes.fill(0);
         self.ref_frames0.fill(0);
@@ -636,7 +638,9 @@ impl FrameState {
         self.tile_exits.0 += t.tile_exits.0;
         self.tile_exits.1 += t.tile_exits.1;
         #[cfg(feature = "unstable-inter")]
-        self.tools |= t.tools;
+        {
+            self.tools |= t.tools;
+        }
         let (r0, c0, rows, cols) = (t.mi_row0, t.mi_col0, t.mi_rows, t.mi_cols);
         let (dst_stride, src_stride) = (self.mi_cols, t.mi_cols);
         let (at, dims) = ((r0, c0), (rows, cols));

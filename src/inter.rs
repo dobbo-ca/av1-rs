@@ -251,8 +251,7 @@ impl TileDecoder<'_> {
         let st = find_mv_stack(&self.block());
         self.y_mode = if self.skip_mode {
             NEAREST_NEARESTMV
-        } else if self.seg_feature_active(SEG_LVL_SKIP)
-            || self.seg_feature_active(SEG_LVL_GLOBALMV)
+        } else if self.seg_feature_active(SEG_LVL_SKIP) || self.seg_feature_active(SEG_LVL_GLOBALMV)
         {
             GLOBALMV
         } else if is_compound {
@@ -368,9 +367,8 @@ impl TileDecoder<'_> {
 
     /// The bidirectional compound references of `read_ref_frames( )`.
     fn read_bidir_comp_refs(&mut self, n: &RefNeighbours) -> [usize; 2] {
-        let mut fwd = |cdf: usize, ctx: usize| {
-            self.sd.read_cdf(&mut self.cdf.comp_ref_cdf[ctx][cdf]) != 0
-        };
+        let mut fwd =
+            |cdf: usize, ctx: usize| self.sd.read_cdf(&mut self.cdf.comp_ref_cdf[ctx][cdf]) != 0;
         let ref0 = if !fwd(0, ctx::comp_ref_ctx(n)) {
             if fwd(1, ctx::comp_ref_p1_ctx(n)) {
                 LAST2_FRAME
@@ -399,9 +397,8 @@ impl TileDecoder<'_> {
 
     /// The single reference of `read_ref_frames( )`.
     fn read_single_ref(&mut self, n: &RefNeighbours) -> usize {
-        let mut p = |cdf: usize, ctx: usize| {
-            self.sd.read_cdf(&mut self.cdf.single_ref_cdf[ctx][cdf]) != 0
-        };
+        let mut p =
+            |cdf: usize, ctx: usize| self.sd.read_cdf(&mut self.cdf.single_ref_cdf[ctx][cdf]) != 0;
         if p(0, ctx::single_ref_p1_ctx(n)) {
             if p(1, ctx::comp_bwdref_ctx(n)) {
                 ALTREF_FRAME

@@ -895,7 +895,15 @@ impl<'a> TileDecoder<'a> {
         self.residual()?;
         let fs = &mut *self.fs;
         fill_rows(&mut fs.is_inters, mi_cols, r, c, rows, cols, self.is_inter);
-        fill_rows(&mut fs.skip_modes, mi_cols, r, c, rows, cols, self.skip_mode);
+        fill_rows(
+            &mut fs.skip_modes,
+            mi_cols,
+            r,
+            c,
+            rows,
+            cols,
+            self.skip_mode,
+        );
         fill_rows(&mut fs.skips, mi_cols, r, c, rows, cols, self.skip);
         fill_rows(
             &mut fs.tx_sizes,

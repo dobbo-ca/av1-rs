@@ -916,7 +916,11 @@ impl Decoder {
         {
             // The whole capacity is charged: it grows by doubling, from 4 entries.
             let cap = self.census.capacity();
-            let grow = if self.census.len() < cap { 0 } else { cap.max(4) };
+            let grow = if self.census.len() < cap {
+                0
+            } else {
+                cap.max(4)
+            };
             let cost = grow * size_of::<(u64, u16)>();
             if self.ledger.reserve(cost).is_ok() {
                 if self.census.try_reserve_exact(grow).is_ok() {
@@ -2045,7 +2049,9 @@ impl Wrap<'_> {
         let mut local = FrameState::new_tile(h, seq, self.ledger, row, col)?;
         local.prev_segment_ids = self.prev_segment_ids.clone();
         #[cfg(feature = "unstable-inter")]
-        local.motion_field = self.motion_field.clone();
+        {
+            local.motion_field = self.motion_field.clone();
+        }
         decode_tile(
             &mut local,
             &self.frame_cdf,
@@ -3195,7 +3201,17 @@ mod tests {
                 let (h, data, tiles, refs) = inter_tiles(seed, &ledger);
                 let fs = FrameState::new(&h, &seq, &ledger).unwrap();
                 let go = cancel();
-                decode_frame(fs, &ledger, threads, &h, &seq, Some(&refs), &data, &tiles, &go)
+                decode_frame(
+                    fs,
+                    &ledger,
+                    threads,
+                    &h,
+                    &seq,
+                    Some(&refs),
+                    &data,
+                    &tiles,
+                    &go,
+                )
             };
             let serial = run(1);
             for threads in [2, 3, 6, 8] {
@@ -3207,7 +3223,11 @@ mod tests {
             }
             if let Ok(fs) = &serial {
                 decoded += 1;
-                inter += fs.ref_frames0.iter().filter(|&&r| r > INTRA_FRAME as i8).count();
+                inter += fs
+                    .ref_frames0
+                    .iter()
+                    .filter(|&&r| r > INTRA_FRAME as i8)
+                    .count();
                 // A frame whose blocks took segment ids other than 0.
                 segmented += usize::from(fs.segment_ids.iter().any(|&s| s > 0));
             }

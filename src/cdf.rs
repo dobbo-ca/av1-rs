@@ -75,7 +75,7 @@ macro_rules! cdf_context {
             /// structure is set to its default.
             pub(crate) fn init_non_coeff_cdfs(&mut self) {
                 $( self.$f = $d; )*
-                $( #[cfg(feature = "unstable-inter")] self.$xf = $xd; )*
+                $( #[cfg(feature = "unstable-inter")] { self.$xf = $xd; } )*
             }
 
             /// Spec 6.8.2 `init_coeff_cdfs`: the coefficient CDFs are set to the defaults of the

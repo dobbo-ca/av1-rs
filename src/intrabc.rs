@@ -29,7 +29,11 @@ impl TileDecoder<'_> {
             mi_size: self.mi_size,
             ref_frame: self.ref_frame,
             #[cfg(feature = "unstable-inter")]
-            motion_field: self.fs.motion_field.as_ref().map_or(&[][..], |m| m.v.as_slice()),
+            motion_field: self
+                .fs
+                .motion_field
+                .as_ref()
+                .map_or(&[][..], |m| m.v.as_slice()),
         }
     }
 
