@@ -169,10 +169,17 @@ full() {
     if [ "$prof" = 0 ]; then
       # A layered input (operating_point_idc[0] != 0) outputs the highest decoded spatial layer
       # of each temporal unit. Its enhancement layer is often an inter frame, which this oracle
-      # now decodes, so its first frames are other frames by design: no prefix check.
+      # now decodes, so its first frames are other frames by design: no prefix check, but one
+      # output frame per unit with a shown frame (column 5 of stream-counts.txt).
       opidc=$(cut -d' ' -f2 $W/ri/$s.seq 2>/dev/null)
       [ "${opidc:-0x0}" != 0x0 ] || head -n "$N" $W/rx/$s.frames 2>/dev/null | cmp -s - "$out" \
         || echo "$f: av1-oracle-inter output other frames" >> $W/d-exits
+      if [ "${opidc:-0x0}" != 0x0 ]; then
+        units=$(awk -v f="$f" '$1 == f { print $5 }' tests/parity/stream-counts.txt)
+        got=0; [ -f $W/rx/$s.frames ] && got=$(wc -l < $W/rx/$s.frames)
+        [ "$got" -eq "$units" ] \
+          || echo "$f: av1-oracle-inter output $got frames, want $units (one per unit)" >> $W/d-exits
+      fi
       # Syntax pass (docs/inter-decode.md, section 4): every coded frame decodes, no error. The
       # census has one line per decoded frame; the coded frames of .info ($8 == 0) are in the
       # same order and give the frame types.

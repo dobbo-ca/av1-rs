@@ -42,7 +42,10 @@ feature `unstable-inter` (`av1-oracle-inter`, its own target dir), which writes 
 `tiles failed`, the tiles of the frames it decoded and how many of them failed the check. Gate
 `exits`, for every stream and AVIF item that the pixel gate compares: the frames equal those of
 `av1-oracle` (for profile 0, the first ones: `av1-oracle-inter` goes on through the inter
-frames), at least one tile was counted, and no tile failed. For a stream with a failed
+frames), at least one tile was counted, and no tile failed. A layered input
+(`operating_point_idc[0]` != 0) is the exception to the first check: its upper layer, an inter
+frame that `av1-oracle-inter` decodes, is output in place of the base layer, so the gate checks
+only that it outputs one frame per unit with a shown frame. For a stream with a failed
 tile, the gate runs aomdec on the whole stream (no `--limit`) and says whether it decodes it (a
 bug of av1-rs) or rejects it too. Only a stream that aomdec rejects may become an exception;
 there is none, so the gate has no exception list. `summary.md` has the totals.

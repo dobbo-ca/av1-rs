@@ -3121,9 +3121,9 @@ mod tests {
 
     /// The header of [`six_tiles`] as an inter frame with `use_ref_frame_mvs`, a temporally
     /// predicted segment map, skip mode, compound references, switchable filters and motion
-    /// modes, one scaled reference, and the CDFs and the segment map of its primary reference
-    /// (slot 0); and its references: frames of the same size, each with a segment map, a motion
-    /// field towards its `LAST_FRAME` and the default CDFs.
+    /// modes, one scaled reference, and the CDFs and the segment map of the reference it
+    /// inherits them from (slot 0); and its references: frames of the same size, each with a
+    /// segment map, a motion field towards its `LAST_FRAME` and the default CDFs.
     #[cfg(feature = "unstable-inter")]
     fn inter_tiles(
         seed: u64,
