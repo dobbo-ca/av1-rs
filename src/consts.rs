@@ -763,3 +763,105 @@ pub const QUANT_DIST_WEIGHT: [[i32; 2]; 4] =
 
 /// `Quant_Dist_Lookup` (spec 7.11.3.15): `[ FwdWeight, BckWeight ]` pairs, by `order`.
 pub const QUANT_DIST_LOOKUP: [[i32; 2]; 4] = [[9, 7], [11, 5], [12, 4], [13, 3]];
+
+// `interintra_mode` (inter intra semantics).
+pub const II_DC_PRED: usize = 0;
+pub const II_V_PRED: usize = 1;
+pub const II_H_PRED: usize = 2;
+pub const II_SMOOTH_PRED: usize = 3;
+
+// Wedge directions (spec 7.11.3.11).
+pub const WEDGE_HORIZONTAL: usize = 0;
+pub const WEDGE_VERTICAL: usize = 1;
+pub const WEDGE_OBLIQUE27: usize = 2;
+pub const WEDGE_OBLIQUE63: usize = 3;
+pub const WEDGE_OBLIQUE117: usize = 4;
+pub const WEDGE_OBLIQUE153: usize = 5;
+
+/// `Wedge_Master_Oblique_Odd` (spec 7.11.3.11).
+pub const WEDGE_MASTER_OBLIQUE_ODD: [u8; MASK_MASTER_SIZE] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 6, 18,
+    37, 53, 60, 63, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64,
+    64, 64, 64, 64, 64, 64, 64, 64,
+];
+
+/// `Wedge_Master_Oblique_Even` (spec 7.11.3.11).
+pub const WEDGE_MASTER_OBLIQUE_EVEN: [u8; MASK_MASTER_SIZE] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 4, 11,
+    27, 46, 58, 62, 63, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64,
+    64, 64, 64, 64, 64, 64, 64, 64, 64,
+];
+
+/// `Wedge_Master_Vertical` (spec 7.11.3.11).
+pub const WEDGE_MASTER_VERTICAL: [u8; MASK_MASTER_SIZE] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 7, 21,
+    43, 57, 62, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64,
+    64, 64, 64, 64, 64, 64, 64, 64,
+];
+
+/// `Wedge_Codebook[ block_shape ][ wedge_index ]` (spec 7.11.3.11): `[ direction, xoff, yoff ]`,
+/// by `block_shape`: 0 for a block taller than wide, 1 for one wider than tall, 2 for a square.
+pub const WEDGE_CODEBOOK: [[[usize; 3]; WEDGE_TYPES]; 3] = [
+    [
+        [WEDGE_OBLIQUE27, 4, 4],
+        [WEDGE_OBLIQUE63, 4, 4],
+        [WEDGE_OBLIQUE117, 4, 4],
+        [WEDGE_OBLIQUE153, 4, 4],
+        [WEDGE_HORIZONTAL, 4, 2],
+        [WEDGE_HORIZONTAL, 4, 4],
+        [WEDGE_HORIZONTAL, 4, 6],
+        [WEDGE_VERTICAL, 4, 4],
+        [WEDGE_OBLIQUE27, 4, 2],
+        [WEDGE_OBLIQUE27, 4, 6],
+        [WEDGE_OBLIQUE153, 4, 2],
+        [WEDGE_OBLIQUE153, 4, 6],
+        [WEDGE_OBLIQUE63, 2, 4],
+        [WEDGE_OBLIQUE63, 6, 4],
+        [WEDGE_OBLIQUE117, 2, 4],
+        [WEDGE_OBLIQUE117, 6, 4],
+    ],
+    [
+        [WEDGE_OBLIQUE27, 4, 4],
+        [WEDGE_OBLIQUE63, 4, 4],
+        [WEDGE_OBLIQUE117, 4, 4],
+        [WEDGE_OBLIQUE153, 4, 4],
+        [WEDGE_VERTICAL, 2, 4],
+        [WEDGE_VERTICAL, 4, 4],
+        [WEDGE_VERTICAL, 6, 4],
+        [WEDGE_HORIZONTAL, 4, 4],
+        [WEDGE_OBLIQUE27, 4, 2],
+        [WEDGE_OBLIQUE27, 4, 6],
+        [WEDGE_OBLIQUE153, 4, 2],
+        [WEDGE_OBLIQUE153, 4, 6],
+        [WEDGE_OBLIQUE63, 2, 4],
+        [WEDGE_OBLIQUE63, 6, 4],
+        [WEDGE_OBLIQUE117, 2, 4],
+        [WEDGE_OBLIQUE117, 6, 4],
+    ],
+    [
+        [WEDGE_OBLIQUE27, 4, 4],
+        [WEDGE_OBLIQUE63, 4, 4],
+        [WEDGE_OBLIQUE117, 4, 4],
+        [WEDGE_OBLIQUE153, 4, 4],
+        [WEDGE_HORIZONTAL, 4, 2],
+        [WEDGE_HORIZONTAL, 4, 6],
+        [WEDGE_VERTICAL, 2, 4],
+        [WEDGE_VERTICAL, 6, 4],
+        [WEDGE_OBLIQUE27, 4, 2],
+        [WEDGE_OBLIQUE27, 4, 6],
+        [WEDGE_OBLIQUE153, 4, 2],
+        [WEDGE_OBLIQUE153, 4, 6],
+        [WEDGE_OBLIQUE63, 2, 4],
+        [WEDGE_OBLIQUE63, 6, 4],
+        [WEDGE_OBLIQUE117, 2, 4],
+        [WEDGE_OBLIQUE117, 6, 4],
+];
+
+/// `Ii_Weights_1d` (spec 7.11.3.13).
+pub const II_WEIGHTS_1D: [u8; MAX_SB_SIZE] = [
+    60, 58, 56, 54, 52, 50, 48, 47, 45, 44, 42, 41, 39, 38, 37, 35, 34, 33, 32, 31, 30, 29, 28, 27,
+    26, 25, 24, 23, 22, 22, 21, 20, 19, 19, 18, 18, 17, 16, 16, 15, 15, 14, 14, 13, 13, 12, 12, 12,
+    11, 11, 10, 10, 10, 9, 9, 9, 8, 8, 8, 8, 7, 7, 7, 7, 6, 6, 6, 6, 6, 5, 5, 5, 5, 5, 4, 4, 4, 4,
+    4, 4, 4, 4, 3, 3, 3, 3, 3, 3, 3, 3, 3, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+];

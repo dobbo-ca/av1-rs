@@ -159,6 +159,13 @@ pub(crate) struct TileDecoder<'a> {
     pub motion_mode: usize,
     pub compound_type: usize,
     pub interintra: bool,
+    /// `interintra_mode`.
+    pub interintra_mode: usize,
+    /// `wedge_index` and `wedge_sign` of a wedge compound or wedge inter-intra block.
+    pub wedge_index: usize,
+    pub wedge_sign: bool,
+    /// `mask_type` of a difference weight compound block.
+    pub mask_type: bool,
     pub comp_group_idx: bool,
     pub compound_idx: bool,
     /// `CurrentQIndex`.
@@ -199,9 +206,9 @@ pub(crate) struct TileDecoder<'a> {
     /// The levels of the current transform block, padded so that the context reads need no
     /// bounds checks; see `ctx::TX_PAD`.
     pub levels: Box<[u8; LEVELS_LEN]>,
-    /// The scratch of the inter prediction (`mc::SCRATCH_LEN` entries: two predictions and the
-    /// filter intermediate) in a frame with inter blocks (an inter frame, or `allow_intrabc`);
-    /// empty otherwise. Kept in the [`TileScratch`].
+    /// The scratch of the inter prediction (`mc::SCRATCH_LEN` entries: two predictions, the
+    /// blending mask and the filter intermediate) in a frame with inter blocks (an inter frame,
+    /// or `allow_intrabc`); empty otherwise. Kept in the [`TileScratch`].
     pub pred_scratch: Vec<i32>,
 
     _charged: Charged,
@@ -578,6 +585,10 @@ impl<'a> TileDecoder<'a> {
             motion_mode: SIMPLE,
             compound_type: COMPOUND_AVERAGE,
             interintra: false,
+            interintra_mode: II_DC_PRED,
+            wedge_index: 0,
+            wedge_sign: false,
+            mask_type: false,
             comp_group_idx: false,
             compound_idx: false,
             current_q_index: i32::from(fh.base_q_idx),

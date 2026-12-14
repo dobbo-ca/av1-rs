@@ -18,8 +18,10 @@ use crate::frame::FrameState;
 use crate::header::get_relative_dist;
 use crate::mc::{self, PRED_LEN, RefPlane};
 use crate::mvpred::{Block, MvStack, find_mv_stack, narrow_mv};
+use crate::predict::{IntraEdges, IntraParams, predict_intra_simd};
 use crate::tables::{
-    BLOCK_HEIGHT, BLOCK_WIDTH, NUM_4X4_BLOCKS_HIGH, NUM_4X4_BLOCKS_WIDE, SUBSAMPLED_SIZE,
+    BLOCK_HEIGHT, BLOCK_WIDTH, MI_HEIGHT_LOG2, MI_WIDTH_LOG2, NUM_4X4_BLOCKS_HIGH,
+    NUM_4X4_BLOCKS_WIDE, SUBSAMPLED_SIZE,
 };
 use crate::tile::TileDecoder;
 
@@ -151,7 +153,11 @@ impl TileDecoder<'_> {
     }
 
     /// Spec 5.11.33 `compute_prediction( )` of an inter block (`is_inter` 1), intra block copy
-    /// included, without inter-intra and OBMC (docs/inter-decode.md, steps 6 and 7).
+    /// included, without OBMC (docs/inter-decode.md, step 7).
+    ///
+    /// An inter-intra block (`IsInterIntra`, `RefFrame[ 1 ]` equal to `INTRA_FRAME`) first predicts
+    /// each plane block with the intra mode of its `interintra_mode`, which `predict_inter` then
+    /// blends with the inter prediction.
     ///
     /// Each plane block is predicted by `predict_inter` with the motion of this block, unless it
     /// is the chroma of several luma blocks (a block narrower or shorter than 8 luma samples with
@@ -161,9 +167,9 @@ impl TileDecoder<'_> {
     /// always predicts the whole plane block with its own vector.
     ///
     /// With the hidden feature `unstable-inter`, a block that uses a tool of a later step (OBMC,
-    /// local or global warp, a wedge or difference weight compound, inter-intra) makes the frame
-    /// `InterFrame`. In the syntax pass of the oracle (`FrameState::syntax_pass`) its plane blocks
-    /// are set to mid-grey instead (`predict_mid_grey`, `src/inter.rs`) and the decode goes on.
+    /// local or global warp) makes the frame `InterFrame`. In the syntax pass of the oracle
+    /// (`FrameState::syntax_pass`) its plane blocks are set to mid-grey instead
+    /// (`predict_mid_grey`, `src/inter.rs`) and the decode goes on.
     ///
     /// # Errors
     /// `Invalid` if the chroma block size is `BLOCK_INVALID` (a 4:2:2 stream the spec forbids) or
@@ -194,6 +200,11 @@ impl TileDecoder<'_> {
             if grey {
                 self.predict_mid_grey(plane, base_x, base_y, num4x4_w * 4, num4x4_h * 4);
                 continue;
+            }
+            if self.ref_frame[1] == INTRA_FRAME as i8 {
+                let log2w = MI_SIZE_LOG2 + MI_WIDTH_LOG2[plane_sz];
+                let log2h = MI_SIZE_LOG2 + MI_HEIGHT_LOG2[plane_sz];
+                self.predict_interintra_intra(plane, (base_x, base_y), (log2w, log2h));
             }
             let mut cand = (
                 (self.mi_row >> sub_y) << sub_y,
@@ -233,12 +244,82 @@ impl TileDecoder<'_> {
         false
     }
 
-    /// Spec 7.11.3.1 inter prediction process without warp and masks,
+    /// The `predict_intra( )` (7.11.2) of an inter-intra block in 5.11.33: the
+    /// `(1 << log2w) x (1 << log2h)` plane block at `(x, y)` of `CurrFrame` with `DC_PRED`,
+    /// `V_PRED`, `H_PRED` or `SMOOTH_PRED` for `interintra_mode` `II_DC_PRED`, `II_V_PRED`,
+    /// `II_H_PRED` or `II_SMOOTH_PRED`, no angle delta and no filter intra.
+    ///
+    /// `haveAboveRt`, `haveBelowLft` and the filter type are given as 0: none of these modes reads
+    /// them. They only matter for the edges past the block (`numPx` of the directional modes other
+    /// than `V_PRED` and `H_PRED`), and for the edge filter and upsampling, which the angles 90 and
+    /// 180 of `V_PRED` and `H_PRED` skip.
+    fn predict_interintra_intra(
+        &mut self,
+        plane: usize,
+        (x, y): (usize, usize),
+        (log2w, log2h): (usize, usize),
+    ) {
+        let mode = match self.interintra_mode {
+            II_DC_PRED => DC_PRED,
+            II_V_PRED => V_PRED,
+            II_H_PRED => H_PRED,
+            _ => SMOOTH_PRED,
+        };
+        let (sub_x, sub_y) = if plane > 0 {
+            (self.fs.subsampling_x, self.fs.subsampling_y)
+        } else {
+            (0, 0)
+        };
+        let (have_left, have_above) = if plane == 0 {
+            (self.avail_l, self.avail_u)
+        } else {
+            (self.avail_l_chroma, self.avail_u_chroma)
+        };
+        let edges = IntraEdges {
+            have_left,
+            have_above,
+            have_above_right: false,
+            have_below_left: false,
+        };
+        let params = IntraParams {
+            mode,
+            angle_delta: 0,
+            log2w,
+            log2h,
+            use_filter_intra: false,
+            filter_intra_mode: 0,
+            enable_intra_edge_filter: self.seq.enable_intra_edge_filter,
+            smooth_neighbor: false,
+            max_x: ((self.fs.mi_cols * MI_SIZE) >> sub_x).saturating_sub(1),
+            max_y: ((self.fs.mi_rows * MI_SIZE) >> sub_y).saturating_sub(1),
+            bit_depth: u32::from(self.seq.bit_depth),
+        };
+        let Some(p) = self.fs.curr_frame.get_mut(plane) else {
+            return;
+        };
+        predict_intra_simd(
+            crate::simd::best(),
+            &mut p.px,
+            p.stride,
+            x,
+            y,
+            edges,
+            &params,
+            &mut self.itx.edges,
+        );
+    }
+
+    /// Spec 7.11.3.1 inter prediction process without warp and OBMC,
     /// `predict_inter( plane, x, y, w, h, candRow, candCol )`: the `w x h` block at `(x, y)` of
     /// plane `plane` of this state's `CurrFrame`, from one reference or from two with the
-    /// compound average or the distance weights (7.11.3.15). Intra block copy predicts from
-    /// `CurrFrame` itself (`refIdx` -1) with the bilinear filter, the blocks of an inter frame
-    /// from `FrameState::refs`.
+    /// compound average, the distance weights (7.11.3.15) or a mask (wedge 7.11.3.11, difference
+    /// weight 7.11.3.12), or from one reference blended into the intra prediction of an
+    /// inter-intra block (7.11.3.13), each mask through the mask blend (7.11.3.14). Intra block
+    /// copy predicts from `CurrFrame` itself (`refIdx` -1) with the bilinear filter, the blocks of
+    /// an inter frame from `FrameState::refs`.
+    ///
+    /// The wedge and difference weight masks are made for the luma plane only and kept in the
+    /// scratch for the chroma planes, which `compute_prediction( )` predicts after it.
     ///
     /// # Errors
     /// `Invalid` for a reference without the plane, or a tile decoder without the prediction
@@ -255,6 +336,9 @@ impl TileDecoder<'_> {
         let fs = &*self.fs;
         let refs = [fs.ref_frame(idx, 0), fs.ref_frame(idx, 1)];
         let is_compound = refs[1] > INTRA_FRAME as i8;
+        // IsInterIntra (5.11.33) of this block; compute_prediction( ) is only called for is_inter.
+        let is_inter_intra = self.ref_frame[1] == INTRA_FRAME as i8;
+        let compound_type = self.compound_type;
         let bit_depth = u32::from(fs.bit_depth);
         let round = mc::rounding(bit_depth, is_compound);
         let (sub_x, sub_y) = if plane > 0 {
@@ -268,7 +352,7 @@ impl TileDecoder<'_> {
             fs.interp_filters.get(idx).copied().unwrap_or_default()
         };
         let mvs = fs.mvs.get(idx).copied().unwrap_or_default();
-        let weights = if is_compound && self.compound_type == COMPOUND_DISTANCE {
+        let weights = if is_compound && compound_type == COMPOUND_DISTANCE {
             let dist = |r: i8| {
                 let i = usize::try_from(r).unwrap_or(0);
                 let h = self.fh.order_hints.get(i).copied().unwrap_or(0);
@@ -286,7 +370,8 @@ impl TileDecoder<'_> {
             .pred_scratch
             .split_at_mut_checked(PRED_LEN)
             .ok_or(missing)?;
-        let (p1, tmp) = rest.split_at_mut_checked(PRED_LEN).ok_or(missing)?;
+        let (p1, rest) = rest.split_at_mut_checked(PRED_LEN).ok_or(missing)?;
+        let (mask, tmp) = rest.split_at_mut_checked(PRED_LEN).ok_or(missing)?;
         let lists = refs.into_iter().zip(mvs).zip([&mut *p0, &mut *p1]);
         for ((r, mv), pred) in lists.take(1 + usize::from(is_compound)) {
             let (src, ref_size) = if self.use_intrabc {
@@ -309,10 +394,44 @@ impl TileDecoder<'_> {
             mc::block_inter_prediction(&src, pos, (w, h), filter, round, pred, tmp);
         }
         let n = w * h;
-        if is_compound && let (Some(a), Some(b)) = (p0.get_mut(..n), p1.get(..n)) {
-            mc::compound(a, b, weights, round.post_round);
-        }
+        let (p0, p1) = (p0.get_mut(..n).ok_or(missing)?, p1.get(..n).ok_or(missing)?);
         let dst = self.fs.curr_frame.get_mut(plane).ok_or(missing)?;
+        let masked = (is_compound || is_inter_intra)
+            && compound_type != COMPOUND_AVERAGE
+            && compound_type != COMPOUND_DISTANCE;
+        if masked {
+            // The Mask: a wedge or difference weight mask is made for the luma plane, at the
+            // block's luma size, and read subsampled for chroma; the intra mode variant mask is
+            // made for each plane at its size.
+            let luma_w = BLOCK_WIDTH[self.mi_size];
+            let (stride, sub) = if compound_type == COMPOUND_INTRA {
+                mc::ii_mask(self.interintra_mode, (w, h), mask);
+                (w, (0, 0))
+            } else {
+                if plane == 0 && compound_type == COMPOUND_WEDGE {
+                    let wedge = mc::wedge_mask(self.mi_size, self.wedge_sign, self.wedge_index)
+                        .ok_or(Error::Invalid("wedge mask of a block size without wedges"))?;
+                    for (d, &s) in mask.iter_mut().zip(wedge) {
+                        *d = i32::from(s);
+                    }
+                } else if plane == 0 && compound_type == COMPOUND_DIFFWTD {
+                    mc::diffwtd_mask(p0, p1, self.mask_type, bit_depth, round.post_round, mask);
+                }
+                (luma_w, (sub_x, sub_y))
+            };
+            let m = mc::Mask {
+                m: mask,
+                stride,
+                sub,
+            };
+            if is_inter_intra {
+                mc::mask_blend_intra(&mut dst.px, dst.stride, (x, y), (w, h), p0, &m, bit_depth);
+                return Ok(());
+            }
+            mc::mask_blend(p0, p1, &m, w, round.post_round);
+        } else if is_compound {
+            mc::compound(p0, p1, weights, round.post_round);
+        }
         mc::put_pred(&mut dst.px, dst.stride, (x, y), (w, h), p0, bit_depth);
         Ok(())
     }

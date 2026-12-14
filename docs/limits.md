@@ -71,8 +71,9 @@ arrays). The loop restoration source
 window and the kernels' working arrays (about 100 KB, `lr::LrScratch`) are charged: one set per
 `lr_frame` call, or per stripe item when threaded, taken from the ledger pool and not cleared
 between blocks. So is the inter prediction scratch of a tile decoder (`mc::SCRATCH_LEN` `i32`,
-about 265 KB: two 128x128 predictions and the filter's intermediate rows), allocated only for a
-frame with intra block copy or an inter frame and kept with the tile scratch.
+about 330 KB: two 128x128 predictions, a 128x128 blending mask and the filter's intermediate
+rows), allocated only for a frame with intra block copy or an inter frame and kept with the tile
+scratch. The wedge masks (about 100 KB) are a `static`, built at compile time.
 
 ## Header reader
 
