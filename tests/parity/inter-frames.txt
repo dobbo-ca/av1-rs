@@ -7,7 +7,11 @@
 #   step6-output  output frames before the first frame that needs a tool of step 7
 #   step6-inter   inter frames decoded before that frame
 #   multi-tile-inter  inter frames of several tiles in the whole stream
-# file step5-output step5-inter step6-output step6-inter multi-tile-inter
+#   alt6-output   output frames before the first frame that needs a tool of step 6 (OBMC and
+#                 warp allowed: the order of steps 6 and 7 the other way round)
+#   alt6-inter    inter frames decoded before that frame
+# The alt6 columns are not in the lines below until the next copy from a run that writes them.
+# file step5-output step5-inter step6-output step6-inter multi-tile-inter alt6-output alt6-inter
 aom__av1-1-b10-00-quantizer-00.ivf 1 0 1 0 0
 aom__av1-1-b10-00-quantizer-01.ivf 1 0 1 0 0
 aom__av1-1-b10-00-quantizer-02.ivf 1 0 1 0 0

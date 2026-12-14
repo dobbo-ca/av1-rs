@@ -196,17 +196,22 @@ full() {
       [ "$c" -eq "$coded" ] || echo "$f: syntax pass decoded $c frames, stream-counts.txt has $coded coded frames" >> $W/d-syntax
       syn=$((syn + 1)) sframes=$((sframes + c))
       # inter-frames.txt: the frames before the first that needs a tool of step 6 (wedge, diffwtd,
-      # interintra) or of step 7 (obmc, localwarp, globalwarp), and the multi-tile inter frames.
+      # interintra) or of step 7 (obmc, localwarp, globalwarp), the multi-tile inter frames, and
+      # (alt6, for the order of steps 6 and 7) the frames before the first that needs a tool of
+      # step 6, OBMC and warp allowed.
       [ -f $W/rx/$s.census ] && [ -f $W/ri/$s.info ] && awk -v f="$f" '
         FILENAME == ARGV[1] { tiles[FNR] = $1; tools[FNR] = $2; next }
         $8 == 0 {
           k++
           if (tools[k] ~ /wedge|diffwtd|interintra|obmc|localwarp|globalwarp/) s6 = 1
           if (tools[k] ~ /obmc|localwarp|globalwarp/) s7 = 1
-          if ($1 == 1 || $1 == 3) { if (!s6) i5++; if (!s7) i6++; if (tiles[k] > 1) multi++ }
+          if (tools[k] ~ /wedge|diffwtd|interintra/) sa = 1
+          if ($1 == 1 || $1 == 3) {
+            if (!s6) i5++; if (!s7) i6++; if (!sa) ia++; if (tiles[k] > 1) multi++
+          }
         }
-        $2 == 1 { if (!s6) o5++; if (!s7) o6++ }
-        END { print f, o5 + 0, i5 + 0, o6 + 0, i6 + 0, multi + 0 }' $W/rx/$s.census $W/ri/$s.info >> $W/inter-frames
+        $2 == 1 { if (!s6) o5++; if (!s7) o6++; if (!sa) oa++ }
+        END { print f, o5 + 0, i5 + 0, o6 + 0, i6 + 0, multi + 0, oa + 0, ia + 0 }' $W/rx/$s.census $W/ri/$s.info >> $W/inter-frames
     else
       cmp -s $W/rx/$s.frames "$out" || echo "$f: av1-oracle-inter output other frames" >> $W/d-exits
     fi
@@ -254,20 +259,20 @@ full() {
         ;;
     esac
   done
-  # Pixel pass (docs/parity.md): the inter frames of step 5, av1-oracle-inter without --syntax on
-  # the streams of tests/parity/inter-frames.txt. Each must output its step5-output frames, stop
+  # Pixel pass (docs/parity.md): the inter frames of step 6, av1-oracle-inter without --syntax on
+  # the streams of tests/parity/inter-frames.txt. Each must output its step6-output frames, stop
   # on nothing but `inter`, and match dav1d, aomdec and the published md5 on them.
   : > $W/d-pixel
   pstreams=0 pframes=0 pinter=0 pdav=0 paom=0 pmd5=0
-  while read -r f o5 i5 rest; do
+  while read -r f o5 i5 o6 i6 rest; do
     case $f in '#'*|'') continue ;; esac
     s=$(stem "$f") p=$W/inp/$f
     got=0; [ -f $W/rp/$s.frames ] && got=$(wc -l < $W/rp/$s.frames)
-    if [ "$got" -ne "$o5" ]; then
-      echo "$f: pixel pass output $got frames, inter-frames.txt has $o5" >> $W/d-pixel
+    if [ "$got" -ne "$o6" ]; then
+      echo "$f: pixel pass output $got frames, inter-frames.txt has $o6" >> $W/d-pixel
     else
-      [ "$i5" -gt 0 ] && pstreams=$((pstreams + 1))
-      pframes=$((pframes + got)) pinter=$((pinter + i5))
+      [ "$i6" -gt 0 ] && pstreams=$((pstreams + 1))
+      pframes=$((pframes + got)) pinter=$((pinter + i6))
     fi
     if [ -f $W/rp/$s.err ] && [ "$(cat $W/rp/$s.err)" != inter ]; then
       echo "$f: pixel pass error $(cat $W/rp/$s.err) ($(cat $W/rp/$s.why 2>/dev/null))" >> $W/d-pixel
@@ -299,11 +304,11 @@ full() {
       pmd5=$((pmd5 + 1))
     fi
   done < tests/parity/inter-frames.txt
-  # The 16 streams with inter frames of step 5, their 65 inter frames and the 522 output frames
+  # The 17 streams with inter frames of step 6, their 66 inter frames and the 523 output frames
   # of every stream of inter-frames.txt.
-  [ "$pstreams" -ge 16 ] || echo "only $pstreams pixel pass streams with inter frames, want 16" >> $W/d-pixel
-  [ "$pinter" -ge 65 ] || echo "only $pinter pixel pass inter frames, want 65" >> $W/d-pixel
-  [ "$pframes" -ge 522 ] || echo "only $pframes pixel pass frames, want 522" >> $W/d-pixel
+  [ "$pstreams" -ge 17 ] || echo "only $pstreams pixel pass streams with inter frames, want 17" >> $W/d-pixel
+  [ "$pinter" -ge 66 ] || echo "only $pinter pixel pass inter frames, want 66" >> $W/d-pixel
+  [ "$pframes" -ge 523 ] || echo "only $pframes pixel pass frames, want 523" >> $W/d-pixel
   diff -r $W/rp $W/rpn >> $W/d-pixel
   # Floors: a gate that compared (almost) nothing must not pass. Pin these from a green run.
   # A listed avifdec failure that decoded after all is a stale entry.
@@ -327,7 +332,7 @@ full() {
   # The syntax pass and its reports, --threads 1 against default threads.
   diff -r $W/rx $W/rx1 >> $W/d-syntax
   {
-    echo "# file step5-output step5-inter step6-output step6-inter multi-tile-inter"
+    echo "# file step5-output step5-inter step6-output step6-inter multi-tile-inter alt6-output alt6-inter"
     cat $W/inter-frames
   } > "$REP/inter-frames.txt"
   multi=$(awk '$6 > 0 { s++; if (!first) first = $1 } END { print s + 0, first }' $W/inter-frames)
@@ -351,7 +356,8 @@ full() {
   [ -f "$REP/avifdec-new-failed.txt" ] && echo "avifdec-new (libavif 1.4.2) could not decode $(wc -l < "$REP/avifdec-new-failed.txt") AVIF files (avifdec-new-failed.txt)." >> "$REP/summary.md"
   echo "Tile exit report (av1-oracle-inter): $xtiles tiles, $xfailed failed the exit check of spec 8.2.4." >> "$REP/summary.md"
   echo "Syntax pass (av1-oracle-inter): $sframes frames of $syn profile 0 streams and items." >> "$REP/summary.md"
-  echo "Pixel pass (av1-oracle-inter): $pframes frames of $pstreams streams with inter frames of step 5 ($pinter inter frames); $pdav streams vs dav1d, $paom vs aomdec, $pmd5 vs the published md5." >> "$REP/summary.md"
+  echo "Pixel pass (av1-oracle-inter): $pframes frames of $pstreams streams with inter frames of step 6 ($pinter inter frames); $pdav streams vs dav1d, $paom vs aomdec, $pmd5 vs the published md5." >> "$REP/summary.md"
+  echo "Order of steps 6 and 7 (docs/inter-decode.md, step 5): masks and inter-intra first open $(awk '{ o += $4; i += $5 } END { print i + 0 " inter frames (" o + 0 " output)" }' $W/inter-frames), OBMC and warp first $(awk '{ o += $7; i += $8 } END { print i + 0 " (" o + 0 " output)" }' $W/inter-frames)." >> "$REP/summary.md"
   if [ "${multi% *}" -gt 0 ]; then
     echo "Multi-tile inter frames: in ${multi% *} profile 0 streams, the first $(printf '%s' "${multi#* }")." >> "$REP/summary.md"
   else
