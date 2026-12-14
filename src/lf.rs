@@ -33,8 +33,8 @@
 //! once per [`loop_filter_rows`] call, as do the limits of each level.
 
 use crate::consts::{
-    ALTREF_FRAME, GLOBALMV, INTRA_FRAME, MAX_LOOP_FILTER, MAX_SEGMENTS, MI_SIZE, NEARESTMV,
-    SEG_LVL_ALT_LF_Y_V, TOTAL_REFS_PER_FRAME,
+    ALTREF_FRAME, GLOBAL_GLOBALMV, GLOBALMV, INTRA_FRAME, MAX_LOOP_FILTER, MAX_SEGMENTS, MI_SIZE,
+    NEARESTMV, SEG_LVL_ALT_LF_Y_V, TOTAL_REFS_PER_FRAME,
 };
 use crate::decoder::check_cancel;
 use crate::error::Error;
@@ -513,7 +513,6 @@ fn filter_level(
 /// (`INTRA_FRAME` for a value below it, which no decoded block has), and 1 for an inter mode
 /// other than `GLOBALMV` and `GLOBAL_GLOBALMV`, else 0.
 fn ref_and_mode_type(fs: &FrameState, mi_idx: usize) -> (usize, usize) {
-    use crate::consts::GLOBAL_GLOBALMV;
     let r = fs.ref_frames0.get(mi_idx).copied().unwrap_or(0);
     let r = usize::try_from(r).map_or(INTRA_FRAME, |r| r.min(ALTREF_FRAME));
     let mode = fs.y_modes.get(mi_idx).map_or(0, |&m| usize::from(m));
@@ -691,7 +690,6 @@ pub(crate) fn sample_filter(
 /// `DeltaLF`s per block, and in each block one random transform size per plane that fits (up
 /// to 32x32 for chroma, as `get_tx_size`), tiling the block's part of the plane (for chroma at
 /// least one 4x4 chroma unit, as for the chroma of 4xN blocks).
-/// chroma of 4xN blocks).
 #[cfg(any(test, feature = "fuzzing"))]
 pub(crate) fn random_blocks(
     fs: &mut FrameState,
@@ -784,7 +782,7 @@ pub(crate) mod tests {
         let mi = |row: usize, col: usize| {
             let i = row * fs.mi_cols + col;
             let (size, skip, ref0) = (fs.mi_sizes[i], fs.skips[i], fs.ref_frames0[i]);
-            (size, skip, ref0, fs.segment_ids[i], fs.delta_lfs[i])
+            (size, skip, ref0, fs.y_modes[i], fs.segment_ids[i], fs.delta_lfs[i])
         };
         for plane in 0..fs.num_planes {
             let (sx, sy) = if plane == 0 {

@@ -264,9 +264,9 @@ full() {
     if [ "$got" -ne "$o5" ]; then
       echo "$f: pixel pass output $got frames, inter-frames.txt has $o5" >> $W/d-pixel
     else
+      [ "$i5" -gt 0 ] && pstreams=$((pstreams + 1))
       pframes=$((pframes + got)) pinter=$((pinter + i5))
     fi
-    [ "$i5" -gt 0 ] && pstreams=$((pstreams + 1))
     if [ -f $W/rp/$s.err ] && [ "$(cat $W/rp/$s.err)" != inter ]; then
       echo "$f: pixel pass error $(cat $W/rp/$s.err) ($(cat $W/rp/$s.why 2>/dev/null))" >> $W/d-pixel
     fi

@@ -40,7 +40,7 @@ after the last symbol of each tile. av1-rs does not refuse a tile that breaks it
 `run.sh full` reports it. The parity stage also builds `examples/oracle.rs` with the hidden
 feature `unstable-inter` (`av1-oracle-inter`, its own target dir), which writes `<stem>.exits`:
 `tiles failed`, the tiles of the frames it decoded and how many of them failed the check. Gate
-`exits`, for every stream and AVIF item that the pixel gate compares: the frames of its syntax
+`exits`, for every stream and AVIF item that is compared with dav1d: the frames of its syntax
 pass (`--syntax`, below) equal those of `av1-oracle` (for profile 0, the first ones:
 `av1-oracle-inter` goes on through the inter frames), at least one tile was counted, and no
 tile failed. A layered input
@@ -58,7 +58,7 @@ there is none, so the gate has no exception list. `summary.md` has the totals.
 (docs/inter-decode.md, section 4), the other blocks are predicted as in the pixel pass. It
 writes `<stem>.census`: per decoded frame, its tiles and the
 inter tools its blocks used. Gate `syntax`, for every profile 0 stream and AVIF item of
-`tests/parity/stream-counts.txt` that the pixel gate compares: no error, as many census lines as
+`tests/parity/stream-counts.txt` that is compared with dav1d: no error, as many census lines as
 coded frames, and the same output and reports with `--threads 1` as with default threads. From the
 census and the frame types of `oracle --info`, `run.sh full` writes `inter-frames.txt` in the
 report directory (format in `tests/parity/inter-frames.txt`), and `summary.md` names the first
