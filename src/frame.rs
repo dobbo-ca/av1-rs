@@ -4,7 +4,7 @@
 #![allow(dead_code)]
 
 use crate::cdf::CdfContext;
-use crate::consts::{MI_SIZE, NONE, RESTORE_NONE};
+use crate::consts::{MI_SIZE, NONE, REFS_PER_FRAME, RESTORE_NONE};
 use crate::error::Error;
 use crate::header::FrameHeader;
 use crate::ledger::{Ledger, zeroed};
@@ -396,6 +396,14 @@ pub(crate) struct FrameState {
     /// (`crate::inter::TOOLS`, one bit each).
     #[cfg(feature = "unstable-inter")]
     pub tools: u16,
+    /// The references `LAST_FRAME` to `ALTREF_FRAME` (index `RefFrame - LAST_FRAME`) the inter
+    /// prediction reads while the frame's tiles decode; all `None` in an intra frame and once the
+    /// decode is done. A tile state holds the same.
+    pub refs: [Option<Arc<RefFrame>>; REFS_PER_FRAME],
+    /// The syntax pass of this repository's oracle (hidden feature `unstable-inter`,
+    /// `Decoder::set_syntax_pass`): a block that uses an inter tool not implemented yet is
+    /// predicted mid-grey instead of making the frame `InterFrame`.
+    pub syntax_pass: bool,
     /// Tiles decoded, and those that failed the padding check of the symbol decoder's exit process
     /// (spec 8.2.4), which does not stop the decode.
     pub tile_exits: (u64, u64),
@@ -981,6 +989,8 @@ impl FrameState {
             motion_field: None,
             #[cfg(feature = "unstable-inter")]
             tools: 0,
+            refs: Default::default(),
+            syntax_pass: false,
             tile_exits: (0, 0),
             shape,
         })

@@ -6,10 +6,12 @@
 //! interpolation filters, with the CDF selection of spec 8.3.2 from `src/ctx.rs`. The vectors
 //! are read by the `read_mv` of `src/intrabc.rs`.
 //!
-//! The prediction is not here yet (docs/inter-decode.md, step 5): `compute_prediction( )` sets
-//! the plane blocks of an inter block to mid-grey ([`TileDecoder::predict_mid_grey`]), as the
-//! syntax does not depend on sample values. Each block records the coding tools it uses in
-//! `FrameState::tools`, for the census of the syntax pass (docs/inter-decode.md, section 4).
+//! The prediction is in `src/intrabc.rs` (`compute_prediction( )`, translational only, step 5 of
+//! docs/inter-decode.md). Each block records the coding tools it uses in `FrameState::tools`,
+//! for the census of the syntax pass (docs/inter-decode.md, section 4); a block with a tool of a
+//! later step ([`TileDecoder::needs_later_step`]) makes the frame `InterFrame`, or in the syntax
+//! pass is set to mid-grey ([`TileDecoder::predict_mid_grey`]), as the syntax does not depend
+//! on sample values.
 
 use crate::consts::*;
 use crate::ctx::{self, RefNeighbours};
@@ -48,6 +50,8 @@ const INTERINTRA: u16 = 1 << 6;
 const OBMC_TOOL: u16 = 1 << 7;
 const LOCAL_WARP: u16 = 1 << 8;
 const GLOBAL_WARP: u16 = 1 << 9;
+/// The tools of steps 6 and 7 of docs/inter-decode.md, which the prediction does not have yet.
+const LATER_STEPS: u16 = WEDGE | DIFFWTD | INTERINTRA | OBMC_TOOL | LOCAL_WARP | GLOBAL_WARP;
 
 /// `get_mode( refList )` (spec 5.11.30) of a block with `YMode` equal to `y_mode`.
 fn get_mode(y_mode: usize, ref_list: usize) -> usize {
@@ -602,10 +606,25 @@ impl TileDecoder<'_> {
         }
     }
 
-    /// Adds the coding tools of this inter block to `FrameState::tools` ([`TOOLS`]). Global warp
-    /// is counted from the conditions of `useWarp` (spec 7.11.3.1) without the shear check of
-    /// `globalValid`, so a frame it names may still predict without warp.
+    /// Adds the coding tools of this inter block to `FrameState::tools` ([`TOOLS`]).
     fn record_tools(&mut self, is_compound: bool) {
+        self.fs.tools |= self.tools(is_compound);
+    }
+
+    /// True when this inter block uses a tool that the prediction does not have yet: wedge,
+    /// difference weight, inter-intra (step 6 of docs/inter-decode.md), OBMC, local or global
+    /// warp (step 7). The same [`TOOLS`] as the census, so the frames this refuses are those
+    /// that `tests/parity/inter-frames.txt` leaves out.
+    pub(crate) fn needs_later_step(&self) -> bool {
+        let is_compound = self.ref_frame[1] > INTRA_FRAME as i8;
+        (self.tools(is_compound) & LATER_STEPS) != 0
+    }
+
+    /// The coding tools of this inter block ([`TOOLS`]). Global warp is counted from the
+    /// conditions of `useWarp` (spec 7.11.3.1) without the shear check of `globalValid`, so a
+    /// block it names may still predict without warp; local warp is counted without the
+    /// `LocalValid` of the warp estimation.
+    fn tools(&self, is_compound: bool) -> u16 {
         let mut t = 0;
         let large = BLOCK_WIDTH[self.mi_size].min(BLOCK_HEIGHT[self.mi_size]) >= 8;
         let global = self.y_mode == GLOBALMV || self.y_mode == GLOBAL_GLOBALMV;
@@ -639,7 +658,7 @@ impl TileDecoder<'_> {
             LOCALWARP => LOCAL_WARP,
             _ => 0,
         };
-        self.fs.tools |= t;
+        t
     }
 
     /// The prediction of the syntax pass: the `w` x `h` block at (`x`, `y`) of plane `plane` of

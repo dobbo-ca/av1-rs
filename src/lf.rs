@@ -1,8 +1,8 @@
 //! Deblocking loop filter, spec 7.14. Filters `CurrFrame` in place: for each plane all vertical
 //! edges of the frame, then all horizontal edges.
 //!
-//! Only intra frames are decoded, so `RefFrames[ row ][ col ][ 0 ]` is always `INTRA_FRAME` and the
-//! `loop_filter_mode_deltas` / `modeType` branch of 7.14.5 never applies.
+//! The level of a block depends on its segment, `RefFrames[ row ][ col ][ 0 ]` and `YModes`
+//! (7.14.4): the loop filter reference and mode deltas apply to intra and inter blocks alike.
 //!
 //! The filter size and level are worked out once per 4x4 edge (7.14.2 to 7.14.5), and runs of
 //! adjacent edges with the same size and level along one edge line go to the `simd::lf` kernels
@@ -29,10 +29,13 @@
 //! array read is checked) but would be filtered differently from 7.14.2.
 //!
 //! The levels of a frame without loop filter deltas (`delta_lf_present` 0, so every `DeltaLF`
-//! is 0) depend only on the segment, and come from a table made once per [`loop_filter_rows`]
-//! call, as do the limits of each level.
+//! is 0) depend only on the segment, the reference and `modeType`, and come from a table made
+//! once per [`loop_filter_rows`] call, as do the limits of each level.
 
-use crate::consts::{INTRA_FRAME, MAX_LOOP_FILTER, MAX_SEGMENTS, MI_SIZE, SEG_LVL_ALT_LF_Y_V};
+use crate::consts::{
+    ALTREF_FRAME, GLOBAL_GLOBALMV, GLOBALMV, INTRA_FRAME, MAX_LOOP_FILTER, MAX_SEGMENTS, MI_SIZE,
+    NEARESTMV, SEG_LVL_ALT_LF_Y_V, TOTAL_REFS_PER_FRAME,
+};
 use crate::decoder::check_cancel;
 use crate::error::Error;
 use crate::frame::{FrameState, Plane, View};
@@ -130,6 +133,9 @@ pub(crate) fn loop_filter_rows(
     Ok(())
 }
 
+/// The level of each segment, reference and `modeType`: `[ segment ][ ref ][ modeType ]`.
+type LevelTable = [[[i32; 2]; TOTAL_REFS_PER_FRAME]; MAX_SEGMENTS];
+
 /// What the edges of one [`loop_filter_rows`] call share: the plane and pass, and the level and
 /// limits tables.
 struct Lines<'a> {
@@ -146,8 +152,9 @@ struct Lines<'a> {
     tx_sizes: &'a [u8],
     /// The largest filter size of the plane (7.14.3): 16 for luma, 8 for chroma.
     cap: usize,
-    /// The level of each segment when the frame has no loop filter deltas.
-    lvls: Option<[i32; MAX_SEGMENTS]>,
+    /// The level of each segment, reference and `modeType` when the frame has no loop filter
+    /// deltas.
+    lvls: Option<LevelTable>,
     /// `limits( lvl, loop_filter_sharpness )` for each level `lvl`.
     lims: [[i32; 3]; MAX_LOOP_FILTER + 1],
 }
@@ -169,8 +176,7 @@ impl<'a> Lines<'a> {
         } else {
             (fs.subsampling_x, fs.subsampling_y)
         };
-        let lvls = (!fh.delta_lf_present)
-            .then(|| std::array::from_fn(|s| seg_level(fh, s, [0; 4], plane, pass)));
+        let lvls = (!fh.delta_lf_present).then(|| level_table(fh, plane, pass));
         Lines {
             fs,
             fh,
@@ -298,7 +304,7 @@ impl<'a> Lines<'a> {
         })
     }
 
-    /// `filter_level` of the mode info at index `mi_idx`, from the segment table when there is
+    /// `filter_level` of the mode info at index `mi_idx`, from the level table when there is
     /// one.
     fn level(&self, mi_idx: usize) -> i32 {
         let segment = self
@@ -306,10 +312,11 @@ impl<'a> Lines<'a> {
             .segment_ids
             .get(mi_idx)
             .map_or(0, |&s| usize::from(s));
+        let (r, mode_type) = ref_and_mode_type(self.fs, mi_idx);
         if let Some(t) = &self.lvls
-            && let Some(&lvl) = t.get(segment)
+            && let Some(by_ref) = t.get(segment)
         {
-            return lvl;
+            return by_ref[r][mode_type];
         }
         filter_level(self.fs, self.fh, mi_idx, self.plane, self.pass)
     }
@@ -498,14 +505,42 @@ fn filter_level(
 ) -> i32 {
     let segment = fs.segment_ids.get(mi_idx).map_or(0, |&s| usize::from(s));
     let delta_lfs = fs.delta_lfs.get(mi_idx).copied().unwrap_or([0; 4]);
-    seg_level(fh, segment, delta_lfs, plane, pass)
+    let mode = ref_and_mode_type(fs, mi_idx);
+    seg_level(fh, segment, delta_lfs, mode, plane, pass)
 }
 
-/// [`filter_level`] of mode info with segment `segment` and `DeltaLFs` `delta_lfs`.
+/// `ref` and `modeType` of 7.14.4 for the mode info at index `mi_idx`: `RefFrames[ ][ ][ 0 ]`
+/// (`INTRA_FRAME` for a value below it, which no decoded block has), and 1 for an inter mode
+/// other than `GLOBALMV` and `GLOBAL_GLOBALMV`, else 0.
+fn ref_and_mode_type(fs: &FrameState, mi_idx: usize) -> (usize, usize) {
+    let r = fs.ref_frames0.get(mi_idx).copied().unwrap_or(0);
+    let r = usize::try_from(r).map_or(INTRA_FRAME, |r| r.min(ALTREF_FRAME));
+    let mode = fs.y_modes.get(mi_idx).map_or(0, |&m| usize::from(m));
+    let inter_mode = mode >= NEARESTMV && mode != GLOBALMV && mode != GLOBAL_GLOBALMV;
+    (r, usize::from(inter_mode))
+}
+
+/// The level of every segment, reference and `modeType`, `[ segment ][ ref ][ modeType ]`, of
+/// a frame without loop filter deltas (every `DeltaLF` is 0).
+fn level_table(fh: &FrameHeader, plane: usize, pass: usize) -> LevelTable {
+    let mut t = [[[0; 2]; TOTAL_REFS_PER_FRAME]; MAX_SEGMENTS];
+    for (segment, refs) in t.iter_mut().enumerate() {
+        for (r, modes) in refs.iter_mut().enumerate() {
+            for (mode_type, lvl) in modes.iter_mut().enumerate() {
+                *lvl = seg_level(fh, segment, [0; 4], (r, mode_type), plane, pass);
+            }
+        }
+    }
+    t
+}
+
+/// [`filter_level`] of mode info with segment `segment`, `DeltaLFs` `delta_lfs`, and `ref` and
+/// `modeType` `(r, mode_type)` ([`ref_and_mode_type`]; `r` at most `ALTREF_FRAME`).
 fn seg_level(
     fh: &FrameHeader,
     segment: usize,
     delta_lfs: [i8; 4],
+    (r, mode_type): (usize, usize),
     plane: usize,
     pass: usize,
 ) -> i32 {
@@ -523,7 +558,10 @@ fn seg_level(
     }
     if fh.loop_filter_delta_enabled {
         let n_shift = lvl_seg >> 5;
-        lvl_seg += i32::from(fh.loop_filter_ref_deltas[INTRA_FRAME]) << n_shift;
+        lvl_seg += i32::from(fh.loop_filter_ref_deltas[r]) << n_shift;
+        if r != INTRA_FRAME {
+            lvl_seg += i32::from(fh.loop_filter_mode_deltas[mode_type]) << n_shift;
+        }
         lvl_seg = lvl_seg.clamp(0, max);
     }
     lvl_seg
@@ -647,18 +685,18 @@ pub(crate) fn sample_filter(
 
 /// Lays out the mode info and `loopfilter_tx_sizes` of `fs` as the decoder lays them out (the
 /// invariant of the module doc), drawing from `next` (a value in 0..n): one random block size
-/// up to 64x64 per 64x64 region tiling it, with random skip, reference, segment and (with
-/// `delta_lf_present`, else 0 as in the decoder) `DeltaLF`s per block, and in each block one
-/// random transform size per plane that fits (up to 32x32 for chroma, as `get_tx_size`),
-/// tiling the block's part of the plane (for chroma at least one 4x4 chroma unit, as for the
-/// chroma of 4xN blocks).
+/// up to 64x64 per 64x64 region tiling it, with random skip, reference (`NONE` to
+/// `ALTREF_FRAME`), `YMode`, segment and (with `delta_lf_present`, else 0 as in the decoder)
+/// `DeltaLF`s per block, and in each block one random transform size per plane that fits (up
+/// to 32x32 for chroma, as `get_tx_size`), tiling the block's part of the plane (for chroma at
+/// least one 4x4 chroma unit, as for the chroma of 4xN blocks).
 #[cfg(any(test, feature = "fuzzing"))]
 pub(crate) fn random_blocks(
     fs: &mut FrameState,
     delta_lf_present: bool,
     next: &mut impl FnMut(u64) -> u64,
 ) {
-    use crate::consts::{BLOCK_SIZES, TX_SIZES_ALL};
+    use crate::consts::{BLOCK_SIZES, NEW_NEWMV, TX_SIZES_ALL};
     use crate::tile::fill_rows;
     let (mi_rows, mi_cols) = (fs.mi_rows, fs.mi_cols);
     for r0 in (0..mi_rows).step_by(16) {
@@ -681,8 +719,10 @@ pub(crate) fn random_blocks(
                     };
                     fill_rows(&mut fs.mi_sizes, mi_cols, r, c, rows, cols, b as u8);
                     fill_rows(&mut fs.skips, mi_cols, r, c, rows, cols, next(2) == 1);
-                    let ref0 = next(3) as i8 - 1;
+                    let ref0 = next(ALTREF_FRAME as u64 + 2) as i8 - 1;
                     fill_rows(&mut fs.ref_frames0, mi_cols, r, c, rows, cols, ref0);
+                    let mode = next(NEW_NEWMV as u64 + 1) as u8;
+                    fill_rows(&mut fs.y_modes, mi_cols, r, c, rows, cols, mode);
                     let seg = next(MAX_SEGMENTS as u64) as u8;
                     fill_rows(&mut fs.segment_ids, mi_cols, r, c, rows, cols, seg);
                     fill_rows(&mut fs.delta_lfs, mi_cols, r, c, rows, cols, delta);
@@ -727,6 +767,7 @@ pub(crate) fn random_blocks(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::consts::NEW_NEWMV;
     use crate::ledger::Ledger;
     use std::sync::Arc;
 
@@ -742,7 +783,14 @@ pub(crate) mod tests {
         let mi = |row: usize, col: usize| {
             let i = row * fs.mi_cols + col;
             let (size, skip, ref0) = (fs.mi_sizes[i], fs.skips[i], fs.ref_frames0[i]);
-            (size, skip, ref0, fs.segment_ids[i], fs.delta_lfs[i])
+            (
+                size,
+                skip,
+                ref0,
+                fs.y_modes[i],
+                fs.segment_ids[i],
+                fs.delta_lfs[i],
+            )
         };
         for plane in 0..fs.num_planes {
             let (sx, sy) = if plane == 0 {
@@ -905,10 +953,17 @@ pub(crate) mod tests {
             }
             fh.delta_lf_multi = next(2) == 1;
             fh.loop_filter_delta_enabled = next(2) == 1;
+            for d in fh.loop_filter_ref_deltas.iter_mut() {
+                *d = next(127) as i8 - 63;
+            }
+            for d in fh.loop_filter_mode_deltas.iter_mut() {
+                *d = next(127) as i8 - 63;
+            }
             for i in 0..n {
                 fs.mi_sizes[i] = next(BLOCK_SIZES as u64) as u8;
                 fs.skips[i] = next(2) == 1;
-                fs.ref_frames0[i] = next(3) as i8 - 1;
+                fs.ref_frames0[i] = next(ALTREF_FRAME as u64 + 2) as i8 - 1;
+                fs.y_modes[i] = next(NEW_NEWMV as u64 + 1) as u8;
                 for d in fs.delta_lfs[i].iter_mut() {
                     *d = next(33) as i8 - 16;
                 }
@@ -968,7 +1023,13 @@ pub(crate) mod tests {
         fh.delta_lf_present = next(2) == 1;
         fh.delta_lf_multi = next(2) == 1;
         fh.loop_filter_delta_enabled = next(2) == 1;
-        fh.loop_filter_ref_deltas[INTRA_FRAME] = next(127) as i8 - 63;
+        // Every reference and both mode types, so that inter blocks take each delta.
+        for d in fh.loop_filter_ref_deltas.iter_mut() {
+            *d = next(127) as i8 - 63;
+        }
+        for d in fh.loop_filter_mode_deltas.iter_mut() {
+            *d = next(127) as i8 - 63;
+        }
         fh.segmentation_enabled = next(2) == 1;
         for s in 0..MAX_SEGMENTS {
             for f in SEG_LVL_ALT_LF_Y_V..SEG_LVL_ALT_LF_Y_V + 4 {

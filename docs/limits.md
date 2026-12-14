@@ -70,7 +70,9 @@ buffers and the 17.25 KiB reconstruction scratch (`recon::ItxScratch`, with the 
 arrays). The loop restoration source
 window and the kernels' working arrays (about 100 KB, `lr::LrScratch`) are charged: one set per
 `lr_frame` call, or per stripe item when threaded, taken from the ledger pool and not cleared
-between blocks.
+between blocks. So is the inter prediction scratch of a tile decoder (`mc::SCRATCH_LEN` `i32`,
+about 265 KB: two 128x128 predictions and the filter's intermediate rows), allocated only for a
+frame with intra block copy or an inter frame and kept with the tile scratch.
 
 ## Header reader
 

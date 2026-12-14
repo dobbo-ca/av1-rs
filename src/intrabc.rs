@@ -1,9 +1,12 @@
 //! Intra block copy (spec 5.11.7 `use_intrabc` branch of `intra_frame_mode_info( )`): the motion
 //! vector prediction of `find_mv_stack( 0 )` (7.10.2, the general one of `src/mvpred.rs` with
-//! `RefFrame` equal to `INTRA_FRAME`, `NONE`), `assign_mv( 0 )` (5.11.26), and
-//! `compute_prediction( )` (5.11.33) with the inter prediction process (7.11.3) for a block
-//! predicted from the current frame. `read_mv` and `read_mv_component` (5.11.31, 5.11.32) are
-//! the ones of every inter block (`src/inter.rs` has the rest of the inter syntax).
+//! `RefFrame` equal to `INTRA_FRAME`, `NONE`) and `assign_mv( 0 )` (5.11.26). `read_mv` and
+//! `read_mv_component` (5.11.31, 5.11.32) are the ones of every inter block (`src/inter.rs` has
+//! the rest of the inter syntax).
+//!
+//! Also `compute_prediction( )` (5.11.33) with the inter prediction process (7.11.3.1) of every
+//! inter block, an intra block copy block (reference `CurrFrame`, bilinear filter) or a block of
+//! an inter frame, on the functions of `src/mc.rs`.
 //!
 //! What an intra frame lets this module leave out of the spec text: `force_integer_mv` is 1 and
 //! `allow_high_precision_mv` is 0, so `read_mv_component` reads no fractional bits there, and
@@ -11,9 +14,13 @@
 
 use crate::consts::*;
 use crate::error::Error;
-use crate::mvpred::{Block, MvStack, find_mv_stack, narrow_mv, round2_signed};
-use crate::predict::predict_intrabc;
-use crate::tables::{NUM_4X4_BLOCKS_HIGH, NUM_4X4_BLOCKS_WIDE, SUBSAMPLED_SIZE};
+use crate::frame::FrameState;
+use crate::header::get_relative_dist;
+use crate::mc::{self, PRED_LEN, RefPlane};
+use crate::mvpred::{Block, MvStack, find_mv_stack, narrow_mv};
+use crate::tables::{
+    BLOCK_HEIGHT, BLOCK_WIDTH, NUM_4X4_BLOCKS_HIGH, NUM_4X4_BLOCKS_WIDE, SUBSAMPLED_SIZE,
+};
 use crate::tile::TileDecoder;
 
 impl TileDecoder<'_> {
@@ -143,21 +150,31 @@ impl TileDecoder<'_> {
         if mv_sign { -mag } else { mag }
     }
 
-    /// Spec 5.11.33 `compute_prediction( )` for an intra block copy block (`is_inter` 1,
-    /// `RefFrame[ 1 ]` is `NONE` so there is no inter-intra).
+    /// Spec 5.11.33 `compute_prediction( )` of an inter block (`is_inter` 1), intra block copy
+    /// included, without inter-intra and OBMC (docs/inter-decode.md, steps 6 and 7).
     ///
-    /// Every block of an intra frame has `RefFrames[ ][ ][ 0 ]` equal to `INTRA_FRAME`, so
-    /// `someUseIntra` is always 1: each plane is predicted by one `predict_inter` call of the
-    /// whole plane block (`predW`, `predH` are `num4x4W * 4`, `num4x4H * 4`) with the motion
-    /// vector of this block (`candRow`, `candCol` are `MiRow`, `MiCol`). For the chroma of a
-    /// block narrower than 8 luma samples that is the 4x4 chroma block with this block's vector.
+    /// Each plane block is predicted by `predict_inter` with the motion of this block, unless it
+    /// is the chroma of several luma blocks (a block narrower or shorter than 8 luma samples with
+    /// subsampling) none of which is intra (`someUseIntra` 0): then each part is predicted with
+    /// the motion of the luma block at its place (`candRow`, `candCol`). Every block of an intra
+    /// frame is intra (`RefFrames[ ][ ][ 0 ]` is `INTRA_FRAME`), so an intra block copy block
+    /// always predicts the whole plane block with its own vector.
     ///
-    /// An inter block of an inter frame (hidden feature `unstable-inter`) is not predicted yet:
-    /// each plane block is set to mid-grey (`predict_mid_grey`, `src/inter.rs`).
+    /// With the hidden feature `unstable-inter`, a block that uses a tool of a later step (OBMC,
+    /// local or global warp, a wedge or difference weight compound, inter-intra) makes the frame
+    /// `InterFrame`. In the syntax pass of the oracle (`FrameState::syntax_pass`) its plane blocks
+    /// are set to mid-grey instead (`predict_mid_grey`, `src/inter.rs`) and the decode goes on.
     ///
     /// # Errors
-    /// `Invalid` if the chroma block size is `BLOCK_INVALID` (a 4:2:2 stream the spec forbids).
+    /// `Invalid` if the chroma block size is `BLOCK_INVALID` (a 4:2:2 stream the spec forbids) or
+    /// a reference has no samples for the plane; `InterFrame` as above.
     pub(crate) fn compute_prediction(&mut self) -> Result<(), Error> {
+        #[cfg(feature = "unstable-inter")]
+        let grey = !self.use_intrabc && self.needs_later_step();
+        #[cfg(feature = "unstable-inter")]
+        if grey && !self.fs.syntax_pass {
+            return Err(Error::InterFrame);
+        }
         let planes = if self.has_chroma { 3 } else { 1 };
         for plane in 0..planes {
             let (sub_x, sub_y) = if plane > 0 {
@@ -174,56 +191,152 @@ impl TileDecoder<'_> {
             let base_x = (self.mi_col >> sub_x) * MI_SIZE;
             let base_y = (self.mi_row >> sub_y) * MI_SIZE;
             #[cfg(feature = "unstable-inter")]
-            if !self.use_intrabc {
+            if grey {
                 self.predict_mid_grey(plane, base_x, base_y, num4x4_w * 4, num4x4_h * 4);
                 continue;
             }
-            self.predict_inter(plane, base_x, base_y, num4x4_w * 4, num4x4_h * 4);
+            let mut cand = (
+                (self.mi_row >> sub_y) << sub_y,
+                (self.mi_col >> sub_x) << sub_x,
+            );
+            let mut pred = (
+                BLOCK_WIDTH[self.mi_size] >> sub_x,
+                BLOCK_HEIGHT[self.mi_size] >> sub_y,
+            );
+            if self.some_use_intra(cand, (num4x4_w << sub_x, num4x4_h << sub_y)) {
+                pred = (num4x4_w * 4, num4x4_h * 4);
+                cand = (self.mi_row, self.mi_col);
+            }
+            // pred is at least 2 x 2 samples: the smallest block is 4 x 4 luma samples.
+            for (r, y) in (0..num4x4_h * 4).step_by(pred.1).enumerate() {
+                for (c, x) in (0..num4x4_w * 4).step_by(pred.0).enumerate() {
+                    let at = (base_x + x, base_y + y);
+                    self.predict_inter(plane, at, pred, (cand.0 + r, cand.1 + c))?;
+                }
+            }
         }
         Ok(())
     }
 
-    /// Spec 7.11.3.1 inter prediction process for `refIdx` -1 (the current frame), a single
-    /// reference, no warp (`force_integer_mv` is 1) and `COMPOUND_AVERAGE`, `SIMPLE` motion.
-    fn predict_inter(&mut self, plane: usize, x: usize, y: usize, w: usize, h: usize) {
-        let bit_depth = u32::from(self.seq.bit_depth);
-        // 7.11.3.2 rounding variables derivation process, isCompound 0.
-        let (round0, round1) = if bit_depth == 12 { (5, 9) } else { (3, 11) };
+    /// `someUseIntra` of 5.11.33: whether a mode info unit of the area of `w4 x h4` units at
+    /// (`row`, `col`) has `RefFrames[ ][ ][ 0 ]` equal to `INTRA_FRAME`. The bounds only keep the
+    /// reads in the arrays: `MiRows`, `MiCols` and the tile edges inside the frame are even, so
+    /// the area is always inside the tile.
+    fn some_use_intra(&self, (row, col): (usize, usize), (w4, h4): (usize, usize)) -> bool {
+        for r in row..(row + h4).min(self.fs.mi_rows) {
+            for c in col..(col + w4).min(self.fs.mi_cols) {
+                if self.fs.ref_frame(self.mi_idx(r, c), 0) == INTRA_FRAME as i8 {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Spec 7.11.3.1 inter prediction process without warp and masks,
+    /// `predict_inter( plane, x, y, w, h, candRow, candCol )`: the `w x h` block at `(x, y)` of
+    /// plane `plane` of this state's `CurrFrame`, from one reference or from two with the
+    /// compound average or the distance weights (7.11.3.15). Intra block copy predicts from
+    /// `CurrFrame` itself (`refIdx` -1) with the bilinear filter, the blocks of an inter frame
+    /// from `FrameState::refs`.
+    ///
+    /// # Errors
+    /// `Invalid` for a reference without the plane, or a tile decoder without the prediction
+    /// scratch.
+    fn predict_inter(
+        &mut self,
+        plane: usize,
+        (x, y): (usize, usize),
+        (w, h): (usize, usize),
+        (cand_row, cand_col): (usize, usize),
+    ) -> Result<(), Error> {
+        let missing = Error::Invalid("inter prediction without its reference or scratch");
+        let idx = self.mi_idx(cand_row, cand_col);
+        let fs = &*self.fs;
+        let refs = [fs.ref_frame(idx, 0), fs.ref_frame(idx, 1)];
+        let is_compound = refs[1] > INTRA_FRAME as i8;
+        let bit_depth = u32::from(fs.bit_depth);
+        let round = mc::rounding(bit_depth, is_compound);
         let (sub_x, sub_y) = if plane > 0 {
-            (self.fs.subsampling_x, self.fs.subsampling_y)
+            (fs.subsampling_x, fs.subsampling_y)
         } else {
             (0, 0)
         };
-        // 7.11.3.3 motion vector scaling process. RefUpscaledWidth[ -1 ] is UpscaledWidth, which
-        // equals FrameWidth when allow_intrabc is 1, and RefFrameHeight[ -1 ] is FrameHeight:
-        // xScale and yScale are 1 << REF_SCALE_SHIFT, stepX and stepY are 1 << SCALE_SUBPEL_BITS.
-        let scale = 1i64 << REF_SCALE_SHIFT;
-        let half_sample = 1i64 << (SUBPEL_BITS - 1);
-        let off = (1i64 << (SCALE_SUBPEL_BITS - SUBPEL_BITS)) / 2;
-        let mv = self.mv[0];
-        let orig_x = ((x as i64) << SUBPEL_BITS) + ((2 * i64::from(mv[1])) >> sub_x) + half_sample;
-        let orig_y = ((y as i64) << SUBPEL_BITS) + ((2 * i64::from(mv[0])) >> sub_y) + half_sample;
-        let base_x = orig_x * scale - (half_sample << REF_SCALE_SHIFT);
-        let base_y = orig_y * scale - (half_sample << REF_SCALE_SHIFT);
-        let shift = REF_SCALE_SHIFT + SUBPEL_BITS - SCALE_SUBPEL_BITS;
-        let start_x = round2_signed(base_x, shift) + off;
-        let start_y = round2_signed(base_y, shift) + off;
-        // 7.11.3.4: RefUpscaledWidth[ -1 ] and RefFrameHeight[ -1 ] are MiCols * MI_SIZE and
-        // MiRows * MI_SIZE, so the prediction is not cropped to the frame size.
-        let last_x = ((self.fs.mi_cols * MI_SIZE + sub_x) >> sub_x) - 1;
-        let last_y = ((self.fs.mi_rows * MI_SIZE + sub_y) >> sub_y) - 1;
-        let fp = &mut self.fs.curr_frame[plane];
-        predict_intrabc(
-            &mut fp.px,
-            fp.stride,
-            (x, y),
-            (w, h),
-            (start_x, start_y),
-            (last_x, last_y),
-            (round0, round1),
-            bit_depth,
-        );
+        let filter = if self.use_intrabc {
+            [BILINEAR; 2]
+        } else {
+            fs.interp_filters.get(idx).copied().unwrap_or_default()
+        };
+        let mvs = fs.mvs.get(idx).copied().unwrap_or_default();
+        let weights = if is_compound && self.compound_type == COMPOUND_DISTANCE {
+            let dist = |r: i8| {
+                let i = usize::try_from(r).unwrap_or(0);
+                let h = self.fh.order_hints.get(i).copied().unwrap_or(0);
+                get_relative_dist(self.seq, h, self.fh.order_hint)
+            };
+            Some(mc::distance_weights(refs.map(dist)))
+        } else {
+            None
+        };
+        // 7.11.3.3 takes the block's position in the frame; (x, y) is in this state's planes.
+        let pos_x = x + ((fs.mi_col0 * MI_SIZE) >> sub_x);
+        let pos_y = y + ((fs.mi_row0 * MI_SIZE) >> sub_y);
+        let frame_size = (self.fh.frame_width, self.fh.frame_height);
+        let (p0, rest) = self
+            .pred_scratch
+            .split_at_mut_checked(PRED_LEN)
+            .ok_or(missing)?;
+        let (p1, tmp) = rest.split_at_mut_checked(PRED_LEN).ok_or(missing)?;
+        let lists = refs.into_iter().zip(mvs).zip([&mut *p0, &mut *p1]);
+        for ((r, mv), pred) in lists.take(1 + usize::from(is_compound)) {
+            let (src, ref_size) = if self.use_intrabc {
+                // RefUpscaledWidth[ -1 ] and RefFrameHeight[ -1 ] are the frame's size for the
+                // scaling, then MiCols * MI_SIZE and MiRows * MI_SIZE for lastX and lastY, so the
+                // prediction is not cropped to the frame size.
+                let p = fs.curr_frame.get(plane).ok_or(missing)?;
+                let last = |mi: u32, s: usize| ((mi as usize * MI_SIZE + s) >> s).saturating_sub(1);
+                let src = RefPlane {
+                    px: &p.px,
+                    stride: p.stride,
+                    last_x: last(self.fh.mi_cols, sub_x),
+                    last_y: last(self.fh.mi_rows, sub_y),
+                };
+                (src, (self.fh.upscaled_width, self.fh.frame_height))
+            } else {
+                reference(fs, r, plane).ok_or(missing)?
+            };
+            let pos = mc::scale_mv((pos_x, pos_y), mv, (sub_x, sub_y), ref_size, frame_size);
+            mc::block_inter_prediction(&src, pos, (w, h), filter, round, pred, tmp);
+        }
+        let n = w * h;
+        if is_compound && let (Some(a), Some(b)) = (p0.get_mut(..n), p1.get(..n)) {
+            mc::compound(a, b, weights, round.post_round);
+        }
+        let dst = self.fs.curr_frame.get_mut(plane).ok_or(missing)?;
+        mc::put_pred(&mut dst.px, dst.stride, (x, y), (w, h), p0, bit_depth);
+        Ok(())
     }
+}
+
+/// Plane `plane` of the reference `r` (`LAST_FRAME` to `ALTREF_FRAME`) of the frame that `fs`
+/// decodes, as 7.11.3.4 reads it, with the reference's `( RefUpscaledWidth, RefFrameHeight )`.
+/// The stored planes are the reference's `LrFrame`, exactly that size, so `lastX` and `lastY`
+/// are the last column and row of the plane.
+fn reference(fs: &FrameState, r: i8, plane: usize) -> Option<(RefPlane<'_>, (u32, u32))> {
+    let i = usize::try_from(r).ok()?.checked_sub(LAST_FRAME)?;
+    let planes = &fs.refs.get(i)?.as_ref()?.planes;
+    let (luma, p) = (planes.first()?, planes.get(plane)?);
+    let src = RefPlane {
+        px: &p.px,
+        stride: p.stride,
+        last_x: p.width.checked_sub(1)?,
+        last_y: p.height.checked_sub(1)?,
+    };
+    let size = (
+        u32::try_from(luma.width).ok()?,
+        u32::try_from(luma.height).ok()?,
+    );
+    Some((src, size))
 }
 
 #[cfg(test)]
