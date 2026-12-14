@@ -778,9 +778,9 @@ pub(crate) fn get_filter_type(
     above_smooth || left_smooth
 }
 
-/// `is_smooth( row, col, plane )` (spec 7.11.2.8). Every block of an intra frame is intra, so
-/// the `RefFrames` test of the spec never returns early. A position outside the frame is not
-/// smooth.
+/// `is_smooth( row, col, plane )` (spec 7.11.2.8). The chroma of an inter block is not smooth
+/// (its `UVModes` entry is not written); the luma of one has an inter `YMode`. A position
+/// outside the frame is not smooth.
 fn is_smooth(fs: &FrameState, row: isize, col: isize, plane: usize) -> bool {
     let (Ok(row), Ok(col)) = (usize::try_from(row), usize::try_from(col)) else {
         return false;
@@ -792,6 +792,9 @@ fn is_smooth(fs: &FrameState, row: isize, col: isize, plane: usize) -> bool {
     let mode = if plane == 0 {
         fs.y_modes.get(i)
     } else {
+        if fs.ref_frames0.get(i).is_some_and(|&r| r > INTRA_FRAME as i8) {
+            return false;
+        }
         fs.uv_modes.get(i)
     };
     matches!(
@@ -1617,6 +1620,19 @@ mod inter_tests {
         assert_eq!((n.above, n.left), ([L, A], [G, NONE]));
         let n = RefNeighbours::new(&fs, 2, 2, false, false);
         assert_eq!((n.above, n.left), (INTRA, INTRA));
+    }
+
+    /// The chroma of an inter block is not smooth whatever its `UVModes` entry holds.
+    #[test]
+    fn is_smooth_skips_the_chroma_of_inter_blocks() {
+        let mut fs = state();
+        fs.y_modes[10] = SMOOTH_PRED as u8;
+        fs.uv_modes[10] = SMOOTH_V_PRED as u8;
+        assert!(is_smooth(&fs, 1, 2, 0) && is_smooth(&fs, 1, 2, 1));
+        set_refs(&mut fs, 10, [L, NONE]);
+        assert!(is_smooth(&fs, 1, 2, 0) && !is_smooth(&fs, 1, 2, 1));
+        fs.y_modes[10] = NEARESTMV as u8;
+        assert!(!is_smooth(&fs, 1, 2, 0));
     }
 
     #[test]
