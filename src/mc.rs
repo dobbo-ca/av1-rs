@@ -330,12 +330,10 @@ static WEDGE_MASKS: WedgeMasks = {
         if WEDGE_BITS[bsize] > 0 {
             t.offset[bsize] = start;
             // block_shape( bsize ).
-            let shape = if h > w {
-                0
-            } else if h < w {
-                1
-            } else {
-                2
+            let shape = match (h > w, h < w) {
+                (true, _) => 0,
+                (_, true) => 1,
+                _ => 2,
             };
             let mut wedge = 0;
             while wedge < WEDGE_TYPES {
@@ -1040,7 +1038,7 @@ mod tests {
         let mut ii = [0; 4];
         ii_mask(II_DC_PRED, (2, 2), &mut ii);
         let dc = mask(&ii, 2, (0, 0));
-        let mut dst = vec![100u16; 4 * 3];
+        let mut dst = [100u16; 4 * 3];
         let pred = [201, 300, -5, 100];
         mask_blend_intra(&mut dst, 4, (1, 1), (2, 2), &pred, &dc, 8);
         assert_eq!(&dst[4..8], [100, 151, 178, 100]);
@@ -1049,7 +1047,7 @@ mod tests {
         // the luma mask of mask_blend_compound_rounding, intra 1000 and inter 200.
         let m = [10, 11, 20, 30, 12, 13, 40, 50, 64, 64, 0, 0, 64, 63, 0, 1];
         let wedge = mask(&m, 4, (1, 1));
-        let mut dst = vec![1000u16; 4];
+        let mut dst = [1000u16; 4];
         mask_blend_intra(&mut dst, 2, (0, 0), (2, 2), &[200; 4], &wedge, 10);
         assert_eq!(dst, [350, 638, 1000, 200]);
         // A block that does not fit writes nothing.
