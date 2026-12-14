@@ -285,7 +285,7 @@ const fn master_clip(v: i32) -> usize {
 }
 
 /// The table of `initialise_wedge_mask_table( )` (spec 7.11.3.11), 100352 bytes, built by const
-/// evaluation (about a million steps): no allocation, no setup at run time and no copy per
+/// evaluation (under 100 thousand steps): no allocation, no setup at run time and no copy per
 /// decoder, which a table built and charged per `Decoder` would need.
 static WEDGE_MASKS: WedgeMasks = {
     const N: usize = MASK_MASTER_SIZE;

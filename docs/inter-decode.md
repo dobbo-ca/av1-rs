@@ -743,10 +743,9 @@ Files: `src/mc.rs`, `src/predict.rs`, `src/consts.rs`.
 Must pass: the pixel pass with exactly the frames of this step's column, under the same rule as
 step 5; unit tests for each mask.
 
-
 As built (step 6):
 - Wedge table. `WedgeMasks` (100352 bytes) is a `static` built by const evaluation of
-  `initialise_wedge_mask_table( )` (`mc::wedge_mask`), as planned: about a million evaluation
+  `initialise_wedge_mask_table( )` (`mc::wedge_mask`), as planned: under 100 thousand evaluation
   steps, no run time setup, no per-`Decoder` copy and nothing to charge.
 - Mask. The prediction scratch gains a 128x128 `i32` `Mask` (`mc::SCRATCH_LEN`, about 330 KB in
   all): the wedge and difference weight masks are made on the luma plane and read subsampled by

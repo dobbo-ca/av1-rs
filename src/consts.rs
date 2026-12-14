@@ -855,6 +855,7 @@ pub const WEDGE_CODEBOOK: [[[usize; 3]; WEDGE_TYPES]; 3] = [
         [WEDGE_OBLIQUE63, 6, 4],
         [WEDGE_OBLIQUE117, 2, 4],
         [WEDGE_OBLIQUE117, 6, 4],
+    ],
 ];
 
 /// `Ii_Weights_1d` (spec 7.11.3.13).
