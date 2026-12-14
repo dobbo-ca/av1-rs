@@ -758,6 +758,10 @@ As built (step 6):
 - Refusal. `inter::LATER_STEPS` keeps `obmc`, `localwarp` and `globalwarp`, so the refused frames
   are those `inter-frames.txt` leaves out of the `step6` columns. Its `alt6` columns (for the
   record) count the frames that OBMC and warp first would open, and `summary.md` gives both totals.
+- Order. The first CI run gave 66 inter frames (523 output) for masks and inter-intra first, and
+  126 (580 output) for OBMC and warp first, so the rule of step 5 asked for the swap. It came after
+  the masks were done, and the order stayed: step 7 turns inter on by default with a whole-stream
+  gate on every vector, so the final cover is the same; only OBMC and warp lose a partial gate.
 - Files. Also `src/intrabc.rs` (the prediction), `src/inter.rs` and `src/tile.rs`
   (`interintra_mode`, `wedge_index`, `wedge_sign` and `mask_type`, which step 4 read and dropped),
   `tests/parity/run.sh`; `src/predict.rs` needs no change.
