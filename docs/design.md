@@ -151,7 +151,9 @@ picks the layer of a layered item). The layer properties are read as libavif rea
 gives the operating point of the item's decoder, an `lsel` other than 0xFFFF turns
 `all_layers` on and its layer's first frame is the image (`Error::Invalid` when the temporal unit
 has no frame of that layer), and `a1lx` is not used (the whole item is decoded, with no
-progressive output). A grid decodes its tiles on up to `max_threads` threads and pastes each
+progressive output). An `a1op` at or above the sequence's operating point count is clamped to
+the last point, as `Options::operating_point` is (dav1d decodes point 0 there, and libavif
+rejects an `a1op` above 31). A grid decodes its tiles on up to `max_threads` threads and pastes each
 into the output at `col * tile_w`, `row * tile_h` (chroma positions scaled by the subsampling),
 clipped to the grid width and height; the tiles must agree on size, bit depth and subsampling,
 and the output cannot be larger than `columns * tile_w` x `rows * tile_h`. An identity image is
