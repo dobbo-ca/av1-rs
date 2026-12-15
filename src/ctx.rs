@@ -22,7 +22,6 @@ use crate::tables::{
     TX_HEIGHT, TX_SIZE_SQR, TX_SIZE_SQR_UP, TX_WIDTH, TX_WIDTH_LOG2,
 };
 use crate::tile::fill_cols;
-#[cfg(feature = "unstable-inter")]
 use std::cmp::Ordering;
 
 /// `Intra_Mode_Context` (spec 9.3, `intra_frame_y_mode`).
@@ -933,14 +932,12 @@ pub(crate) fn set_tx_block_decoded(
 }
 
 /// `Compound_Mode_Ctx_Map` (spec 8.3.2, `compound_mode`).
-#[cfg(feature = "unstable-inter")]
 const COMPOUND_MODE_CTX_MAP: [[usize; COMP_NEWMV_CTXS]; 3] =
     [[0, 1, 1, 1, 1], [1, 2, 3, 4, 4], [4, 4, 5, 6, 7]];
 
 /// What the CDF selection of the inter syntax reads of the blocks above and to the left (spec
 /// 5.11.18 `inter_frame_mode_info`): `AvailU`, `AvailL`, `AboveRefFrame` and `LeftRefFrame`,
 /// which are `INTRA_FRAME`, `NONE` for a neighbour that is not available.
-#[cfg(feature = "unstable-inter")]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct RefNeighbours {
     pub avail_u: bool,
@@ -949,7 +946,6 @@ pub(crate) struct RefNeighbours {
     pub left: [i8; 2],
 }
 
-#[cfg(feature = "unstable-inter")]
 impl RefNeighbours {
     /// The neighbours of the block at (`r`, `c`) of `fs`.
     pub(crate) fn new(fs: &FrameState, r: usize, c: usize, avail_u: bool, avail_l: bool) -> Self {
@@ -975,39 +971,33 @@ impl RefNeighbours {
 }
 
 /// `AboveIntra` / `LeftIntra` of the references `refs` of a neighbour.
-#[cfg(feature = "unstable-inter")]
 fn intra(refs: [i8; 2]) -> bool {
     refs[0] <= INTRA_FRAME as i8
 }
 
 /// `AboveSingle` / `LeftSingle` of the references `refs` of a neighbour.
-#[cfg(feature = "unstable-inter")]
 fn single(refs: [i8; 2]) -> bool {
     refs[1] <= INTRA_FRAME as i8
 }
 
 /// The `ctx` of `y_mode` (spec 8.3.2).
-#[cfg(feature = "unstable-inter")]
 pub(crate) fn y_mode_ctx(mi_size: usize) -> usize {
     crate::tables::SIZE_GROUP[mi_size]
 }
 
 /// The `ctx` of `interintra` and `interintra_mode` (spec 8.3.2), for a block of 8x8 or more.
-#[cfg(feature = "unstable-inter")]
 pub(crate) fn interintra_ctx(mi_size: usize) -> usize {
     crate::tables::SIZE_GROUP[mi_size].saturating_sub(1)
 }
 
 /// The `ctx` of `seg_id_predicted` (spec 8.3.2): `AboveSegPredContext` and
 /// `LeftSegPredContext`, indexed by `MiCol` and `MiRow`.
-#[cfg(feature = "unstable-inter")]
 pub(crate) fn seg_id_predicted_ctx(above: &[u8], left: &[u8], r: usize, c: usize) -> usize {
     let at = |v: &[u8], i: usize| usize::from(v.get(i).copied().unwrap_or(0));
     at(left, r) + at(above, c)
 }
 
 /// The `ctx` of `skip_mode` (spec 8.3.2): the skip modes of the block above and to the left.
-#[cfg(feature = "unstable-inter")]
 pub(crate) fn skip_mode_ctx(
     fs: &FrameState,
     r: usize,
@@ -1027,7 +1017,6 @@ pub(crate) fn skip_mode_ctx(
 }
 
 /// The `ctx` of `is_inter` (spec 8.3.2).
-#[cfg(feature = "unstable-inter")]
 pub(crate) fn is_inter_ctx(n: &RefNeighbours) -> usize {
     let (above, left) = (intra(n.above), intra(n.left));
     if n.avail_u && n.avail_l {
@@ -1044,7 +1033,6 @@ pub(crate) fn is_inter_ctx(n: &RefNeighbours) -> usize {
 }
 
 /// The `ctx` of `comp_mode` (spec 8.3.2).
-#[cfg(feature = "unstable-inter")]
 pub(crate) fn comp_mode_ctx(n: &RefNeighbours) -> usize {
     let backward = |r: i8| (BWDREF_FRAME as i8..=ALTREF_FRAME as i8).contains(&r);
     let (above_single, left_single) = (single(n.above), single(n.left));
@@ -1077,7 +1065,6 @@ pub(crate) fn comp_mode_ctx(n: &RefNeighbours) -> usize {
 }
 
 /// The `ctx` of `comp_ref_type` (spec 8.3.2).
-#[cfg(feature = "unstable-inter")]
 pub(crate) fn comp_ref_type_ctx(n: &RefNeighbours) -> usize {
     const BWD: i8 = BWDREF_FRAME as i8;
     let samedir = |a: i8, b: i8| (a >= BWD) == (b >= BWD);
@@ -1120,7 +1107,6 @@ pub(crate) fn comp_ref_type_ctx(n: &RefNeighbours) -> usize {
 }
 
 /// `count_refs( frameType )` (spec 8.3.2, `comp_ref`).
-#[cfg(feature = "unstable-inter")]
 fn count_refs(n: &RefNeighbours, frame_type: usize) -> usize {
     let t = frame_type as i8;
     let mut c = 0;
@@ -1135,7 +1121,6 @@ fn count_refs(n: &RefNeighbours, frame_type: usize) -> usize {
 
 /// `ref_count_ctx( counts0, counts1 )` (spec 8.3.2, `comp_ref`) of the reference counts of the
 /// frame types `types0` and `types1`.
-#[cfg(feature = "unstable-inter")]
 fn ref_count_ctx(n: &RefNeighbours, types0: &[usize], types1: &[usize]) -> usize {
     let count = |types: &[usize]| types.iter().map(|&t| count_refs(n, t)).sum::<usize>();
     match count(types0).cmp(&count(types1)) {
@@ -1146,37 +1131,31 @@ fn ref_count_ctx(n: &RefNeighbours, types0: &[usize], types1: &[usize]) -> usize
 }
 
 /// The `ctx` of `comp_ref` and `single_ref_p3` (spec 8.3.2).
-#[cfg(feature = "unstable-inter")]
 pub(crate) fn comp_ref_ctx(n: &RefNeighbours) -> usize {
     ref_count_ctx(n, &[LAST_FRAME, LAST2_FRAME], &[LAST3_FRAME, GOLDEN_FRAME])
 }
 
 /// The `ctx` of `comp_ref_p1` and `single_ref_p4` (spec 8.3.2).
-#[cfg(feature = "unstable-inter")]
 pub(crate) fn comp_ref_p1_ctx(n: &RefNeighbours) -> usize {
     ref_count_ctx(n, &[LAST_FRAME], &[LAST2_FRAME])
 }
 
 /// The `ctx` of `comp_ref_p2`, `single_ref_p5` and `uni_comp_ref_p2` (spec 8.3.2).
-#[cfg(feature = "unstable-inter")]
 pub(crate) fn comp_ref_p2_ctx(n: &RefNeighbours) -> usize {
     ref_count_ctx(n, &[LAST3_FRAME], &[GOLDEN_FRAME])
 }
 
 /// The `ctx` of `comp_bwdref` and `single_ref_p2` (spec 8.3.2).
-#[cfg(feature = "unstable-inter")]
 pub(crate) fn comp_bwdref_ctx(n: &RefNeighbours) -> usize {
     ref_count_ctx(n, &[BWDREF_FRAME, ALTREF2_FRAME], &[ALTREF_FRAME])
 }
 
 /// The `ctx` of `comp_bwdref_p1` and `single_ref_p6` (spec 8.3.2).
-#[cfg(feature = "unstable-inter")]
 pub(crate) fn comp_bwdref_p1_ctx(n: &RefNeighbours) -> usize {
     ref_count_ctx(n, &[BWDREF_FRAME], &[ALTREF2_FRAME])
 }
 
 /// The `ctx` of `single_ref_p1` and `uni_comp_ref` (spec 8.3.2).
-#[cfg(feature = "unstable-inter")]
 pub(crate) fn single_ref_p1_ctx(n: &RefNeighbours) -> usize {
     ref_count_ctx(
         n,
@@ -1186,20 +1165,17 @@ pub(crate) fn single_ref_p1_ctx(n: &RefNeighbours) -> usize {
 }
 
 /// The `ctx` of `uni_comp_ref_p1` (spec 8.3.2).
-#[cfg(feature = "unstable-inter")]
 pub(crate) fn uni_comp_ref_p1_ctx(n: &RefNeighbours) -> usize {
     ref_count_ctx(n, &[LAST2_FRAME], &[LAST3_FRAME, GOLDEN_FRAME])
 }
 
 /// The `ctx` of `compound_mode` (spec 8.3.2) from `NewMvContext` and `RefMvContext`.
-#[cfg(feature = "unstable-inter")]
 pub(crate) fn compound_mode_ctx(new_mv_ctx: usize, ref_mv_ctx: usize) -> usize {
     COMPOUND_MODE_CTX_MAP[(ref_mv_ctx >> 1).min(2)][new_mv_ctx.min(COMP_NEWMV_CTXS - 1)]
 }
 
 /// The `ctx` of `interp_filter[ dir ]` (spec 8.3.2) of the block at (`r`, `c`) with
 /// references `ref_frame`.
-#[cfg(feature = "unstable-inter")]
 pub(crate) fn interp_filter_ctx(
     fs: &FrameState,
     n: &RefNeighbours,
@@ -1241,7 +1217,6 @@ pub(crate) fn interp_filter_ctx(
 }
 
 /// The `ctx` of `comp_group_idx` (spec 8.3.2) of the block at (`r`, `c`).
-#[cfg(feature = "unstable-inter")]
 pub(crate) fn comp_group_idx_ctx(fs: &FrameState, n: &RefNeighbours, r: usize, c: usize) -> usize {
     let at = |i: usize| usize::from(fs.comp_group_idxs.get(i).is_some_and(|&v| v));
     let mut ctx = 0;
@@ -1265,7 +1240,6 @@ pub(crate) fn comp_group_idx_ctx(fs: &FrameState, n: &RefNeighbours, r: usize, c
 /// The `ctx` of `compound_idx` (spec 8.3.2) of the block at (`r`, `c`). `fwd` and `bck` are
 /// `get_relative_dist( )` of the order hints of `RefFrame[ 0 ]` and `RefFrame[ 1 ]` and
 /// `OrderHint`.
-#[cfg(feature = "unstable-inter")]
 pub(crate) fn compound_idx_ctx(
     fs: &FrameState,
     n: &RefNeighbours,
@@ -1567,7 +1541,7 @@ mod tests {
     }
 }
 
-#[cfg(all(test, feature = "unstable-inter"))]
+#[cfg(test)]
 mod inter_tests {
     use super::*;
     use crate::header::FrameHeader;

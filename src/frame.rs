@@ -8,7 +8,6 @@ use crate::consts::{MI_SIZE, NONE, REFS_PER_FRAME, RESTORE_NONE};
 use crate::error::Error;
 use crate::header::FrameHeader;
 use crate::ledger::{Ledger, zeroed};
-#[cfg(feature = "unstable-inter")]
 use crate::mfmv::MvField;
 use crate::seq::SequenceHeader;
 use crate::tile::TileScratch;
@@ -152,10 +151,6 @@ impl Drop for Charged {
     }
 }
 
-/// True with the hidden feature `unstable-inter`: a decoded frame keeps what only an inter frame
-/// inherits from a reference slot ([`Saved`]). Without it nothing of that is made or charged.
-pub(crate) const UNSTABLE_INTER: bool = cfg!(feature = "unstable-inter");
-
 /// A buffer a reference slot keeps, booked in the ledger until it drops.
 #[derive(Debug)]
 pub(crate) struct Booked<T> {
@@ -163,7 +158,6 @@ pub(crate) struct Booked<T> {
     _charged: Charged,
 }
 
-#[cfg(feature = "unstable-inter")]
 impl<T: Copy + Default> Booked<Vec<T>> {
     /// A zeroed buffer of `n` elements, charged to `ledger`.
     ///
@@ -179,7 +173,6 @@ impl<T: Copy + Default> Booked<Vec<T>> {
     }
 }
 
-#[cfg(feature = "unstable-inter")]
 impl Booked<MvField> {
     /// A zeroed MV field of `n` 8x8 units, charged to `ledger`.
     ///
@@ -200,22 +193,20 @@ impl Booked<MvField> {
 pub(crate) type SegmentMap = Booked<Vec<u8>>;
 
 /// `MotionFieldMvs` of a whole frame (see [`FrameState::motion_field`]).
-#[cfg(feature = "unstable-inter")]
 pub(crate) type MotionField = Booked<Vec<[i16; 2]>>;
 
 /// What an inter frame inherits from a reference slot beyond the slot's `RefInfo` and planes.
 #[derive(Debug, Default)]
 pub(crate) struct Saved {
     /// The CDFs of `save_cdfs( )`: the frame-end CDFs (spec 7.7), or the frame's first ones
-    /// with `disable_frame_end_update_cdf`. `None` without [`UNSTABLE_INTER`], before
-    /// `prepare_saved`, and in a tile state.
+    /// with `disable_frame_end_update_cdf`. `None` before `prepare_saved`, in a tile state, and
+    /// for a frame that saves nothing (`decoder::saves`).
     pub cdfs: Option<Booked<Box<CdfContext>>>,
     /// `SavedSegmentIds`; `None` when they are all 0 because segmentation is off (an `Arc`
     /// around an empty `Vec` would still allocate).
     pub segment_ids: Option<Arc<SegmentMap>>,
     /// `SavedRefFrames` and `SavedMvs` (spec 7.19, 7.20) of an inter frame; `None` for a frame
     /// with `FrameIsIntra`, which the motion field estimation (7.9.2) never projects from.
-    #[cfg(feature = "unstable-inter")]
     pub mv_field: Option<Booked<MvField>>,
 }
 
@@ -390,12 +381,7 @@ pub(crate) struct FrameState {
     /// `MotionFieldMvs` (spec 7.9) of a frame with `use_ref_frame_mvs`, kept for the next frame
     /// of the same size: `REFS_PER_FRAME` fields of `MiRows >> 1` x `MiCols >> 1`, from
     /// `LAST_FRAME` on. `None` until such a frame. A tile state shares the frame's, read only.
-    #[cfg(feature = "unstable-inter")]
     pub motion_field: Option<Arc<MotionField>>,
-    /// The coding tools the blocks of the frame used, for the census of the syntax pass
-    /// (`crate::inter::TOOLS`, one bit each).
-    #[cfg(feature = "unstable-inter")]
-    pub tools: u16,
     /// The references `LAST_FRAME` to `ALTREF_FRAME` (index `RefFrame - LAST_FRAME`) the inter
     /// prediction reads while the frame's tiles decode; all `None` in an intra frame and once the
     /// decode is done. A tile state holds the same.
@@ -519,10 +505,6 @@ impl FrameState {
         self.segment_ids.fill(0);
         self.prev_segment_ids = None;
         self.tile_exits = (0, 0);
-        #[cfg(feature = "unstable-inter")]
-        {
-            self.tools = 0;
-        }
         self.y_modes.fill(0);
         self.uv_modes.fill(0);
         self.ref_frames0.fill(0);
@@ -641,10 +623,6 @@ impl FrameState {
     pub(crate) fn merge_tile(&mut self, t: &FrameState, sb_size: usize) {
         self.tile_exits.0 += t.tile_exits.0;
         self.tile_exits.1 += t.tile_exits.1;
-        #[cfg(feature = "unstable-inter")]
-        {
-            self.tools |= t.tools;
-        }
         let (r0, c0, rows, cols) = (t.mi_row0, t.mi_col0, t.mi_rows, t.mi_cols);
         let (dst_stride, src_stride) = (self.mi_cols, t.mi_cols);
         let (at, dims) = ((r0, c0), (rows, cols));
@@ -776,9 +754,6 @@ impl FrameState {
         h: &FrameHeader,
         frame_cdf: &CdfContext,
     ) -> Result<(), Error> {
-        if !UNSTABLE_INTER {
-            return Ok(());
-        }
         match &mut self.saved.cdfs {
             Some(c) => c.v.as_mut().clone_from(frame_cdf),
             None => {
@@ -813,19 +788,16 @@ impl FrameState {
             }
         }
         // The MV field of 7.19, one entry per 8x8, for an inter frame only.
-        #[cfg(feature = "unstable-inter")]
-        {
-            let n8 = if h.frame_is_intra {
-                0
-            } else {
-                (self.mi_rows >> 1) * (self.mi_cols >> 1)
-            };
-            let field = &mut self.saved.mv_field;
-            if field.as_ref().is_none_or(|f| f.v.mvs.len() != n8) {
-                *field = None;
-                if n8 > 0 {
-                    *field = Some(Booked::mv_field(n8, &self.ledger)?);
-                }
+        let n8 = if h.frame_is_intra {
+            0
+        } else {
+            (self.mi_rows >> 1) * (self.mi_cols >> 1)
+        };
+        let field = &mut self.saved.mv_field;
+        if field.as_ref().is_none_or(|f| f.v.mvs.len() != n8) {
+            *field = None;
+            if n8 > 0 {
+                *field = Some(Booked::mv_field(n8, &self.ledger)?);
             }
         }
         Ok(())
@@ -981,10 +953,7 @@ impl FrameState {
             tile_scratch: None,
             frame_cdf: None,
             saved: Saved::default(),
-            #[cfg(feature = "unstable-inter")]
             motion_field: None,
-            #[cfg(feature = "unstable-inter")]
-            tools: 0,
             refs: Default::default(),
             tile_exits: (0, 0),
             shape,

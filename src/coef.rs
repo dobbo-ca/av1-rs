@@ -6,7 +6,7 @@
 //! prediction inputs `haveAboveRt`, `haveBelowLft` and `get_filter_type` are in `crate::ctx`.
 //!
 //! The inter branches of the spec (`is_inter` 1) are taken by intra block copy blocks (spec
-//! 5.11.7) and, with the feature `unstable-inter`, by the blocks of an inter frame:
+//! 5.11.7) and by the blocks of an inter frame:
 //! `transform_tree` (5.11.36), the inter transform sets and `inter_tx_type`. Their prediction is
 //! done by `compute_prediction( )` (`src/intrabc.rs`) before `residual( )`.
 //! `TxTypes` is only kept as a frame array (`FrameState::tx_types`) for inter blocks, whose

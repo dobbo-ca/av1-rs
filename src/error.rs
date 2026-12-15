@@ -12,8 +12,9 @@ pub enum Error {
     Invalid(&'static str),
     /// Valid data that this decoder does not handle (for example large scale tile decoding).
     Unsupported(&'static str),
-    /// The stream contains an inter frame (`INTER_FRAME` or `SWITCH_FRAME`), which this decoder
-    /// does not decode. [`Decoder`](crate::Decoder) keeps the frames before it.
+    /// The stream contains an inter frame (`INTER_FRAME` or `SWITCH_FRAME`) of a profile 1 or 2
+    /// sequence, which this decoder does not decode (profile 0 inter frames decode).
+    /// [`Decoder`](crate::Decoder) keeps the frames before it.
     /// An inter frame whose header is broken, or whose references were not decoded before it, is
     /// `Truncated` or `Invalid` instead.
     /// [`probe`](crate::probe) and [`HeaderReader`](crate::HeaderReader) never return

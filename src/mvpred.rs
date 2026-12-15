@@ -11,8 +11,6 @@
 //! (docs/inter-decode.md, section 3.11).
 //!
 //! Intra block copy calls [`find_mv_stack`] with `RefFrame` equal to `INTRA_FRAME`, `NONE`.
-//! What only an inter frame uses (the temporal scan, the compound candidates, the contexts of
-//! the inter syntax, 7.10.3 and 7.10.4) is built with the hidden feature `unstable-inter` only.
 
 use crate::consts::*;
 use crate::error::Error;
@@ -40,7 +38,6 @@ pub(crate) struct Block<'a> {
     pub ref_frame: [i8; 2],
     /// `MotionFieldMvs` of the frame (spec 7.9, `crate::mfmv`): `REFS_PER_FRAME` fields of
     /// `MiRows >> 1` x `MiCols >> 1`, from `LAST_FRAME` on. Read only with `use_ref_frame_mvs`.
-    #[cfg(feature = "unstable-inter")]
     pub motion_field: &'a [[i16; 2]],
 }
 
@@ -99,35 +96,25 @@ pub(crate) struct MvStack {
     /// `GlobalMvs`.
     pub global_mvs: [[i32; 2]; 2],
     /// `NewMvContext`.
-    #[cfg(feature = "unstable-inter")]
     pub new_mv_context: usize,
     /// `RefMvContext`.
-    #[cfg(feature = "unstable-inter")]
     pub ref_mv_context: usize,
     /// `ZeroMvContext`.
-    #[cfg(feature = "unstable-inter")]
     pub zero_mv_context: usize,
     /// `DrlCtxStack`.
-    #[cfg(feature = "unstable-inter")]
     pub drl_ctx_stack: [usize; MAX_REF_MV_STACK_SIZE],
     /// `FoundMatch`.
-    #[cfg(feature = "unstable-inter")]
     found_match: bool,
     /// `foundAboveMatch` and `foundLeftMatch`.
-    #[cfg(feature = "unstable-inter")]
     found: [bool; 2],
     /// `NewMvCount`.
-    #[cfg(feature = "unstable-inter")]
     new_mv_count: u32,
     /// `RefIdMvs[ list ]` and `RefIdCount[ list ]` of the compound extra search.
-    #[cfg(feature = "unstable-inter")]
     ref_id: [([[i32; 2]; 2], usize); 2],
     /// `RefDiffMvs[ list ]` and `RefDiffCount[ list ]`.
-    #[cfg(feature = "unstable-inter")]
     ref_diff: [([[i32; 2]; 2], usize); 2],
 }
 
-#[cfg(feature = "unstable-inter")]
 impl MvStack {
     /// Adds `FoundMatch` of the scan just done to `foundAboveMatch` (`side` 0) or
     /// `foundLeftMatch` (`side` 1), and clears it.
@@ -185,12 +172,10 @@ pub(crate) fn find_mv_stack(b: &Block<'_>) -> MvStack {
     }
     let num_nearest = st.num;
     // CloseMatches and numNew.
-    #[cfg(feature = "unstable-inter")]
     let (close_matches, num_new) = (st.matches(), st.new_mv_count);
     for w in &mut st.weight[..num_nearest] {
         *w += REF_CAT_LEVEL as u32;
     }
-    #[cfg(feature = "unstable-inter")]
     if b.fh.use_ref_frame_mvs {
         temporal_scan(b, &mut st);
     }
@@ -209,7 +194,6 @@ pub(crate) fn find_mv_stack(b: &Block<'_>) -> MvStack {
     if st.num < 2 {
         extra_search(b, &mut st);
     }
-    #[cfg(feature = "unstable-inter")]
     set_contexts(&mut st, close_matches, num_new);
     // The clamping of 7.10.2.14.
     let bh = BLOCK_HEIGHT[b.mi_size] as i32;
@@ -288,7 +272,6 @@ fn scan_row(b: &Block<'_>, mut delta_row: isize, st: &mut MvStack) {
         add_ref_mv_candidate(b, idx, (len * 2) as u32, st);
         i += len;
     }
-    #[cfg(feature = "unstable-inter")]
     st.found_on(0);
 }
 
@@ -319,7 +302,6 @@ fn scan_col(b: &Block<'_>, mut delta_col: isize, st: &mut MvStack) {
         add_ref_mv_candidate(b, idx, (len * 2) as u32, st);
         i += len;
     }
-    #[cfg(feature = "unstable-inter")]
     st.found_on(1);
 }
 
@@ -331,12 +313,10 @@ fn scan_point(b: &Block<'_>, delta_row: isize, delta_col: isize, st: &mut MvStac
     if let Some(idx) = b.pos(mv_row, mv_col) {
         add_ref_mv_candidate(b, idx, 4, st);
     }
-    #[cfg(feature = "unstable-inter")]
     st.found_on(0);
 }
 
 /// Spec 7.10.2.5 temporal scan process.
-#[cfg(feature = "unstable-inter")]
 fn temporal_scan(b: &Block<'_>, st: &mut MvStack) {
     let bw4 = NUM_4X4_BLOCKS_WIDE[b.mi_size];
     let bh4 = NUM_4X4_BLOCKS_HIGH[b.mi_size];
@@ -364,7 +344,6 @@ fn temporal_scan(b: &Block<'_>, st: &mut MvStack) {
 
 /// Spec 7.10.2.6 temporal sample process. `is_inside` is in the coordinates of the state, the
 /// index into `MotionFieldMvs` in the frame's (a tile origin is even, so the `| 1` is the same).
-#[cfg(feature = "unstable-inter")]
 fn add_tpl_ref_mv(b: &Block<'_>, delta_row: isize, delta_col: isize, st: &mut MvStack) {
     let mv_row = (b.mi_row as isize + delta_row) | 1;
     let mv_col = (b.mi_col as isize + delta_col) | 1;
@@ -419,7 +398,6 @@ fn add_ref_mv_candidate(b: &Block<'_>, idx: usize, weight: u32, st: &mut MvStack
     if b.fs.is_inters.get(idx) != Some(&true) {
         return;
     }
-    #[cfg(feature = "unstable-inter")]
     if b.is_compound() {
         if b.fs.ref_frame(idx, 0) == b.ref_frame[0] && b.fs.ref_frame(idx, 1) == b.ref_frame[1] {
             compound_search_stack(b, idx, weight, st);
@@ -445,11 +423,8 @@ fn search_stack(b: &Block<'_>, idx: usize, cand_list: usize, weight: u32, st: &m
         b.fs.mv(idx, cand_list)
     };
     lower_mv_precision(b.fh, &mut cand_mv);
-    #[cfg(feature = "unstable-inter")]
-    {
-        st.new_mv_count += u32::from(has_newmv(cand_mode));
-        st.found_match = true;
-    }
+    st.new_mv_count += u32::from(has_newmv(cand_mode));
+    st.found_match = true;
     match st.mv[..st.num].iter().position(|m| m[0] == cand_mv) {
         Some(i) => st.weight[i] += weight,
         None if st.num < MAX_REF_MV_STACK_SIZE => {
@@ -462,7 +437,6 @@ fn search_stack(b: &Block<'_>, idx: usize, cand_list: usize, weight: u32, st: &m
 }
 
 /// Spec 7.10.2.9 compound search stack process.
-#[cfg(feature = "unstable-inter")]
 fn compound_search_stack(b: &Block<'_>, idx: usize, weight: u32, st: &mut MvStack) {
     let cand_mode = usize::from(b.fs.y_modes[idx]);
     let mut cand = [b.fs.mv(idx, 0), b.fs.mv(idx, 1)];
@@ -490,7 +464,6 @@ fn compound_search_stack(b: &Block<'_>, idx: usize, weight: u32, st: &mut MvStac
 }
 
 /// `has_newmv( mode )` (spec 7.10.2.9).
-#[cfg(feature = "unstable-inter")]
 fn has_newmv(mode: usize) -> bool {
     matches!(
         mode,
@@ -555,7 +528,6 @@ fn extra_search(b: &Block<'_>, st: &mut MvStack) {
             };
         }
     }
-    #[cfg(feature = "unstable-inter")]
     if b.is_compound() {
         combine_extra(st);
         return;
@@ -568,7 +540,6 @@ fn extra_search(b: &Block<'_>, st: &mut MvStack) {
 
 /// Spec 7.10.2.13 add extra MV candidate process for the candidate at mode info index `idx`.
 fn add_extra_mv_candidate(b: &Block<'_>, idx: usize, st: &mut MvStack) {
-    #[cfg(feature = "unstable-inter")]
     if b.is_compound() {
         add_extra_compound(b, idx, st);
         return;
@@ -591,7 +562,6 @@ fn add_extra_mv_candidate(b: &Block<'_>, idx: usize, st: &mut MvStack) {
 }
 
 /// The compound half of spec 7.10.2.13: `RefIdMvs` and `RefDiffMvs`.
-#[cfg(feature = "unstable-inter")]
 fn add_extra_compound(b: &Block<'_>, idx: usize, st: &mut MvStack) {
     for cand_list in 0..2 {
         let cand_ref = b.fs.ref_frame(idx, cand_list);
@@ -618,7 +588,6 @@ fn add_extra_compound(b: &Block<'_>, idx: usize, st: &mut MvStack) {
 
 /// The compound end of spec 7.10.2.12: `combinedMvs` onto the stack, which holds 0 or 1
 /// entries.
-#[cfg(feature = "unstable-inter")]
 fn combine_extra(st: &mut MvStack) {
     let mut combined = [[[0i32; 2]; 2]; 2];
     for list in 0..2 {
@@ -646,7 +615,6 @@ fn combine_extra(st: &mut MvStack) {
 }
 
 /// The contexts of spec 7.10.2.14 (the clamping is at the end of [`find_mv_stack`]).
-#[cfg(feature = "unstable-inter")]
 fn set_contexts(st: &mut MvStack, close_matches: usize, num_new: u32) {
     let cat = REF_CAT_LEVEL as u32;
     for idx in 0..st.num {
@@ -688,7 +656,6 @@ fn clamp_mv_col(b: &Block<'_>, mvec: i32, border: i32) -> i32 {
 }
 
 /// Spec 7.10.3 has overlappable candidates process.
-#[cfg(feature = "unstable-inter")]
 pub(crate) fn has_overlappable_candidates(b: &Block<'_>) -> bool {
     let (r, c) = (b.mi_row as isize, b.mi_col as isize);
     let inter =
@@ -713,7 +680,6 @@ pub(crate) fn has_overlappable_candidates(b: &Block<'_>) -> bool {
 }
 
 /// The output of [`find_warp_samples`].
-#[cfg(feature = "unstable-inter")]
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(crate) struct WarpSamples {
     /// `NumSamples`.
@@ -725,7 +691,6 @@ pub(crate) struct WarpSamples {
 }
 
 /// Spec 7.10.4 find warp samples process for a block with `Mv[ 0 ]` equal to `mv`.
-#[cfg(feature = "unstable-inter")]
 pub(crate) fn find_warp_samples(b: &Block<'_>, mv: [i32; 2]) -> WarpSamples {
     let mut ws = WarpSamples::default();
     let w4 = NUM_4X4_BLOCKS_WIDE[b.mi_size];
@@ -786,7 +751,6 @@ pub(crate) fn find_warp_samples(b: &Block<'_>, mv: [i32; 2]) -> WarpSamples {
 /// Spec 7.10.4.2 add sample process. A position not decoded yet has `RefFrames[ ][ ][ 0 ]`
 /// equal to 0 (`INTRA_FRAME`), never the `RefFrame[ 0 ]` of a block that warps, so the spec's
 /// "has not been written" test is the reference test.
-#[cfg(feature = "unstable-inter")]
 fn add_sample(
     b: &Block<'_>,
     mv: [i32; 2],
@@ -913,7 +877,6 @@ mod tests {
             mi_col,
             mi_size,
             ref_frame,
-            #[cfg(feature = "unstable-inter")]
             motion_field: &[],
         }
     }
@@ -934,12 +897,9 @@ mod tests {
         assert_eq!(st.num, 2);
         assert_eq!((st.mv[0][0], st.weight[0]), ([8, 16], 672));
         assert_eq!((st.mv[1][0], st.weight[1]), ([0, -24], 4));
-        #[cfg(feature = "unstable-inter")]
-        {
-            assert_eq!((st.new_mv_context, st.ref_mv_context), (4, 5));
-            assert_eq!(st.zero_mv_context, 0);
-            assert_eq!(st.drl_ctx_stack[..2], [1, 0]);
-        }
+        assert_eq!((st.new_mv_context, st.ref_mv_context), (4, 5));
+        assert_eq!(st.zero_mv_context, 0);
+        assert_eq!(st.drl_ctx_stack[..2], [1, 0]);
     }
 
     /// The extra search (7.10.2.12, 7.10.2.13) of a block without spatial matches: the above
@@ -963,11 +923,8 @@ mod tests {
         assert_eq!(st.num, 1);
         assert_eq!((st.mv[0][0], st.weight[0]), ([-5, 7], 2));
         assert_eq!((st.mv[1][0], st.global_mvs[0]), ([4, -4], [4, -4]));
-        #[cfg(feature = "unstable-inter")]
-        {
-            assert_eq!((st.new_mv_context, st.ref_mv_context), (0, 0));
-            assert_eq!(st.drl_ctx_stack[0], 0);
-        }
+        assert_eq!((st.new_mv_context, st.ref_mv_context), (0, 0));
+        assert_eq!(st.drl_ctx_stack[0], 0);
     }
 
     /// Intra block copy (`RefFrame` `INTRA_FRAME`, `NONE`, in an intra frame without
@@ -1006,7 +963,6 @@ mod tests {
     /// both references, the left one only `LAST_FRAME`, so it gives `RefIdMvs[ 0 ]` and, negated
     /// for `BWDREF_FRAME`, `RefDiffMvs[ 1 ]`. `combinedMvs[ 0 ]` is the stack's first entry, so
     /// `combinedMvs[ 1 ]` is added.
-    #[cfg(feature = "unstable-inter")]
     #[test]
     fn compound_candidates_and_combined_extra_vectors() {
         let mut h = header(32);
@@ -1028,7 +984,6 @@ mod tests {
     /// The temporal scan (7.10.2.5, 7.10.2.6) of a 16x16 block at (8, 8): samples at 8x8
     /// (4, 4), (4, 5), (5, 4), (5, 5), then (6, 3), (6, 6), (5, 6); holes are skipped, odd
     /// components lowered, and the sample at the block sets `ZeroMvContext`.
-    #[cfg(feature = "unstable-inter")]
     #[test]
     fn temporal_candidates_from_the_motion_field() {
         let mut h = header(32);
@@ -1054,7 +1009,6 @@ mod tests {
     }
 
     /// 7.10.3 looks at the odd column of each 8x8 above and the odd row of each 8x8 on the left.
-    #[cfg(feature = "unstable-inter")]
     #[test]
     fn overlappable_candidates_are_checked_at_odd_positions() {
         let h = header(32);
@@ -1078,7 +1032,6 @@ mod tests {
 
     /// 7.10.4: a sample too far from the block's vector is kept only as the first one scanned.
     /// The centre of the 16x16 block at (8, 4) is luma (39, 23), of the one at (4, 8) (23, 39).
-    #[cfg(feature = "unstable-inter")]
     #[test]
     fn warp_samples_keep_a_far_one_only_first() {
         let h = header(32);
@@ -1098,7 +1051,6 @@ mod tests {
     /// The same block in the frame's state and in the state of a tile at (32, 32): the clamps,
     /// the global vector of a rotation and zoom, the index into `MotionFieldMvs` and the warp
     /// samples take frame positions, so both agree with the values worked in the frame.
-    #[cfg(feature = "unstable-inter")]
     #[test]
     fn tile_origin_gives_the_frame_results() {
         let mut h = header(64);

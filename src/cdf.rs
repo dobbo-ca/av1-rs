@@ -2,12 +2,10 @@
 //! `load_cdfs`), 7.20 (`save_cdfs`), 8.2 (tile copies, saved copies) and the 7.4 frame end update CDF
 //! process.
 //!
-//! Every spec CDF array that decoding a KEY_FRAME or INTRA_ONLY_FRAME (including intra block
-//! copy) needs is a field of [`CdfContext`], named after the spec array with CamelCase turned
-//! into snake_case (`TxbSkipCdf` -> `txb_skip_cdf`). Rows keep the spec's representation: the
-//! cumulative values ending in 32768, then the adaptation counter. The arrays only inter frames
-//! use (`IsInterCdf`, `CompModeCdf`, `YModeCdf`, ...) are fields only with the hidden feature
-//! `unstable-inter`.
+//! Every spec CDF array is a field of [`CdfContext`], named after the spec array with CamelCase
+//! turned into snake_case (`TxbSkipCdf` -> `txb_skip_cdf`). Rows keep the spec's representation:
+//! the cumulative values ending in 32768, then the adaptation counter. The arrays only inter
+//! frames use (`IsInterCdf`, `CompModeCdf`, `YModeCdf`, ...) are declared apart.
 //!
 //! Notes on the layout:
 //! - The `Mv*Cdf` arrays have the spec's leading `MV_CONTEXTS` index (`MV_INTRABC_CONTEXT` is 1),
@@ -44,20 +42,18 @@ impl<T: CdfRows, const N: usize> CdfRows for [T; N] {
 
 /// Declares the struct and the methods that walk every field. `non_coeff` and `inter` fields
 /// are reset by `init_non_coeff_cdfs`; `coeff` fields by `init_coeff_cdfs`, which picks the
-/// default table by the quantizer index class. `inter` fields exist only with the hidden feature
-/// `unstable-inter`.
+/// default table by the quantizer index class.
 macro_rules! cdf_context {
     (
         non_coeff { $( $(#[$m:meta])* $f:ident : $t:ty = $d:expr; )* }
         inter { $( $xf:ident : $xt:ty = $xd:expr; )* }
         coeff { $( $(#[$cm:meta])* $cf:ident : $ct:ty = $cd:ident; )* }
     ) => {
-        /// All CDF arrays of the decode. Large (about 13 KB, 16 KB with the inter arrays): keep
-        /// it in a `Box`.
+        /// All CDF arrays of the decode. Large (about 16 KB): keep it in a `Box`.
         #[derive(Clone)]
         pub(crate) struct CdfContext {
             $( $(#[$m])* pub(crate) $f: $t, )*
-            $( #[cfg(feature = "unstable-inter")] pub(crate) $xf: $xt, )*
+            $( pub(crate) $xf: $xt, )*
             $( $(#[$cm])* pub(crate) $cf: $ct, )*
         }
 
@@ -66,7 +62,7 @@ macro_rules! cdf_context {
             pub(crate) fn new_boxed() -> Box<CdfContext> {
                 Box::new(CdfContext {
                     $( $f: $d, )*
-                    $( #[cfg(feature = "unstable-inter")] $xf: $xd, )*
+                    $( $xf: $xd, )*
                     $( $cf: $cd[0], )*
                 })
             }
@@ -75,7 +71,7 @@ macro_rules! cdf_context {
             /// structure is set to its default.
             pub(crate) fn init_non_coeff_cdfs(&mut self) {
                 $( self.$f = $d; )*
-                $( #[cfg(feature = "unstable-inter")] { self.$xf = $xd; } )*
+                $( self.$xf = $xd; )*
             }
 
             /// Spec 6.8.2 `init_coeff_cdfs`: the coefficient CDFs are set to the defaults of the
@@ -93,7 +89,7 @@ macro_rules! cdf_context {
             /// Calls `f` on every CDF row of every array.
             fn for_each_row(&mut self, f: &mut dyn FnMut(&mut [u16])) {
                 $( self.$f.for_each_row(f); )*
-                $( #[cfg(feature = "unstable-inter")] self.$xf.for_each_row(f); )*
+                $( self.$xf.for_each_row(f); )*
                 $( self.$cf.for_each_row(f); )*
             }
         }
@@ -425,7 +421,6 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "unstable-inter")]
     #[test]
     fn inter_arrays_are_loaded_saved_and_reset() {
         let mut saved = CdfContext::new_boxed();

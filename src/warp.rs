@@ -5,11 +5,6 @@
 //! mode info position for the warp estimation, the block's top-left sample for the block warp)
 //! are in the frame, not in a tile's planes (docs/inter-decode.md, sections 3.6 and 3.11).
 
-// The inter prediction of a block (src/intrabc.rs) calls the setup shear and the block warp in
-// every build; the warp estimation reads the samples of 7.10.4, which only the hidden feature
-// `unstable-inter` builds.
-#![cfg_attr(not(feature = "unstable-inter"), allow(dead_code))]
-
 use crate::consts::{
     DIV_LUT, DIV_LUT_BITS, DIV_LUT_PREC_BITS, LEAST_SQUARES_SAMPLES_MAX, LS_MV_MAX, MAX_SB_SIZE,
     WARP_PARAM_REDUCE_BITS, WARPED_FILTERS, WARPEDDIFF_PREC_BITS, WARPEDMODEL_NONDIAGAFFINE_CLAMP,

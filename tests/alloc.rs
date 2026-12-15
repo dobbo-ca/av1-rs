@@ -74,14 +74,12 @@ fn measured<T>(f: impl FnOnce() -> T) -> (T, usize, isize) {
     (r, COUNT.with(|c| c.get()), PEAK.with(|p| p.get()))
 }
 
-/// Heap the decoder uses without charging it: the frame and tile CDFs (about 13 KB each), the
-/// two palette colour maps (4 KB each), the tile and plane lists and the output `Vec`s. The
-/// inter CDFs of `unstable-inter` make each CDF set about 16 KB.
-const UNCHARGED: isize = if cfg!(feature = "unstable-inter") {
-    72 << 10
-} else {
-    64 << 10
-};
+/// Heap the decoder uses without charging it. At the peak two CDF sets are alive, the frame's
+/// and the tile decoder's, about 16 KB each with the inter CDFs (13 KB of intra and coefficient
+/// CDFs and 1149 inter values); then the two palette colour maps (4 KB each), the tile and plane
+/// lists and the output `Vec`s. The CDFs a frame saves for later inter frames are charged, and a
+/// still picture saves none.
+const UNCHARGED: isize = 72 << 10;
 
 /// Writes bits high first.
 #[derive(Default)]
@@ -252,12 +250,9 @@ fn decodable_unit(high_bitdepth: u64, size: (u64, u64), segmented: bool) -> (Vec
     panic!("no candidate tile decodes");
 }
 
-/// With `unstable-inter` the census grows by doubling from 4 entries, so its 5th, 9th, 17th
-/// frame allocates; the 3 rounds here stay in its first allocation.
 #[test]
 fn second_unit_after_recycle_allocates_nothing() {
-    // With segmentation the frame also saves its segment map (feature `unstable-inter`), and
-    // the next frame reuses that buffer too.
+    // With segmentation the frame also stores segment ids, in a buffer the next frame reuses.
     for segmented in [false, true] {
         let (data, want) = decodable_unit(0, (64, 32), segmented);
         let cancel = AtomicBool::new(false);
@@ -311,9 +306,6 @@ fn reuse_keeps_the_heap_within_max_alloc() {
                     d.take_frames();
                 }
             }
-            // The census stays booked until it is taken: each round starts from the same ledger.
-            #[cfg(feature = "unstable-inter")]
-            d.take_census();
         }
     }
     // Some limits fit and some do not, so both paths were checked.
