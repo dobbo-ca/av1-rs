@@ -873,10 +873,9 @@ As built (step 7b). Inter decode is on by default:
   the slots it refreshes invalid in `RefState` (`Decoder::invalidate_refs`): at its header
   (`frame_header`), in the loop where its decode or its tile group fails (`finish_frame`,
   `decode_obus`), in a batch where its queueing or its decode fails (`queue_frame`, `job_failed`,
-  `batch_failed`). Only `RefState`
-  changes: the slots emptied before the decode stay empty, and a slot that still holds the old
-  frame (a failure before the decode) is never read, because every frame header and
-  `show_existing_frame` that names it is `Invalid` first. A header reader keeps its slots
+  `batch_failed`). Only `RefState` changes: the slots emptied before the decode stay empty, and a
+  slot that still holds the old frame (a failure before the decode) is never read, because every
+  frame header and `show_existing_frame` that names it is `Invalid` first. A header reader keeps its slots
   (`refused_inter_frame_leaves_no_readable_slot`).
 - Gate (`run.sh full`, docs/parity.md). One oracle run with `--threads 1` and one with default
   threads; the layered inputs again with `--all-layers`. Gate `frames` checks every stream and
