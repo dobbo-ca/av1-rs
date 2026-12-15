@@ -1024,3 +1024,137 @@ fn video_level_same_sequence_header() {
         Err(Error::InvalidInput(_))
     ));
 }
+
+/// The video encoder's inter frames (feature `unstable-video`), all blocks `skip` with
+/// `GLOBALMV` on `LAST_FRAME` (`DebugHooks::inter_skip`). `examples/encx.rs` writes the same
+/// kinds of streams (`v-` files) for the oracle job.
+#[cfg(feature = "unstable-video")]
+mod video {
+    use super::*;
+    use av1::fuzzing::encode_video_debug;
+    use av1::{Unit, VideoEncoder, VideoFormat, VideoFrame, VideoOptions};
+
+    /// The units of `n` frames of `w` x `h` (`photo`, a seed per frame) with `inter_skip`,
+    /// `key_interval` and the tile layout `tiles`, frame `t` under `limits[t % limits.len()]`,
+    /// each with the reconstruction of its frame.
+    fn stream(
+        (w, h, bit_depth, layout): (u32, u32, u8, Layout),
+        n: u64,
+        key_interval: u32,
+        tiles: Option<(u8, u8)>,
+        limits: &[Limits],
+    ) -> Vec<(Unit, Vec<Vec<u16>>)> {
+        let format = VideoFormat {
+            width: w,
+            height: h,
+            bit_depth,
+            layout,
+            color: unspecified(),
+        };
+        let opts = VideoOptions {
+            quality: 85,
+            speed: Speed::Default,
+            timing: VideoTiming {
+                timescale: 30,
+                min_gap: Some(1),
+                max_frames_per_second: 30,
+            },
+            key_interval,
+            rate_cap: None,
+        };
+        let hooks = DebugHooks {
+            inter_skip: true,
+            tile_layout_log2: tiles,
+            ..DebugHooks::default()
+        };
+        let mut e = VideoEncoder::new(&format, &opts, &limits[0]).unwrap();
+        let cancel = AtomicBool::new(false);
+        (0..n)
+            .map(|t| {
+                let planes = photo(w, h, layout, bit_depth, t + 1);
+                let frame = VideoFrame {
+                    image: image(w, h, bit_depth, layout, &planes),
+                    pts: t,
+                    force_key: false,
+                    metadata: &[],
+                };
+                let limits = &limits[t as usize % limits.len()];
+                encode_video_debug(&mut e, &frame, limits, &cancel, &hooks).unwrap()
+            })
+            .collect()
+    }
+
+    /// Checks that each unit is a key frame where `keys` says so (with the sequence header
+    /// after the temporal delimiter) and an inter frame elsewhere (the frame OBU there), and that
+    /// a decode of the units back to back gives each frame's reconstruction.
+    fn check(s: &[(Unit, Vec<Vec<u16>>)], keys: &[bool], what: &str) {
+        let got: Vec<bool> = s.iter().map(|(u, _)| u.key).collect();
+        assert_eq!(got, keys, "{what}");
+        let data: Vec<u8> = s.iter().flat_map(|(u, _)| u.obus.clone()).collect();
+        let frames = av1::decode(
+            &data,
+            Format::Section5,
+            &Options::default(),
+            &Limits::default(),
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert_eq!(frames.len(), s.len(), "{what}");
+        for (i, (f, (u, recon))) in frames.iter().zip(s).enumerate() {
+            // OBU_SEQUENCE_HEADER or OBU_FRAME, with obu_has_size_field.
+            let head = if u.key { 0x0a } else { 0x32 };
+            assert_eq!(u.obus[2], head, "{what} frame {i}");
+            assert_eq!(f.frame_type, u8::from(!u.key), "{what} frame {i}");
+            let planes: Vec<Vec<u16>> = f
+                .planes
+                .iter()
+                .map(|p| match &p.data {
+                    PlaneData::U8(v) => v.iter().map(|&x| u16::from(x)).collect(),
+                    PlaneData::U16(v) => v.clone(),
+                })
+                .collect();
+            assert_eq!(&planes, recon, "{what} frame {i}");
+        }
+    }
+
+    /// K P P at 64x64, 65x33 and 200x120, 4:2:0 and `Mono`, 8 and 10 bit.
+    #[test]
+    fn video_kpp_round_trip() {
+        for (w, h) in [(64, 64), (65, 33), (200, 120)] {
+            for layout in [Layout::Yuv420, Layout::Mono] {
+                for bit_depth in [8, 10] {
+                    let what = format!("{w}x{h} {layout:?} {bit_depth}-bit");
+                    let s = stream((w, h, bit_depth, layout), 3, 0, None, &[Limits::default()]);
+                    check(&s, &[true, false, false], &what);
+                }
+            }
+        }
+    }
+
+    /// K P K P: `key_interval` 2.
+    #[test]
+    fn video_kpkp_round_trip() {
+        let limits = [Limits::default()];
+        let s = stream((96, 72, 8, Layout::Yuv420), 4, 2, None, &limits);
+        check(&s, &[true, false, true, false], "K P K P");
+    }
+
+    /// Two tile columns: the same units and reconstructions at 1, 2, 3, 4 and 8 threads, and
+    /// with 1, 4 and 2 threads for the three frames.
+    #[test]
+    fn video_threads_same_units() {
+        let at = |threads: [usize; 3]| {
+            let limits = threads.map(|max_threads| Limits {
+                max_threads,
+                ..Limits::default()
+            });
+            stream((256, 192, 8, Layout::Yuv420), 3, 0, Some((1, 0)), &limits)
+        };
+        let one = at([1; 3]);
+        check(&one, &[true, false, false], "two tile columns");
+        for t in [2, 3, 4, 8] {
+            assert_eq!(at([t; 3]), one, "{t} threads");
+        }
+        assert_eq!(at([1, 4, 2]), one, "1, 4, 2 threads");
+    }
+}

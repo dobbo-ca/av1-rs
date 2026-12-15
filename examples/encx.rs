@@ -23,10 +23,19 @@
 //! and still give the reconstruction). Prints the number of images written, then how many have a
 //! nonzero loop filter level, `cdef_bits` above 0 and more than one tile; exits with status 1
 //! if any of the three is 0.
+//!
+//! With `--features fuzzing,unstable-video` it also writes the video streams of `videos`
+//! (`v-<name>.obu`, the temporal units one after another, and `v-<name>.recon.yuv`, every frame
+//! in order) and prints the number of streams and frames after the counts above.
 
 use av1::fuzzing::{DebugHooks, encode_debug};
 use av1::{ColorInfo, EncodeOptions, Image, Layout, Limits, Metadata, Speed, encode_with_metadata};
 use std::sync::atomic::AtomicBool;
+
+#[cfg(feature = "unstable-video")]
+use av1::fuzzing::encode_video_debug;
+#[cfg(feature = "unstable-video")]
+use av1::{VideoEncoder, VideoFormat, VideoFrame, VideoOptions, VideoTiming};
 
 const LAYOUTS: [(Layout, &str); 3] = [
     (Layout::Yuv420, "420"),
@@ -62,6 +71,52 @@ fn make_planes(
         .collect()
 }
 
+/// The image of the packed `planes` of `make_planes`.
+fn image((w, h, bit_depth, layout): (u32, u32, u8, Layout), planes: &[Vec<u16>]) -> Image<'_> {
+    let dims = plane_dims(w, h, layout);
+    let mut p: [&[u16]; 3] = [&[]; 3];
+    let mut strides = [0; 3];
+    for (i, v) in planes.iter().enumerate() {
+        p[i] = v;
+        strides[i] = dims[i].0;
+    }
+    Image {
+        width: w,
+        height: h,
+        bit_depth,
+        layout,
+        planes: p,
+        strides,
+        color: UNSPECIFIED,
+    }
+}
+
+/// The colour description of every image: unspecified.
+const UNSPECIFIED: ColorInfo = ColorInfo {
+    color_primaries: 2,
+    transfer_characteristics: 2,
+    matrix_coefficients: 2,
+    color_range: false,
+    chroma_sample_position: 0,
+};
+
+/// Planes as the decoders write a `.yuv` file: one after the other, 8-bit samples as bytes,
+/// 10-bit samples as little-endian `u16`.
+fn yuv_bytes(planes: &[Vec<u16>], bit_depth: u8) -> Vec<u8> {
+    planes
+        .iter()
+        .flatten()
+        .flat_map(|&s| {
+            let b = s.to_le_bytes();
+            if bit_depth == 8 {
+                vec![b[0]]
+            } else {
+                b.to_vec()
+            }
+        })
+        .collect()
+}
+
 /// The output directory, the number of images written, the speed of the encodes with the
 /// suffix of their names, the hooks of the encodes, and the number of images with a nonzero
 /// loop filter level, with `cdef_bits` above 0 and with more than one tile, and the metadata
@@ -91,28 +146,7 @@ impl Out {
             speed: self.2,
             ..*opts
         };
-        let dims = plane_dims(w, h, layout);
-        let mut p: [&[u16]; 3] = [&[]; 3];
-        let mut strides = [0; 3];
-        for (i, v) in planes.iter().enumerate() {
-            p[i] = v;
-            strides[i] = dims[i].0;
-        }
-        let img = Image {
-            width: w,
-            height: h,
-            bit_depth,
-            layout,
-            planes: p,
-            strides,
-            color: ColorInfo {
-                color_primaries: 2,
-                transfer_characteristics: 2,
-                matrix_coefficients: 2,
-                color_range: false,
-                chroma_sample_position: 0,
-            },
-        };
+        let img = image((w, h, bit_depth, layout), planes);
         let cancel = AtomicBool::new(false);
         let (enc, recon, stats) = encode_debug(&img, opts, &Limits::default(), &cancel, &self.4)
             .unwrap_or_else(|e| panic!("{name}: {e:?}"));
@@ -124,18 +158,7 @@ impl Out {
         for (n, c) in self.5.iter_mut().zip(counts) {
             *n += usize::from(c);
         }
-        let yuv: Vec<u8> = recon
-            .iter()
-            .flatten()
-            .flat_map(|&s| {
-                let b = s.to_le_bytes();
-                if bit_depth == 8 {
-                    vec![b[0]]
-                } else {
-                    b.to_vec()
-                }
-            })
-            .collect();
+        let yuv = yuv_bytes(&recon, bit_depth);
         let obus = if self.6.is_empty() {
             enc.obus
         } else {
@@ -208,10 +231,91 @@ fn main() {
     println!("{}", out.1);
     let [lf, cdef, tiles] = out.5;
     println!("loop filter on: {lf}, cdef_bits above 0: {cdef}, more than one tile: {tiles}");
+    #[cfg(feature = "unstable-video")]
+    {
+        let (streams, frames) = videos(&out.0);
+        println!("v- streams: {streams}, frames: {frames}");
+    }
     if lf == 0 || cdef == 0 || tiles == 0 {
         eprintln!("encx: a filter or tile count is 0");
         std::process::exit(1);
     }
+}
+
+/// Writes the `v-` streams (feature `unstable-video`), every inter block `skip` with `GLOBALMV`
+/// on `LAST_FRAME` (`DebugHooks::inter_skip`): K P P at 64x64, 65x33 and 200x120, 4:2:0 and
+/// monochrome, 8 and 10 bit; K P K P (`key_interval` 2) at 96x72; K P P in two tile columns at
+/// 256x192. Each is `v-<name>.obu`, its temporal units one after another, and
+/// `v-<name>.recon.yuv`, the reconstruction of every frame in order. The frames are a gradient
+/// that moves and a pattern that changes from frame to frame. Returns the number of streams
+/// and of frames written.
+#[cfg(feature = "unstable-video")]
+fn videos(dir: &std::path::Path) -> (usize, usize) {
+    let mut streams = Vec::new();
+    for (w, h) in [(64, 64), (65, 33), (200, 120)] {
+        for (layout, l) in [(Layout::Yuv420, "420"), (Layout::Mono, "400")] {
+            for bit_depth in [8u8, 10] {
+                let name = format!("kpp_{w}x{h}_{l}_{bit_depth}b");
+                streams.push((name, (w, h, bit_depth, layout), 0, None, 3));
+            }
+        }
+    }
+    let kpkp = "kpkp_96x72_420_8b".to_string();
+    streams.push((kpkp, (96, 72, 8, Layout::Yuv420), 2, None, 4));
+    let tiles = "tiles10_256x192_420_8b".to_string();
+    streams.push((tiles, (256, 192, 8, Layout::Yuv420), 0, Some((1, 0)), 3));
+    let (count, mut frames) = (streams.len(), 0);
+    let cancel = AtomicBool::new(false);
+    for (name, (w, h, bit_depth, layout), key_interval, tile_layout_log2, n) in streams {
+        let format = VideoFormat {
+            width: w,
+            height: h,
+            bit_depth,
+            layout,
+            color: UNSPECIFIED,
+        };
+        let opts = VideoOptions {
+            quality: 85,
+            speed: Speed::Default,
+            timing: VideoTiming {
+                timescale: 30,
+                min_gap: Some(1),
+                max_frames_per_second: 30,
+            },
+            key_interval,
+            rate_cap: None,
+        };
+        let hooks = DebugHooks {
+            inter_skip: true,
+            tile_layout_log2,
+            ..DebugHooks::default()
+        };
+        let mut e = VideoEncoder::new(&format, &opts, &Limits::default())
+            .unwrap_or_else(|e| panic!("v-{name}: {e:?}"));
+        let (mut obus, mut yuv) = (Vec::new(), Vec::new());
+        for t in 0..n {
+            let k = t as usize;
+            let planes = make_planes(w, h, layout, |p, x, y| {
+                let v = 40 + (x + 3 * k + y / 2) % 160 * (p + 1) / 2 + (x * 7 + y * 13 + k) % 17;
+                (v.min(255) << (bit_depth - 8)) as u16
+            });
+            let frame = VideoFrame {
+                image: image((w, h, bit_depth, layout), &planes),
+                pts: t,
+                force_key: false,
+                metadata: &[],
+            };
+            let (unit, recon) =
+                encode_video_debug(&mut e, &frame, &Limits::default(), &cancel, &hooks)
+                    .unwrap_or_else(|e| panic!("v-{name} frame {t}: {e:?}"));
+            obus.extend_from_slice(&unit.obus);
+            yuv.extend(yuv_bytes(&recon, bit_depth));
+            frames += 1;
+        }
+        std::fs::write(dir.join(format!("v-{name}.obu")), obus).expect("write .obu");
+        std::fs::write(dir.join(format!("v-{name}.recon.yuv")), yuv).expect("write .recon.yuv");
+    }
+    (count, frames)
 }
 
 /// Writes every image once, at the speed of `out`.

@@ -11,6 +11,9 @@
 //! `crate::enc::txfm`. The winning decisions are then written and reconstructed by the same
 //! path. Every block is not `skip`; the residual of each transform block is coded (an all-zero
 //! block codes `all_zero`).
+//!
+//! An inter frame is coded only with the test hook `DebugHooks::inter_skip`: every block is
+//! `skip` with `GLOBALMV` on `LAST_FRAME` ([`TileEncoder::code_inter_skip`]).
 
 use super::blocks::Records;
 use super::coefw::{
@@ -33,6 +36,9 @@ use crate::ctx::ctx_run;
 use crate::error::Error;
 use crate::frame::{Charged, FrameState};
 use crate::header::FrameHeader;
+use crate::intrabc::{PlaneBlock, predict_translation};
+use crate::mc::{INTERMEDIATE_LEN, PRED_LEN, put_pred, rounding};
+use crate::mvpred::{Block, find_mv_stack, narrow_mv};
 use crate::predict::{IntraEdges, IntraParams, predict_cfl, predict_intra_simd};
 use crate::recon::{ItxScratch, reconstruct};
 use crate::scan::get_scan;
@@ -157,6 +163,9 @@ pub(crate) struct TileEncoder<'a> {
     /// The `cdef_idx` of the current superblock is still to be written (spec 5.11.56: at its
     /// first non-skip block, and every block is non-skip).
     cdef_pending: bool,
+    /// `DebugHooks::inter_skip` ([`TileEncoder::start_inter_skip`]): every block is coded by
+    /// [`TileEncoder::code_inter_skip`], whose prediction scratch this is.
+    inter_pred: Option<Vec<i32>>,
 
     /// Ledger bytes of the symbol encoder's buffer, of the reconstruction scratch and of `cdf`.
     out_charged: usize,
@@ -270,9 +279,20 @@ impl<'a> TileEncoder<'a> {
             records,
             replay: None,
             cdef_pending: false,
+            inter_pred: None,
             out_charged: itx_bytes,
             _charged: charged,
         })
+    }
+
+    /// `DebugHooks::inter_skip` for this tile of an inter frame: every block is coded by
+    /// [`TileEncoder::code_inter_skip`]. Books and makes its prediction scratch.
+    ///
+    /// # Errors
+    /// `AllocLimit` / `OutOfMemory` from the scratch.
+    pub(crate) fn start_inter_skip(&mut self) -> Result<(), Error> {
+        self.inter_pred = Some(self._charged.vec(PRED_LEN + INTERMEDIATE_LEN)?);
+        Ok(())
     }
 
     /// Spec 5.11.2 `decode_tile( )` written: the superblocks in raster order, then the symbol
@@ -404,6 +424,16 @@ impl<'a> TileEncoder<'a> {
         } else {
             self.avail_u_chroma = false;
             self.avail_l_chroma = false;
+        }
+        if self.inter_pred.is_some() {
+            let cost = self.code_inter_skip(write)?;
+            let dec = dec.unwrap_or(BlockDec {
+                y: mode::DC,
+                uv: [mode::DC; 2],
+                tx_depth: 0,
+                tx_types: [DCT_DCT as u8; MAX_TX_BLOCKS],
+            });
+            return Ok((cost, dec));
         }
 
         // The decisions: the luma mode at the largest transform size with DCT_DCT, then the
@@ -555,6 +585,160 @@ impl<'a> TileEncoder<'a> {
         );
         fill_rows(&mut fs.mi_sizes, mi_cols, r, c, rows, cols, sub_size as u8);
         Ok((cost, dec))
+    }
+
+    /// The rest of spec 5.11.5 `decode_block( )` for the block `code_block` set up, in an inter
+    /// frame with `DebugHooks::inter_skip`: `skip` 1 and one reference, `GLOBALMV` on
+    /// `LAST_FRAME`. The symbols of `inter_frame_mode_info( )` (5.11.18) that this frame has,
+    /// each with the context the decoder derives: `skip` (5.11.11; the frame has no
+    /// segmentation, `skip_mode`, delta q or delta lf, and `read_cdef( )` reads nothing for a
+    /// skip block), `is_inter` 1 (5.11.20), the single reference bits of `LAST_FRAME` (5.11.25;
+    /// no `comp_mode` with `reference_select` 0), `new_mv` 1 and `zero_mv` 0 (5.11.23, the
+    /// contexts of `find_mv_stack`). Nothing after the mode is coded: no interintra, motion mode
+    /// or compound type (all off), no interpolation filter (not `SWITCHABLE`), no transform size
+    /// or residual (`skip`). The prediction (5.11.33) is the decoder's [`predict_translation`]
+    /// and is the reconstruction; the frame state takes what the decoder stores for the block.
+    /// Returns the RD cost of the symbols (no decision reads the distortion, so it is 0).
+    ///
+    /// # Errors
+    /// `Invalid` for a global vector out of range, a reference without the plane or a missing
+    /// scratch.
+    fn code_inter_skip(&mut self, write: bool) -> Result<u64, Error> {
+        let (r, c, size) = (self.mi_row, self.mi_col, self.mi_size);
+        let (avail_u, avail_l) = (self.avail_u, self.avail_l);
+        let n = ctx::RefNeighbours::new(self.fs, r, c, avail_u, avail_l);
+        let skip_ctx = ctx::skip_ctx(self.fs, r, c, avail_u, avail_l);
+        let is_inter_ctx = ctx::is_inter_ctx(&n);
+        // read_single_ref( ) of LAST_FRAME: bits 0, 2 and 3 of `single_ref_cdf`, all 0.
+        let ref_ctxs = [
+            ctx::single_ref_p1_ctx(&n),
+            ctx::comp_ref_ctx(&n),
+            ctx::comp_ref_p1_ctx(&n),
+        ];
+        let block = Block {
+            fs: self.fs,
+            fh: self.fh,
+            rows: self.mi_row_start..self.mi_row_end,
+            cols: self.mi_col_start..self.mi_col_end,
+            mi_row: r,
+            mi_col: c,
+            mi_size: size,
+            ref_frame: [LAST_FRAME as i8, NONE],
+            // Read only with `use_ref_frame_mvs`, which is 0.
+            motion_field: &[],
+        };
+        let st = find_mv_stack::<true>(&block);
+        let mv = narrow_mv(st.global_mvs[0])?;
+        let (enc, cdf) = (&mut self.enc, &mut *self.cdf);
+        let mut rate = put(enc, write, 1, &mut cdf.skip_cdf[skip_ctx]);
+        rate += put(enc, write, 1, &mut cdf.is_inter_cdf[is_inter_ctx]);
+        for (k, i) in ref_ctxs.into_iter().zip([0, 2, 3]) {
+            rate += put(enc, write, 0, &mut cdf.single_ref_cdf[k][i]);
+        }
+        rate += put(enc, write, 1, &mut cdf.new_mv_cdf[st.new_mv_context]);
+        rate += put(enc, write, 0, &mut cdf.zero_mv_cdf[st.zero_mv_context]);
+
+        // read_block_tx_size( ) reads no size for a skip inter block: the largest (no block is
+        // lossless, `base_q_idx` is never 0).
+        self.tx_size = MAX_TX_SIZE_RECT[size];
+        let (bw4, bh4) = (NUM_4X4_BLOCKS_WIDE[size], NUM_4X4_BLOCKS_HIGH[size]);
+        let (mi_rows, mi_cols) = (self.fs.mi_rows, self.fs.mi_cols);
+        let bit_depth = u32::from(self.seq.bit_depth);
+        let filter = [self.fh.interpolation_filter; 2];
+        let sb128 = self.seq.use_128x128_superblock;
+        let missing = Error::Invalid("inter prediction scratch missing");
+        fn zero(v: &mut [u8], start: usize, end: usize) {
+            if let Some(s) = v.get_mut(start..end.min(v.len())) {
+                s.fill(0);
+            }
+        }
+        let planes = if self.has_chroma { 3 } else { 1 };
+        for plane in 0..planes {
+            let (sub_x, sub_y) = self.plane_subsampling(plane);
+            // reset_block_context( ): the coefficient contexts over the block are 0.
+            let (c0, c1) = (c >> sub_x, (c + bw4) >> sub_x);
+            let (r0, r1) = (r >> sub_y, (r + bh4) >> sub_y);
+            zero(&mut self.above_level_context[plane], c0, c1);
+            zero(&mut self.above_dc_context[plane], c0, c1);
+            zero(&mut self.left_level_context[plane], r0, r1);
+            zero(&mut self.left_dc_context[plane], r0, r1);
+
+            // compute_prediction( ). The sub-8x8 chroma rule (each 4x4 luma block's own vector)
+            // gives the same samples here, where every block has `mv` on `LAST_FRAME`.
+            let plane_sz = SUBSAMPLED_SIZE[size][sub_x][sub_y];
+            let w = 4 * NUM_4X4_BLOCKS_WIDE[plane_sz];
+            let h = 4 * NUM_4X4_BLOCKS_HIGH[plane_sz];
+            let (x, y) = ((c >> sub_x) * MI_SIZE, (r >> sub_y) * MI_SIZE);
+            let (pred, tmp) = self
+                .inter_pred
+                .as_mut()
+                .and_then(|s| s.split_at_mut_checked(PRED_LEN))
+                .ok_or(missing)?;
+            let b = PlaneBlock {
+                fs: self.fs,
+                fh: self.fh,
+                plane,
+                sub: (sub_x, sub_y),
+                // The position in the frame, (x, y) in this state's planes.
+                pos: (
+                    x + ((self.fs.mi_col0 * MI_SIZE) >> sub_x),
+                    y + ((self.fs.mi_row0 * MI_SIZE) >> sub_y),
+                ),
+                size: (w, h),
+                filter,
+                round: rounding(bit_depth, false),
+                intrabc: false,
+            };
+            predict_translation::<true>(&b, LAST_FRAME as i8, mv, pred, tmp)?;
+            let dst = self.fs.curr_frame.get_mut(plane).ok_or(missing)?;
+            put_pred::<true>(&mut dst.px, dst.stride, (x, y), (w, h), pred, bit_depth);
+
+            // residual( ) of a skip block: `LoopfilterTxSizes` and `BlockDecoded` of each
+            // transform block inside the frame.
+            let tx_sz = ctx::get_tx_size(size, plane, self.tx_size, sub_x, sub_y);
+            let (step_x, step_y) = (TX_WIDTH[tx_sz] >> 2, TX_HEIGHT[tx_sz] >> 2);
+            let max_x = (mi_cols * MI_SIZE) >> sub_x;
+            let max_y = (mi_rows * MI_SIZE) >> sub_y;
+            for ty in (0..h / 4).step_by(step_y) {
+                for tx in (0..w / 4).step_by(step_x) {
+                    let (sx, sy) = (x + 4 * tx, y + 4 * ty);
+                    if sx >= max_x || sy >= max_y {
+                        continue;
+                    }
+                    let rows = step_y.min(mi_rows.saturating_sub(sy >> 2));
+                    let cols = step_x.min(mi_cols.saturating_sub(sx >> 2));
+                    let lf = &mut self.fs.loopfilter_tx_sizes[plane];
+                    fill_rows(lf, mi_cols, sy >> 2, sx >> 2, rows, cols, tx_sz as u8);
+                    let sb = ctx::sub_block_mi(sx, sy, sub_x, sub_y, sb128);
+                    ctx::set_tx_block_decoded(&mut self.block_decoded, plane, sb, tx_sz, true);
+                }
+            }
+        }
+
+        // What the decoder stores for the block. `SegmentIds`, `PaletteSizes` and `DeltaLFs`
+        // stay 0, as the frame state starts.
+        let rows = bh4.min(mi_rows.saturating_sub(r));
+        let cols = bw4.min(mi_cols.saturating_sub(c));
+        let (tx, last) = (self.tx_size as u8, LAST_FRAME as i8);
+        let fs = &mut *self.fs;
+        fill_rows(&mut fs.y_modes, mi_cols, r, c, rows, cols, GLOBALMV as u8);
+        fill_rows(&mut fs.ref_frames0, mi_cols, r, c, rows, cols, last);
+        fill_rows(&mut fs.ref_frames1, mi_cols, r, c, rows, cols, NONE);
+        fill_rows(&mut fs.comp_group_idxs, mi_cols, r, c, rows, cols, false);
+        fill_rows(&mut fs.compound_idxs, mi_cols, r, c, rows, cols, true);
+        fill_rows(&mut fs.interp_filters, mi_cols, r, c, rows, cols, filter);
+        fill_rows(&mut fs.mvs, mi_cols, r, c, rows, cols, [mv, [0; 2]]);
+        fill_rows(&mut fs.is_inters, mi_cols, r, c, rows, cols, true);
+        fill_rows(&mut fs.skip_modes, mi_cols, r, c, rows, cols, false);
+        fill_rows(&mut fs.skips, mi_cols, r, c, rows, cols, true);
+        fill_rows(&mut fs.tx_sizes, mi_cols, r, c, rows, cols, tx);
+        fill_rows(&mut fs.inter_tx_sizes, mi_cols, r, c, rows, cols, tx);
+        fill_rows(&mut fs.mi_sizes, mi_cols, r, c, rows, cols, size as u8);
+        let cost = rd_cost(0, rate, self.lambda);
+        if write {
+            self.rd_cost = self.rd_cost.saturating_add(cost);
+        }
+        Ok(cost)
     }
 
     /// `(subX, subY)` of `plane`.

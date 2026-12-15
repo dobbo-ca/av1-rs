@@ -217,7 +217,9 @@ pub(crate) fn compound(p0: &mut [i32], p1: &[i32], weights: Option<[i32; 2]>, po
 /// The last step of 7.11.3.1: `CurrFrame[ y + i ][ x + j ] = Clip1( pred[ i ][ j ] )` for the
 /// `w x h` prediction `pred` (row stride `w`), written at `(x, y)` of the plane `dst` (row
 /// `stride`): the position in the tile's planes. Nothing is written when the block does not fit.
-pub(crate) fn put_pred(
+/// `ENC` is true for the encoder's calls, so the decoder's instance is compiled as before
+/// (docs/benchmarks.md, "Speed rule for decoder changes").
+pub(crate) fn put_pred<const ENC: bool>(
     dst: &mut [u16],
     stride: usize,
     (x, y): (usize, usize),
@@ -766,15 +768,15 @@ mod tests {
     #[test]
     fn put_clips_at_a_tile_position() {
         let mut dst = vec![7u16; 6 * 3];
-        put_pred(&mut dst, 6, (3, 1), (2, 2), &[-5, 300, 128, 255], 8);
+        put_pred::<false>(&mut dst, 6, (3, 1), (2, 2), &[-5, 300, 128, 255], 8);
         assert_eq!(&dst[6..12], [7, 7, 7, 0, 255, 7]);
         assert_eq!(&dst[12..18], [7, 7, 7, 128, 255, 7]);
-        put_pred(&mut dst, 6, (3, 1), (2, 2), &[1100, 1023, 1024, -1], 10);
+        put_pred::<false>(&mut dst, 6, (3, 1), (2, 2), &[1100, 1023, 1024, -1], 10);
         assert_eq!(&dst[9..11], [1023, 1023]);
         assert_eq!(&dst[15..17], [1023, 0]);
         // A block that does not fit writes nothing.
         let before = dst.clone();
-        put_pred(&mut dst, 6, (5, 2), (2, 1), &[1, 1], 8);
+        put_pred::<false>(&mut dst, 6, (5, 2), (2, 1), &[1, 1], 8);
         assert_eq!(dst, before);
     }
 
@@ -788,7 +790,7 @@ mod tests {
         assert_eq!((pos.start_x, pos.start_y), (148000, 544));
         let pred = predict(&px, 256, pos, (4, 2), [BILINEAR; 2], rounding(10, false));
         let mut tile = vec![0u16; 64 * 4];
-        put_pred(&mut tile, 64, (8, 1), (4, 2), &pred, 10);
+        put_pred::<false>(&mut tile, 64, (8, 1), (4, 2), &pred, 10);
         assert_eq!(&tile[64 + 8..64 + 12], [145, 147, 149, 151]);
         assert_eq!(&tile[128 + 8..128 + 12], [145, 147, 149, 151]);
         // The tile position would give the corner at 16.5 instead.

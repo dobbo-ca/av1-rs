@@ -22,6 +22,9 @@ codegen-units = 1
 [features]
 # Exposes `av1::fuzzing` (cross-tier SIMD checks) to the fuzz crate in tests/fuzz. Not for users.
 fuzzing = []
+# The video encoder (`VideoEncoder`, docs/inter-encoder.md), unstable until it codes inter frames
+# that pass the encoder oracle and the video quality gate: its API may change in any release.
+unstable-video = []
 
 # The encoder round trips need the reconstruction, which only `av1::fuzzing::encode_debug` gives.
 [[test]]
