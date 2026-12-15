@@ -540,6 +540,40 @@ background, vectors that point past each frame edge; 4:2:0 and `Mono`, 8 and 10 
 `Speed` (Slow brings 4x4 partitions and the sub-8x8 chroma rule).
 Must pass: `enc-oracle` with the raised floors; the count A/B (the further `src/ctx.rs` contexts
 and `find_mv_stack` paths that single-reference coding calls).
+As built, where it differs from the above:
+- The writers live in `src/enc/inter.rs` (`write_inter_block_mode_info`, `write_mv`,
+  `MvCost`, the search) and the block coding in `src/enc/tile.rs` (`code_inter`, `code_intra`);
+  `src/enc/cost.rs` and `src/enc/blocks.rs` are unchanged. The writers double as the mode cost:
+  a write with `write` false returns the rate from the CDFs without coding, so the only table
+  is `MvCost`, rebuilt per superblock for the motion search.
+- The step 2 `code_inter_skip` is gone; `DebugHooks::inter_skip` still exists and goes through
+  `code_inter` with the `GLOBALMV` skip decision (same symbols, so the step 2 `v-` streams
+  keep their bytes).
+- `cdef_idx` is written at the first non-skip block of the 64x64, as `read_cdef( )` reads it,
+  and the encoder's stored index is -1 until then. An all-skip 64x64 ends at -1, as in the
+  decoder, when pass 2 runs (`cdef_bits` above 0); without pass 2 it keeps the index the filter
+  search gave it (output-neutral: CDEF leaves an 8x8 whose blocks are all skip as it is).
+- The sub-8x8 chroma rule of 5.11.33 is `intrabc::pred_parts::<ENC>` over `&FrameState`, called
+  by the decoder (`false`) and the encoder (`true`).
+- Mode decision: the inter candidates on LAST in the order `GLOBALMV`, `NEARESTMV`, `NEARMV`
+  (each `RefMvIdx`), `NEWMV`, each with skip and with residual; one prediction and residual
+  trial per distinct vector; the least cost wins and ties go to the earlier. Intra runs after
+  the inter trials (so its own fast path holds) and wins ties; a winning inter block is coded
+  again over the intra state.
+- `NEWMV`: the +-16 full search is centred on the zero vector, scored by SAD times 8 plus the
+  MV rate against the `RefMvIdx` 0 predictor at the RD lambda, ties to the earlier position in
+  raster order; the vector is then coded at the `RefMvIdx` with the least mode and MV rate.
+  Positions whose reference block leaves the frame by more than 128 samples are not tried.
+- `TxTypes` is not written for inter blocks: every inter transform is `DCT_DCT`, the initial
+  value (step 9 must fill it).
+- The RD `Snapshot` also saves `InterTxSizes`, `RefFrames`, `IsInters` and `Mvs`; `SkipModes`
+  and the compound arrays are not saved (step 7 must add them).
+- The encoder has its own `txfm_split_ctx` (depth 0), tested against the decoder's.
+- The `Quick` rule that reads the `PARTITION_NONE` block's `tx_depth` sees 0 for an inter
+  block.
+- Pass 2 clears `IsInters` for every inter frame, so that positions not coded yet read as
+  not written for the MV scan.
+- 45 `v-` streams with the search join the 14 of step 2 (docs/parity.md), so `MIN_V` is 59.
 
 **Step 4. Video quality job and bench.**
 Scope: the video quality job of section 6.1 and the `video` bench mode of section 6.2, run first

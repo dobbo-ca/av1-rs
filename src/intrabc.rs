@@ -196,18 +196,11 @@ impl TileDecoder<'_> {
                 let log2h = MI_SIZE_LOG2 + MI_HEIGHT_LOG2[plane_sz];
                 self.predict_interintra_intra(plane, (base_x, base_y), (log2w, log2h));
             }
-            let mut cand = (
-                (self.mi_row >> sub_y) << sub_y,
-                (self.mi_col >> sub_x) << sub_x,
+            let (cand, pred) = pred_parts::<false>(
+                self.fs,
+                (self.mi_row, self.mi_col, self.mi_size),
+                (sub_x, sub_y),
             );
-            let mut pred = (
-                BLOCK_WIDTH[self.mi_size] >> sub_x,
-                BLOCK_HEIGHT[self.mi_size] >> sub_y,
-            );
-            if self.some_use_intra(cand, (num4x4_w << sub_x, num4x4_h << sub_y)) {
-                pred = (num4x4_w * 4, num4x4_h * 4);
-                cand = (self.mi_row, self.mi_col);
-            }
             // pred is at least 2 x 2 samples: the smallest block is 4 x 4 luma samples.
             for (r, y) in (0..num4x4_h * 4).step_by(pred.1).enumerate() {
                 for (c, x) in (0..num4x4_w * 4).step_by(pred.0).enumerate() {
@@ -338,21 +331,6 @@ impl TileDecoder<'_> {
         let dst = self.fs.curr_frame.get_mut(plane).ok_or(missing)?;
         mc::mask_blend_intra(&mut dst.px, dst.stride, (x, y), (w, h), p, &m, bit_depth);
         Ok(())
-    }
-
-    /// `someUseIntra` of 5.11.33: whether a mode info unit of the area of `w4 x h4` units at
-    /// (`row`, `col`) has `RefFrames[ ][ ][ 0 ]` equal to `INTRA_FRAME`. The bounds only keep the
-    /// reads in the arrays: `MiRows`, `MiCols` and the tile edges inside the frame are even, so
-    /// the area is always inside the tile.
-    fn some_use_intra(&self, (row, col): (usize, usize), (w4, h4): (usize, usize)) -> bool {
-        for r in row..(row + h4).min(self.fs.mi_rows) {
-            for c in col..(col + w4).min(self.fs.mi_cols) {
-                if self.fs.ref_frame(self.mi_idx(r, c), 0) == INTRA_FRAME as i8 {
-                    return true;
-                }
-            }
-        }
-        false
     }
 
     /// The `predict_intra( )` (7.11.2) of an inter-intra block in 5.11.33: the
@@ -647,6 +625,54 @@ pub(crate) fn predict_translation<const ENC: bool>(
     let pos = mc::scale_mv(b.pos, mv, b.sub, ref_size, frame_size);
     mc::block_inter_prediction(&src, pos, b.size, b.filter, b.round, pred, tmp);
     Ok(())
+}
+
+/// The parts of spec 5.11.33 `compute_prediction( )` for the plane block with subsampling
+/// (`sub_x`, `sub_y`) of the inter block (`row`, `col`, `size`) of `fs`: `(candRow, candCol)` of
+/// its first part and `( w, h )` in samples of each part. The plane block is one part with the
+/// block's own motion, unless it is the chroma of several luma blocks (a block narrower or
+/// shorter than 8 luma samples with subsampling) none of which is intra (`someUseIntra` 0):
+/// then each part takes the motion of the luma block at its place, `candRow + r`, `candCol + c`
+/// for the part in row `r` and column `c`. A block size whose plane block is `BLOCK_INVALID`
+/// gives the block itself (the callers refuse it first). `ENC` as in [`predict_translation`].
+pub(crate) fn pred_parts<const ENC: bool>(
+    fs: &FrameState,
+    (row, col, size): (usize, usize, usize),
+    (sub_x, sub_y): (usize, usize),
+) -> ((usize, usize), (usize, usize)) {
+    let plane_sz = SUBSAMPLED_SIZE
+        .get(size)
+        .and_then(|s| s.get(sub_x)?.get(sub_y))
+        .copied()
+        .unwrap_or(BLOCK_INVALID);
+    let num4x4 = |t: &[usize]| t.get(plane_sz).copied().unwrap_or(1);
+    let (w4, h4) = (num4x4(&NUM_4X4_BLOCKS_WIDE), num4x4(&NUM_4X4_BLOCKS_HIGH));
+    let cand = ((row >> sub_y) << sub_y, (col >> sub_x) << sub_x);
+    if plane_sz == BLOCK_INVALID || some_use_intra::<ENC>(fs, cand, (w4 << sub_x, h4 << sub_y)) {
+        return ((row, col), (w4 * 4, h4 * 4));
+    }
+    let luma = |t: &[usize]| t.get(size).copied().unwrap_or(4);
+    let pred = (luma(&BLOCK_WIDTH) >> sub_x, luma(&BLOCK_HEIGHT) >> sub_y);
+    (cand, pred)
+}
+
+/// `someUseIntra` of 5.11.33: whether a mode info unit of the area of `w4 x h4` units at
+/// (`row`, `col`) of `fs` has `RefFrames[ ][ ][ 0 ]` equal to `INTRA_FRAME`. The bounds only
+/// keep the reads in the arrays: `MiRows`, `MiCols` and the tile edges inside the frame are
+/// even, so the area is always inside the tile. `ENC` as in [`predict_translation`].
+fn some_use_intra<const ENC: bool>(
+    fs: &FrameState,
+    (row, col): (usize, usize),
+    (w4, h4): (usize, usize),
+) -> bool {
+    for r in row..(row + h4).min(fs.mi_rows) {
+        for c in col..(col + w4).min(fs.mi_cols) {
+            if fs.ref_frame(r * fs.mi_cols + c, 0) == INTRA_FRAME as i8 {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Plane `plane` of the reference `r` (`LAST_FRAME` to `ALTREF_FRAME`) of the frame that `fs`

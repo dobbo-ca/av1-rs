@@ -1025,14 +1025,61 @@ fn video_level_same_sequence_header() {
     ));
 }
 
-/// The video encoder's inter frames (feature `unstable-video`), all blocks `skip` with
-/// `GLOBALMV` on `LAST_FRAME` (`DebugHooks::inter_skip`). `examples/encx.rs` writes the same
-/// kinds of streams (`v-` files) for the oracle job.
+/// The video encoder's inter frames (feature `unstable-video`): all blocks `skip` with
+/// `GLOBALMV` on `LAST_FRAME` (`DebugHooks::inter_skip`), and inter frames coded by the search
+/// on moving content. `examples/encx.rs` writes the same kinds of streams (`v-` files) for the
+/// oracle job.
 #[cfg(feature = "unstable-video")]
 mod video {
     use super::*;
     use av1::fuzzing::encode_video_debug;
     use av1::{Unit, VideoEncoder, VideoFormat, VideoFrame, VideoOptions};
+
+    /// The units of the frames `planes_at(t)`, `t` in `0..n`, of `w` x `h` at `speed` with
+    /// `key_interval` and `hooks`, frame `t` under `limits[t % limits.len()]`, each with the
+    /// reconstruction of its frame.
+    fn encode_frames(
+        (w, h, bit_depth, layout): (u32, u32, u8, Layout),
+        (speed, key_interval): (Speed, u32),
+        hooks: &DebugHooks<'_>,
+        limits: &[Limits],
+        n: u64,
+        planes_at: impl Fn(u64) -> Vec<Vec<u16>>,
+    ) -> Vec<(Unit, Vec<Vec<u16>>)> {
+        let format = VideoFormat {
+            width: w,
+            height: h,
+            bit_depth,
+            layout,
+            color: unspecified(),
+        };
+        let opts = VideoOptions {
+            quality: 85,
+            speed,
+            timing: VideoTiming {
+                timescale: 30,
+                min_gap: Some(1),
+                max_frames_per_second: 30,
+            },
+            key_interval,
+            rate_cap: None,
+        };
+        let mut e = VideoEncoder::new(&format, &opts, &limits[0]).unwrap();
+        let cancel = AtomicBool::new(false);
+        (0..n)
+            .map(|t| {
+                let planes = planes_at(t);
+                let frame = VideoFrame {
+                    image: image(w, h, bit_depth, layout, &planes),
+                    pts: t,
+                    force_key: false,
+                    metadata: &[],
+                };
+                let limits = &limits[t as usize % limits.len()];
+                encode_video_debug(&mut e, &frame, limits, &cancel, hooks).unwrap()
+            })
+            .collect()
+    }
 
     /// The units of `n` frames of `w` x `h` (`photo`, a seed per frame) with `inter_skip`,
     /// `key_interval` and the tile layout `tiles`, frame `t` under `limits[t % limits.len()]`,
@@ -1044,44 +1091,109 @@ mod video {
         tiles: Option<(u8, u8)>,
         limits: &[Limits],
     ) -> Vec<(Unit, Vec<Vec<u16>>)> {
-        let format = VideoFormat {
-            width: w,
-            height: h,
-            bit_depth,
-            layout,
-            color: unspecified(),
-        };
-        let opts = VideoOptions {
-            quality: 85,
-            speed: Speed::Default,
-            timing: VideoTiming {
-                timescale: 30,
-                min_gap: Some(1),
-                max_frames_per_second: 30,
-            },
-            key_interval,
-            rate_cap: None,
-        };
         let hooks = DebugHooks {
             inter_skip: true,
             tile_layout_log2: tiles,
             ..DebugHooks::default()
         };
-        let mut e = VideoEncoder::new(&format, &opts, &limits[0]).unwrap();
-        let cancel = AtomicBool::new(false);
-        (0..n)
-            .map(|t| {
-                let planes = photo(w, h, layout, bit_depth, t + 1);
-                let frame = VideoFrame {
-                    image: image(w, h, bit_depth, layout, &planes),
-                    pts: t,
-                    force_key: false,
-                    metadata: &[],
-                };
-                let limits = &limits[t as usize % limits.len()];
-                encode_video_debug(&mut e, &frame, limits, &cancel, &hooks).unwrap()
-            })
-            .collect()
+        encode_frames(
+            (w, h, bit_depth, layout),
+            (Speed::Default, key_interval),
+            &hooks,
+            limits,
+            n,
+            |t| photo(w, h, layout, bit_depth, t + 1),
+        )
+    }
+
+    /// A moving content: `f(t, plane, x, y)` is sample `(x, y)` of frame `t` at 8 bit, with
+    /// `(x, y)` in luma samples on every plane, so that all planes move together.
+    /// `examples/encx.rs` has the same list.
+    type Moving = fn(usize, usize, usize, usize) -> u16;
+
+    /// A texture with gradients and a pattern of period 17.
+    fn tex(p: usize, x: usize, y: usize) -> u16 {
+        (40 + (x + y / 2) % 160 * (p + 1) / 2 + (x * 7 + y * 13) % 17).min(255) as u16
+    }
+
+    /// The distance of `a` to the nearest multiple of `period`: a triangle wave.
+    fn tri(a: usize, period: usize) -> usize {
+        let m = a % period;
+        m.min(period - m)
+    }
+
+    /// A hash of the arguments (splitmix64), for noise.
+    fn hash(t: usize, p: usize, x: usize, y: usize) -> u64 {
+        let mut z = ((t as u64) << 48) ^ ((p as u64) << 40) ^ ((y as u64) << 20) ^ (x as u64);
+        z = z.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+
+    /// The moving contents of the inter tests.
+    const MOVING: [(&str, Moving); 6] = [
+        // Whole samples: 3 across and 2 down per frame.
+        ("shift", |t, p, x, y| tex(p, x + 3 * t, y + 2 * t)),
+        // An analytic pattern on the quarter-sample grid: 3/4 sample across and 1/2 down per
+        // frame.
+        ("frac", |t, p, x, y| {
+            let (qx, qy) = (4 * x + 3 * t, 4 * y + 2 * t);
+            (60 + tri(qx, 128) + tri(qy + qx / 3, 96) / 2 + p * 20) as u16
+        }),
+        // Noise that moves 2 samples across per frame, plus noise new in each frame.
+        ("noise", |t, p, x, y| {
+            (24 + hash(0, p, x + 2 * t, y) % 192 + hash(t + 1, p, x, y) % 16) as u16
+        }),
+        // A cut to another image at frame 2.
+        ("cut", |t, p, x, y| {
+            if t < 2 {
+                tex(p, x + 2 * t, y + t)
+            } else if (x / 8 + y / 8).is_multiple_of(2) {
+                (50 + p * 30 + y / 4) as u16
+            } else {
+                (190 - p * 30) as u16
+            }
+        }),
+        // A 24x16 block moving 5 across and 3 down per frame over a still background.
+        ("block", |t, p, x, y| {
+            let (bx, by) = (8 + 5 * t, 6 + 3 * t);
+            if (bx..bx + 24).contains(&x) && (by..by + 16).contains(&y) {
+                (200 - ((x - bx) * 5 + (y - by) * 3) % 40 - p * 20) as u16
+            } else {
+                (30 + x / 2 + y / 3 + p * 10) as u16
+            }
+        }),
+        // A pan of 7 across and 5 down, then back, then the other way: the vectors point
+        // past each frame edge.
+        ("pan", |t, p, x, y| {
+            let (ox, oy) = [(16, 16), (23, 21), (16, 16), (9, 11)][t % 4];
+            tex(p, x + ox, y + oy)
+        }),
+    ];
+
+    /// Frame `t` of `f` at `w` x `h`, scaled to `bit_depth`.
+    fn moving_frame(
+        f: Moving,
+        t: u64,
+        (w, h, bit_depth, layout): (u32, u32, u8, Layout),
+    ) -> Vec<Vec<u16>> {
+        let s = |p: usize| 1 + usize::from(p > 0 && layout == Layout::Yuv420);
+        make_planes(w, h, layout, |p, x, y| {
+            f(t as usize, p, x * s(p), y * s(p)) << (bit_depth - 8)
+        })
+    }
+
+    /// The units of `n` frames of `f` with no hooks (inter frames coded by the search).
+    fn moving(
+        fmt: (u32, u32, u8, Layout),
+        opts: (Speed, u32),
+        f: Moving,
+        n: u64,
+    ) -> Vec<(Unit, Vec<Vec<u16>>)> {
+        let limits = [Limits::default()];
+        let hooks = DebugHooks::default();
+        encode_frames(fmt, opts, &hooks, &limits, n, |t| moving_frame(f, t, fmt))
     }
 
     /// Checks that each unit is a key frame where `keys` says so (with the sequence header
@@ -1140,21 +1252,94 @@ mod video {
     }
 
     /// Two tile columns: the same units and reconstructions at 1, 2, 3, 4 and 8 threads, and
-    /// with 1, 4 and 2 threads for the three frames.
+    /// with 1, 4 and 2 threads for the three frames; all-skip frames (`inter_skip`) and frames
+    /// coded by the search on the pan.
     #[test]
     fn video_threads_same_units() {
-        let at = |threads: [usize; 3]| {
-            let limits = threads.map(|max_threads| Limits {
-                max_threads,
-                ..Limits::default()
-            });
-            stream((256, 192, 8, Layout::Yuv420), 3, 0, Some((1, 0)), &limits)
-        };
-        let one = at([1; 3]);
-        check(&one, &[true, false, false], "two tile columns");
-        for t in [2, 3, 4, 8] {
-            assert_eq!(at([t; 3]), one, "{t} threads");
+        let fmt = (256, 192, 8, Layout::Yuv420);
+        for inter_skip in [true, false] {
+            let at = |threads: [usize; 3]| {
+                let limits = threads.map(|max_threads| Limits {
+                    max_threads,
+                    ..Limits::default()
+                });
+                if inter_skip {
+                    return stream(fmt, 3, 0, Some((1, 0)), &limits);
+                }
+                let hooks = DebugHooks {
+                    tile_layout_log2: Some((1, 0)),
+                    ..DebugHooks::default()
+                };
+                let pan = MOVING[5].1;
+                encode_frames(fmt, (Speed::Default, 0), &hooks, &limits, 3, |t| {
+                    moving_frame(pan, t, fmt)
+                })
+            };
+            let what = format!("two tile columns, inter_skip {inter_skip}");
+            let one = at([1; 3]);
+            check(&one, &[true, false, false], &what);
+            for t in [2, 3, 4, 8] {
+                assert_eq!(at([t; 3]), one, "{what}, {t} threads");
+            }
+            assert_eq!(at([1, 4, 2]), one, "{what}, 1, 4, 2 threads");
         }
-        assert_eq!(at([1, 4, 2]), one, "1, 4, 2 threads");
+    }
+
+    /// The formats of the inter tests: 4:2:0 and `Mono`, 8 and 10 bit.
+    const FORMATS: [(Layout, u8); 4] = [
+        (Layout::Yuv420, 8),
+        (Layout::Yuv420, 10),
+        (Layout::Mono, 8),
+        (Layout::Mono, 10),
+    ];
+
+    /// Inter frames coded by the search (no hooks), each shown frame equal to the
+    /// reconstruction: K P P of each moving content at 64x48 in every format at `Default`, and at
+    /// `Slow`, `Quick` and `Fast` each content in one format (each speed sees all four); K P K P
+    /// of the moving block at every speed; 65x33 (odd; the edge splits stop at 8x8, so 4x4
+    /// blocks and the sub-8x8 chroma rule only where the `Slow` search picks them) of the
+    /// fractional shift and the pan at `Slow`.
+    #[test]
+    fn video_moving_round_trip() {
+        let speeds = [Speed::Default, Speed::Slow, Speed::Quick, Speed::Fast];
+        for (s, speed) in speeds.into_iter().enumerate() {
+            for (i, (name, f)) in MOVING.into_iter().enumerate() {
+                for (j, (layout, bit_depth)) in FORMATS.into_iter().enumerate() {
+                    if speed != Speed::Default && j != (i + s) % 4 {
+                        continue;
+                    }
+                    let what = format!("{name} 64x48 {layout:?} {bit_depth}-bit {speed:?}");
+                    let units = moving((64, 48, bit_depth, layout), (speed, 0), f, 3);
+                    check(&units, &[true, false, false], &what);
+                }
+            }
+            let (layout, bit_depth) = FORMATS[s];
+            let what = format!("K P K P block 64x48 {layout:?} {bit_depth}-bit {speed:?}");
+            let units = moving((64, 48, bit_depth, layout), (speed, 2), MOVING[4].1, 4);
+            check(&units, &[true, false, true, false], &what);
+        }
+        for (name, f) in [MOVING[1], MOVING[5]] {
+            let what = format!("{name} 65x33 Yuv420 8-bit Slow");
+            let units = moving((65, 33, 8, Layout::Yuv420), (Speed::Slow, 0), f, 3);
+            check(&units, &[true, false, false], &what);
+        }
+    }
+
+    /// On content shifted by whole samples, an inter frame costs less than 3/4 of the key frame.
+    /// Not less: at 64x48 the strips that enter at the edges are 9% of the samples, and the 4:2:0
+    /// chroma moves 1.5 samples, which the whole-sample search leaves to the residual.
+    #[test]
+    fn video_inter_smaller_than_key() {
+        let fmt = (64, 48, 8, Layout::Yuv420);
+        let units = moving(fmt, (Speed::Default, 0), MOVING[0].1, 3);
+        check(&units, &[true, false, false], "shift");
+        let key = units[0].0.obus.len();
+        for (u, _) in &units[1..] {
+            assert!(
+                u.obus.len() < key * 3 / 4,
+                "{} bytes, key {key}",
+                u.obus.len()
+            );
+        }
     }
 }

@@ -1,0 +1,1034 @@
+//! The mode info of an inter block written: the inverse of `inter_block_mode_info( )` (spec
+//! 5.11.23) of `crate::inter` for one reference, with `read_ref_frames( )` (5.11.25), the DRL
+//! index, `assign_mv( 0 )` (5.11.26) and `read_mv( )` / `read_mv_component( )` (5.11.31,
+//! 5.11.32) of `crate::intrabc`. The contexts are the decoder's: `crate::ctx` over
+//! [`RefNeighbours`] and the [`MvStack`] of `find_mv_stack( )` (`crate::mvpred`).
+//!
+//! Each writer returns the cost of its symbols in 1/512 bit from the CDFs as they are, and
+//! codes them only with `write`, so a call without `write` is the mode cost of the RD search.
+//!
+//! The inter decision of a block ([`search_inter`], docs/inter-encoder.md 4.6, one reference):
+//! `GLOBALMV`, `NEARESTMV`, `NEARMV` and `NEWMV` on `LAST_FRAME`, each with and without
+//! residual, the `NEWMV` vector from a whole-sample full search ([`search_mv`]). The CDFs are
+//! frozen while a superblock is searched, so the writers without `write` and [`MvCost`] are its
+//! mode and vector cost tables.
+
+use super::cost::symbol_cost;
+use super::mode;
+use super::rdo::{rd_cost, satd_cost};
+use super::symbol::SymbolEncoder;
+use super::tile::{TileEncoder, put};
+use super::txfm::MAX_TX_BLOCKS;
+use crate::cdf::CdfContext;
+use crate::consts::*;
+use crate::ctx::{self, RefNeighbours};
+use crate::error::Error;
+use crate::header::FrameHeader;
+use crate::mvpred::{MvStack, narrow_mv};
+use std::ops::RangeInclusive;
+
+/// The inter decision of one block with one reference (`RefFrame[ 1 ]` is `NONE`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct InterDec {
+    /// `RefFrame[ 0 ]`, `LAST_FRAME` to `ALTREF_FRAME`.
+    pub ref_frame: i8,
+    /// `YMode`: `NEARESTMV`, `NEARMV`, `GLOBALMV` or `NEWMV`.
+    pub mode: u8,
+    /// `RefMvIdx`, one of [`ref_mv_idxs`].
+    pub ref_mv_idx: u8,
+    /// `Mv[ 0 ]`, `[ row, col ]` in 1/8 sample units.
+    pub mv: [i16; 2],
+    /// `skip`: no residual.
+    pub skip: bool,
+}
+
+/// `PredMv[ 0 ]` of `assign_mv( 0 )` (spec 5.11.26, `src/inter.rs`) for a block with one
+/// reference, `YMode` equal to `mode` and `RefMvIdx` equal to `ref_mv_idx`, from the stack `st`.
+/// Every mode but `NEWMV` has this as its `Mv[ 0 ]` (after `narrow_mv`).
+pub(crate) fn pred_mv(st: &MvStack, mode: usize, ref_mv_idx: usize) -> [i32; 2] {
+    if mode == GLOBALMV {
+        st.global_mvs[0]
+    } else if mode == NEARESTMV || (mode == NEWMV && st.num <= 1) {
+        st.mv[0][0]
+    } else {
+        st.mv.get(ref_mv_idx).map_or([0; 2], |m| m[0])
+    }
+}
+
+/// The `RefMvIdx` values the `drl_mode` symbols of spec 5.11.23 code for a block with `YMode`
+/// equal to `mode` and the stack `st`: up to 2 above 0 for `NEWMV`, up to 2 above 1 for `NEARMV`,
+/// each only while `NumMvFound` has an entry past it; 0 for the other modes.
+pub(crate) fn ref_mv_idxs(st: &MvStack, mode: usize) -> RangeInclusive<usize> {
+    match mode {
+        NEWMV => 0..=st.num.saturating_sub(1).min(2),
+        NEARMV => 1..=st.num.max(2).saturating_sub(1).min(3),
+        _ => 0..=0,
+    }
+}
+
+/// One coded component of a motion vector difference: the symbols of spec 5.11.32
+/// `read_mv_component( )`.
+#[derive(Debug, Clone, Copy)]
+struct MvComp {
+    /// `mv_sign`.
+    sign: usize,
+    /// `mv_class`.
+    class: usize,
+    /// `mv_class0_bit` for class 0, else the `mv_bit`s (`mv_bit` `i` is bit `i`).
+    int: usize,
+    /// `mv_class0_fr` or `mv_fr` (3 when not coded).
+    fr: usize,
+    /// `mv_class0_hp` or `mv_hp` (1 when not coded).
+    hp: usize,
+}
+
+/// The symbols of the difference component `v` (the inverse of `read_mv_component( )`), `None`
+/// for 0 (not coded, by `mv_joint`). With `force_integer_mv` the fraction must be 3, without
+/// `allow_high_precision_mv` the high precision bit must be 1 (the values the decoder takes when
+/// it reads none).
+///
+/// # Errors
+/// `Invalid` for `|v|` above 2^14 or a component finer than the precision.
+fn mv_comp(force_integer_mv: bool, high_precision: bool, v: i32) -> Result<Option<MvComp>, Error> {
+    if v == 0 {
+        return Ok(None);
+    }
+    // v is not 0, so |v| - 1 does not wrap.
+    let z = v.unsigned_abs() as usize - 1;
+    if z >= 1 << 14 {
+        return Err(Error::Invalid("motion vector difference out of range"));
+    }
+    let (class, int, off) = if z < CLASS0_SIZE << 3 {
+        (MV_CLASS_0, z >> 3, z)
+    } else {
+        // z >> 3 is 2 to 2047, so the class is 1 to 10 and `int` has `class` bits.
+        let class = (z >> 3).ilog2() as usize;
+        let off = z - (CLASS0_SIZE << (class + 2));
+        (class, off >> 3, off)
+    };
+    let (fr, hp) = ((off >> 1) & 3, off & 1);
+    if (force_integer_mv && fr != 3) || (!high_precision && hp != 1) {
+        return Err(Error::Invalid(
+            "motion vector difference finer than the precision",
+        ));
+    }
+    Ok(Some(MvComp {
+        sign: usize::from(v < 0),
+        class,
+        int,
+        fr,
+        hp,
+    }))
+}
+
+/// The components of the difference `diff` (`[ row, col ]`) at the precision of `fh`.
+///
+/// # Errors
+/// As [`mv_comp`].
+fn mv_comps(fh: &FrameHeader, diff: [i32; 2]) -> Result<[Option<MvComp>; 2], Error> {
+    let comp = |v| mv_comp(fh.force_integer_mv, fh.allow_high_precision_mv, v);
+    Ok([comp(diff[0])?, comp(diff[1])?])
+}
+
+/// Codes `mv_joint` and the components `comps` (row, then column) with `MvCtx` 0. Returns the
+/// cost.
+fn put_mv(
+    enc: &mut SymbolEncoder,
+    write: bool,
+    cdf: &mut CdfContext,
+    fh: &FrameHeader,
+    comps: [Option<MvComp>; 2],
+) -> u32 {
+    // MV_JOINT_HZVNZ (2) has a row, MV_JOINT_HNZVZ (1) a column.
+    let joint = (usize::from(comps[0].is_some()) << 1) | usize::from(comps[1].is_some());
+    let mut rate = put(enc, write, joint, &mut cdf.mv_joint_cdf[0]);
+    for (comp, m) in comps.into_iter().enumerate() {
+        let Some(m) = m else {
+            continue;
+        };
+        rate += put(enc, write, m.sign, &mut cdf.mv_sign_cdf[0][comp]);
+        rate += put(enc, write, m.class, &mut cdf.mv_class_cdf[0][comp]);
+        let (fr_cdf, hp_cdf) = if m.class == MV_CLASS_0 {
+            rate += put(enc, write, m.int, &mut cdf.mv_class0_bit_cdf[0][comp]);
+            (
+                &mut cdf.mv_class0_fr_cdf[0][comp][m.int & 1],
+                &mut cdf.mv_class0_hp_cdf[0][comp],
+            )
+        } else {
+            let bits = cdf.mv_bit_cdf[0][comp].iter_mut().enumerate();
+            for (i, row) in bits.take(m.class) {
+                rate += put(enc, write, (m.int >> i) & 1, row);
+            }
+            (&mut cdf.mv_fr_cdf[0][comp], &mut cdf.mv_hp_cdf[0][comp])
+        };
+        if !fh.force_integer_mv {
+            rate += put(enc, write, m.fr, fr_cdf);
+        }
+        if fh.allow_high_precision_mv {
+            rate += put(enc, write, m.hp, hp_cdf);
+        }
+    }
+    rate
+}
+
+/// Spec 5.11.31 `read_mv( 0 )` written for the difference `diff` (`Mv[ 0 ] - PredMv[ 0 ]`,
+/// `[ row, col ]` in 1/8 sample units) of a block of an inter frame (`MvCtx` 0), at the
+/// precision of `fh` (`force_integer_mv`, `allow_high_precision_mv`). Returns the cost; codes
+/// the symbols when `write`.
+///
+/// # Errors
+/// `Invalid`, before anything is coded, for a component above 2^14 in magnitude or finer than
+/// the precision.
+pub(crate) fn write_mv(
+    enc: &mut SymbolEncoder,
+    write: bool,
+    cdf: &mut CdfContext,
+    fh: &FrameHeader,
+    diff: [i32; 2],
+) -> Result<u32, Error> {
+    let comps = mv_comps(fh, diff)?;
+    Ok(put_mv(enc, write, cdf, fh, comps))
+}
+
+/// The symbols of spec 5.11.23 `inter_block_mode_info( )` after `is_inter` for the decision
+/// `d`, in a frame with `reference_select`, segmentation, `skip_mode`, interintra, switchable
+/// motion modes and switchable filters off: the single reference bits of `read_ref_frames( )`
+/// (any of `LAST_FRAME` to `ALTREF_FRAME`), `new_mv`, `zero_mv` and `ref_mv`, the `drl_mode`
+/// symbols, and for `NEWMV` [`write_mv`] of `d.mv - PredMv[ 0 ]`. `n` are the block's
+/// neighbours and `st` the stack of `find_mv_stack::<true>` for `RefFrame` `[ d.ref_frame,
+/// NONE ]`. Returns the cost; codes the symbols when `write`.
+///
+/// # Errors
+/// `Invalid`, before anything is coded, for a reference or mode out of range, a `RefMvIdx`
+/// outside [`ref_mv_idxs`], a vector the decoder refuses (`narrow_mv`), a vector other than
+/// `PredMv[ 0 ]` for a mode other than `NEWMV`, or a difference [`write_mv`] refuses.
+pub(crate) fn write_inter_block_mode_info(
+    enc: &mut SymbolEncoder,
+    write: bool,
+    cdf: &mut CdfContext,
+    fh: &FrameHeader,
+    n: &RefNeighbours,
+    st: &MvStack,
+    d: &InterDec,
+) -> Result<u32, Error> {
+    let bad = Error::Invalid("inter decision the syntax cannot code");
+    let r = usize::try_from(d.ref_frame).map_err(|_| bad)?;
+    let (mode, ref_mv_idx) = (usize::from(d.mode), usize::from(d.ref_mv_idx));
+    if !(LAST_FRAME..=ALTREF_FRAME).contains(&r)
+        || !(NEARESTMV..=NEWMV).contains(&mode)
+        || !ref_mv_idxs(st, mode).contains(&ref_mv_idx)
+    {
+        return Err(bad);
+    }
+    let pred = pred_mv(st, mode, ref_mv_idx);
+    let mv = narrow_mv(d.mv.map(i32::from))?.map(i32::from);
+    let diff = if mode == NEWMV {
+        let diff = [0, 1].map(|i| mv[i].saturating_sub(pred[i]));
+        mv_comps(fh, diff)?;
+        Some(diff)
+    } else if narrow_mv(pred)? == d.mv {
+        None
+    } else {
+        return Err(bad);
+    };
+
+    // read_single_ref( ).
+    let mut bit = |k: usize, c: usize, b: bool| {
+        put(enc, write, usize::from(b), &mut cdf.single_ref_cdf[c][k])
+    };
+    let mut rate = bit(0, ctx::single_ref_p1_ctx(n), r >= BWDREF_FRAME);
+    if r >= BWDREF_FRAME {
+        rate += bit(1, ctx::comp_bwdref_ctx(n), r == ALTREF_FRAME);
+        if r != ALTREF_FRAME {
+            rate += bit(5, ctx::comp_bwdref_p1_ctx(n), r == ALTREF2_FRAME);
+        }
+    } else if r >= LAST3_FRAME {
+        rate += bit(2, ctx::comp_ref_ctx(n), true);
+        rate += bit(4, ctx::comp_ref_p2_ctx(n), r == GOLDEN_FRAME);
+    } else {
+        rate += bit(2, ctx::comp_ref_ctx(n), false);
+        rate += bit(3, ctx::comp_ref_p1_ctx(n), r == LAST2_FRAME);
+    }
+
+    // new_mv, zero_mv, ref_mv: 0 is NEWMV, GLOBALMV, NEARESTMV in turn.
+    let new_mv = usize::from(mode != NEWMV);
+    rate += put(enc, write, new_mv, &mut cdf.new_mv_cdf[st.new_mv_context]);
+    if mode != NEWMV {
+        let zero_mv = usize::from(mode != GLOBALMV);
+        let row = &mut cdf.zero_mv_cdf[st.zero_mv_context];
+        rate += put(enc, write, zero_mv, row);
+        if mode != GLOBALMV {
+            let ref_mv = usize::from(mode == NEARMV);
+            rate += put(enc, write, ref_mv, &mut cdf.ref_mv_cdf[st.ref_mv_context]);
+        }
+    }
+
+    // drl_mode: 1 moves on to the next index while the stack has an entry past it.
+    if mode == NEWMV || mode == NEARMV {
+        let first = usize::from(mode == NEARMV);
+        for idx in first..first + 2 {
+            if st.num > idx + 1 {
+                let more = ref_mv_idx != idx;
+                let row = &mut cdf.drl_mode_cdf[st.drl_ctx_stack[idx]];
+                rate += put(enc, write, usize::from(more), row);
+                if !more {
+                    break;
+                }
+            }
+        }
+    }
+
+    if let Some(diff) = diff {
+        rate += write_mv(enc, write, cdf, fh, diff)?;
+    }
+    Ok(rate)
+}
+
+/// The cost of each motion vector symbol (`MvCtx` 0) from the CDFs as they are, for the motion
+/// search: [`MvCost::cost`] is the cost [`write_mv`] returns.
+pub(crate) struct MvCost {
+    joint: [u32; MV_JOINTS],
+    comp: [CompCost; 2],
+    force_integer_mv: bool,
+    high_precision: bool,
+}
+
+/// The costs of the symbols of one component in [`MvCost`].
+struct CompCost {
+    sign: [u32; 2],
+    class: [u32; MV_CLASSES],
+    class0_bit: [u32; 2],
+    class0_fr: [[u32; 4]; 2],
+    class0_hp: [u32; 2],
+    bits: [[u32; 2]; MV_OFFSET_BITS],
+    fr: [u32; 4],
+    hp: [u32; 2],
+}
+
+impl MvCost {
+    /// The costs from `cdf`, at the precision of `fh`.
+    pub(crate) fn new(cdf: &CdfContext, fh: &FrameHeader) -> MvCost {
+        fn costs<const N: usize>(cdf: &[u16]) -> [u32; N] {
+            std::array::from_fn(|s| super::cost::symbol_cost(cdf, s))
+        }
+        let comp = |c: usize| CompCost {
+            sign: costs(&cdf.mv_sign_cdf[0][c]),
+            class: costs(&cdf.mv_class_cdf[0][c]),
+            class0_bit: costs(&cdf.mv_class0_bit_cdf[0][c]),
+            class0_fr: std::array::from_fn(|b| costs(&cdf.mv_class0_fr_cdf[0][c][b])),
+            class0_hp: costs(&cdf.mv_class0_hp_cdf[0][c]),
+            bits: std::array::from_fn(|i| costs(&cdf.mv_bit_cdf[0][c][i])),
+            fr: costs(&cdf.mv_fr_cdf[0][c]),
+            hp: costs(&cdf.mv_hp_cdf[0][c]),
+        };
+        MvCost {
+            joint: costs(&cdf.mv_joint_cdf[0]),
+            comp: [comp(0), comp(1)],
+            force_integer_mv: fh.force_integer_mv,
+            high_precision: fh.allow_high_precision_mv,
+        }
+    }
+
+    /// The cost of [`write_mv`] for `diff`; `u32::MAX` for a difference it refuses.
+    pub(crate) fn cost(&self, diff: [i32; 2]) -> u32 {
+        let comp = |v| mv_comp(self.force_integer_mv, self.high_precision, v);
+        let (Ok(row), Ok(col)) = (comp(diff[0]), comp(diff[1])) else {
+            return u32::MAX;
+        };
+        let joint = (usize::from(row.is_some()) << 1) | usize::from(col.is_some());
+        let mut rate = self.joint[joint];
+        for (c, m) in self.comp.iter().zip([row, col]) {
+            let Some(m) = m else {
+                continue;
+            };
+            rate += c.sign[m.sign] + c.class[m.class];
+            let (fr, hp) = if m.class == MV_CLASS_0 {
+                rate += c.class0_bit[m.int];
+                (c.class0_fr[m.int][m.fr], c.class0_hp[m.hp])
+            } else {
+                for (i, bit) in c.bits.iter().enumerate().take(m.class) {
+                    rate += bit[(m.int >> i) & 1];
+                }
+                (c.fr[m.fr], c.hp[m.hp])
+            };
+            if !self.force_integer_mv {
+                rate += fr;
+            }
+            if self.high_precision {
+                rate += hp;
+            }
+        }
+        rate
+    }
+}
+
+/// The `ctx` of `txfm_split` (spec 9.3) at depth 0 of the block (`r`, `c`, `size`) of `fs`, for
+/// its largest transform `Max_Tx_Size_Rect[ size ]` at the block's origin, as
+/// `TileDecoder::txfm_split_ctx` derives it (`get_above_tx_width( )`, `get_left_tx_height( )`).
+pub(crate) fn txfm_split_ctx(
+    fs: &crate::frame::FrameState,
+    (r, c, size): (usize, usize, usize),
+    avail_u: bool,
+    avail_l: bool,
+) -> usize {
+    use crate::tables::{
+        BLOCK_HEIGHT, BLOCK_WIDTH, MAX_TX_SIZE_RECT, TX_HEIGHT, TX_SIZE_SQR_UP, TX_WIDTH,
+    };
+    let tab = |t: &[usize], i: usize| t.get(i).copied().unwrap_or(0);
+    let flag = |v: &[bool], i: usize| v.get(i).copied().unwrap_or(false);
+    let byte = |v: &[u8], i: usize| usize::from(v.get(i).copied().unwrap_or(0));
+    // The above (left) block's width (height) when it is a skip inter block, else the width
+    // (height) of its transform at the column (row).
+    let side = |i: usize, block: &[usize], tx: &[usize]| {
+        if flag(&fs.skips, i) && flag(&fs.is_inters, i) {
+            tab(block, byte(&fs.mi_sizes, i))
+        } else {
+            tab(tx, byte(&fs.inter_tx_sizes, i))
+        }
+    };
+    let tx_sz = tab(&MAX_TX_SIZE_RECT, size);
+    let above_w = match r.checked_sub(1) {
+        Some(above) if avail_u => side(above * fs.mi_cols + c, &BLOCK_WIDTH, &TX_WIDTH),
+        _ => 64,
+    };
+    let left_h = match c.checked_sub(1) {
+        Some(left) if avail_l => side(r * fs.mi_cols + left, &BLOCK_HEIGHT, &TX_HEIGHT),
+        _ => 64,
+    };
+    let above = above_w < tab(&TX_WIDTH, tx_sz);
+    let left = left_h < tab(&TX_HEIGHT, tx_sz);
+    let (w, h) = (tab(&BLOCK_WIDTH, size), tab(&BLOCK_HEIGHT, size));
+    let max_side = w.max(h).min(64);
+    // find_tx_size( max_side, max_side ): the square transform sizes are in order of size.
+    let max_tx_sz = max_side.trailing_zeros().saturating_sub(2) as usize;
+    usize::from(tab(&TX_SIZE_SQR_UP, tx_sz) != max_tx_sz) * 3
+        + (TX_SIZES - 1).saturating_sub(max_tx_sz) * 6
+        + usize::from(above)
+        + usize::from(left)
+}
+
+/// Whether `read_var_tx_size( )` (spec 5.11.17) reads a `txfm_split` for a non-skip inter
+/// block of size `size`: with `TX_MODE_SELECT` for a block above 4x4, whose largest transform
+/// is then not `TX_4X4` (no block is lossless).
+pub(crate) fn codes_txfm_split(fh: &FrameHeader, size: usize) -> bool {
+    size > BLOCK_4X4 && fh.tx_mode == TX_MODE_SELECT
+}
+
+/// The range of [`search_mv`] each way, in whole samples.
+const SEARCH_RANGE: i32 = 16;
+
+/// How far the reference block of a searched vector may reach outside the frame, in luma
+/// samples (docs/inter-encoder.md 4.5): the decoder clamps the reference position, so a
+/// farther vector only repeats the edge.
+const REF_MARGIN: isize = 128;
+
+/// The whole-sample full search (step 5 replaces it) of the luma of the current block of `te`
+/// against `LAST_FRAME`: every vector of whole samples within [`SEARCH_RANGE`] of 0 whose
+/// reference block stays within the frame plus [`REF_MARGIN`], in raster order (row -16 to 16,
+/// in each row column -16 to 16). Each is scored by `rdo::satd_cost( 8 * SAD, rate, lambda )`:
+/// the SAD of the source inside the image against the reference (its position clamped to the
+/// reference plane, as 7.11.3.3 clamps it, so it is the prediction of a whole-sample vector)
+/// and the rate of the difference to `pred` in `cost` (a vector `cost` refuses is not tried).
+/// The least score wins, ties to the earlier. Returns `Mv[ 0 ]` in 1/8 samples, 0 without
+/// `LAST_FRAME`. Integer arithmetic in a fixed order: the same vector at every SIMD tier and
+/// thread count.
+pub(crate) fn search_mv(te: &TileEncoder<'_>, pred: [i32; 2], cost: &MvCost) -> [i16; 2] {
+    use crate::tables::{BLOCK_HEIGHT, BLOCK_WIDTH};
+    let last = te.fs.refs.first().and_then(Option::as_ref);
+    let Some(rp) = last.and_then(|r| r.planes.first()) else {
+        return [0; 2];
+    };
+    let (rw, rh) = (rp.width as isize, rp.height as isize);
+    let dim = |t: &[usize]| t.get(te.mi_size).copied().unwrap_or(0);
+    let (bw, bh) = (dim(&BLOCK_WIDTH), dim(&BLOCK_HEIGHT));
+    if rw <= 0 || rh <= 0 || bw == 0 || bh == 0 {
+        return [0; 2];
+    }
+    // The block in the tile's source, cut to the image, and its position in the frame.
+    let (x0, y0) = (te.mi_col * MI_SIZE, te.mi_row * MI_SIZE);
+    let w = bw.min((te.img.width as usize).saturating_sub(x0));
+    let h = bh.min((te.img.height as usize).saturating_sub(y0));
+    let fx = (te.fs.mi_col0 * MI_SIZE + x0) as isize;
+    let fy = (te.fs.mi_row0 * MI_SIZE + y0) as isize;
+    let (src, stride) = (te.img.planes[0], te.img.strides[0]);
+    let mut best = (u64::MAX, [0i16; 2]);
+    for dy in -SEARCH_RANGE..=SEARCH_RANGE {
+        let ry0 = fy + dy as isize;
+        if ry0 < -REF_MARGIN || ry0 + bh as isize > rh + REF_MARGIN {
+            continue;
+        }
+        for dx in -SEARCH_RANGE..=SEARCH_RANGE {
+            let rx0 = fx + dx as isize;
+            if rx0 < -REF_MARGIN || rx0 + bw as isize > rw + REF_MARGIN {
+                continue;
+            }
+            let mv = [dy * 8, dx * 8];
+            let rate = cost.cost([0, 1].map(|k| mv[k].saturating_sub(pred[k])));
+            if rate == u32::MAX {
+                continue;
+            }
+            let base = satd_cost(0, rate, te.lambda);
+            // The SATD term of `satd_cost` (`satd << 15`) with `satd = 8 * SAD`, added row by
+            // row: a vector stops once it cannot win.
+            let mut score = base;
+            let mut sad = 0u64;
+            for i in 0..h {
+                let ry = (ry0 + i as isize).clamp(0, rh - 1) as usize;
+                let srow = src.get((y0 + i) * stride + x0..).unwrap_or_default();
+                let srow = srow.get(..w).unwrap_or_default();
+                let rrow = rp.px.get(ry * rp.stride..).unwrap_or_default();
+                if rx0 >= 0 && rx0 + w as isize <= rw {
+                    let rrow = rrow.get(rx0 as usize..).unwrap_or_default();
+                    for (&a, &b) in srow.iter().zip(rrow) {
+                        sad += u64::from(a.abs_diff(b));
+                    }
+                } else {
+                    for (j, &a) in srow.iter().enumerate() {
+                        let rx = (rx0 + j as isize).clamp(0, rw - 1) as usize;
+                        sad += u64::from(a.abs_diff(rrow.get(rx).copied().unwrap_or(a)));
+                    }
+                }
+                score = sad.saturating_mul(8 << 15).saturating_add(base);
+                if score >= best.0 {
+                    break;
+                }
+            }
+            if score < best.0 {
+                best = (score, [mv[0] as i16, mv[1] as i16]);
+            }
+        }
+    }
+    best.1
+}
+
+/// One inter candidate of [`search_inter`]: the decision and the rate of its mode info after
+/// `is_inter` ([`write_inter_block_mode_info`]).
+type Cand = (InterDec, u32);
+
+/// The most candidates of [`search_inter`]: `GLOBALMV`, `NEARESTMV`, `NEARMV` at 3 `RefMvIdx`
+/// and `NEWMV`.
+const MAX_CANDS: usize = 6;
+
+/// The decision of docs/inter-encoder.md 4.6 for the current block of `te` on `LAST_FRAME`,
+/// one reference: the candidates in the fixed order `GLOBALMV`, `NEARESTMV`, `NEARMV` at each
+/// `RefMvIdx` of [`ref_mv_idxs`], then `NEWMV` with the vector of [`search_mv`] (searched with
+/// the rate to the predictor of `RefMvIdx` 0) at the `RefMvIdx` whose mode info costs least,
+/// ties to the lower; each with `skip` (the squared error of the prediction) and with the
+/// residual (the largest transform, `DCT_DCT`, `txfm_split` 0). The rates are those of the
+/// writers from the CDFs of the superblock (`skip`, `is_inter` 1, the mode info, `txfm_split`,
+/// the coefficients). Candidates with the same vector share one prediction and one residual
+/// trial. The least `D + lambda * R` wins, ties to the earlier candidate and to `skip`. Each
+/// trial stores the block's `YModes`, `RefFrames`, `Mvs` and `InterpFilters` and its
+/// prediction, and runs its passes as trials, which put the contexts and `BlockDecoded` back;
+/// those arrays, `LoopfilterTxSizes` and the samples of the block are left changed. Returns
+/// the cost and the decision; `None` without `LAST_FRAME` or a candidate the syntax codes.
+///
+/// # Errors
+/// `AllocLimit` / `OutOfMemory`, `Invalid` from the prediction or the transform block path.
+pub(crate) fn search_inter(te: &mut TileEncoder<'_>) -> Result<Option<(u64, InterDec)>, Error> {
+    if te.fs.refs.first().is_none_or(Option::is_none) {
+        return Ok(None);
+    }
+    let (r, c, size) = (te.mi_row, te.mi_col, te.mi_size);
+    let (au, al) = (te.avail_u, te.avail_l);
+    let n = RefNeighbours::new(te.fs, r, c, au, al);
+    let last = LAST_FRAME as i8;
+    let st = te.mv_stack(last);
+    let skip_row = &te.cdf.skip_cdf[ctx::skip_ctx(te.fs, r, c, au, al)];
+    let skip_rate = [symbol_cost(skip_row, 0), symbol_cost(skip_row, 1)];
+    let inter_rate = symbol_cost(&te.cdf.is_inter_cdf[ctx::is_inter_ctx(&n)], 1);
+    let split_rate = if codes_txfm_split(te.fh, size) {
+        let k = txfm_split_ctx(te.fs, (r, c, size), au, al);
+        te.cdf
+            .txfm_split_cdf
+            .get(k)
+            .map_or(0, |row| symbol_cost(row, 0))
+    } else {
+        0
+    };
+    let dec = |mode: usize, ref_mv_idx: usize, mv: [i16; 2]| InterDec {
+        ref_frame: last,
+        mode: mode as u8,
+        ref_mv_idx: ref_mv_idx as u8,
+        mv,
+        skip: false,
+    };
+
+    // The candidates in order, with the rates of their mode info.
+    let mut cands = [(dec(GLOBALMV, 0, [0; 2]), 0); MAX_CANDS];
+    let mut k = 0;
+    let near = ref_mv_idxs(&st, NEARMV).map(|i| (NEARMV, i));
+    for (mode, idx) in [(GLOBALMV, 0), (NEARESTMV, 0)].into_iter().chain(near) {
+        let Ok(mv) = narrow_mv(pred_mv(&st, mode, idx)) else {
+            continue;
+        };
+        let d = dec(mode, idx, mv);
+        if let (Some(rate), Some(slot)) = (mode_rate(te, &n, &st, &d), cands.get_mut(k)) {
+            *slot = (d, rate);
+            k += 1;
+        }
+    }
+    let mv = search_mv(te, pred_mv(&st, NEWMV, 0), &te.mv_cost);
+    let mut new: Option<Cand> = None;
+    for idx in ref_mv_idxs(&st, NEWMV) {
+        let d = dec(NEWMV, idx, mv);
+        if let Some(rate) = mode_rate(te, &n, &st, &d)
+            && new.is_none_or(|(_, r)| rate < r)
+        {
+            new = Some((d, rate));
+        }
+    }
+    if let (Some(cand), Some(slot)) = (new, cands.get_mut(k)) {
+        *slot = cand;
+        k += 1;
+    }
+    let cands = cands.get(..k).unwrap_or_default();
+
+    // (skip, residual) cost of each candidate, from one trial per vector.
+    let lambda = te.lambda;
+    let mut costs = [(u64::MAX, u64::MAX); MAX_CANDS];
+    let mut done = [false; MAX_CANDS];
+    for (i, &(d, _)) in cands.iter().enumerate() {
+        if done.get(i).is_none_or(|&f| f) {
+            continue;
+        }
+        let (skip_sse, sse, coef_rate) = trial(te, &d)?;
+        for (j, &(e, rate)) in cands.iter().enumerate().skip(i) {
+            if e.mv != d.mv {
+                continue;
+            }
+            if let (Some(f), Some(cost)) = (done.get_mut(j), costs.get_mut(j)) {
+                *f = true;
+                let base = inter_rate.saturating_add(rate);
+                let res = base
+                    .saturating_add(skip_rate[0])
+                    .saturating_add(split_rate)
+                    .saturating_add(coef_rate);
+                let skip = rd_cost(skip_sse, base.saturating_add(skip_rate[1]), lambda);
+                *cost = (skip, rd_cost(sse, res, lambda));
+            }
+        }
+    }
+    let mut best: Option<(u64, InterDec)> = None;
+    for (&(d, _), &(skip_cost, res_cost)) in cands.iter().zip(&costs) {
+        for (cost, skip) in [(skip_cost, true), (res_cost, false)] {
+            if best.is_none_or(|(b, _)| cost < b) {
+                best = Some((cost, InterDec { skip, ..d }));
+            }
+        }
+    }
+    Ok(best)
+}
+
+/// The rate of the mode info of `d` after `is_inter` ([`write_inter_block_mode_info`] without
+/// writing) for the current block of `te`, whose neighbours are `n` and stack `st`; `None` for
+/// a decision the syntax cannot code.
+fn mode_rate(
+    te: &mut TileEncoder<'_>,
+    n: &RefNeighbours,
+    st: &MvStack,
+    d: &InterDec,
+) -> Option<u32> {
+    let fh = te.fh;
+    write_inter_block_mode_info(&mut te.enc, false, &mut te.cdf, fh, n, st, d).ok()
+}
+
+/// One trial of [`search_inter`]: the current block of `te` predicted for `d`, then the
+/// squared error of the prediction (`skip`) and the squared error and the coefficient rate of
+/// the residual coded over it (the largest transform, `DCT_DCT`), each plane as a trial pass.
+///
+/// # Errors
+/// As [`search_inter`].
+fn trial(te: &mut TileEncoder<'_>, d: &InterDec) -> Result<(u64, u64, u32), Error> {
+    te.set_inter_arrays(d);
+    te.predict_inter_block()?;
+    te.is_inter = true;
+    te.tx_size = crate::tables::MAX_TX_SIZE_RECT
+        .get(te.mi_size)
+        .copied()
+        .unwrap_or(TX_4X4);
+    te.tx_types = [DCT_DCT as u8; MAX_TX_BLOCKS];
+    let planes = if te.has_chroma { 3 } else { 1 };
+    te.skip = true;
+    let mut skip_sse = 0u64;
+    for plane in 0..planes {
+        let (s, _) = te.plane_pass(plane, mode::DC, false, true)?;
+        skip_sse = skip_sse.saturating_add(s);
+    }
+    te.skip = false;
+    let (mut sse, mut rate) = (0u64, 0u32);
+    for plane in 0..planes {
+        let (s, bits) = te.plane_pass(plane, mode::DC, false, true)?;
+        sse = sse.saturating_add(s);
+        rate = rate.saturating_add(bits);
+    }
+    Ok((skip_sse, sse, rate))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::frame::FrameState;
+    use crate::header::{Starts, TileInfo};
+    use crate::ledger::Ledger;
+    use crate::mvpred::{Block, find_mv_stack};
+    use crate::seq::SequenceHeader;
+    use crate::tables::MAX_TX_SIZE_RECT;
+    use crate::tile::{TileDecoder, fill_rows};
+    use std::sync::Arc;
+
+    /// The precisions of `read_mv_component( )`: (`force_integer_mv`,
+    /// `allow_high_precision_mv`).
+    const PRECISIONS: [(bool, bool); 3] = [(false, false), (false, true), (true, false)];
+
+    /// A pseudo-random sequence.
+    struct Rng(u32);
+
+    impl Rng {
+        /// A value below `n`.
+        fn below(&mut self, n: usize) -> usize {
+            self.0 = self.0.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (self.0 >> 8) as usize % n
+        }
+    }
+
+    /// A 64x64 inter frame (16 x 16 mode info units, one tile) at the precision `prec`: its
+    /// header, sequence header and frame state.
+    fn frame((int, hp): (bool, bool)) -> (FrameHeader, SequenceHeader, FrameState) {
+        let h = FrameHeader {
+            force_integer_mv: int,
+            allow_high_precision_mv: hp,
+            frame_width: 64,
+            frame_height: 64,
+            upscaled_width: 64,
+            mi_rows: 16,
+            mi_cols: 16,
+            tile_info: TileInfo {
+                tile_cols: 1,
+                tile_rows: 1,
+                mi_col_starts: Starts::of(&[0, 16]),
+                mi_row_starts: Starts::of(&[0, 16]),
+                ..Default::default()
+            },
+            ..FrameHeader::default()
+        };
+        let seq = SequenceHeader::parse(&crate::seq::tests::still_sequence_header(), 0).unwrap();
+        let ledger = Arc::new(Ledger::default());
+        ledger.reset(64 << 20, 0).unwrap();
+        let fs = FrameState::new(&h, &seq, &ledger).unwrap();
+        (h, seq, fs)
+    }
+
+    /// Difference components of every class at the precision `prec`, of both signs: the first,
+    /// a middle and the last magnitude of each class (made codable at the precision).
+    fn components((int, hp): (bool, bool)) -> Vec<i32> {
+        let mut v = Vec::new();
+        for class in 0..MV_CLASSES {
+            let zs = if class == MV_CLASS_0 {
+                [0, 8, 15]
+            } else {
+                let base = (CLASS0_SIZE << (class + 2)) as i32;
+                [base, base + (3 << class) + 5, base + (8 << class) - 1]
+            };
+            for z in zs {
+                let z = if int {
+                    z | 7
+                } else if hp {
+                    z
+                } else {
+                    z | 1
+                };
+                v.extend([z + 1, -(z + 1)]);
+            }
+        }
+        v
+    }
+
+    /// (`PredMv`, difference) pairs: no difference, then each component of [`components`] as a
+    /// row, as a column and with another component, so every joint, class and sign is coded.
+    fn cases(prec: (bool, bool)) -> Vec<([i32; 2], [i32; 2])> {
+        let comps = components(prec);
+        let preds = [[0, 0], [16, -40], [-128, 64]];
+        let mut out = vec![([0, 0], [0, 0])];
+        for (i, &v) in comps.iter().enumerate() {
+            let w = comps[(i * 7 + 3) % comps.len()];
+            let pred = preds[i % preds.len()];
+            out.extend([(pred, [v, 0]), (pred, [0, v]), (pred, [v, w])]);
+        }
+        out
+    }
+
+    /// `write_mv` then the decoder's `read_mv` on one stream gives each `PredMv + diff` back, or
+    /// the decoder's refusal of a vector of 2^14 or more, at each precision. At the limit,
+    /// `|Mv| = 2^14 - 2` (2^14 - 8 for integer vectors) reads back and 2^14 is refused.
+    #[test]
+    fn write_mv_round_trips_through_read_mv() {
+        for prec in PRECISIONS {
+            let (h, seq, mut fs) = frame(prec);
+            let frame_cdf = CdfContext::new_boxed();
+            let mut cdf = frame_cdf.init_symbol_cdfs();
+            let mut e = SymbolEncoder::new(false);
+            let (limit, step) = if prec.0 { (16376, 8) } else { (16382, 2) };
+            let mut list = cases(prec);
+            list.extend([([0, 0], [limit, -limit]), ([step, 0], [limit, 0])]);
+            for &(_, diff) in &list {
+                let r = write_mv(&mut e, true, &mut cdf, &h, diff);
+                assert!(r.is_ok(), "{prec:?} {diff:?}");
+            }
+            let data = e.finish().unwrap();
+            let mut td = TileDecoder::new(&data, 0, 0, &frame_cdf, &mut fs, &h, &seq).unwrap();
+            for &(pred, diff) in &list {
+                let want = narrow_mv([pred[0] + diff[0], pred[1] + diff[1]]);
+                assert_eq!(td.read_mv(pred), want, "{prec:?} {pred:?} {diff:?}");
+            }
+            assert!(narrow_mv([limit, -limit]).is_ok());
+            assert!(narrow_mv([limit + step, 0]).is_err());
+        }
+    }
+
+    /// `write_mv` refuses a component above 2^14 or finer than the precision.
+    #[test]
+    fn write_mv_refuses_what_the_syntax_cannot_code() {
+        for prec in PRECISIONS {
+            let (h, _, _) = frame(prec);
+            let mut cdf = CdfContext::new_boxed().init_symbol_cdfs();
+            let mut e = SymbolEncoder::new(false);
+            let mut ok = |diff: [i32; 2]| write_mv(&mut e, false, &mut cdf, &h, diff).is_ok();
+            assert!(ok([16384, -16384]), "{prec:?}");
+            assert!(!ok([16385, 0]), "{prec:?}");
+            assert!(!ok([0, -16385]), "{prec:?}");
+            assert_eq!(ok([3, 0]), prec.1, "{prec:?}");
+            assert_eq!(ok([0, 4]), !prec.0, "{prec:?}");
+            assert!(ok([8, -8]), "{prec:?}");
+        }
+    }
+
+    /// `MvCost::cost` is the cost `write_mv` returns without writing, on adapted CDFs.
+    #[test]
+    fn mv_cost_is_the_cost_of_write_mv() {
+        for prec in PRECISIONS {
+            let (h, _, _) = frame(prec);
+            let mut cdf = CdfContext::new_boxed().init_symbol_cdfs();
+            let mut e = SymbolEncoder::new(false);
+            for &(_, diff) in &cases(prec) {
+                write_mv(&mut e, true, &mut cdf, &h, diff).unwrap();
+            }
+            let cost = MvCost::new(&cdf, &h);
+            let mut list: Vec<[i32; 2]> = cases(prec).into_iter().map(|(_, d)| d).collect();
+            list.extend([[16385, 0], [0, 3], [4, 0], [-16384, 16384]]);
+            for diff in list {
+                let want = write_mv(&mut e, false, &mut cdf, &h, diff).unwrap_or(u32::MAX);
+                assert_eq!(cost.cost(diff), want, "{prec:?} {diff:?}");
+            }
+        }
+    }
+
+    /// Fills `fs` with 8x8 blocks: each inter, `LAST_FRAME` or another reference, with a vector
+    /// of its own, an inter mode and `skip` from `rng`, or intra (`INTRA_FRAME`, `DC_PRED`) at a
+    /// fixed pattern of places.
+    fn neighbours(fs: &mut FrameState, rng: &mut Rng) {
+        for r in (0..fs.mi_rows).step_by(2) {
+            for c in (0..fs.mi_cols).step_by(2) {
+                let (r2, c2) = (r / 2, c / 2);
+                let inter = (r2 + c2) % 5 != 4;
+                let rf = if !inter {
+                    INTRA_FRAME
+                } else if (r2 * 3 + c2) % 4 != 3 {
+                    LAST_FRAME
+                } else {
+                    LAST_FRAME + rng.below(7)
+                };
+                let k = (r * 16 + c) as i16;
+                let mv = [2 * k - 256, 254 - 2 * k];
+                let y = if inter {
+                    NEARESTMV + rng.below(4)
+                } else {
+                    DC_PRED
+                };
+                let skip = rng.below(2) == 1;
+                let cols = fs.mi_cols;
+                fill_rows(&mut fs.mi_sizes, cols, r, c, 2, 2, BLOCK_8X8 as u8);
+                fill_rows(&mut fs.is_inters, cols, r, c, 2, 2, inter);
+                fill_rows(&mut fs.ref_frames0, cols, r, c, 2, 2, rf as i8);
+                fill_rows(&mut fs.ref_frames1, cols, r, c, 2, 2, NONE);
+                fill_rows(&mut fs.mvs, cols, r, c, 2, 2, [mv, [0; 2]]);
+                fill_rows(&mut fs.y_modes, cols, r, c, 2, 2, y as u8);
+                fill_rows(&mut fs.skips, cols, r, c, 2, 2, skip);
+            }
+        }
+    }
+
+    /// The mode info of inter blocks written (`skip`, `is_inter` 1 and
+    /// `write_inter_block_mode_info`) and read back by the decoder's `inter_frame_mode_info`,
+    /// for every reference, mode and `RefMvIdx`, with neighbours deep enough for every DRL
+    /// index; and the decisions the writer refuses.
+    #[test]
+    fn inter_mode_info_round_trips_through_the_decoder() {
+        let (h, seq, mut fs) = frame((false, false));
+        neighbours(&mut fs, &mut Rng(7));
+        let frame_cdf = CdfContext::new_boxed();
+        let mut cdf = frame_cdf.init_symbol_cdfs();
+        let mut e = SymbolEncoder::new(false);
+        let targets = [
+            (8, 8, BLOCK_16X16),
+            (4, 6, BLOCK_8X8),
+            (10, 2, BLOCK_16X8),
+            (0, 4, BLOCK_8X8),
+            (6, 0, BLOCK_8X8),
+        ];
+        let mut blocks = Vec::new();
+        // The largest RefMvIdx coded for NEWMV and NEARMV.
+        let mut deepest = [0, 0];
+        for (r, c, size) in targets {
+            let (au, al) = (r > 0, c > 0);
+            let n = RefNeighbours::new(&fs, r, c, au, al);
+            let inter_ctx = ctx::is_inter_ctx(&n);
+            for rf in LAST_FRAME..=ALTREF_FRAME {
+                let block = Block {
+                    fs: &fs,
+                    fh: &h,
+                    rows: 0..16,
+                    cols: 0..16,
+                    mi_row: r,
+                    mi_col: c,
+                    mi_size: size,
+                    ref_frame: [rf as i8, NONE],
+                    motion_field: &[],
+                };
+                let st = find_mv_stack::<true>(&block);
+                for mode in NEARESTMV..=NEWMV {
+                    let diffs: &[[i32; 2]] = if mode == NEWMV {
+                        &[[0, 0], [6, -10], [-200, 34], [1000, 0]]
+                    } else {
+                        &[[0, 0]]
+                    };
+                    for idx in ref_mv_idxs(&st, mode) {
+                        let pred = pred_mv(&st, mode, idx);
+                        for &diff in diffs {
+                            let Ok(mv) = narrow_mv([pred[0] + diff[0], pred[1] + diff[1]]) else {
+                                continue;
+                            };
+                            let d = InterDec {
+                                ref_frame: rf as i8,
+                                mode: mode as u8,
+                                ref_mv_idx: idx as u8,
+                                mv,
+                                skip: blocks.len().is_multiple_of(3),
+                            };
+                            let skip_ctx = ctx::skip_ctx(&fs, r, c, au, al);
+                            let skip = usize::from(d.skip);
+                            put(&mut e, true, skip, &mut cdf.skip_cdf[skip_ctx]);
+                            put(&mut e, true, 1, &mut cdf.is_inter_cdf[inter_ctx]);
+                            write_inter_block_mode_info(&mut e, true, &mut cdf, &h, &n, &st, &d)
+                                .unwrap();
+                            blocks.push((r, c, size, d));
+                            if mode == NEWMV {
+                                deepest[0] = deepest[0].max(idx);
+                            } else if mode == NEARMV {
+                                deepest[1] = deepest[1].max(idx);
+                            }
+                        }
+                    }
+                }
+                if (r, c, rf) != (8, 8, LAST_FRAME) {
+                    continue;
+                }
+                // Refusals, nothing written.
+                let pred = narrow_mv(pred_mv(&st, NEARESTMV, 0)).unwrap();
+                let good = InterDec {
+                    ref_frame: LAST_FRAME as i8,
+                    mode: NEARESTMV as u8,
+                    ref_mv_idx: 0,
+                    mv: pred,
+                    skip: false,
+                };
+                let new = InterDec {
+                    mode: NEWMV as u8,
+                    ..good
+                };
+                let mut ok = |d: InterDec| {
+                    write_inter_block_mode_info(&mut e, false, &mut cdf, &h, &n, &st, &d).is_ok()
+                };
+                assert!(ok(good));
+                assert!(ok(new));
+                assert!(!ok(InterDec {
+                    mv: [pred[0] + 2, pred[1]],
+                    ..good
+                }));
+                assert!(!ok(InterDec { mode: 13, ..good }));
+                assert!(!ok(InterDec {
+                    ref_frame: INTRA_FRAME as i8,
+                    ..good
+                }));
+                assert!(!ok(InterDec {
+                    ref_frame: 8,
+                    ..good
+                }));
+                assert!(!ok(InterDec {
+                    mode: NEARMV as u8,
+                    ..good
+                }));
+                assert!(!ok(InterDec {
+                    ref_mv_idx: 3,
+                    ..new
+                }));
+                assert!(!ok(InterDec {
+                    mv: [16384, 0],
+                    ..new
+                }));
+                assert!(!ok(InterDec {
+                    mv: [pred[0] + 1, pred[1]],
+                    ..new
+                }));
+            }
+        }
+        assert_eq!(deepest, [2, 3]);
+        let data = e.finish().unwrap();
+        let mut td = TileDecoder::new(&data, 0, 0, &frame_cdf, &mut fs, &h, &seq).unwrap();
+        for &(r, c, size, d) in &blocks {
+            (td.mi_row, td.mi_col, td.mi_size) = (r, c, size);
+            (td.avail_u, td.avail_l) = (r > 0, c > 0);
+            td.inter_frame_mode_info().unwrap();
+            let got = (td.skip, td.is_inter, td.ref_frame, td.y_mode, td.mv[0]);
+            let want = (d.skip, true, [d.ref_frame, NONE], usize::from(d.mode), d.mv);
+            assert_eq!(got, want, "{r} {c} {size} {d:?}");
+        }
+    }
+
+    /// `txfm_split_ctx` is the decoder's, on random neighbours, for every block size, places
+    /// in and at the edges of the frame, and each availability.
+    #[test]
+    fn txfm_split_ctx_is_the_decoders() {
+        let (h, seq, mut fs) = frame((false, false));
+        let mut rng = Rng(11);
+        let units = fs
+            .mi_sizes
+            .iter_mut()
+            .zip(&mut fs.skips)
+            .zip(&mut fs.is_inters)
+            .zip(&mut fs.inter_tx_sizes);
+        for (((size, skip), inter), tx) in units {
+            *size = rng.below(BLOCK_SIZES) as u8;
+            *skip = rng.below(2) == 1;
+            *inter = rng.below(2) == 1;
+            *tx = rng.below(TX_SIZES_ALL) as u8;
+        }
+        let frame_cdf = CdfContext::new_boxed();
+        let data = [0u8; 8];
+        let mut td = TileDecoder::new(&data, 0, 0, &frame_cdf, &mut fs, &h, &seq).unwrap();
+        for size in 0..BLOCK_SIZES {
+            for (r, c) in [(0, 0), (0, 5), (3, 0), (4, 4), (7, 9), (15, 15)] {
+                for (au, al) in [(false, false), (false, true), (true, false), (true, true)] {
+                    if (au && r == 0) || (al && c == 0) {
+                        continue;
+                    }
+                    (td.mi_row, td.mi_col, td.mi_size) = (r, c, size);
+                    (td.avail_u, td.avail_l) = (au, al);
+                    let want = td.txfm_split_ctx(r, c, MAX_TX_SIZE_RECT[size]);
+                    let got = txfm_split_ctx(td.fs, (r, c, size), au, al);
+                    assert_eq!(got, want, "{size} {r} {c} {au} {al}");
+                }
+            }
+        }
+    }
+}

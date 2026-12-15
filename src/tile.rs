@@ -1672,7 +1672,7 @@ impl<'a> TileDecoder<'a> {
 
     /// The `ctx` of the `txfm_split` CDF selection (spec 9.3), with `get_above_tx_width` and
     /// `get_left_tx_height`.
-    fn txfm_split_ctx(&self, row: usize, col: usize, tx_sz: usize) -> usize {
+    pub(crate) fn txfm_split_ctx(&self, row: usize, col: usize, tx_sz: usize) -> usize {
         let above_w = if row == self.mi_row && !self.avail_u {
             64
         } else {

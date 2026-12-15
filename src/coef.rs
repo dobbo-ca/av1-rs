@@ -39,7 +39,7 @@ use crate::tile::{TileDecoder, fill_cols, fill_rows};
 use crate::transform::{DQ_LEN, DQ_STRIDE};
 
 /// `Tx_Type_Inter_Inv_Set1` (spec 5.11.47).
-const TX_TYPE_INTER_INV_SET1: [usize; 16] = [
+pub(crate) const TX_TYPE_INTER_INV_SET1: [usize; 16] = [
     IDTX,
     V_DCT,
     H_DCT,
@@ -59,7 +59,7 @@ const TX_TYPE_INTER_INV_SET1: [usize; 16] = [
 ];
 
 /// `Tx_Type_Inter_Inv_Set2` (spec 5.11.47).
-const TX_TYPE_INTER_INV_SET2: [usize; 12] = [
+pub(crate) const TX_TYPE_INTER_INV_SET2: [usize; 12] = [
     IDTX,
     V_DCT,
     H_DCT,
@@ -75,7 +75,7 @@ const TX_TYPE_INTER_INV_SET2: [usize; 12] = [
 ];
 
 /// `Tx_Type_Inter_Inv_Set3` (spec 5.11.47).
-const TX_TYPE_INTER_INV_SET3: [usize; 2] = [IDTX, DCT_DCT];
+pub(crate) const TX_TYPE_INTER_INV_SET3: [usize; 2] = [IDTX, DCT_DCT];
 
 /// `Filter_Intra_Mode_To_Intra_Dir` (spec 9.3, `intra_tx_type`).
 const FILTER_INTRA_MODE_TO_INTRA_DIR: [usize; 5] = [DC_PRED, V_PRED, H_PRED, D157_PRED, DC_PRED];
@@ -190,8 +190,10 @@ pub(crate) fn set_ctx(v: &mut [u8], start: usize, n: usize, val: u8) {
 
 /// The [`ReconParams`] of a transform block: `get_dc_quant( plane )` and
 /// `get_ac_quant( plane )` (spec 7.12.2) and the quantizer matrix level. The encoder's
-/// reconstruction takes them from here too.
-pub(crate) fn recon_params(
+/// reconstruction takes them from here too. `ENC` is true for the encoder's call, so the
+/// decoder's instance is compiled as before (docs/benchmarks.md, "Speed rule for decoder
+/// changes").
+pub(crate) fn recon_params<const ENC: bool>(
     fh: &FrameHeader,
     bit_depth: u32,
     plane: usize,
@@ -557,8 +559,11 @@ impl TileDecoder<'_> {
     }
 
     /// The [`ReconParams`] of a transform block (see [`recon_params`]).
+    /// Inlined into `coeffs` and `transform_block`: without the hint, other changes in the crate
+    /// moved it out of them (+0.2% instructions on the intra streams, docs/benchmarks.md).
+    #[inline]
     fn recon_params(&self, plane: usize, tx_sz: usize, plane_tx_type: usize) -> ReconParams {
-        recon_params(
+        recon_params::<false>(
             self.fh,
             u32::from(self.seq.bit_depth),
             plane,

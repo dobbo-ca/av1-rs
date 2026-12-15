@@ -475,8 +475,8 @@ pub fn encode_debug(
 }
 
 /// [`crate::VideoEncoder::encode`] of the next frame with test `hooks` (feature
-/// `unstable-video`): with [`DebugHooks::inter_skip`] the frames after a key frame are inter
-/// frames whose blocks are all `skip` with `GLOBALMV` on `LAST_FRAME`. Also returns the
+/// `unstable-video`): with [`DebugHooks::inter_skip`] the blocks of the inter frames are all
+/// `skip` with `GLOBALMV` on `LAST_FRAME`. Also returns the
 /// encoder's reconstruction after the in-loop filters, one `Vec` per plane cropped to the image
 /// (rows packed), which a decode of the stream must give for this frame.
 #[cfg(feature = "unstable-video")]

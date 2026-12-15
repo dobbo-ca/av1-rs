@@ -242,31 +242,123 @@ fn main() {
     }
 }
 
-/// Writes the `v-` streams (feature `unstable-video`), every inter block `skip` with `GLOBALMV`
-/// on `LAST_FRAME` (`DebugHooks::inter_skip`): K P P at 64x64, 65x33 and 200x120, 4:2:0 and
-/// monochrome, 8 and 10 bit; K P K P (`key_interval` 2) at 96x72; K P P in two tile columns at
-/// 256x192. Each is `v-<name>.obu`, its temporal units one after another, and
-/// `v-<name>.recon.yuv`, the reconstruction of every frame in order. The frames are a gradient
-/// that moves and a pattern that changes from frame to frame. Returns the number of streams
-/// and of frames written.
+/// Writes the `v-` streams (feature `unstable-video`). With every inter block `skip` with
+/// `GLOBALMV` on `LAST_FRAME` (`DebugHooks::inter_skip`): K P P at 64x64, 65x33 and 200x120,
+/// 4:2:0 and monochrome, 8 and 10 bit; K P K P (`key_interval` 2) at 96x72; K P P in two tile
+/// columns at 256x192; their frames are a gradient that moves and a pattern that changes from
+/// frame to frame. With the inter frames coded by the search, the moving contents of
+/// `tests/encode.rs` (whole and fractional sample shifts, noise, a cut, a moving block, a pan
+/// whose vectors point past each frame edge): K P P P at 128x96 of each in 4:2:0 and
+/// monochrome, 8 and 10 bit at `Default`, and of each in one of the four formats at `Slow`,
+/// `Quick` and `Fast` (suffix `_slow`, `_quick`, `_fast`; each speed sees every format); K P P P
+/// at 65x33 4:2:0 8-bit of the fractional shift and the pan at `Slow`; K P K P of the moving
+/// block at 128x96. Each is `v-<name>.obu`, its temporal units one after another, and
+/// `v-<name>.recon.yuv`, the reconstruction of every frame in order. Returns the number of
+/// streams and of frames written.
 #[cfg(feature = "unstable-video")]
 fn videos(dir: &std::path::Path) -> (usize, usize) {
+    /// A moving content: `f(t, plane, x, y)` is sample `(x, y)` of frame `t` at 8 bit, with
+    /// `(x, y)` in luma samples on every plane. As in `tests/encode.rs`.
+    type Moving = fn(usize, usize, usize, usize) -> u16;
+    /// A texture with gradients and a pattern of period 17.
+    fn tex(p: usize, x: usize, y: usize) -> u16 {
+        (40 + (x + y / 2) % 160 * (p + 1) / 2 + (x * 7 + y * 13) % 17).min(255) as u16
+    }
+    /// The distance of `a` to the nearest multiple of `period`: a triangle wave.
+    fn tri(a: usize, period: usize) -> usize {
+        let m = a % period;
+        m.min(period - m)
+    }
+    /// A hash of the arguments (splitmix64), for noise.
+    fn hash(t: usize, p: usize, x: usize, y: usize) -> u64 {
+        let mut z = ((t as u64) << 48) ^ ((p as u64) << 40) ^ ((y as u64) << 20) ^ (x as u64);
+        z = z.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+    let moving: [(&str, Moving); 6] = [
+        ("shift", |t, p, x, y| tex(p, x + 3 * t, y + 2 * t)),
+        ("frac", |t, p, x, y| {
+            let (qx, qy) = (4 * x + 3 * t, 4 * y + 2 * t);
+            (60 + tri(qx, 128) + tri(qy + qx / 3, 96) / 2 + p * 20) as u16
+        }),
+        ("noise", |t, p, x, y| {
+            (24 + hash(0, p, x + 2 * t, y) % 192 + hash(t + 1, p, x, y) % 16) as u16
+        }),
+        ("cut", |t, p, x, y| {
+            if t < 2 {
+                tex(p, x + 2 * t, y + t)
+            } else if (x / 8 + y / 8).is_multiple_of(2) {
+                (50 + p * 30 + y / 4) as u16
+            } else {
+                (190 - p * 30) as u16
+            }
+        }),
+        ("block", |t, p, x, y| {
+            let (bx, by) = (8 + 5 * t, 6 + 3 * t);
+            if (bx..bx + 24).contains(&x) && (by..by + 16).contains(&y) {
+                (200 - ((x - bx) * 5 + (y - by) * 3) % 40 - p * 20) as u16
+            } else {
+                (30 + x / 2 + y / 3 + p * 10) as u16
+            }
+        }),
+        ("pan", |t, p, x, y| {
+            let (ox, oy) = [(16, 16), (23, 21), (16, 16), (9, 11)][t % 4];
+            tex(p, x + ox, y + oy)
+        }),
+    ];
+    let formats = [
+        (Layout::Yuv420, "420", 8u8),
+        (Layout::Yuv420, "420", 10),
+        (Layout::Mono, "400", 8),
+        (Layout::Mono, "400", 10),
+    ];
     let mut streams = Vec::new();
     for (w, h) in [(64, 64), (65, 33), (200, 120)] {
         for (layout, l) in [(Layout::Yuv420, "420"), (Layout::Mono, "400")] {
             for bit_depth in [8u8, 10] {
                 let name = format!("kpp_{w}x{h}_{l}_{bit_depth}b");
-                streams.push((name, (w, h, bit_depth, layout), 0, None, 3));
+                let fmt = (w, h, bit_depth, layout);
+                streams.push((name, fmt, 0, None, 3, Speed::Default, None));
             }
         }
     }
     let kpkp = "kpkp_96x72_420_8b".to_string();
-    streams.push((kpkp, (96, 72, 8, Layout::Yuv420), 2, None, 4));
+    let fmt = (96, 72, 8, Layout::Yuv420);
+    streams.push((kpkp, fmt, 2, None, 4, Speed::Default, None));
     let tiles = "tiles10_256x192_420_8b".to_string();
-    streams.push((tiles, (256, 192, 8, Layout::Yuv420), 0, Some((1, 0)), 3));
+    let fmt = (256, 192, 8, Layout::Yuv420);
+    streams.push((tiles, fmt, 0, Some((1, 0)), 3, Speed::Default, None));
+    let speeds = [
+        (Speed::Default, ""),
+        (Speed::Slow, "_slow"),
+        (Speed::Quick, "_quick"),
+        (Speed::Fast, "_fast"),
+    ];
+    for (s, (speed, suffix)) in speeds.into_iter().enumerate() {
+        for (i, (c, f)) in moving.into_iter().enumerate() {
+            for (j, (layout, l, bit_depth)) in formats.into_iter().enumerate() {
+                if speed != Speed::Default && j != (i + s) % 4 {
+                    continue;
+                }
+                let name = format!("{c}_128x96_{l}_{bit_depth}b{suffix}");
+                let fmt = (128, 96, bit_depth, layout);
+                streams.push((name, fmt, 0, None, 4, speed, Some(f)));
+            }
+        }
+    }
+    for (c, f) in [moving[1], moving[5]] {
+        let name = format!("{c}_65x33_420_8b_slow");
+        let fmt = (65, 33, 8, Layout::Yuv420);
+        streams.push((name, fmt, 0, None, 4, Speed::Slow, Some(f)));
+    }
+    let kpkp = "kpkp_block_128x96_420_8b".to_string();
+    let fmt = (128, 96, 8, Layout::Yuv420);
+    streams.push((kpkp, fmt, 2, None, 4, Speed::Default, Some(moving[4].1)));
     let (count, mut frames) = (streams.len(), 0);
     let cancel = AtomicBool::new(false);
-    for (name, (w, h, bit_depth, layout), key_interval, tile_layout_log2, n) in streams {
+    for (name, (w, h, bit_depth, layout), key_interval, tiles, n, speed, content) in streams {
         let format = VideoFormat {
             width: w,
             height: h,
@@ -276,7 +368,7 @@ fn videos(dir: &std::path::Path) -> (usize, usize) {
         };
         let opts = VideoOptions {
             quality: 85,
-            speed: Speed::Default,
+            speed,
             timing: VideoTiming {
                 timescale: 30,
                 min_gap: Some(1),
@@ -286,19 +378,27 @@ fn videos(dir: &std::path::Path) -> (usize, usize) {
             rate_cap: None,
         };
         let hooks = DebugHooks {
-            inter_skip: true,
-            tile_layout_log2,
+            inter_skip: content.is_none(),
+            tile_layout_log2: tiles,
             ..DebugHooks::default()
         };
         let mut e = VideoEncoder::new(&format, &opts, &Limits::default())
             .unwrap_or_else(|e| panic!("v-{name}: {e:?}"));
         let (mut obus, mut yuv) = (Vec::new(), Vec::new());
+        // Plane samples to luma samples, for the moving contents.
+        let s = |p: usize| 1 + usize::from(p > 0 && layout == Layout::Yuv420);
         for t in 0..n {
             let k = t as usize;
-            let planes = make_planes(w, h, layout, |p, x, y| {
-                let v = 40 + (x + 3 * k + y / 2) % 160 * (p + 1) / 2 + (x * 7 + y * 13 + k) % 17;
-                (v.min(255) << (bit_depth - 8)) as u16
-            });
+            let planes = match content {
+                Some(f) => make_planes(w, h, layout, |p, x, y| {
+                    f(k, p, x * s(p), y * s(p)) << (bit_depth - 8)
+                }),
+                None => make_planes(w, h, layout, |p, x, y| {
+                    let v =
+                        40 + (x + 3 * k + y / 2) % 160 * (p + 1) / 2 + (x * 7 + y * 13 + k) % 17;
+                    (v.min(255) << (bit_depth - 8)) as u16
+                }),
+            };
             let frame = VideoFrame {
                 image: image((w, h, bit_depth, layout), &planes),
                 pts: t,

@@ -216,8 +216,7 @@ pub struct DebugHooks<'a> {
     /// spec or the level does not allow is `InvalidInput`.
     pub tile_layout_log2: Option<(u8, u8)>,
     /// Every block of an inter frame is `skip` with one reference, `GLOBALMV` on `LAST_FRAME`,
-    /// at the partition of `fixed_partition`. With it the video encoder codes the frames after
-    /// a key frame as inter frames (`av1::fuzzing::encode_video_debug`).
+    /// at the partition of `fixed_partition`, with no search (`av1::fuzzing::encode_video_debug`).
     pub inter_skip: bool,
 }
 
@@ -558,8 +557,10 @@ pub(crate) fn encode_frame_in(
     let seq_payload = sequence_header(&sp)?;
     let seq = SequenceHeader::parse(&seq_payload, 0)?;
     let (_, fh) = frame_header_bytes(&sp, &fp, &seq, ctx.refs)?;
-    // The blocks of an inter frame, coded by `DebugHooks::inter_skip` only for now.
-    let inter_skip = hooks.inter_skip && !fh.frame_is_intra;
+    // An inter frame's tiles predict from the references; with `DebugHooks::inter_skip` every
+    // block is `skip` with `GLOBALMV` on `LAST_FRAME`, at the partition of `fixed_partition`.
+    let inter = !fh.frame_is_intra;
+    let inter_skip = hooks.inter_skip && inter;
     let ledger = Arc::new(Ledger::default());
     ledger.reset(limits.max_alloc, ctx.preload)?;
     let mut fs = FrameState::new(&fh, &seq, &ledger)?;
@@ -592,8 +593,8 @@ pub(crate) fn encode_frame_in(
         te.fixed_modes = hooks.fixed_modes;
         te.fixed_partition = hooks.fixed_partition || inter_skip;
         te.speed = opts.speed;
-        if inter_skip {
-            te.start_inter_skip()?;
+        if inter {
+            te.start_inter(inter_skip)?;
         }
         te.encode_tile(
             cancel,
@@ -632,7 +633,7 @@ pub(crate) fn encode_frame_in(
     if fp.cdef_bits > 0 {
         // Pass 2: the same blocks with `cdef_idx`, from the records. A position not coded yet
         // must read `IsInters` 0 again, as the motion vector scan takes it ("not written").
-        if inter_skip {
+        if inter {
             fs.is_inters.fill(false);
         }
         for (t, out) in outs.iter_mut().enumerate() {
@@ -643,8 +644,8 @@ pub(crate) fn encode_frame_in(
             te.replay = Some(0);
             // As in pass 1, so whatever the write path reads of the speed matches.
             te.speed = opts.speed;
-            if inter_skip {
-                te.start_inter_skip()?;
+            if inter {
+                te.start_inter(inter_skip)?;
             }
             let (bytes, charged, _, _) = te.encode_tile(cancel, None, None, &sb_rows)?;
             ledger.release(out.1);
