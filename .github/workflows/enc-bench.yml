@@ -9,7 +9,7 @@ on:
         description: 'The speed of the base build in an A/B (for example default, to time quick against it); empty = the same speed'
         default: ''
       speeds:
-        description: 'Speeds to run, comma separated (default,quick,fast,slow); empty = default, fast and slow'
+        description: 'Speeds to run, comma separated (default,quick,fast,slow, or video: the 1080p 10-bit video clip, which ignores base); empty = default, fast, slow and video'
         default: ''
   push: { branches: [main] }
 permissions:
@@ -27,13 +27,15 @@ jobs:
     steps:
       - id: s
         env:
-          SPEEDS: ${{ github.event_name == 'push' && 'default' || inputs.speeds || 'default,fast,slow' }}
+          SPEEDS: ${{ github.event_name == 'push' && 'default,video' || inputs.speeds || 'default,fast,slow,video' }}
         run: echo "speeds=[\"$(echo "$SPEEDS" | tr -d ' ' | sed 's/,/","/g')\"]" >> "$GITHUB_OUTPUT"
   # The encoder (tests/parity/bench.sh enc, docs/benchmarks.md): one job per architecture, speed
-  # and thread count, because one 12 MP encode takes minutes. A push to main runs `default` only;
-  # a dispatch runs the speeds of its `speeds` input (all three when empty). Each fetches the 8-bit photographs into its own builder's
-  # cache mount. No cache export: the repository's Actions cache is full, so the jobs only read
-  # the layers that bench.yml's `bench` and ci.yml's `quality` (ssimulacra2) export.
+  # and thread count, because one 12 MP encode takes minutes. A push to main runs `default` and
+  # `video`; a dispatch runs the speeds of its `speeds` input (all four when empty). `video` is the
+  # video bench of docs/inter-encoder.md 6.2 (60 frames of 1080p 10-bit; it fetches one 16-bit
+  # photograph, the others the 8-bit photographs, each into its own builder's cache mount; the
+  # runner CPU is in the summary). No cache export: the repository's Actions cache is full, so the
+  # jobs only read the layers that bench.yml's `bench` and ci.yml's `quality` (ssimulacra2) export.
   enc:
     strategy:
       fail-fast: false

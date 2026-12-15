@@ -40,9 +40,11 @@ required-features = ["fuzzing"]
 [dev-dependencies]
 png = { git = "https://github.com/dobbo-ca/png-rs", rev = "31aa8d98dc1b6c5c7c5fab8f94149095520a183a" }
 
-# The quality job's harness (CI only): PNG to Y'CbCr, encode, conversions, PSNR.
+# The quality job's harness (CI only): PNG to Y'CbCr, encode, conversions, PSNR, the video
+# clips. `cargo test` runs its unit tests (the clip builder on stand-in images).
 [[example]]
 name = "encq"
+test = true
 
 # The encoder speed bench (CI only, tests/parity/bench.sh enc): standard library only.
 [[example]]

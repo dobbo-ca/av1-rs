@@ -156,6 +156,55 @@ same gates, no aomenc sweep, and `-` in the bytes column.
 |---|---|---|
 | Wikimedia Commons photographs (`tests/parity/enc-corpus.txt`) | 32 8-bit PNG (encoded at 8 bit; nine of 11 to 13 MP, three greyscale), 10 16-bit PNG (encoded at 10 bit) | 28 CC0-1.0, 14 public domain, per file with its Commons page |
 
+## Encoder video quality
+
+The `quality-video` job (push to `main` and `workflow_dispatch`, not on pull requests; a PR
+that changes an encoder decision runs it by dispatch) gates the video encoder
+(`unstable-video`, docs/inter-encoder.md section 6.1) at the default quality. It is one job per
+bit depth (matrix `depth` 8 and 10, in parallel), each the Dockerfile target
+`quality-video-report` with the build-arg `ENCQ_VIDEO`, which runs
+`tests/parity/enc-quality.sh` in its video mode. Each job fetches only the photographs of its
+bit depth from `tests/parity/enc-corpus.txt` (the 32 `enc/8` files, or the 10 `enc/16`
+files) into the `av1-rs-data` cache mount; no new file and no new download.
+
+Clips: `examples/encq.rs vclip` builds 30 frames at 30 fps from whole photographs (no crop),
+with integer arithmetic only, so every run gives the same frames: `pan` (a window moved by 3.25
+and 1.25 samples per frame, so whole and fractional positions), `zoom` (integer bilinear
+resampling, the step from 1 down to 3413/4096 about the centre), `noise` (a still window plus
+new uniform noise every frame, grey, -3 to 3 code values at 8 bit and that times 256 in the
+16-bit source: a standard deviation of 2 code values at 8 bit and 8 at 10 bit), `cut` (the pan
+of photograph A, then from frame 15 that of photograph B) and `slide` (a centred half-size crop
+of B moving over a still window of A). 8-bit clips come from the 8-bit PNGs, 10-bit clips from
+the 16-bit PNGs. 640x360: the first 8 photographs (list order) of at least 800x450, each in the
+5 motions; 1280x720: the first 2 of at least 1600x900; photograph B is the next photograph of
+the same set. That is 50 clips and 1,500 frames per bit depth.
+
+Measure: as the still job measures a photograph ("Encoder quality" above). Each clip is
+converted to Y'CbCr BT.601 full range, coded 4:2:0 by `VideoEncoder` at `Speed::Default`, the
+default quality and `key_interval` 60 (one key frame per clip) with one thread per clip (the
+clips run in parallel, one per CPU; the bytes do not depend on the thread count), decoded whole
+by `dav1d --demuxer section5`, each frame converted back to RGB (`encq torgbn`) and scored by
+`ssimulacra2` against its source frame.
+
+The job fails when, over all frames of its bit depth, the minimum SSIMULACRA2 is below 60 or the
+1st percentile (nearest rank, the `ceil(n / 100)`-th lowest) below 70; when fewer than 1,500
+frames are scored or fewer photographs than the sets need are large enough; when any encode,
+decode or score fails or a corpus line is not SHA-256 with its licence; or when the hash of the
+first 640x360 `pan` clip's frames (FNV-1a over the RGB samples, printed by `encq`) differs from
+its pin, `VHASH8` or `VHASH10` in the script (not checked while empty; pin each from the first
+green run), or from the hash of the same clip built again in another process (`encq vy4m`).
+The summary gives per set (all frames, each size, each motion) the minimum, 1st
+percentile, mean, largest drop of the score from one frame to the next (with its clip and
+frame; a cut can carry it), the mean bytes of key and inter frames, bits per pixel and bytes,
+then the 10 clips with the lowest minimum and the time of each phase. When a floor fails, the
+clips with a frame below it are coded again at `key_interval` 1 (all intra) and scored; a clip
+whose all-intra coding also fails its floor is listed as a content error of the clip (to be
+fixed in the clip), else as an encoder failure. The job fails in both cases.
+
+The compression sweep of section 6.1 (qualities 55, 70 and 85, the same clips at
+`key_interval` 1, and `aomenc`) is not implemented yet: the job has no dispatch input for it
+(docs/inter-encoder.md, step 4 "As built").
+
 ## Known oracle differences
 
 - Layered streams (`svc-L2T1-2`, `svc-L2T2-2`, the dav1d-test-data `svc-L2*` copies, and the Xiph

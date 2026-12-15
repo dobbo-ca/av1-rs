@@ -585,6 +585,61 @@ Tests: the clip builder gives the same frames on every run (hash of the first cl
 Must pass: `enc-oracle`; the video quality gate (section 6.1) at the default; the bench numbers
 (minutes of encode per minute of 1080p30 10-bit video at 1 and 4 threads, section 6.2) and the
 job time in the PR.
+As built, where it differs from the above:
+- The gate is a new `ci.yml` job, `quality-video`, one job per bit depth (matrix 8 and 10, in
+  parallel), the Dockerfile target `quality-video-report` with the build-arg `ENCQ_VIDEO`,
+  which selects a video mode of `tests/parity/enc-quality.sh`; the still `quality` job is
+  unchanged. Like `quality`, it runs on push to `main` and on dispatch, not on pull requests.
+  The 8-bit job fetches the 32 `enc/8` photographs, the 10-bit job the 10 `enc/16`
+  ones (job time: each job fetches cold).
+- Each frame is scored by the still job's tools: dav1d decodes a clip into one `.yuv`, the new
+  `encq torgbn` writes one PPM per frame, and the `ssimulacra2` binary runs once per frame.
+  `encq vclip` (feature `unstable-video`) builds and codes a clip; `encq vy4m` (no feature)
+  writes the same frames as Y4M for the bench, so there is one clip builder.
+- Photographs: a set takes the first photographs in list order of at least 5/4 of the clip's
+  width and height (800x450 and 1600x900); photograph B of `cut` and `slide` is the next
+  photograph of the same set, cyclic. The motions need only about W + 100 by H + 42, which
+  `encq` asserts.
+- Motions: `pan` moves by 52 and 20 sixteenths of a sample per frame (3.25 and 1.25 samples, so
+  the phase runs through 0, 1/4, 1/2 and 3/4); `zoom` steps from 1 down to 3413/4096 per output
+  sample about the centre; `cut` switches to B's pan at frame 15; `slide` moves B's centred
+  half-size crop from (W/8, H/8) to (W/2, 3H/8). All are bilinear at 1/16 sample, rounded.
+- Noise: the same value on R, G and B (grey), uniform over -3 to 3 code values at 8 bit and that
+  times 256 on a 16-bit photograph, added in RGB, so the scorer's reference is exactly the source
+  frame and Y' gets a standard deviation of 2 at 8 bit and 7.99 at 10 bit (noise drawn per
+  channel would give Y' about 1.34 at 8 bit).
+- Coding: `key_interval` 60 (the caller's 2 s at 30 fps; one key frame per 30-frame clip),
+  4:2:0, one thread per clip (`xargs -P` runs one clip per CPU; the bytes do not depend on the
+  thread count). Each result line also carries the frame's `base_q_idx`.
+- Failing floors: the clips with a frame below the failed floor (70 when the 1st percentile
+  fails, else 60) are coded again at `key_interval` 1; a clip's floor is 60 when the minimum
+  gate failed and its own minimum is below 60, else 70. The job fails whether the verdict is
+  "content error" or "encoder"; only the label differs.
+- The hash test is a unit test in `examples/encq.rs` on synthetic stand-in images (exact
+  positions of the pan, the noise statistics, the cut, slide and zoom, and every motion built
+  twice to the same hash), with `test = true` on the example in `Cargo.toml` so `cargo test`
+  runs it. The real first clip's hash (the first 640x360 `pan` clip) is printed by every run
+  and checked against `VHASH8` and `VHASH10` in the script, empty until the first green run
+  pins them; until then the job checks it only against the same clip built again in a second
+  process (`encq vy4m`).
+- The compression sweep (qualities 55, 70 and 85, `key_interval` 1 and `aomenc`) is left for a
+  later step: `ci.yml` has no dispatch inputs, and the sweep (aomenc in two shapes, bytes
+  interpolated per clip at the same mean score, a median over clips) is about 100 lines of
+  shell and awk and about 2.5 hours per bit depth (risk 14), while nothing uses its number
+  before step 6. `vclip` already takes `key_interval`, so only the orchestration is missing.
+- The bench is the speed value `video` of `enc-bench.yml` (push to `main` and the default
+  dispatch run it), `tests/parity/bench.sh enc video <threads>`: `encq vy4m pan-noise` over the
+  first `enc/16` photograph (the only file fetched) and `encbench video`, built as a second
+  binary `av1-encbench-video` with `--features fuzzing,unstable-video`, because only
+  `av1::fuzzing::encode_video_debug` with `DebugHooks::tile_layout_log2` can force one tile.
+  `av1-encbench` stays featureless, so the photograph A/B against older bases still builds. The
+  one-tile encode is a second, untimed pass over the same frames, in the 1-thread job only
+  (the bytes do not depend on the thread count). The clip is read one frame at a time (about
+  370 MB in all).
+- The scripts stay POSIX `sh` with `set -u`, as every script in `tests/parity` (ci.yml's
+  `test` job checks them with `sh -n` under dash).
+- Job time: the measured time of `quality-video` per bit depth goes in the PR; if the gate run
+  alone passes 60 minutes, the 640x360 set drops to 4 photographs (risk 14).
 
 **Step 5. Motion search and speeds.**
 Scope: section 4.5 (pre-pass, seeds, diamond, half and quarter sample by SATD of the decoder's

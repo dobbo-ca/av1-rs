@@ -487,7 +487,8 @@ Job `enc` of `enc-bench.yml` runs `tests/parity/bench.sh enc` in the `enc-bench`
 per architecture (`ubuntu-24.04`, `ubuntu-24.04-arm`), `Speed` and thread count (1 and 4): a
 12 MP encode takes minutes. It is its own workflow with its own concurrency group, so the
 decoder bench (`bench.yml`) on a push to `main` does not wait for it. A push to `main` runs
-`Speed::Default` only (4 jobs); a dispatch runs all three speeds (12 jobs).
+`Speed::Default` and the video bench ("Video" below; 8 jobs); a dispatch without `speeds` runs
+three speeds and the video bench (16 jobs).
 
 `examples/encbench.rs` encodes 5 of the 8-bit photographs of `tests/parity/enc-corpus.txt` with
 11 to 13 million pixels (the first 5 by name; the job fails when fewer than 5 exist), full size,
@@ -507,9 +508,10 @@ warning in the summary. aomenc's time is the whole process (startup, Y4M read, `
 ours the `encode` call only. Each job fetches the `enc/8` photographs into its own builder
 (about 30 minutes; no cache export).
 
-A dispatch can take `speeds` (comma separated from `default`, `quick`, `fast` and `slow`; empty
-= `default`, `fast` and `slow`), `base` (a commit or branch) and `base_speed` (the speed of the
-base build; empty = the same speed; for example `default` with `speeds` `quick`). With `base`,
+A dispatch can take `speeds` (comma separated from `default`, `quick`, `fast`, `slow` and
+`video`; empty = `default`, `fast`, `slow` and `video`), `base` (a commit or branch) and
+`base_speed` (the speed of the base build; empty = the same speed; for example `default` with
+`speeds` `quick`). With `base`,
 each job also builds `encbench` of that ref (with this commit's `examples/encbench.rs` when the
 base has `Speed::Quick`, else the base's own) and encodes each photograph with the base build and then with this one
 (`ENCBENCH_ONE`: one photograph, no synthetic image), so the runner's CPU type and drift cancel;
@@ -518,6 +520,28 @@ the summary gives both times per photograph, their medians and base / this. No a
 `profile.yml` adds an encoder profile: `encbench` built with line tables and frame pointers, at
 `Speed::Default` with one thread on the same photographs, under `perf record -F 499` (no call
 graphs; about 75 minutes): `enc.symbol.txt` and `enc.srcfile.txt` (self time), in the summary.
+
+### Video
+
+The speed value `video` (docs/inter-encoder.md section 6.2) times the video encoder
+(`unstable-video`) instead: a push to `main` runs it beside `default` (4 more jobs: both
+architectures, 1 and 4 threads), a dispatch runs it when `speeds` is empty or names it. Its jobs
+fetch only the first `enc/16` photograph of `tests/parity/enc-corpus.txt`. `encq vy4m pan-noise`
+builds from it a 2 s clip, 60 frames of 1920x1080 10-bit 4:2:0 at 30 fps: a window moved by 3.25
+and 1.25 samples per frame plus new uniform noise every frame (standard deviation 8 code values
+at 10 bit), integer arithmetic only, so every run codes the same frames (the summary prints
+their hash). `encbench video`, built as `av1-encbench-video` with
+`--features fuzzing,unstable-video`, codes it with `VideoEncoder` at `Speed::Default`, the
+default quality and `key_interval` 60 (1 key frame and 59 inter frames) with
+`Limits::max_threads` = 1 or 4, timing each `encode` call. The summary gives the runner CPU,
+minutes of encode per minute of 1080p30 10-bit video (the encode time over the clip's 2 s),
+seconds per frame, per key frame and per inter frame (mean), the bytes, and the bytes of the
+same clip coded again at one tile (`DebugHooks::tile_layout_log2`, untimed, in the 1-thread job
+only, as the bytes do not depend on the thread count; the default layout at 1080p is 1 column
+by 4 rows) with the cost of the tiles in percent. The targets, on
+`ubuntu-24.04` x86_64, are 60 and 20 minutes per minute at 1 and 4 threads (interim), 15 and 5
+(final), 10 and 3 (stretch, not a gate). Information only: no `base` A/B and no aomenc in this
+mode.
 
 ### First run
 
