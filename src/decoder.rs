@@ -915,9 +915,10 @@ impl Decoder {
     }
 
     /// Marks the slots a frame with `h` refreshes invalid (`RefValid` 0) when the frame failed
-    /// after its header (a tile group error, `AllocLimit`, cancel, `InterFrame`): a later frame
-    /// header or `show_existing_frame` that names one is `Invalid`, never the slot's old frame.
-    /// dav1d empties them too. A probe decodes no tile and keeps the slots.
+    /// after its header (a tile group error, `AllocLimit`, cancel, `InterFrame`, `WidthLimit`,
+    /// `HeightLimit`, `PixelLimit`): a later frame header or `show_existing_frame` that names one
+    /// is `Invalid`, never the slot's old frame. dav1d empties them too. A probe decodes no tile
+    /// and keeps the slots.
     fn invalidate_refs(&mut self, h: &FrameHeader) {
         if self.probe_only {
             return;
@@ -1289,7 +1290,10 @@ impl Decoder {
             self.invalidate_refs(&h);
             return Err(Error::InterFrame);
         }
-        self.check_limits(&h)?;
+        if let Err(e) = self.check_limits(&h) {
+            self.invalidate_refs(&h);
+            return Err(e);
+        }
         if self.probe_only {
             self.push_facts(&h, obu)?;
         }
@@ -3890,6 +3894,85 @@ mod tests {
                 }
             }
             assert!(refused > 0, "{threads} threads");
+        }
+    }
+
+    /// An inter frame refused right after its header, as an inter frame of profile 1 (the
+    /// sequence header is marked profile 1 after the key frame: the frame header syntax does not
+    /// depend on it) or over a size limit, leaves the slot it refreshes (1) invalid and the
+    /// others valid, in a loop of units (1 thread) and in a batch (4 threads).
+    #[test]
+    fn frame_refused_after_its_header_leaves_its_slot_invalid() {
+        let key = encode_flat(128, 64, 8, &[]).obus;
+        let td = obu(OBU_TEMPORAL_DELIMITER, &[]);
+        let inter = [td, inter_frame(false, 0)].concat();
+        let cases: [(Error, fn(&mut Decoder)); 4] = [
+            (Error::InterFrame, |d| d.seq.as_mut().unwrap().seq_profile = 1),
+            (Error::WidthLimit, |d| d.limits.max_width = 127),
+            (Error::HeightLimit, |d| d.limits.max_height = 63),
+            (Error::PixelLimit, |d| d.limits.max_pixels = 128 * 64 - 1),
+        ];
+        for (want, refuse) in cases {
+            for threads in [1, 4] {
+                let what = format!("{want:?}, {threads} threads");
+                let limits = Limits {
+                    max_threads: threads,
+                    ..Limits::default()
+                };
+                let mut d = Decoder::new(Options::default(), limits);
+                let r = d.decode_temporal_units(&[key.as_slice()], Format::Section5, &cancel());
+                assert_eq!(r.map(|f| f.len()), Ok(1), "{what}");
+                refuse(&mut d);
+                let r = d.decode_temporal_units(&[inter.as_slice()], Format::Section5, &cancel());
+                assert_eq!(r, Err(want), "{what}");
+                let valid = |i: usize| d.refs.slots[i].ref_valid;
+                assert_eq!((valid(0), valid(1), valid(2)), (true, false, true), "{what}");
+            }
+        }
+    }
+
+    /// A queued frame that fails in a flush while the header of a later frame is in (that frame
+    /// still waits for its tiles) leaves the slots a loop of units leaves: the failed frame's
+    /// slot (1) invalid and the later frame's (2) valid, as a loop never reaches that frame. The
+    /// flush is called by hand at 1, 2 and 4 threads: cancel fails the queued inter frame, then
+    /// `refuse_pending` runs as in `batch_failed`.
+    #[test]
+    fn a_failed_flush_drops_the_frame_in_progress() {
+        let key = encode_flat(128, 64, 8, &[]).obus;
+        let frame = inter_frame(false, 0);
+        let whole = [obu(OBU_TEMPORAL_DELIMITER, &[]), frame.clone()].concat();
+        // The header of the inter frame alone, with refresh_frame_flags (bits 10 to 17) 0x04.
+        let (header, _) = frame[2..].split_at(frame.len() - 6); // 4 bytes of tile data
+        let mut header = header.to_vec();
+        *header.last_mut().unwrap() |= 2; // trailing_one_bit: the header ends at bit 6
+        header[1] |= 0x01;
+        header[2] &= !0x80;
+        let next = obu(OBU_FRAME_HEADER, &header);
+        for threads in [1, 2, 4] {
+            let limits = Limits {
+                max_threads: threads,
+                ..Limits::default()
+            };
+            let mut d = Decoder::new(Options::default(), limits);
+            let r = d.decode_temporal_units(&[key.as_slice()], Format::Section5, &cancel());
+            assert_eq!(r.map(|f| f.len()), Ok(1), "{threads} threads");
+            d.batching = true;
+            for o in ObuIter::new(&whole, Format::Section5) {
+                d.handle_obu(&whole, o.unwrap(), &cancel()).unwrap();
+            }
+            let o = ObuIter::new(&next, Format::Section5)
+                .next()
+                .unwrap()
+                .unwrap();
+            d.handle_obu(&next, o, &cancel()).unwrap();
+            assert_eq!((d.jobs.len(), d.pending.is_some()), (1, true), "{threads} threads");
+            let stop = AtomicBool::new(true);
+            let r = d.flush(&[whole.as_slice()], &stop, &mut Batch::default());
+            assert_eq!(r, Err(Error::Cancelled), "{threads} threads");
+            d.refuse_pending();
+            d.batching = false;
+            let valid = |i: usize| d.refs.slots[i].ref_valid;
+            assert_eq!((valid(0), valid(1), valid(2)), (true, false, true), "{threads} threads");
         }
     }
 
