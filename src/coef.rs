@@ -190,8 +190,10 @@ pub(crate) fn set_ctx(v: &mut [u8], start: usize, n: usize, val: u8) {
 
 /// The [`ReconParams`] of a transform block: `get_dc_quant( plane )` and
 /// `get_ac_quant( plane )` (spec 7.12.2) and the quantizer matrix level. The encoder's
-/// reconstruction takes them from here too.
-pub(crate) fn recon_params(
+/// reconstruction takes them from here too. `ENC` is true for the encoder's call, so the
+/// decoder's instance is compiled as before (docs/benchmarks.md, "Speed rule for decoder
+/// changes").
+pub(crate) fn recon_params<const ENC: bool>(
     fh: &FrameHeader,
     bit_depth: u32,
     plane: usize,
@@ -558,7 +560,7 @@ impl TileDecoder<'_> {
 
     /// The [`ReconParams`] of a transform block (see [`recon_params`]).
     fn recon_params(&self, plane: usize, tx_sz: usize, plane_tx_type: usize) -> ReconParams {
-        recon_params(
+        recon_params::<false>(
             self.fh,
             u32::from(self.seq.bit_depth),
             plane,

@@ -1488,7 +1488,7 @@ impl<'a> TileEncoder<'a> {
         let fh = self.fh;
         let bit_depth = self.seq.bit_depth;
         let qindex = i32::from(fh.base_q_idx);
-        let p = recon_params(
+        let p = recon_params::<true>(
             fh,
             u32::from(bit_depth),
             plane,
