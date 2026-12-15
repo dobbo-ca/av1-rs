@@ -94,13 +94,12 @@ RUN --mount=type=cache,id=av1-rs-data,target=/data,sharing=locked \
 
 # Parity gate (tests/parity/run.sh full): av1-rs vs dav1d and aomdec on the corpus, and one
 # thread vs default threads, and the tile exit report; then the header pass (run.sh info) on
-# the whole streams, into the same report. The stage does
-# not fail on a diff: the report (summary.md, *.diff,
-# status) is the build output (target parity-report), and the workflow fails on `status`. Job
-# `parity` builds it on x86_64, job `parity-arm64` on aarch64 (NEON, and the scalar tier). The
-# scratch dir of the run (/work, several GB of decoded output; /work-tr for the transform gate,
-# /work for the bench) is removed in the same RUN, so it never reaches the layer that the
-# workflow exports to the Actions cache.
+# the whole streams, into the same report. The stage does not fail on a diff: the report
+# (summary.md, *.diff, status) is the build output (target parity-report), and the workflow
+# fails on `status`. Job `parity` builds it on x86_64, job `parity-arm64` on aarch64 (NEON, and
+# the scalar tier). The scratch dir of the run (/work, several GB of decoded output; /work-tr for
+# the transform gate, /work for the bench) is removed in the same RUN, so it never reaches the
+# layer that the workflow exports to the Actions cache.
 FROM oracles AS parity
 COPY . .
 COPY --from=data /data.list /data.list

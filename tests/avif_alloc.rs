@@ -73,8 +73,9 @@ fn measured<T>(f: impl FnOnce() -> T) -> (T, isize) {
     (r, PEAK.load(Relaxed))
 }
 
-/// Heap one decoder uses without charging it (see tests/alloc.rs).
-const UNCHARGED: isize = 64 << 10;
+/// Heap one decoder uses without charging it (see tests/alloc.rs: two CDF sets of about 16 KB
+/// each with the inter CDFs, the palette colour maps and small lists).
+const UNCHARGED: isize = 72 << 10;
 
 /// Writes bits high first.
 #[derive(Default)]

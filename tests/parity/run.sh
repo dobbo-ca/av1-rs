@@ -149,6 +149,11 @@ full() {
       esac
       [ -z "$err" ] || [ "$err" = inter ] \
         || echo "$f: av1-rs error $err ($(cat $W/r1/$s.why 2>/dev/null)) after $N frames" >> $W/d-err
+      # The Xiph files are profile 0: they decode whole.
+      case $f:$err in
+        av1-avif__Xiph__*:inter)
+          echo "$f: stopped at an inter frame, want a whole decode" >> $W/d-err ;;
+      esac
       [ "$N" -gt 0 ] || continue
       # - animated_alpha_sample_without_shown_frame: the second sample of the alpha track has no
       #   shown frame; av1-rs returns no alpha, both avifdecs output one: compared through its

@@ -2,8 +2,8 @@
 
 Status: design note. Steps 1 to 7 are implemented ("As built (step 7a)", "As built (step 7b)"):
 profile 0 inter frames decode by default. Step 8 (SIMD motion compensation) is not. Section
-numbers are those of the
-AV1 Bitstream & Decoding Process Specification (https://aomediacodec.github.io/av1-spec/).
+numbers are those of the AV1 Bitstream & Decoding Process Specification
+(https://aomediacodec.github.io/av1-spec/).
 
 Goal: decode every inter stream of profile 0 (Main: 8- and 10-bit 4:2:0, and monochrome, which
 the intra decoder already handles) bit-exactly against dav1d and aomdec and against the per-frame
@@ -847,12 +847,17 @@ As built (step 7b). Inter decode is on by default:
 - Refusal. `InterFrame` only for an inter or switch frame of profile 1 or 2, right after its
   header, before any buffer of the frame.
 - Intra path. What a later inter frame inherits (frame-end CDFs, segment map, MV field) is made
-  only when the sequence is profile 0 and not a still picture (`decoder::saves`): an AVIF item
-  and a profile 1 or 2 stream make, charge and copy none of it, as before the step. An intra
-  frame of profile 0 video saves its CDFs (about 16 KB, charged, one copy per frame into the
-  reused buffer of its slot entry) and, with segmentation, its segment map: that is the cost of
-  a stream whose later frames may be inter. `decode_partition` and `decode_block` take
-  `FrameIsIntra` as a const generic, so the block loop of an intra frame has no branch for it.
+  only when the sequence is profile 0 and not a still picture (`decoder::saves`): a still
+  picture and a profile 1 or 2 stream make, charge and copy none of it, as before the step. An
+  intra frame of profile 0 video saves its CDFs (about 16 KB, charged, one copy per frame into
+  the reused buffer of its slot entry) and, with segmentation, its segment map: that is the cost
+  of a stream whose later frames may be inter. An AVIF item whose sequence header has
+  `still_picture` 0 pays it too, as a multi-frame item (a layered or progressive one) needs it.
+  `decode_partition` and `decode_block` take `FrameIsIntra` as a const generic, so the block
+  loop of an intra frame has no branch for it, and intra block copy calls
+  `find_mv_stack::<false>`, which compiles out the temporal scan, the compound candidates and
+  the contexts of the inter syntax. What intra block copy still does more than before: one
+  `motion_mode` test in `local_warp_params` and the `motion_field` slice in `block()`.
   The inter CDF arrays are always in `CdfContext` (about 2.3 KB more per copy, so a CDF set is
   about 16 KB). `tests/alloc.rs` keeps one uncharged bound, 72 KiB: at its peak two CDF sets are
   alive (the frame's and the tile decoder's, about 32 KB), with the two palette colour maps
@@ -895,11 +900,10 @@ x86_64 and NEON against scalar on aarch64; `simd_mc` clean in the weekly fuzz ru
 
 **When an inter encoder may start.** Development of an inter encoder may start after step 5, with
 single-reference and average-compound translational prediction only, and the tools of steps 6 and 7
-switched off in its headers. It is built with `unstable-inter` (`encx` and `tests/encode.rs` too),
-and its gate is the encoder oracle (`tests/parity/enc-oracle.sh`) on its inter streams: dav1d and
-aomdec against the encoder's reconstruction. No writer may ship inter streams to consumers before
-step 7, because consumers read them with the default decoder, which refuses inter frames until
-then.
+switched off in its headers. Its gate is the encoder oracle (`tests/parity/enc-oracle.sh`) on its
+inter streams: dav1d and aomdec against the encoder's reconstruction. Since step 7b the default
+decoder reads the profile 0 inter streams it writes; it still refuses the inter frames of
+profile 1 and 2.
 
 ## 6. Risks and open questions
 

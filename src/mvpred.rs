@@ -10,7 +10,9 @@
 //! samples (7.10.4.2) take the position in the frame and the frame's `MiRows` and `MiCols`
 //! (docs/inter-decode.md, section 3.11).
 //!
-//! Intra block copy calls [`find_mv_stack`] with `RefFrame` equal to `INTRA_FRAME`, `NONE`.
+//! Intra block copy calls [`find_mv_stack`] with `RefFrame` equal to `INTRA_FRAME`, `NONE`, and
+//! `INTER` false: what only an inter frame uses (the temporal scan, the compound candidates, the
+//! contexts of the inter syntax) is compiled out of that copy.
 
 use crate::consts::*;
 use crate::error::Error;
@@ -156,8 +158,9 @@ pub(crate) fn narrow_mv(mv: [i32; 2]) -> Result<[i16; 2], Error> {
     Ok([narrow(mv[0])?, narrow(mv[1])?])
 }
 
-/// Spec 7.10.2 find MV stack process, with `isCompound` from `b.ref_frame`.
-pub(crate) fn find_mv_stack(b: &Block<'_>) -> MvStack {
+/// Spec 7.10.2 find MV stack process, with `isCompound` from `b.ref_frame`. `INTER` is false for
+/// intra block copy, which leaves the contexts 0 and skips the steps only an inter frame uses.
+pub(crate) fn find_mv_stack<const INTER: bool>(b: &Block<'_>) -> MvStack {
     let bw4 = NUM_4X4_BLOCKS_WIDE[b.mi_size];
     let bh4 = NUM_4X4_BLOCKS_HIGH[b.mi_size];
     let mut st = MvStack::default();
@@ -165,10 +168,10 @@ pub(crate) fn find_mv_stack(b: &Block<'_>) -> MvStack {
     if b.is_compound() {
         st.global_mvs[1] = setup_global_mv(b, 1);
     }
-    scan_row(b, -1, &mut st);
-    scan_col(b, -1, &mut st);
+    scan_row::<INTER>(b, -1, &mut st);
+    scan_col::<INTER>(b, -1, &mut st);
     if bw4.max(bh4) <= 16 {
-        scan_point(b, -1, bw4 as isize, &mut st);
+        scan_point::<INTER>(b, -1, bw4 as isize, &mut st);
     }
     let num_nearest = st.num;
     // CloseMatches and numNew.
@@ -176,25 +179,27 @@ pub(crate) fn find_mv_stack(b: &Block<'_>) -> MvStack {
     for w in &mut st.weight[..num_nearest] {
         *w += REF_CAT_LEVEL as u32;
     }
-    if b.fh.use_ref_frame_mvs {
+    if INTER && b.fh.use_ref_frame_mvs {
         temporal_scan(b, &mut st);
     }
-    scan_point(b, -1, -1, &mut st);
-    scan_row(b, -3, &mut st);
-    scan_col(b, -3, &mut st);
+    scan_point::<INTER>(b, -1, -1, &mut st);
+    scan_row::<INTER>(b, -3, &mut st);
+    scan_col::<INTER>(b, -3, &mut st);
     if bh4 > 1 {
-        scan_row(b, -5, &mut st);
+        scan_row::<INTER>(b, -5, &mut st);
     }
     if bw4 > 1 {
-        scan_col(b, -5, &mut st);
+        scan_col::<INTER>(b, -5, &mut st);
     }
     sort_stack(&mut st, 0, num_nearest);
     let num = st.num;
     sort_stack(&mut st, num_nearest, num);
     if st.num < 2 {
-        extra_search(b, &mut st);
+        extra_search::<INTER>(b, &mut st);
     }
-    set_contexts(&mut st, close_matches, num_new);
+    if INTER {
+        set_contexts(&mut st, close_matches, num_new);
+    }
     // The clamping of 7.10.2.14.
     let bh = BLOCK_HEIGHT[b.mi_size] as i32;
     let bw = BLOCK_WIDTH[b.mi_size] as i32;
@@ -246,7 +251,7 @@ fn setup_global_mv(b: &Block<'_>, list: usize) -> [i32; 2] {
 }
 
 /// Spec 7.10.2.2 scan row process.
-fn scan_row(b: &Block<'_>, mut delta_row: isize, st: &mut MvStack) {
+fn scan_row<const INTER: bool>(b: &Block<'_>, mut delta_row: isize, st: &mut MvStack) {
     let bw4 = NUM_4X4_BLOCKS_WIDE[b.mi_size];
     let end4 = bw4.min(b.fs.mi_cols.saturating_sub(b.mi_col)).min(16);
     let mut delta_col = 0isize;
@@ -269,14 +274,16 @@ fn scan_row(b: &Block<'_>, mut delta_row: isize, st: &mut MvStack) {
         if use_step16 {
             len = len.max(4);
         }
-        add_ref_mv_candidate(b, idx, (len * 2) as u32, st);
+        add_ref_mv_candidate::<INTER>(b, idx, (len * 2) as u32, st);
         i += len;
     }
-    st.found_on(0);
+    if INTER {
+        st.found_on(0);
+    }
 }
 
 /// Spec 7.10.2.3 scan col process.
-fn scan_col(b: &Block<'_>, mut delta_col: isize, st: &mut MvStack) {
+fn scan_col<const INTER: bool>(b: &Block<'_>, mut delta_col: isize, st: &mut MvStack) {
     let bh4 = NUM_4X4_BLOCKS_HIGH[b.mi_size];
     let end4 = bh4.min(b.fs.mi_rows.saturating_sub(b.mi_row)).min(16);
     let mut delta_row = 0isize;
@@ -299,21 +306,30 @@ fn scan_col(b: &Block<'_>, mut delta_col: isize, st: &mut MvStack) {
         if use_step16 {
             len = len.max(4);
         }
-        add_ref_mv_candidate(b, idx, (len * 2) as u32, st);
+        add_ref_mv_candidate::<INTER>(b, idx, (len * 2) as u32, st);
         i += len;
     }
-    st.found_on(1);
+    if INTER {
+        st.found_on(1);
+    }
 }
 
 /// Spec 7.10.2.4 scan point process. A position not decoded yet has `IsInters` 0, which
 /// `add_ref_mv_candidate` ignores: the spec's "has been written" test.
-fn scan_point(b: &Block<'_>, delta_row: isize, delta_col: isize, st: &mut MvStack) {
+fn scan_point<const INTER: bool>(
+    b: &Block<'_>,
+    delta_row: isize,
+    delta_col: isize,
+    st: &mut MvStack,
+) {
     let mv_row = b.mi_row as isize + delta_row;
     let mv_col = b.mi_col as isize + delta_col;
     if let Some(idx) = b.pos(mv_row, mv_col) {
-        add_ref_mv_candidate(b, idx, 4, st);
+        add_ref_mv_candidate::<INTER>(b, idx, 4, st);
     }
-    st.found_on(0);
+    if INTER {
+        st.found_on(0);
+    }
 }
 
 /// Spec 7.10.2.5 temporal scan process.
@@ -394,11 +410,16 @@ fn add_tpl_ref_mv(b: &Block<'_>, delta_row: isize, delta_col: isize, st: &mut Mv
 
 /// Spec 7.10.2.7 add reference motion vector process for the candidate at mode info index
 /// `idx`.
-fn add_ref_mv_candidate(b: &Block<'_>, idx: usize, weight: u32, st: &mut MvStack) {
+fn add_ref_mv_candidate<const INTER: bool>(
+    b: &Block<'_>,
+    idx: usize,
+    weight: u32,
+    st: &mut MvStack,
+) {
     if b.fs.is_inters.get(idx) != Some(&true) {
         return;
     }
-    if b.is_compound() {
+    if INTER && b.is_compound() {
         if b.fs.ref_frame(idx, 0) == b.ref_frame[0] && b.fs.ref_frame(idx, 1) == b.ref_frame[1] {
             compound_search_stack(b, idx, weight, st);
         }
@@ -406,13 +427,19 @@ fn add_ref_mv_candidate(b: &Block<'_>, idx: usize, weight: u32, st: &mut MvStack
     }
     for cand_list in 0..2 {
         if b.fs.ref_frame(idx, cand_list) == b.ref_frame[0] {
-            search_stack(b, idx, cand_list, weight, st);
+            search_stack::<INTER>(b, idx, cand_list, weight, st);
         }
     }
 }
 
 /// Spec 7.10.2.8 search stack process.
-fn search_stack(b: &Block<'_>, idx: usize, cand_list: usize, weight: u32, st: &mut MvStack) {
+fn search_stack<const INTER: bool>(
+    b: &Block<'_>,
+    idx: usize,
+    cand_list: usize,
+    weight: u32,
+    st: &mut MvStack,
+) {
     let cand_mode = usize::from(b.fs.y_modes[idx]);
     let cand_size = usize::from(b.fs.mi_sizes[idx]);
     let large = BLOCK_WIDTH[cand_size].min(BLOCK_HEIGHT[cand_size]) >= 8;
@@ -423,8 +450,10 @@ fn search_stack(b: &Block<'_>, idx: usize, cand_list: usize, weight: u32, st: &m
         b.fs.mv(idx, cand_list)
     };
     lower_mv_precision(b.fh, &mut cand_mv);
-    st.new_mv_count += u32::from(has_newmv(cand_mode));
-    st.found_match = true;
+    if INTER {
+        st.new_mv_count += u32::from(has_newmv(cand_mode));
+        st.found_match = true;
+    }
     match st.mv[..st.num].iter().position(|m| m[0] == cand_mv) {
         Some(i) => st.weight[i] += weight,
         None if st.num < MAX_REF_MV_STACK_SIZE => {
@@ -502,7 +531,7 @@ fn sort_stack(st: &mut MvStack, start: usize, mut end: usize) {
 }
 
 /// Spec 7.10.2.12 extra search process.
-fn extra_search(b: &Block<'_>, st: &mut MvStack) {
+fn extra_search<const INTER: bool>(b: &Block<'_>, st: &mut MvStack) {
     let w4 = NUM_4X4_BLOCKS_WIDE[b.mi_size].min(16);
     let h4 = NUM_4X4_BLOCKS_HIGH[b.mi_size].min(16);
     let w4 = w4.min(b.fs.mi_cols.saturating_sub(b.mi_col));
@@ -519,7 +548,7 @@ fn extra_search(b: &Block<'_>, st: &mut MvStack) {
             let Some(i) = b.pos(mv_row, mv_col) else {
                 break;
             };
-            add_extra_mv_candidate(b, i, st);
+            add_extra_mv_candidate::<INTER>(b, i, st);
             let size = usize::from(b.fs.mi_sizes[i]);
             idx += if pass == 0 {
                 NUM_4X4_BLOCKS_WIDE[size]
@@ -528,7 +557,7 @@ fn extra_search(b: &Block<'_>, st: &mut MvStack) {
             };
         }
     }
-    if b.is_compound() {
+    if INTER && b.is_compound() {
         combine_extra(st);
         return;
     }
@@ -539,8 +568,8 @@ fn extra_search(b: &Block<'_>, st: &mut MvStack) {
 }
 
 /// Spec 7.10.2.13 add extra MV candidate process for the candidate at mode info index `idx`.
-fn add_extra_mv_candidate(b: &Block<'_>, idx: usize, st: &mut MvStack) {
-    if b.is_compound() {
+fn add_extra_mv_candidate<const INTER: bool>(b: &Block<'_>, idx: usize, st: &mut MvStack) {
+    if INTER && b.is_compound() {
         add_extra_compound(b, idx, st);
         return;
     }
@@ -893,7 +922,7 @@ mod tests {
         put(&mut fs, (4, 8), B16, true, last, a, NEWMV);
         put(&mut fs, (8, 4), B16, true, last, a, NEARESTMV);
         put(&mut fs, (6, 6), B8, true, last, b, NEARMV);
-        let st = find_mv_stack(&block(&fs, &h, (8, 8), B16, last));
+        let st = find_mv_stack::<true>(&block(&fs, &h, (8, 8), B16, last));
         assert_eq!(st.num, 2);
         assert_eq!((st.mv[0][0], st.weight[0]), ([8, 16], 672));
         assert_eq!((st.mv[1][0], st.weight[1]), ([0, -24], 4));
@@ -919,7 +948,7 @@ mod tests {
         put(&mut fs, (6, 8), B8, true, alt, a, NEWMV);
         put(&mut fs, (8, 6), B8, false, intra, z, DC_PRED);
         let last = [LAST_FRAME as i8, NONE];
-        let st = find_mv_stack(&block(&fs, &h, (8, 8), B8, last));
+        let st = find_mv_stack::<true>(&block(&fs, &h, (8, 8), B8, last));
         assert_eq!(st.num, 1);
         assert_eq!((st.mv[0][0], st.weight[0]), ([-5, 7], 2));
         assert_eq!((st.mv[1][0], st.global_mvs[0]), ([4, -4], [4, -4]));
@@ -945,7 +974,7 @@ mod tests {
         let (a, z) = ([[-12, 20], [0; 2]], [[0; 2]; 2]);
         put(&mut fs, (6, 8), B8, true, ibc, a, DC_PRED);
         put(&mut fs, (8, 6), B8, false, ibc, z, DC_PRED);
-        let st = find_mv_stack(&block(&fs, &h, (8, 8), B8, ibc));
+        let st = find_mv_stack::<false>(&block(&fs, &h, (8, 8), B8, ibc));
         assert_eq!(st.num, 1);
         assert_eq!((st.mv[0][0], st.weight[0]), ([-8, 16], 644));
         assert_eq!(st.mv[1][0], [0, 0]);
@@ -973,7 +1002,7 @@ mod tests {
         let (c, l) = ([[2, 4], [6, 8]], [[10, 12], [0; 2]]);
         put(&mut fs, (4, 8), B16, true, comp, c, NEAREST_NEARESTMV);
         put(&mut fs, (8, 4), B16, true, last, l, NEWMV);
-        let st = find_mv_stack(&block(&fs, &h, (8, 8), B16, comp));
+        let st = find_mv_stack::<true>(&block(&fs, &h, (8, 8), B16, comp));
         assert_eq!(st.num, 2);
         assert_eq!((st.mv[0], st.weight[0]), ([[2, 4], [6, 8]], 656));
         assert_eq!((st.mv[1], st.weight[1]), ([[10, 12], [-2, -4]], 2));
@@ -1000,7 +1029,7 @@ mod tests {
             motion_field: &mf,
             ..block(&fs, &h, (8, 8), B16, last)
         };
-        let st = find_mv_stack(&b);
+        let st = find_mv_stack::<true>(&b);
         assert_eq!(st.num, 2);
         assert_eq!((st.mv[0][0], st.weight[0]), ([18, -2], 4));
         assert_eq!((st.mv[1][0], st.weight[1]), ([-40, 0], 2));
@@ -1086,8 +1115,8 @@ mod tests {
             motion_field: &mf,
             ..block(&tile, &h, (8, 8), B16, last)
         };
-        let st = find_mv_stack(&in_frame);
-        assert_eq!(st, find_mv_stack(&in_tile));
+        let st = find_mv_stack::<true>(&in_frame);
+        assert_eq!(st, find_mv_stack::<true>(&in_tile));
         // Luma (167, 167): yc = 81500 and xc = 17700, rounded to 1/4 samples.
         assert_eq!(st.global_mvs[0], [10, 2]);
         assert_eq!(st.num, 8);

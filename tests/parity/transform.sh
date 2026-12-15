@@ -198,7 +198,7 @@ full() {
     f=${p##*/}; s=${f%.*}
     case $f in gen_*) k=g ;; *) k=c ;; esac
     if [ -f $W/ours/$s.err ]; then
-      # inter: a layered item (Xiph) whose frames av1-rs stops at, as in run.sh; libheif decodes one layer.
+      # inter: an item av1-rs stops at, an inter frame of profile 1 or 2, as in run.sh.
       if [ -f $W/lh/$s.err ] || [ "$(cat $W/ours/$s.err)" = inter ]; then eval "${k}_skip=\$((${k}_skip + 1))"
       else echo "$f: av1-rs error $(cat $W/ours/$s.err), libheif decoded it" >> $W/transform.diff; fi
       continue

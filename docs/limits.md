@@ -132,11 +132,12 @@ stops allocating after the first frames:
   A frame of a profile 0 sequence that is not a still picture also keeps its frame-end CDFs
   (`size_of::<CdfContext>()`, about 16 KB), when segmentation is on its segment map (one byte
   per 4x4 block) and, for an inter frame, its MV field (7.19). They are charged before the
-  frame's tiles decode, and stay charged while a slot keeps the frame. A still picture (an AVIF
-  item) and a profile 1 or 2 sequence keep only the planes, because no frame of theirs loads the
-  rest: an inter frame of profile 1 or 2 is refused right after its header, before any buffer of
-  the frame. The batch estimate of a frame counts its CDFs and its segment map, so the frames of
-  a parallel batch, which book new ones while the slots keep the old, are planned with them. A
+  frame's tiles decode, and stay charged while a slot keeps the frame. A still picture
+  (`still_picture` 1, as most AVIF items are) and a profile 1 or 2 sequence keep only the planes,
+  because no frame of theirs loads the rest: an inter frame of profile 1 or 2 is refused right
+  after its header, before any buffer of the frame. The batch estimate of a frame counts its
+  CDFs and its segment map, so the frames of a parallel batch, which book new ones while the
+  slots keep the old, are planned with them. A
   frame that fails after its header (a tile group error, `AllocLimit`, cancel) leaves the slots
   it refreshes invalid (`RefValid` 0), in a loop of units and in a batch: a later frame or
   `show_existing_frame` that names one is `Invalid`.

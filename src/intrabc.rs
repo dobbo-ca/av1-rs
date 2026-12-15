@@ -52,7 +52,7 @@ impl TileDecoder<'_> {
     /// # Errors
     /// `Invalid` for a vector outside the range of `is_mv_valid( )`.
     pub(crate) fn intrabc_mode_info(&mut self) -> Result<(), Error> {
-        let st = find_mv_stack(&self.block());
+        let st = find_mv_stack::<false>(&self.block());
         self.assign_mv(&st)
     }
 

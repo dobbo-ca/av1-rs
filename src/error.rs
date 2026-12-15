@@ -75,7 +75,7 @@ impl fmt::Display for Error {
             Error::Truncated => f.write_str("truncated data"),
             Error::Invalid(why) => write!(f, "invalid stream: {why}"),
             Error::Unsupported(what) => write!(f, "unsupported: {what}"),
-            Error::InterFrame => f.write_str("inter frames are not supported"),
+            Error::InterFrame => f.write_str("inter frames of profile 1 and 2 are not supported"),
             Error::AllocLimit => f.write_str("memory limit exceeded"),
             Error::OutOfMemory => f.write_str("out of memory"),
             Error::WidthLimit => f.write_str("frame width limit exceeded"),

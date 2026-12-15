@@ -115,12 +115,11 @@ Tiles decode (`TileDecoder`, one per tile) in tile group order, or in parallel o
 `max_threads` threads, each on a tile-sized state merged into the frame state (docs/threading.md;
 an `allow_intrabc` frame is serial); the frame CDFs are the defaults for `base_q_idx` (an intra
 frame has `primary_ref_frame == NONE`), or for an inter frame those saved with the reference
-`primary_ref_frame` names (`load_cdfs`). A frame of a profile 0 sequence that is not a still picture saves its
-frame-end CDFs (those of tile `context_update_tile_id`), its segment map and, for an inter
-frame, its MV field (7.19) in its reference slots; a still picture and a profile 1 or 2
-sequence save none, as no frame of theirs loads them (`decoder::saves`). An inter frame first
-sets up its motion field (7.9). The wrapup
-(`decoder.rs`) runs `loop_filter_frame` on
+`primary_ref_frame` names (`load_cdfs`). A frame of a profile 0 sequence that is not a still
+picture saves its frame-end CDFs (those of tile `context_update_tile_id`), its segment map and,
+for an inter frame, its MV field (7.19) in its reference slots; a still picture and a profile 1
+or 2 sequence save none, as no frame of theirs loads them (`decoder::saves`). An inter frame
+first sets up its motion field (7.9). The wrapup (`decoder.rs`) runs `loop_filter_frame` on
 `CurrFrame` in place, `cdef_alloc` into `CdefFrame`, then, with `use_superres`, `upscale` of
 `CdefFrame` (and of the deblocked `CurrFrame` when `UsesLr`), then `lr_frame`. `LrFrame` is
 allocated exactly `UpscaledWidth` x `FrameHeight` (chroma `(size + ss) >> ss`) and is what the

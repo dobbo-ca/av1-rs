@@ -228,7 +228,7 @@ impl TileDecoder<'_> {
         self.palette_size_uv = 0;
         self.read_ref_frames(n);
         let is_compound = self.ref_frame[1] > INTRA_FRAME as i8;
-        let st = find_mv_stack(&self.block());
+        let st = find_mv_stack::<true>(&self.block());
         self.y_mode = if self.skip_mode {
             NEAREST_NEARESTMV
         } else if self.seg_feature_active(SEG_LVL_SKIP) || self.seg_feature_active(SEG_LVL_GLOBALMV)
