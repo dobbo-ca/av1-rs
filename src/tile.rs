@@ -1044,8 +1044,9 @@ impl<'a> TileDecoder<'a> {
         self.use_intrabc =
             self.fh.allow_intrabc && self.sd.read_cdf(&mut self.cdf.intrabc_cdf) != 0;
         if self.use_intrabc {
-            // motion_mode is SIMPLE, compound_type COMPOUND_AVERAGE and interp_filter BILINEAR:
-            // fixed values the intrabc prediction hard-codes.
+            // motion_mode stays SIMPLE (its initial value; an intra frame never writes it), so
+            // compute_prediction skips OBMC. compound_type COMPOUND_AVERAGE and interp_filter
+            // BILINEAR are fixed values the intrabc prediction hard-codes.
             self.is_inter = true;
             self.y_mode = DC_PRED;
             self.uv_mode = DC_PRED;

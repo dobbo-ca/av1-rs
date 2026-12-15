@@ -129,6 +129,7 @@ mod symbol;
 mod tables;
 mod tile;
 mod transform;
+mod warp;
 
 use obu::TemporalUnits;
 use std::sync::atomic::AtomicBool;

@@ -32,11 +32,9 @@
 //! Built with the hidden feature `unstable-inter` (CI only, docs/parity.md), a stream decode also
 //! writes `<stem>.exits`: `tiles failed`, the tiles of the frames it decoded and how many of them
 //! failed the padding check of the symbol decoder's exit process (spec 8.2.4). It decodes the inter
-//! frames of profile 0 (a frame with a tool of a later step stops the decode with `inter`), and
-//! `<stem>.census` has one line per decoded frame, in decode order: its tiles and the inter tools
-//! its blocks used, `tiles tools` (tools separated by commas, or `-`; docs/inter-decode.md,
-//! section 4). With `--syntax` (that build only) the blocks with such a tool are predicted
-//! mid-grey instead and every frame decodes (the syntax pass, docs/parity.md).
+//! frames of profile 0, and `<stem>.census` has one line per decoded frame, in decode order: its
+//! tiles and the inter tools its blocks used, `tiles tools` (tools separated by commas, or `-`;
+//! docs/inter-decode.md, section 4).
 //!
 //! With `--info` the decode is replaced by `av1::HeaderReader`, which reads a stream to its end,
 //! inter frames included. `<stem>.info` has one line per frame: `type show W H frameW bitdepth
@@ -65,8 +63,6 @@ struct Args {
     operating_point: usize,
     all_layers: bool,
     transforms: bool,
-    #[cfg(feature = "unstable-inter")]
-    syntax: bool,
     in_dir: PathBuf,
     out_dir: PathBuf,
 }
@@ -87,8 +83,6 @@ fn parse_args() -> Result<Args, String> {
         operating_point: 0,
         all_layers: false,
         transforms: false,
-        #[cfg(feature = "unstable-inter")]
-        syntax: false,
         in_dir: PathBuf::new(),
         out_dir: PathBuf::new(),
     };
@@ -106,8 +100,6 @@ fn parse_args() -> Result<Args, String> {
             "--no-filmgrain" => args.film_grain = false,
             "--all-layers" => args.all_layers = true,
             "--transforms" => args.transforms = true,
-            #[cfg(feature = "unstable-inter")]
-            "--syntax" => args.syntax = true,
             "--threads" => args.threads = Some(number("--threads")?),
             "--op" => args.operating_point = number("--op")?,
             s if s.starts_with("--") => return Err(format!("unknown option {s}")),
@@ -340,10 +332,6 @@ fn run_file(
     };
     let cancel = AtomicBool::new(false);
     let mut decoder = Decoder::new(options, *limits);
-    #[cfg(feature = "unstable-inter")]
-    {
-        decoder.set_syntax_pass(args.syntax);
-    }
     let mut frames = Vec::new();
     let mut stopped = None;
     #[cfg(feature = "unstable-inter")]

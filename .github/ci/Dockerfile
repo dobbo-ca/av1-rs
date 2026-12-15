@@ -41,7 +41,7 @@ RUN --mount=type=cache,id=av1-rs-target-ci,sharing=locked,target=/src/target \
     && cargo test --locked --lib -- --nocapture simd_is_detected \
     && cargo test --locked --no-fail-fast --features unstable-inter --test alloc --test decode \
     && cargo test --locked --no-fail-fast --features unstable-inter --lib -- decoder:: frame:: tile:: cdf:: facts:: \
-       mvpred:: mfmv:: ctx:: inter:: mc::
+       mvpred:: mfmv:: ctx:: inter:: intrabc:: mc:: warp::
 # The whole suite again with each lower SIMD tier forced (src/simd; the default run above uses
 # the best tier: AVX-512 when the runner's CPU has it, else AVX2). The cross-tier kernel tests
 # compare every available tier anyway.

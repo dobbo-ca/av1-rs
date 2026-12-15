@@ -6,7 +6,7 @@
 //!
 //! Also `compute_prediction( )` (5.11.33) with the inter prediction process (7.11.3.1) of every
 //! inter block, an intra block copy block (reference `CurrFrame`, bilinear filter) or a block of
-//! an inter frame, on the functions of `src/mc.rs`.
+//! an inter frame, on the functions of `src/mc.rs` and `src/warp.rs`, with OBMC (7.11.3.9).
 //!
 //! What an intra frame lets this module leave out of the spec text: `force_integer_mv` is 1 and
 //! `allow_high_precision_mv` is 0, so `read_mv_component` reads no fractional bits there, and
@@ -15,7 +15,7 @@
 use crate::consts::*;
 use crate::error::Error;
 use crate::frame::FrameState;
-use crate::header::get_relative_dist;
+use crate::header::{FrameHeader, get_relative_dist};
 use crate::mc::{self, PRED_LEN, RefPlane};
 use crate::mvpred::{Block, MvStack, find_mv_stack, narrow_mv};
 use crate::predict::{IntraEdges, IntraParams, predict_intra_simd};
@@ -24,6 +24,7 @@ use crate::tables::{
     NUM_4X4_BLOCKS_WIDE, SUBSAMPLED_SIZE,
 };
 use crate::tile::TileDecoder;
+use crate::warp::{block_warp, setup_shear};
 
 impl TileDecoder<'_> {
     /// This block, with `RefFrame` (`self.ref_frame`), for the processes of `src/mvpred.rs`.
@@ -153,7 +154,12 @@ impl TileDecoder<'_> {
     }
 
     /// Spec 5.11.33 `compute_prediction( )` of an inter block (`is_inter` 1), intra block copy
-    /// included, without OBMC (docs/inter-decode.md, step 7).
+    /// included.
+    ///
+    /// A `LOCALWARP` block first makes its `LocalWarpParams` (the warp estimation of 7.11.3.8 and
+    /// the shear check of 7.11.3.6, which 7.11.3.1 runs with the luma plane); `predict_inter`
+    /// warps with them, or with the global model, where `useWarp` says so. An `OBMC` block then
+    /// blends the predictions of its neighbours into each plane block (7.11.3.9).
     ///
     /// An inter-intra block (`IsInterIntra`, `RefFrame[ 1 ]` equal to `INTRA_FRAME`) first predicts
     /// each plane block with the intra mode of its `interintra_mode`, which `predict_inter` then
@@ -166,21 +172,15 @@ impl TileDecoder<'_> {
     /// frame is intra (`RefFrames[ ][ ][ 0 ]` is `INTRA_FRAME`), so an intra block copy block
     /// always predicts the whole plane block with its own vector.
     ///
-    /// With the hidden feature `unstable-inter`, a block that uses a tool of a later step (OBMC,
-    /// local or global warp) makes the frame `InterFrame`. In the syntax pass of the oracle
-    /// (`FrameState::syntax_pass`) its plane blocks are set to mid-grey instead
-    /// (`predict_mid_grey`, `src/inter.rs`) and the decode goes on.
-    ///
     /// # Errors
     /// `Invalid` if the chroma block size is `BLOCK_INVALID` (a 4:2:2 stream the spec forbids) or
-    /// a reference has no samples for the plane; `InterFrame` as above.
+    /// a reference has no samples for the plane.
     pub(crate) fn compute_prediction(&mut self) -> Result<(), Error> {
         #[cfg(feature = "unstable-inter")]
-        let grey = !self.use_intrabc && self.needs_later_step();
-        #[cfg(feature = "unstable-inter")]
-        if grey && !self.fs.syntax_pass {
-            return Err(Error::InterFrame);
-        }
+        let local = self.local_warp_params();
+        // Only an inter frame has LOCALWARP blocks.
+        #[cfg(not(feature = "unstable-inter"))]
+        let local = None;
         let planes = if self.has_chroma { 3 } else { 1 };
         for plane in 0..planes {
             let (sub_x, sub_y) = if plane > 0 {
@@ -196,11 +196,6 @@ impl TileDecoder<'_> {
             let num4x4_h = NUM_4X4_BLOCKS_HIGH[plane_sz];
             let base_x = (self.mi_col >> sub_x) * MI_SIZE;
             let base_y = (self.mi_row >> sub_y) * MI_SIZE;
-            #[cfg(feature = "unstable-inter")]
-            if grey {
-                self.predict_mid_grey(plane, base_x, base_y, num4x4_w * 4, num4x4_h * 4);
-                continue;
-            }
             if self.ref_frame[1] == INTRA_FRAME as i8 {
                 let log2w = MI_SIZE_LOG2 + MI_WIDTH_LOG2[plane_sz];
                 let log2h = MI_SIZE_LOG2 + MI_HEIGHT_LOG2[plane_sz];
@@ -222,10 +217,131 @@ impl TileDecoder<'_> {
             for (r, y) in (0..num4x4_h * 4).step_by(pred.1).enumerate() {
                 for (c, x) in (0..num4x4_w * 4).step_by(pred.0).enumerate() {
                     let at = (base_x + x, base_y + y);
-                    self.predict_inter(plane, at, pred, (cand.0 + r, cand.1 + c))?;
+                    self.predict_inter(plane, at, pred, (cand.0 + r, cand.1 + c), local)?;
                 }
             }
+            // An OBMC block is at least 8x8, so pred is the whole plane block.
+            if self.motion_mode == OBMC {
+                self.overlapped_mc(plane, pred)?;
+            }
         }
+        Ok(())
+    }
+
+    /// Spec 7.11.3.9 overlapped motion compensation process for plane `plane` of this block,
+    /// whose `w x h` prediction is in `CurrFrame`: the predictions with the first motion vector
+    /// and the filters of up to 4 inter blocks above (when the plane block is at least
+    /// `BLOCK_8X8`) and then up to 4 on the left are blended into it. The neighbours are read in
+    /// the coordinates of this state ([`Self::predict_overlap`] takes the frame position).
+    ///
+    /// # Errors
+    /// As [`Self::predict_overlap`].
+    fn overlapped_mc(&mut self, plane: usize, (w, h): (usize, usize)) -> Result<(), Error> {
+        let (sub_x, sub_y) = if plane > 0 {
+            (self.fs.subsampling_x, self.fs.subsampling_y)
+        } else {
+            (0, 0)
+        };
+        let (row, col, size) = (self.mi_row, self.mi_col, self.mi_size);
+        if self.avail_u && SUBSAMPLED_SIZE[size][sub_x][sub_y] >= BLOCK_8X8 {
+            let end = (col + NUM_4X4_BLOCKS_WIDE[size]).min(self.fs.mi_cols);
+            let (mut x4, mut count) = (col, 0);
+            while count < MI_WIDTH_LOG2[size].min(4) && x4 < end {
+                let cand = (row - 1, x4 | 1);
+                let idx = self.mi_idx(cand.0, cand.1);
+                let cand_sz = self.fs.mi_sizes.get(idx).copied().unwrap_or(0);
+                let step4 = NUM_4X4_BLOCKS_WIDE[usize::from(cand_sz)].clamp(2, 16);
+                if self.fs.ref_frame(idx, 0) > INTRA_FRAME as i8 {
+                    count += 1;
+                    let pred_w = w.min((step4 * MI_SIZE) >> sub_x);
+                    let pred_h = (h >> 1).min(32 >> sub_y);
+                    self.predict_overlap(plane, cand, (x4, row), (pred_w, pred_h), false)?;
+                }
+                x4 += step4;
+            }
+        }
+        if self.avail_l {
+            let end = (row + NUM_4X4_BLOCKS_HIGH[size]).min(self.fs.mi_rows);
+            let (mut y4, mut count) = (row, 0);
+            while count < MI_HEIGHT_LOG2[size].min(4) && y4 < end {
+                let cand = (y4 | 1, col - 1);
+                let idx = self.mi_idx(cand.0, cand.1);
+                let cand_sz = self.fs.mi_sizes.get(idx).copied().unwrap_or(0);
+                let step4 = NUM_4X4_BLOCKS_HIGH[usize::from(cand_sz)].clamp(2, 16);
+                if self.fs.ref_frame(idx, 0) > INTRA_FRAME as i8 {
+                    count += 1;
+                    let pred_w = (w >> 1).min(32 >> sub_x);
+                    let pred_h = h.min((step4 * MI_SIZE) >> sub_y);
+                    self.predict_overlap(plane, cand, (col, y4), (pred_w, pred_h), true)?;
+                }
+                y4 += step4;
+            }
+        }
+        Ok(())
+    }
+
+    /// `predict_overlap( )` of spec 7.11.3.9: the `w x h` region of plane `plane` at mode info
+    /// `(x4, y4)` (in the coordinates of this state) is predicted with the first motion vector,
+    /// the reference and the filters of the neighbour at `cand`, through `Clip1`, then
+    /// blended into `CurrFrame` (7.11.3.10) with `get_obmc_mask( )` by row, or by column for the
+    /// `left` neighbour. The scaling (7.11.3.3) takes the region's position in the frame.
+    ///
+    /// # Errors
+    /// `Invalid` for a reference without the plane, or a tile decoder without the prediction
+    /// scratch.
+    fn predict_overlap(
+        &mut self,
+        plane: usize,
+        (cand_row, cand_col): (usize, usize),
+        (x4, y4): (usize, usize),
+        (w, h): (usize, usize),
+        left: bool,
+    ) -> Result<(), Error> {
+        let missing = Error::Invalid("inter prediction without its reference or scratch");
+        if w == 0 || h == 0 {
+            return Ok(());
+        }
+        let idx = self.mi_idx(cand_row, cand_col);
+        let fs = &*self.fs;
+        let (sub_x, sub_y) = if plane > 0 {
+            (fs.subsampling_x, fs.subsampling_y)
+        } else {
+            (0, 0)
+        };
+        let mv = fs.mvs.get(idx).map_or([0; 2], |m| m[0]);
+        let filter = fs.interp_filters.get(idx).copied().unwrap_or_default();
+        let r = fs.ref_frame(idx, 0);
+        let (src, ref_size) = reference(fs, r, plane).ok_or(missing)?;
+        let (x, y) = ((x4 * MI_SIZE) >> sub_x, (y4 * MI_SIZE) >> sub_y);
+        let pos_x = x + ((fs.mi_col0 * MI_SIZE) >> sub_x);
+        let pos_y = y + ((fs.mi_row0 * MI_SIZE) >> sub_y);
+        let frame_size = (self.fh.frame_width, self.fh.frame_height);
+        let pos = mc::scale_mv((pos_x, pos_y), mv, (sub_x, sub_y), ref_size, frame_size);
+        let bit_depth = u32::from(fs.bit_depth);
+        let round = mc::rounding(bit_depth, false);
+        let (p, rest) = self
+            .pred_scratch
+            .split_at_mut_checked(PRED_LEN)
+            .ok_or(missing)?;
+        let (_, rest) = rest.split_at_mut_checked(PRED_LEN).ok_or(missing)?;
+        let (mask, tmp) = rest.split_at_mut_checked(PRED_LEN).ok_or(missing)?;
+        mc::block_inter_prediction(&src, pos, (w, h), filter, round, p, tmp);
+        // The mask blend of an inter-intra block is the blend of 7.11.3.10, with Clip1, given the
+        // weights as a w x h mask.
+        let weights = mc::obmc_mask(if left { w } else { h });
+        for (i, row) in mask.chunks_exact_mut(w).take(h).enumerate() {
+            for (j, m) in row.iter_mut().enumerate() {
+                let k = if left { j } else { i };
+                *m = weights.get(k).map_or(64, |&v| i32::from(v));
+            }
+        }
+        let m = mc::Mask {
+            m: mask,
+            stride: w,
+            sub: (0, 0),
+        };
+        let dst = self.fs.curr_frame.get_mut(plane).ok_or(missing)?;
+        mc::mask_blend_intra(&mut dst.px, dst.stride, (x, y), (w, h), p, &m, bit_depth);
         Ok(())
     }
 
@@ -309,14 +425,16 @@ impl TileDecoder<'_> {
         );
     }
 
-    /// Spec 7.11.3.1 inter prediction process without warp and OBMC,
-    /// `predict_inter( plane, x, y, w, h, candRow, candCol )`: the `w x h` block at `(x, y)` of
-    /// plane `plane` of this state's `CurrFrame`, from one reference or from two with the
-    /// compound average, the distance weights (7.11.3.15) or a mask (wedge 7.11.3.11, difference
-    /// weight 7.11.3.12), or from one reference blended into the intra prediction of an
+    /// Spec 7.11.3.1 inter prediction process without OBMC (which `compute_prediction( )` runs
+    /// after it), `predict_inter( plane, x, y, w, h, candRow, candCol )`: the `w x h` block at
+    /// `(x, y)` of plane `plane` of this state's `CurrFrame`, from one reference or from two with
+    /// the compound average, the distance weights (7.11.3.15) or a mask (wedge 7.11.3.11,
+    /// difference weight 7.11.3.12), or from one reference blended into the intra prediction of an
     /// inter-intra block (7.11.3.13), each mask through the mask blend (7.11.3.14). Intra block
     /// copy predicts from `CurrFrame` itself (`refIdx` -1) with the bilinear filter, the blocks of
-    /// an inter frame from `FrameState::refs`.
+    /// an inter frame from `FrameState::refs`. Each reference's prediction is the block warp
+    /// (7.11.3.5) where `useWarp` is not 0 ([`warp_model`], `local` being the block's
+    /// `LocalWarpParams` when `LocalValid` is 1), else the block inter prediction (7.11.3.4).
     ///
     /// The wedge and difference weight masks are made for the luma plane only and kept in the
     /// scratch for the chroma planes, which `compute_prediction( )` predicts after it.
@@ -330,6 +448,7 @@ impl TileDecoder<'_> {
         (x, y): (usize, usize),
         (w, h): (usize, usize),
         (cand_row, cand_col): (usize, usize),
+        local: Option<[i32; 6]>,
     ) -> Result<(), Error> {
         let missing = Error::Invalid("inter prediction without its reference or scratch");
         let idx = self.mi_idx(cand_row, cand_col);
@@ -390,8 +509,13 @@ impl TileDecoder<'_> {
             } else {
                 reference(fs, r, plane).ok_or(missing)?
             };
-            let pos = mc::scale_mv((pos_x, pos_y), mv, (sub_x, sub_y), ref_size, frame_size);
-            mc::block_inter_prediction(&src, pos, (w, h), filter, round, pred, tmp);
+            let sub = (sub_x, sub_y);
+            if let Some(params) = warp_model(self.fh, local, r, self.y_mode, (w, h)) {
+                block_warp(&src, &params, (pos_x, pos_y), sub, (w, h), round, pred);
+            } else {
+                let pos = mc::scale_mv((pos_x, pos_y), mv, sub, ref_size, frame_size);
+                mc::block_inter_prediction(&src, pos, (w, h), filter, round, pred, tmp);
+            }
         }
         let n = w * h;
         let (p0, p1) = (p0.get_mut(..n).ok_or(missing)?, p1.get(..n).ok_or(missing)?);
@@ -437,6 +561,39 @@ impl TileDecoder<'_> {
     }
 }
 
+/// The warp model of `useWarp` (spec 7.11.3.1) for a `w x h` plane block predicted from the
+/// reference `r` by a block with `YMode` equal to `y_mode`: `local` (`LocalWarpParams`, given
+/// only for a `LOCALWARP` block whose `LocalValid` is 1), else `gm_params[ r ]` for a `GLOBALMV`
+/// or `GLOBAL_GLOBALMV` block with a model above `TRANSLATION` on an unscaled reference whose
+/// `globalValid` (the shear check) is 1; `None` when `useWarp` is 0, always when `w` or `h` is
+/// below 8 or with `force_integer_mv`.
+fn warp_model(
+    fh: &FrameHeader,
+    local: Option<[i32; 6]>,
+    r: i8,
+    y_mode: usize,
+    (w, h): (usize, usize),
+) -> Option<[i32; 6]> {
+    if w < 8 || h < 8 || fh.force_integer_mv {
+        return None;
+    }
+    if local.is_some() {
+        return local;
+    }
+    let r = usize::try_from(r).ok()?;
+    let params = fh.gm_params.get(r)?;
+    let global = y_mode == GLOBALMV || y_mode == GLOBAL_GLOBALMV;
+    if global
+        && *fh.gm_type.get(r)? > TRANSLATION
+        && !*fh.ref_scaled.get(r)?
+        && setup_shear(params).is_some()
+    {
+        Some(*params)
+    } else {
+        None
+    }
+}
+
 /// Plane `plane` of the reference `r` (`LAST_FRAME` to `ALTREF_FRAME`) of the frame that `fs`
 /// decodes, as 7.11.3.4 reads it, with the reference's `( RefUpscaledWidth, RefFrameHeight )`.
 /// The stored planes are the reference's `LrFrame`, exactly that size, so `lastX` and `lastY`
@@ -464,6 +621,8 @@ mod tests {
     use crate::cdf::CdfContext;
     use crate::enc::symbol::SymbolEncoder;
     use crate::frame::FrameState;
+    #[cfg(feature = "unstable-inter")]
+    use crate::frame::{Plane, RefFrame, Saved};
     use crate::header::{FrameHeader, Starts, TileInfo};
     use crate::ledger::Ledger;
     use crate::seq::SequenceHeader;
@@ -515,5 +674,131 @@ mod tests {
         assert_eq!(intrabc_row_mv(0), Ok([16376, 0]));
         let bad = Err(Error::Invalid("motion vector out of range"));
         assert_eq!(intrabc_row_mv(1), bad);
+    }
+
+    /// `Mv[ 0 ]` of the block of [`predict_at`].
+    #[cfg(feature = "unstable-inter")]
+    const MV: [i16; 2] = [8, 16];
+
+    /// Writes an inter block of `size` at the frame's mode info (`row`, `col`) into `fs`, whose
+    /// origin is (`mi_row0`, `mi_col0`): `LAST_FRAME` with `mv` and the filters `EIGHTTAP`
+    /// (vertical) and `EIGHTTAP_SHARP` (horizontal).
+    #[cfg(feature = "unstable-inter")]
+    fn put(fs: &mut FrameState, (row, col): (usize, usize), size: usize, mv: [i16; 2]) {
+        let (row, col) = (row - fs.mi_row0, col - fs.mi_col0);
+        for r in row..row + NUM_4X4_BLOCKS_HIGH[size] {
+            for c in col..col + NUM_4X4_BLOCKS_WIDE[size] {
+                let i = r * fs.mi_cols + c;
+                fs.mi_sizes[i] = size as u8;
+                fs.is_inters[i] = true;
+                fs.ref_frames0[i] = LAST_FRAME as i8;
+                fs.ref_frames1[i] = NONE;
+                fs.mvs[i] = [mv, [0; 2]];
+                fs.interp_filters[i] = [EIGHTTAP, EIGHTTAP_SHARP];
+            }
+        }
+    }
+
+    /// `compute_prediction( )` of the 16x16 block at the frame's mode info (24, 24), `LAST_FRAME`
+    /// with [`MV`], in a 128x128 inter frame of 2 x 2 tiles whose `LAST_FRAME` has a rotation
+    /// and zoom that passes the shear check. The block is decoded on the frame state (in tile
+    /// (1, 1)), or with `tile` on the state of tile (1, 1), whose origin is (16, 16). Its inter
+    /// neighbours, with vectors close to [`MV`]: 16x16 above left, above and above right, two
+    /// 8x8 on the left. Returns the predicted samples (luma, then each chroma plane, row by row)
+    /// and the `LocalWarpParams` the block found.
+    #[cfg(feature = "unstable-inter")]
+    fn predict_at(tile: bool, motion_mode: usize, y_mode: usize) -> (Vec<u16>, Option<[i32; 6]>) {
+        let mut h = FrameHeader {
+            frame_width: 128,
+            frame_height: 128,
+            upscaled_width: 128,
+            mi_rows: 32,
+            mi_cols: 32,
+            tile_info: TileInfo {
+                tile_cols: 2,
+                tile_rows: 2,
+                mi_col_starts: Starts::of(&[0, 16, 32]),
+                mi_row_starts: Starts::of(&[0, 16, 32]),
+                ..Default::default()
+            },
+            ..FrameHeader::default()
+        };
+        h.gm_type[LAST_FRAME] = ROTZOOM;
+        h.gm_params[LAST_FRAME] = [1000, -2000, 65536 + 300, -200, 200, 65536 + 300];
+        let seq = SequenceHeader::parse(&crate::seq::tests::still_sequence_header(), 0).unwrap();
+        let ledger = Arc::new(Ledger::default());
+        ledger.reset(64 << 20, 0).unwrap();
+        let mut fs = if tile {
+            FrameState::new_tile(&h, &seq, &ledger, 1, 1).unwrap()
+        } else {
+            FrameState::new(&h, &seq, &ledger).unwrap()
+        };
+        // A reference whose samples differ from one position to the next, also 64 apart.
+        let planes = (0..3)
+            .map(|p| {
+                let n = if p == 0 { 128 } else { 64 };
+                let mut plane = Plane::new(n, n, &ledger).unwrap();
+                for (i, v) in plane.px.iter_mut().enumerate() {
+                    let (x, y) = (i % n, i / n);
+                    *v = ((x * 3 + y * 5 + x * y / 8 + p * 50) % 256) as u16;
+                }
+                plane
+            })
+            .collect();
+        let last = Arc::new(RefFrame {
+            planes,
+            saved: Saved::default(),
+        });
+        fs.refs = std::array::from_fn(|_| Some(last.clone()));
+        put(&mut fs, (20, 20), BLOCK_16X16, [8, 20]);
+        put(&mut fs, (20, 24), BLOCK_16X16, [10, 14]);
+        put(&mut fs, (20, 28), BLOCK_16X16, [4, 16]);
+        put(&mut fs, (24, 22), BLOCK_8X8, [6, 18]);
+        put(&mut fs, (26, 22), BLOCK_8X8, [12, 12]);
+        put(&mut fs, (24, 24), BLOCK_16X16, MV);
+        let (row0, col0) = (fs.mi_row0, fs.mi_col0);
+        let frame_cdf = CdfContext::new_boxed();
+        let data = [0u8; 8];
+        let at = usize::from(!tile);
+        let mut td = TileDecoder::new(&data, at, at, &frame_cdf, &mut fs, &h, &seq).unwrap();
+        (td.mi_row, td.mi_col, td.mi_size) = (24 - row0, 24 - col0, BLOCK_16X16);
+        (td.has_chroma, td.is_inter) = (true, true);
+        (td.avail_u, td.avail_l) = (true, true);
+        (td.avail_u_chroma, td.avail_l_chroma) = (true, true);
+        td.ref_frame = [LAST_FRAME as i8, NONE];
+        td.mv = [MV, [0; 2]];
+        (td.motion_mode, td.y_mode) = (motion_mode, y_mode);
+        td.compound_type = COMPOUND_AVERAGE;
+        let local = td.local_warp_params();
+        td.compute_prediction().unwrap();
+        let mut samples = Vec::new();
+        for (p, plane) in td.fs.curr_frame.iter().enumerate() {
+            let s = usize::from(p > 0);
+            let (x, y, n) = ((96 - 4 * col0) >> s, (96 - 4 * row0) >> s, 16 >> s);
+            for r in y..y + n {
+                samples.extend_from_slice(&plane.px[r * plane.stride + x..][..n]);
+            }
+        }
+        (samples, local)
+    }
+
+    /// Tile origin test of step 7 (docs/inter-decode.md, section 4): a block with OBMC, local
+    /// warp or global warp predicts the same samples on the state of a tile at (16, 16) as on
+    /// the frame state. The OBMC neighbours are read in the tile's coordinates and predicted at
+    /// their frame position; the warp samples, the warp estimation and the block warp take frame
+    /// positions. Each tool changes the prediction of the block's translation alone.
+    #[cfg(feature = "unstable-inter")]
+    #[test]
+    fn obmc_and_warp_predict_the_same_at_a_tile_origin() {
+        let (plain, none) = predict_at(false, SIMPLE, NEWMV);
+        assert_eq!((plain.len(), none), (16 * 16 + 2 * 8 * 8, None));
+        assert_eq!((plain.clone(), none), predict_at(true, SIMPLE, NEWMV));
+        for (motion_mode, y_mode) in [(OBMC, NEWMV), (LOCALWARP, NEWMV), (SIMPLE, GLOBALMV)] {
+            let in_frame = predict_at(false, motion_mode, y_mode);
+            let in_tile = predict_at(true, motion_mode, y_mode);
+            assert_eq!(in_frame, in_tile, "{motion_mode} {y_mode}");
+            assert_ne!(in_frame.0, plain, "{motion_mode} {y_mode}");
+            assert_eq!(in_frame.1.is_some(), motion_mode == LOCALWARP);
+        }
     }
 }
