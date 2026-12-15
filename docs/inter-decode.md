@@ -868,10 +868,12 @@ As built (step 7b). Inter decode is on by default:
 - Batch estimate. `frame_estimate` counts a frame's saved CDFs and, with a new segment map, the
   map; an inter frame decodes alone, so its MV field is left out
   (`batch_estimate_counts_saved_cdfs_and_segment_maps`).
-- Refused frames. A frame that fails after its header (tile group error, `AllocLimit`, cancel)
-  leaves the slots it refreshes invalid in `RefState` (`Decoder::invalidate_refs`): in the loop
-  where its decode or its tile group fails (`finish_frame`, `decode_obus`), in a batch where its
-  queueing or its decode fails (`queue_frame`, `job_failed`, `batch_failed`). Only `RefState`
+- Refused frames. A frame that fails after its header (tile group error, `AllocLimit`, cancel,
+  a refused inter frame of profile 1 or 2, `WidthLimit`, `HeightLimit`, `PixelLimit`) leaves
+  the slots it refreshes invalid in `RefState` (`Decoder::invalidate_refs`): at its header
+  (`frame_header`), in the loop where its decode or its tile group fails (`finish_frame`,
+  `decode_obus`), in a batch where its queueing or its decode fails (`queue_frame`, `job_failed`,
+  `batch_failed`). Only `RefState`
   changes: the slots emptied before the decode stay empty, and a slot that still holds the old
   frame (a failure before the decode) is never read, because every frame header and
   `show_existing_frame` that names it is `Invalid` first. A header reader keeps its slots

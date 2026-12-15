@@ -3907,7 +3907,10 @@ mod tests {
         let td = obu(OBU_TEMPORAL_DELIMITER, &[]);
         let inter = [td, inter_frame(false, 0)].concat();
         let cases: [(Error, fn(&mut Decoder)); 4] = [
-            (Error::InterFrame, |d| d.seq.as_mut().unwrap().seq_profile = 1),
+            (
+                Error::InterFrame,
+                |d| d.seq.as_mut().unwrap().seq_profile = 1,
+            ),
             (Error::WidthLimit, |d| d.limits.max_width = 127),
             (Error::HeightLimit, |d| d.limits.max_height = 63),
             (Error::PixelLimit, |d| d.limits.max_pixels = 128 * 64 - 1),
@@ -3926,7 +3929,11 @@ mod tests {
                 let r = d.decode_temporal_units(&[inter.as_slice()], Format::Section5, &cancel());
                 assert_eq!(r, Err(want), "{what}");
                 let valid = |i: usize| d.refs.slots[i].ref_valid;
-                assert_eq!((valid(0), valid(1), valid(2)), (true, false, true), "{what}");
+                assert_eq!(
+                    (valid(0), valid(1), valid(2)),
+                    (true, false, true),
+                    "{what}"
+                );
             }
         }
     }
@@ -3965,14 +3972,22 @@ mod tests {
                 .unwrap()
                 .unwrap();
             d.handle_obu(&next, o, &cancel()).unwrap();
-            assert_eq!((d.jobs.len(), d.pending.is_some()), (1, true), "{threads} threads");
+            assert_eq!(
+                (d.jobs.len(), d.pending.is_some()),
+                (1, true),
+                "{threads} threads"
+            );
             let stop = AtomicBool::new(true);
             let r = d.flush(&[whole.as_slice()], &stop, &mut Batch::default());
             assert_eq!(r, Err(Error::Cancelled), "{threads} threads");
             d.refuse_pending();
             d.batching = false;
             let valid = |i: usize| d.refs.slots[i].ref_valid;
-            assert_eq!((valid(0), valid(1), valid(2)), (true, false, true), "{threads} threads");
+            assert_eq!(
+                (valid(0), valid(1), valid(2)),
+                (true, false, true),
+                "{threads} threads"
+            );
         }
     }
 
