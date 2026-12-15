@@ -506,7 +506,9 @@ pub(crate) fn frame_header(w: &mut BitWriter, s: &SeqParams, f: &FrameParams) ->
     }
     if let Some((_, idx)) = f.inter {
         if s.still_picture {
-            return Err(Error::InvalidInput("inter frame needs the full sequence header"));
+            return Err(Error::InvalidInput(
+                "inter frame needs the full sequence header",
+            ));
         }
         if idx.iter().any(|&i| usize::from(i) >= NUM_REF_FRAMES) {
             return Err(Error::InvalidInput("ref_frame_idx out of range"));
@@ -552,8 +554,8 @@ pub(crate) fn frame_header(w: &mut BitWriter, s: &SeqParams, f: &FrameParams) ->
         w.f(1, 0); // allow_high_precision_mv
         w.f(1, 0); // is_filter_switchable
         w.f(2, u64::from(EIGHTTAP)); // interpolation_filter
-        w.f(1, 0); // is_motion_mode_switchable
         // use_ref_frame_mvs is not coded: enable_ref_frame_mvs is 0.
+        w.f(1, 0); // is_motion_mode_switchable
     } else {
         w.f(1, 0); // render_and_frame_size_different
     }
@@ -1011,7 +1013,10 @@ mod tests {
             order_hints: true,
             ..p
         };
-        assert!(matches!(sequence_header(&still), Err(Error::InvalidInput(_))));
+        assert!(matches!(
+            sequence_header(&still),
+            Err(Error::InvalidInput(_))
+        ));
     }
 
     #[test]

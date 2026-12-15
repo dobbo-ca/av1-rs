@@ -270,7 +270,9 @@ impl VideoEncoder {
         let in_window = |p: &&u64| start.is_none_or(|s| **p > s);
         let recent = self.recent.iter().filter(in_window).count();
         if recent >= timing.max_frames_per_second as usize {
-            return Err(Error::InvalidInput("more than max_frames_per_second frames in 1 s"));
+            return Err(Error::InvalidInput(
+                "more than max_frames_per_second frames in 1 s",
+            ));
         }
         // Frames since the last key frame, this one included, if it is not one.
         let n = self.since_key.map_or(0, |k| k.saturating_add(1));
