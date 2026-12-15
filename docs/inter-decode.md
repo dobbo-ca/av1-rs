@@ -1,7 +1,8 @@
 # Inter frame decoding: design and plan
 
-Status: design note. Steps 1 to 6 are implemented (what steps 2 to 6 keep for inter frames only
-with the hidden feature `unstable-inter`); the later steps are not. Section numbers are those of the
+Status: design note. Steps 1 to 6 and step 7a (OBMC and warp, "As built (step 7a)") are
+implemented (what they keep for inter frames only with the hidden feature `unstable-inter`); the
+later steps are not. Section numbers are those of the
 AV1 Bitstream & Decoding Process Specification (https://aomediacodec.github.io/av1-spec/).
 
 Goal: decode every inter stream of profile 0 (Main: 8- and 10-bit 4:2:0, and monochrome, which
@@ -365,8 +366,8 @@ the position its samples are written to in the tile's planes are separate argume
 - OBMC (7.11.3.9, 7.11.3.10): predictions from the above and left neighbours' first MVs with
   their filters, blended with the overlap masks.
 - Warp (7.11.3.5 to 7.11.3.8): warp estimation from the 7.10.4 samples (`LocalValid`), setup
-  shear, resolve divisor, block warp per 8x8. `src/consts.rs:220-224` has only the sizes of the
-  divisor table, so `Div_Lut[ 257 ]` and `Warped_Filters[ 193 ][ 8 ]` are transcribed too.
+  shear, resolve divisor, block warp per 8x8. `src/consts.rs` had only the sizes of the divisor
+  table (`DIV_LUT_*`), so `Div_Lut[ 257 ]` and `Warped_Filters[ 193 ][ 8 ]` are transcribed too.
   `useWarp` follows 7.11.3.1 for each plane block: 0 when `w < 8`, `h < 8` or `force_integer_mv`
   is 1; else local when `motion_mode` is `LOCALWARP` and `LocalValid` is 1 (after the shear
   check); else global when the mode is `GLOBALMV` or `GLOBAL_GLOBALMV`, the model is above
@@ -789,6 +790,50 @@ before the feature goes, each with its test:
   error, `AllocLimit` or cancel), each slot it refreshes is invalid; a later frame or a
   `show_existing_frame` that names such a slot gets `Invalid`, never a panic or the slot's old
   data, in the loop and in a batch.
+
+As built (step 7a). Step 7 is done in two parts. Step 7a adds OBMC and warp behind
+`unstable-inter`, with the whole-stream pixel gate on profile 0. Step 7b turns inter on by default,
+removes the feature and `inter-frames.txt`, and closes the two limits above. Step 7a's work:
+- Warp. `src/warp.rs` holds 7.11.3.5 to 7.11.3.8 as free functions. `Div_Lut` and
+  `Warped_Filters` are in `src/consts.rs`. Block warp is one call per plane block. It walks the
+  8x8 parts and keeps its 15x8 intermediate on the stack, so it allocates nothing. The products
+  of setup shear and warp estimation are `i128`, so no clamp in them can overflow. Warp estimation
+  gives `None` (`LocalValid` 0) for a sample offset of `2^14` or more in 1/8 sample. 7.10.4 never
+  gives one, so this bound only keeps the sums in range.
+- `useWarp`. `intrabc::warp_model` applies the rules of 7.11.3.1 for each plane block, so a
+  4x4 chroma block of an 8x8 luma block, or the sub8x8 chroma parts, predict without warp.
+  `globalValid` is `setup_shear( gm_params[ ref ] )`. `LocalWarpParams` are computed again in
+  `compute_prediction`, not kept from `read_motion_mode( )`. The 7.10.4 samples come from the
+  neighbours only, which have not changed in between, so no per-block state is added.
+  `LocalValid` is the warp estimation's result and the shear check together.
+- Tile origin. Warp estimation and the block warp source position get the block's position in
+  the frame (`mi_row0`, `mi_col0` added), as 3.11 asks. The samples of 7.10.4 are already in
+  the frame.
+- OBMC. `overlapped_mc` runs after each plane's `predict_inter` loop, as 7.11.3.1 orders it.
+  Each neighbour's prediction goes into `p0` of the prediction scratch. Its
+  `Mask` is filled with the overlap weights of that strip. The 7.11.3.10 blend is
+  `mc::mask_blend_intra`, because `Round2( m * cur + ( 64 - m ) * obmc, 6 )` is the same formula.
+  The scratch does not grow and the ledger is unchanged. The neighbour's rounding is that of a
+  single prediction (`isCompound` 0).
+- Refusal and syntax pass. `inter::LATER_STEPS`, `needs_later_step`, `predict_mid_grey`, the
+  oracle's `--syntax`, `Decoder::set_syntax_pass` and `RefSnapshot::syntax_pass` are removed.
+  Every block is now predicted, so the syntax pass is the `--null` decode of every frame.
+- Census. `globalwarp` is now exact: `useWarp` 2 for luma, `globalValid` included. `localwarp`
+  is still `motion_mode` `LOCALWARP` without `LocalValid`, which only the prediction computes.
+  `inter-frames.txt` stays for the record. No gate reads it until step 7b removes it.
+- `mod warp` is built without the feature too. Setup shear and block warp are on the shared
+  `predict_inter` path, and only warp estimation is unused there.
+- Gate. The pixel pass decodes each of the 381 profile 0 streams and items of
+  `stream-counts.txt` whole, with no `--limit`. Every output frame is compared against `.md5`
+  (monochrome against aomdec and dav1d only), aomdec and dav1d, and `svc-L2*` as before. The
+  floors are 381 streams and items, 1962 coded frames (census lines) and 1887 output frames, and
+  `--threads 1` must equal default threads (docs/parity.md).
+- Tests. `mc::obmc_masks_and_blend` covers the masks and the blend.
+  `intrabc::obmc_and_warp_predict_the_same_at_a_tile_origin` checks OBMC, local warp and global
+  warp against each other in the first tile and a non-first tile, and each against plain
+  translation. `inter_tiles_decode_the_same_for_every_thread_count` gains a `ROTZOOM` global
+  model and asserts that OBMC, local warp and global warp blocks occur. Part A has its own unit
+  tests for each warp process.
 
 **Step 8. SIMD motion compensation.**
 Scope: section 3.12; `av1::fuzzing::mc` and the `simd_mc` target; `docs/fuzzing.md`,
