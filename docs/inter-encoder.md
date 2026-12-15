@@ -68,7 +68,8 @@ profile 1 and 2 inter, and anything the caller does to the metadata payloads.
      (77,856,768) to 4.1 (155,713,536); a unit with three decoded frames (the mini-GOP of 4)
      needs 186,624,000, above 4.1. A caller capped at a level that the low-delay shape fits would
      see `LevelLimit`.
-   It is the first follow-up once those exist (section 8).
+   It is the first follow-up once those exist (section 8), and it is kept only if it pays by
+   the keep rule of the measured tools (step 10).
 3. **All intra.** What the caller has today; it is the fallback and stays available
    (`key_interval` 1).
 
@@ -346,10 +347,10 @@ Per block, in the partition search that exists today (`src/enc/partition.rs`), w
   so at `Slow` the 4xN and Nx4 blocks are single reference.
 - **Intra.** Today's luma and chroma search, as a candidate beside the inter modes.
 - **Residual.** For each inter candidate, `skip` (no residual; for inter blocks the deblocking
-  then skips the inner transform edges) against coding the residual. Until step 8 the transform
+  then skips the inner transform edges) against coding the residual. Until step 9 the transform
   is the largest the block allows (`txfm_split` 0) with `DCT_DCT`; with `reduced_tx_set` 0 a
   non-skip inter block up to 32x32 still codes `inter_tx_type`, so the writer codes the `DCT_DCT`
-  index with the inter set CDFs wherever `get_tx_set` gives a set above 0. Step 8 adds the split
+  index with the inter set CDFs wherever `get_tx_set` gives a set above 0. Step 9 adds the split
   search to depth 2 and the other inter transform types, which need the forward flipADST (an ADST
   of the reversed input) and identity 32 that `src/enc/fdct.rs` lacks.
 - **Early exits (search only, never the format).** A candidate whose prediction SSE per sample is
@@ -454,8 +455,8 @@ floors from its first green run.
 | 5 | Motion search (pre-pass, integer, sub-pixel), speeds, early exits | 4 |
 | 6 | Four references (LAST, LAST2, LAST3, GOLDEN), refresh pattern | 3 |
 | 7 | Average compound and skip mode | 5 |
-| 8 | Inter transform split and transform types (flipADST, identity 32 forward) | 5 |
-| 9 | Rate cap and `RateCap` | 3 |
+| 8 | Rate cap and `RateCap` | 3 |
+| 9 | Inter transform split and transform types (flipADST, identity 32 forward) | 5 |
 | 10 | Measured tools: CDF inheritance, `use_ref_frame_mvs`, switchable filter, 1/8-sample MV | 7 |
 | 11 | Tuning (qindex offsets, exits, tiles), fuzz target, feature removed, docs | 4 |
 
@@ -504,7 +505,7 @@ Must pass: `enc-oracle` with the `v-` floor; the count A/B (new encoder callers 
 Scope: section 4.4 for one reference: `NEARESTMV`, `NEARMV` with DRL, `GLOBALMV`, `NEWMV`;
 `write_mv`; intra blocks in inter frames; inter residual with the largest transform and
 `DCT_DCT`, written as the `DCT_DCT` index of `inter_tx_type` with the inter set CDFs where the
-set is above 0 (step 8 adds the other types); `skip` decided by RD; mode decision of 4.6 on LAST;
+set is above 0 (step 9 adds the other types); `skip` decided by RD; mode decision of 4.6 on LAST;
 motion search as a +-16 integer full search without sub-pixel steps (step 5 replaces it); block
 records with inter fields; MV and mode cost tables. `key_interval` no longer forced.
 Files: `src/enc/{tile,mode,partition,blocks,cost,video}.rs`, `src/enc/inter.rs` (new: inter
@@ -526,7 +527,8 @@ Files: `examples/encq.rs`, `examples/encbench.rs`, `tests/parity/enc-quality.sh`
 `docs/parity.md`, `docs/benchmarks.md`.
 Tests: the clip builder gives the same frames on every run (hash of the first clip).
 Must pass: `enc-oracle`; the video quality gate (section 6.1) at the default; the bench numbers
-and the job time in the PR.
+(minutes of encode per minute of 1080p30 10-bit video at 1 and 4 threads, section 6.2) and the
+job time in the PR.
 
 **Step 5. Motion search and speeds.**
 Scope: section 4.5 (pre-pass, seeds, diamond, half and quarter sample by SATD of the decoder's
@@ -556,16 +558,7 @@ Tests: a cross-fade sequence chooses compound; skip mode blocks on static conten
 Must pass: `enc-oracle` (compound and skip mode streams added); quality gate; the count A/B
 (`mc::compound` and the compound contexts get encoder callers); bytes in the PR.
 
-**Step 8. Inter transforms.**
-Scope: `txfm_split` search to depth 2 for inter blocks; the other inter transform types of
-`get_tx_set` with `is_inter`; forward flipADST 4..16 and identity 32 in `src/enc/fdct.rs` and
-their SIMD tier in `simd::ftx` where it exists.
-Files: `src/enc/{txfm,fdct,coefw}.rs`, `src/simd/ftx/*`, `tests/encode.rs`.
-Tests: forward against inverse for each new type and size; the `simd::ftx` tiers equal to the
-scalar one.
-Must pass: `enc-oracle` (streams at every speed); quality gate; bytes and time in the PR.
-
-**Step 9. Rate cap.**
+**Step 8. Rate cap.**
 Scope: section 4.10 and the `RateCap` error variant (unconditional, with its class in
 `src/error.rs` and the facts in `src/facts.rs`; the minor version bump of section 3).
 Files: `src/enc/video.rs`, `src/error.rs`, `src/facts.rs`, `Cargo.toml`, `tests/encode.rs`.
@@ -573,6 +566,21 @@ Tests: an independent window checker in the test over the returned units; a nois
 quality 100 with a small cap lowers the quality or returns `RateCap`, and after `RateCap` the
 next call codes as if the failed frame was never tried.
 Must pass: `enc-oracle`; quality gate (no cap in it, so unchanged).
+
+**First ship point.** Steps 1 to 8. The rate cap is in it because the caller needs the cap for
+level conformance before any copy is used. The API stays behind `unstable-video` until step 11,
+but from here every stream passes the `enc-oracle` and quality gates and conforms to its level,
+so a caller that builds with the feature may use the streams. Steps 9 to 11 improve bytes and
+speed.
+
+**Step 9. Inter transforms.**
+Scope: `txfm_split` search to depth 2 for inter blocks; the other inter transform types of
+`get_tx_set` with `is_inter`; forward flipADST 4..16 and identity 32 in `src/enc/fdct.rs` and
+their SIMD tier in `simd::ftx` where it exists.
+Files: `src/enc/{txfm,fdct,coefw}.rs`, `src/simd/ftx/*`, `tests/encode.rs`.
+Tests: forward against inverse for each new type and size; the `simd::ftx` tiers equal to the
+scalar one.
+Must pass: `enc-oracle` (streams at every speed); quality gate; bytes and time in the PR.
 
 **Step 10. Measured tools.**
 Scope, each a separate commit kept only if the quality job shows at least 1% fewer bytes at the
@@ -635,12 +643,17 @@ A PR that changes an encoder decision runs the job by dispatch and puts its numb
 
 The caller's cost targets for one minute of 1080p30 10-bit (1800 frames) at `Speed::Default` on
 a GitHub-hosted `ubuntu-24.04` x86_64 runner are 60 minutes at 1 thread and 20 at 4 (interim),
-then 15 and 5 (final). Per frame, key frames included:
+then 15 and 5 (final). The unit is minutes of encode per minute of 1080p30 10-bit video, the
+form of the hevc-rs encoder's speed targets (its `docs/encoder.md` section 11), so the two
+encoders compare on one table. Per frame, key frames included, N minutes is N x 60 / 1800 s:
 
-| Target | 1 thread | 4 threads |
+| Target (min per min of video) | 1 thread | 4 threads |
 |---|---|---|
-| Interim | 2.0 s per frame | 0.67 s per frame |
-| Final | 0.5 s per frame | 0.17 s per frame |
+| Interim | 60 (2.0 s per frame) | 20 (0.67 s per frame) |
+| Final | 15 (0.5 s per frame) | 5 (0.17 s per frame) |
+| Stretch (not a gate) | 10 (0.33 s per frame) | 3 (0.1 s per frame) |
+
+The stretch row is the hevc-rs encoder's final target, reported against, never gated.
 
 For scale (inference): the latest key frame figure, 49.02 s for a 12 MP 8-bit frame at 1 thread
 (`docs/encoder-plan.md:833`), is about 8.5 s for a 1080p frame by area. A key frame every 2 s
@@ -652,8 +665,9 @@ are in the first steps rather than in tuning.
 Measured by a `video` mode of `enc-bench.yml` (`tests/parity/bench.sh enc` with
 `examples/encbench.rs`) from step 4: a 2 s clip (1 key and 59 inter frames) of 1920x1080 10-bit
 4:2:0, a pan with noise over a cached 16-bit photograph, at 1 and 4 threads, on `ubuntu-24.04` and
-`ubuntu-24.04-arm`, the runner CPU recorded. Reported: seconds per key frame, per inter frame, and
-minutes per minute of video (x30), with the bytes, and the bytes of the same clip at one tile
+`ubuntu-24.04-arm`, the runner CPU recorded. Reported: minutes of encode per minute of 1080p30
+10-bit video (the clip's time x 30) at 1 and 4 threads, as in the table above, then seconds per
+key frame and per inter frame, with the bytes, and the bytes of the same clip at one tile
 (section 4.9). Not a failing check, as the intra bench; the PRs of steps 4 to 11 carry its
 numbers. If `Default` misses the interim target at step 11, the order is that of
 `docs/encoder.md` "Priorities": SIMD and search shortcuts that keep the floors first, then the
@@ -718,7 +732,8 @@ Each has the default this plan takes until the evidence says otherwise.
   6 and 7); each would follow step 10's rule (kept only if it pays on the quality job).
 - Hierarchical GOP with a hidden ALTREF, `show_existing_frame`, look-ahead, temporal filtering
   and scene-cut detection: after a hidden-frame budget in `choose_level` and an Annex E decoder
-  model, with look-ahead memory charged at `new` and a `flush` in the API.
+  model, with look-ahead memory charged at `new` and a `flush` in the API. It is the first
+  follow-up to the low-delay shape and is kept only if it pays by step 10's keep rule.
 - Profile 1 and 2 inter (4:4:4, 4:2:2, 12-bit): after the decoder lifts `InterFrame` for them.
 - Loop restoration, segmentation and delta-q (adaptive quantization), quantizer matrices,
   palette and intra block copy for screen content, 128x128 superblocks, superres and resize.
