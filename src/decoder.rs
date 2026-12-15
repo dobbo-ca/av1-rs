@@ -909,13 +909,15 @@ impl Decoder {
         }
         b.stop_unit = Some(job.unit);
         self.spare = None;
+        // A frame still in progress comes after the failed one: a loop never reaches it.
+        self.pending = None;
         e
     }
 
     /// Marks the slots a frame with `h` refreshes invalid (`RefValid` 0) when the frame failed
-    /// after its header (a tile group error, `AllocLimit`, cancel): a later frame header or
-    /// `show_existing_frame` that names one is `Invalid`, never the slot's old frame. dav1d
-    /// empties them too. A probe decodes no tile and keeps the slots.
+    /// after its header (a tile group error, `AllocLimit`, cancel, `InterFrame`): a later frame
+    /// header or `show_existing_frame` that names one is `Invalid`, never the slot's old frame.
+    /// dav1d empties them too. A probe decodes no tile and keeps the slots.
     fn invalidate_refs(&mut self, h: &FrameHeader) {
         if self.probe_only {
             return;
@@ -1284,6 +1286,7 @@ impl Decoder {
         // An inter frame decodes in profile 0 only, the one the parity gates cover
         // (docs/inter-decode.md, section 4); it is refused before any buffer of the frame.
         if !h.frame_is_intra && !self.probe_only && seq.seq_profile != 0 {
+            self.invalidate_refs(&h);
             return Err(Error::InterFrame);
         }
         self.check_limits(&h)?;

@@ -881,8 +881,8 @@ As built (step 7b). Inter decode is on by default:
   item against `stream-counts.txt` (section 4); dav1d runs without `--limit` (with
   `--all-layers` output for a layered input), aomdec and the md5 on the default output, both
   with `--limit` only for profile 1 and 2. The syntax and pixel passes are folded into that one
-  decode. Frame floor 2033 (was 604). The AVIF file floors stay at 133 and 134 until a green run
-  gives the new counts.
+  decode. Frame floor 2033 (was 604). AVIF file floors 138 and 139 (were 133 and 134), from the
+  first green run (49470048395).
 - Fuzz. The work budgets of the `decode`, `frames_threads` and `alloc` targets count every
   frame, as inter frames now decode.
 - Corrections to the text above: the step 7 file list leaves out what the feature touched
