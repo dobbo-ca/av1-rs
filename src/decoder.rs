@@ -3879,9 +3879,7 @@ mod tests {
                 let r = d.decode_temporal_units(&units, Format::Section5, &cancel());
                 // The inter frame failed in its decode, which empties its slot (not in its
                 // output, after its slot update).
-                if r == Err(Error::AllocLimit)
-                    && d.take_frames().len() == 1
-                    && d.store[1].is_none()
+                if r == Err(Error::AllocLimit) && d.take_frames().len() == 1 && d.store[1].is_none()
                 {
                     refused += 1;
                     let what = format!("AllocLimit at {max_alloc}, {threads} threads");
