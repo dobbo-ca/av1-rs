@@ -3289,7 +3289,10 @@ mod tests {
         }
         // Random tile data is mostly valid syntax; this guards against comparing nothing.
         assert!(decoded > 0 && inter > 0 && segmented > 0 && scaled > 0);
-        assert!(obmc > 0 && local > 0 && global > 0, "{obmc} {local} {global}");
+        assert!(
+            obmc > 0 && local > 0 && global > 0,
+            "{obmc} {local} {global}"
+        );
     }
 
     /// The motion field stage (7.9) of a frame without `use_ref_frame_mvs` does nothing: it

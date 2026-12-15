@@ -829,11 +829,12 @@ removes the feature and `inter-frames.txt`, and closes the two limits above. Ste
   floors are 381 streams and items, 1962 coded frames (census lines) and 1887 output frames, and
   `--threads 1` must equal default threads (docs/parity.md).
 - Tests. `mc::obmc_masks_and_blend` covers the masks and the blend.
-  `intrabc::obmc_and_warp_predict_the_same_at_a_tile_origin` checks OBMC, local warp and global
-  warp against each other in the first tile and a non-first tile, and each against plain
-  translation. `inter_tiles_decode_the_same_for_every_thread_count` gains a `ROTZOOM` global
-  model and asserts that OBMC, local warp and global warp blocks occur. Part A has its own unit
-  tests for each warp process.
+  `intrabc::obmc_and_warp_predict_the_same_at_a_tile_origin` checks that OBMC, local warp and
+  global warp predict the same on the frame state and on the state of tile (1, 1) (origin
+  16, 16), and that each differs from plain translation.
+  `inter_tiles_decode_the_same_for_every_thread_count` gains a `ROTZOOM` global model and asserts
+  that OBMC, local warp and global warp blocks occur. `warp::tests` has a unit test for each warp
+  process.
 
 **Step 8. SIMD motion compensation.**
 Scope: section 3.12; `av1::fuzzing::mc` and the `simd_mc` target; `docs/fuzzing.md`,
