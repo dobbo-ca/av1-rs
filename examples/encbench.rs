@@ -374,8 +374,7 @@ mod video {
                 force_key: false,
                 metadata: &[],
             };
-            code(t, &mut e, &frame)
-                .map_err(|m| format!("{path} frame {t}: {m}"))?;
+            code(t, &mut e, &frame).map_err(|m| format!("{path} frame {t}: {m}"))?;
             t += 1;
         }
         Ok((t, clip.fmt))

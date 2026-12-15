@@ -732,12 +732,7 @@ mod tests {
                 px.extend([x, y, (x * 7 + y * 13) % 256].map(|v| v as u16));
             }
         }
-        Rgb {
-            w,
-            h,
-            max: 255,
-            px,
-        }
+        Rgb { w, h, max: 255, px }
     }
 
     /// A stand-in photograph of 192x96 with every sample `v`.
