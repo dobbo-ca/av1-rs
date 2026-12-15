@@ -169,15 +169,20 @@ an inter frame and a branch that decodes inter frames time the same work.
 The 1-thread cells also count the instructions of both builds: `valgrind --tool=callgrind`
 (bookworm's valgrind; the summary prints its version) on `av1-oracle --null --threads 1`, one
 run per input of the fixed subset `tests/parity/bench-count.txt`: 2 streams each of q8, q10 and
-size, the aom copy of allintra, both grain streams, tiles8 and tiles10 (the intra streams), and
-the 8 AVIF files behind avif8 and avifhi, decoded whole by `decode_avif` (the AVIF files). The
-counts run with the default SIMD dispatch of each arch: avx2 on x86_64, NEON on arm64. callgrind
-cannot run AVX-512 code, so on an x86_64 host whose default tier is avx512 the counts run with
-`AV1_SIMD=avx2`, and the summary says so. The summary gives:
+size, the aom copy of allintra, both grain streams, tiles8 and tiles10 (the intra streams), the
+8 AVIF files behind avif8 and avifhi, decoded whole by `decode_avif` (the AVIF files), and 20
+profile 0 streams with inter frames, picked from the corpus like the AVIF files (the inter
+streams, below). Since inter decoding is on, the q8, q10, size and grain streams decode their
+inter frames too (one per q8, q10 and size stream, ten per grain stream); the group keeps the
+name "intra streams" so that its totals compare with earlier runs, and most of its work is
+still intra (allintra, tiles8 and tiles10 are all key frames). The counts run with the default
+SIMD dispatch of each arch: avx2 on x86_64, NEON on arm64. callgrind cannot run AVX-512 code,
+so on an x86_64 host whose default tier is avx512 the counts run with `AV1_SIMD=avx2`, and the
+summary says so. The summary gives:
 
 - a table per class (inputs, base instructions, this, change in % with 3 decimals) with the
-  totals of the intra streams and of the AVIF files;
-- per group (intra, avif), the 25 functions whose self instructions changed most
+  totals of the intra streams, of the AVIF files and of the inter streams;
+- per group (intra, avif, inter), the 25 functions whose self instructions changed most
   (`callgrind_annotate` of both builds, joined by function name): base, this, and the change in
   % of the group's base total.
 
@@ -187,9 +192,35 @@ outputs, so a branch that decodes more (inter decoding switched on) is counted o
 frames. An input that then decodes to a different frame count or error in the two builds (or to
 no frame), a count that fails, and a build with no function rows fail the cell. In A/B mode any
 failure listed in the summary fails the cell. A 1-thread cell takes the callgrind runs on top of
-the bench: the subset decodes in about 1.3 s natively at 1 thread on x86_64 (the class times
-above), so at about 50 times native under callgrind the two builds take about 2 to 4 minutes
-with valgrind's start per input, well inside the 90 minute timeout.
+the bench: the intra streams and AVIF files decode in about 1.3 s natively at 1 thread on x86_64
+(the class times above), the inter streams in an estimated 0.5 to 0.7 s (about 100 coded frames,
+none larger than 352x288; not yet timed), so at about 50 times native under callgrind the two
+builds take about 3 to 6 minutes with valgrind's start per input (20 more inputs), well inside
+the 90 minute timeout.
+
+The inter streams (`inter` in `tests/parity/bench-count.txt`), all libaom vectors, with the
+frames each decodes (coded / output). The tools are those of the inter tool census of the
+parity gate before inter decoding was switched on (the `inter-frames.txt` it kept until
+9150c61): "masks" is a wedge or difference weight compound or inter-intra, "OBMC/warp" is OBMC,
+local or global warp, each seen in the first inter frame unless said otherwise.
+
+| Input | Frames | Covers |
+|---|---|---|
+| `av1-1-b8-05-mv` | 4 / 4 | the libaom MV test vector (large motion vectors); masks, OBMC/warp |
+| `av1-1-b8-06-mfmv` | 4 / 4 | motion field MVs (`use_ref_frame_mvs`); masks, OBMC/warp |
+| `av1-1-b8-22-svc-L1T2` | 8 / 8 | two temporal layers, multi-tile inter frames; masks, OBMC/warp |
+| `av1-1-b8-22-svc-L2T2-2` | 16 / 8 | two spatial layers (scaled reference); masks, OBMC/warp |
+| `av1-1-b8-24-monochrome` | 10 / 10 | luma only; OBMC/warp, masks from the sixth coded frame |
+| `av1-1-b10-24-monochrome` | 10 / 10 | 10-bit, else the same; OBMC/warp in its second inter frame |
+| `av1-1-b8-00-quantizer-{16,31,48}` | 2 / 2 each | 352x288; masks, OBMC/warp at three quantizers |
+| `av1-1-b10-00-quantizer-{16,31,48}` | 2 / 2 each | the same at 10 bit |
+| `av1-1-b8-01-size-{16x16,64x64}` | 2 / 2 each | no mask, OBMC or warp: plain MC on tiny frames |
+| `av1-1-b8-01-size-{18x18,34x34,66x66}` | 2 / 2 each | off the 8 pixel grid; OBMC/warp, no masks |
+| `av1-1-b8-01-size-{200x226,226x200}` | 2 / 2 each | masks, OBMC/warp, non-square |
+| `av1-1-b8-03-sizeup` (`dtd/8-bit/resize/`) | 22 / 20 | scaled references; masks, OBMC/warp |
+
+All are profile 0 and 8-bit unless said so; the corpus has the `.md5` of each but the last
+(dav1d-test-data's IVF copy of a libaom `.mkv` vector, checked against dav1d and aomdec).
 
 The result is the job summary of the `bench` run (`summary.md`). A command that exits non-zero
 is listed in the summary as a warning, and the times of that run mean nothing. The table of the
@@ -201,14 +232,14 @@ Decoder changes that keep the output and are not made for speed (moved or shared
 decoding switched on). Instruction counts decide, times are a check; all of it holds on the
 final head with the parity jobs green.
 
-Counts (callgrind, 1 thread, the fixed subset, in the A/B mode of bench.yml): the class totals
-are at most +0.1% against the base for the intra streams and for the AVIF photo files, on
-x86_64 and arm64; a cell that failed is not a pass; above +0.1%, the per-function table shows
-where the work is; an `#[inline(always)]` needs a count that shows the need. A decoder function
-that new code (the encoder, or the inter path) also calls on a hot path gets one instance per
-caller: a const generic parameter on it and on the functions it calls that were inlined when the
-old caller was the only one, so each instance is compiled as before; forced inlining level by
-level is not used for this.
+Counts (callgrind, 1 thread, the fixed subset, in the A/B mode of bench.yml): the three class
+totals, intra streams, AVIF photo files and inter streams, are each at most +0.1% against the
+base, on x86_64 and arm64; a cell that failed is not a pass; above +0.1%, the per-function table
+shows where the work is; an `#[inline(always)]` needs a count that shows the need. A decoder
+function that new code (the encoder, or the inter path) also calls on a hot path gets one
+instance per caller: a const generic parameter on it and on the functions it calls that were
+inlined when the old caller was the only one, so each instance is compiled as before; forced
+inlining level by level is not used for this.
 
 Times: all streams together below +1% in every cell, and AVIF on arm64 below +1% at 1 and 4
 threads; an arm64 AVIF cell at or above +1% runs once more, and if it is there again the change
