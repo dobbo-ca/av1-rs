@@ -10,6 +10,7 @@ use super::api::{
 };
 use super::bitwriter::write_obu;
 use super::headers::{ORDER_HINT_BITS, SeqParams, av1c, sequence_header};
+use super::motion::{Luma, quarter_size, reduce4};
 use crate::consts::{NUM_REF_FRAMES, OBU_SEQUENCE_HEADER, REFS_PER_FRAME};
 use crate::error::Error;
 use crate::frame::{RefFrame, Saved};
@@ -122,6 +123,9 @@ pub struct VideoEncoder {
     refs: RefState,
     /// The pixel half; the slots that took the same frame share it.
     store: [Option<Arc<RefFrame>>; NUM_REF_FRAMES],
+    /// The luma of the latest frame, `LAST_FRAME` of the next inter frame, reduced to a quarter
+    /// each way (`motion::reduce4`) for the motion search's pre-pass; made at every commit.
+    last_quarter: Vec<u16>,
     /// Frames since the last key frame; `None` before the first frame.
     since_key: Option<u64>,
     /// The `pts` of the frames in the last `timescale` ticks, oldest first; the last frame's is
@@ -188,6 +192,14 @@ impl VideoEncoder {
         recent
             .try_reserve_exact(n)
             .map_err(|_| Error::OutOfMemory)?;
+        // Booked in `stream_charge` (as the quarter-scale planes).
+        let (w, h) = (format.width as usize, format.height as usize);
+        let (_, _, n4) = quarter_size(w, h).ok_or(Error::AllocLimit)?;
+        let mut last_quarter = Vec::new();
+        last_quarter
+            .try_reserve_exact(n4)
+            .map_err(|_| Error::OutOfMemory)?;
+        last_quarter.resize(n4, 0);
         Ok(VideoEncoder {
             format: *format,
             opts: *opts,
@@ -197,6 +209,7 @@ impl VideoEncoder {
             stream_bytes,
             refs: RefState::default(),
             store: Default::default(),
+            last_quarter,
             since_key: None,
             recent,
             #[cfg(test)]
@@ -292,6 +305,7 @@ impl VideoEncoder {
             refs: &self.refs,
             store: &self.store,
             preload: self.stream_bytes,
+            last_quarter: &self.last_quarter,
         };
         let (encoded, out) =
             encode_frame_in(img, &opts, frame.metadata, limits, cancel, hooks, &ctx)?;
@@ -309,6 +323,16 @@ impl VideoEncoder {
             };
             p.width = (fs.upscaled_width + sx) >> sx;
             p.height = (fs.frame_height + sy) >> sy;
+        }
+        // The next inter frame's LAST is this frame (docs/inter-encoder.md 4.1).
+        if let Some(p) = planes.first() {
+            let luma = Luma {
+                px: &p.px,
+                stride: p.stride,
+                w: p.width,
+                h: p.height,
+            };
+            reduce4(luma, &mut self.last_quarter);
         }
         #[cfg(test)]
         {
@@ -559,7 +583,7 @@ mod tests {
     }
 
     /// What a failed call must leave as it was.
-    type State = (RefState, Vec<Option<usize>>, Option<u64>, Vec<u64>);
+    type State = (RefState, Vec<Option<usize>>, Option<u64>, Vec<u64>, Vec<u16>);
 
     fn state(e: &VideoEncoder) -> State {
         let ptr = |s: &Option<Arc<RefFrame>>| s.as_ref().map(|a| Arc::as_ptr(a) as usize);
@@ -569,6 +593,7 @@ mod tests {
             store,
             e.since_key,
             e.recent.iter().copied().collect(),
+            e.last_quarter.clone(),
         )
     }
 

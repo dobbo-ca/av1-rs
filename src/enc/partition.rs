@@ -15,7 +15,9 @@
 //! win: `rect_gate`), `Fast` at 16 or more with no rectangle inside the frame, and `Slow` adds
 //! the 4-sample sides (down to 4x4) and `PARTITION_HORZ_A` / `_B`, `PARTITION_VERT_A` / `_B`,
 //! `PARTITION_HORZ_4` and `PARTITION_VERT_4`. At the frame edge the syntax allows only the
-//! split, or the split and the one partition whose first half is inside (spec 5.11.4).
+//! split, or the split and the one partition whose first half is inside (spec 5.11.4). Except
+//! at `Slow`, a block whose `PARTITION_NONE` is an inter block coded as `GLOBALMV` or
+//! `NEARESTMV` skip tries no other partition (docs/inter-encoder.md 4.6).
 
 use super::Speed;
 use super::inter::InterDec;
@@ -104,8 +106,15 @@ fn search(te: &mut TileEncoder<'_>, r: usize, c: usize, b_size: usize) -> Result
     let mut none_dec: Option<BlockDec> = None;
     // The state the best partition left, taken once a later trial is about to overwrite it.
     let mut win: Option<Snapshot> = None;
+    // Whether NONE's block ended the search (`InterDec::ends_search`, not at `Slow`).
+    let mut ends = false;
     for (i, &p) in parts.iter().take(n).enumerate() {
         if gated && i == 2 && !rect_gate(none_cost, split_cost, leaf) {
+            break;
+        }
+        // docs/inter-encoder.md 4.6: a NONE block coded as `GLOBALMV` or `NEARESTMV` skip tries
+        // no smaller partition.
+        if i == 1 && ends {
             break;
         }
         // A block whose NONE is already cheap per sample tries nothing else (colour images).
@@ -158,6 +167,12 @@ fn search(te: &mut TileEncoder<'_>, r: usize, c: usize, b_size: usize) -> Result
         };
         let cost = try_partition(te, r, c, b_size, p, limit)?;
         last = i;
+        if i == 0 && p == PARTITION_NONE && te.speed != Speed::Slow {
+            ends = match te.steps.get(mark + 1) {
+                Some(Step::Block(d)) => d.inter.is_some_and(|d| d.ends_search()),
+                _ => false,
+            };
+        }
         match (gated, i) {
             (true, 0) => {
                 none_cost = cost;

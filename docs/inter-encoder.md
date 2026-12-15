@@ -648,6 +648,80 @@ Tests: the search finds a known global shift (whole, half and quarter sample) on
 frames; the same vector on every SIMD tier (`AV1_SIMD=scalar` against the best).
 Must pass: `enc-oracle`; the quality gate; the count A/B (`block_inter_prediction` gets an
 encoder caller); bytes and bench numbers against step 4 in the PR.
+As built, where it differs from the above:
+- Files: also `src/enc/tile.rs` (the intra exit, the `prepass` and `inter_pred` fields),
+  `src/enc/api.rs` (`FrameCtx::last_quarter`, the pre-pass), `src/mc.rs` and `src/intrabc.rs`
+  (`scale_mv` and `block_inter_prediction` take `const ENC: bool`, the decoder `false`).
+- `src/enc/motion.rs` works on plain luma views (`Luma`) with the SIMD tier as an argument, so
+  its tests need no frame state. The SAD is scalar (there is no SAD kernel); the SATD is
+  `simd::satd`, equal to the scalar one on every tier, so the vector is the same on every tier
+  and at every thread count.
+- Pre-pass: luma only. LAST's quarter-scale luma is `VideoEncoder::last_quarter`, allocated at
+  `new` and made again at every commit (key frames too); `stream_charge` already booked the
+  quarter-scale planes with chroma, which is kept so the ledger figures do not move. The
+  source's quarter-scale luma and the vectors are booked on the frame's ledger. The pre-pass
+  runs on the calling thread before the tiles, over the whole frame in raster order, so it
+  crosses tile edges and gives the same vectors at every thread count; not for key frames,
+  `encode` or `DebugHooks::inter_skip`. Per superblock it is the best of the seeds zero, left
+  and above by SAD, then a diamond of one quarter-scale sample within +-16 of zero (the
+  reference block within the quarter-scale plane plus 32), not an exhaustive +-16 search: about
+  10 to 30 SADs per superblock instead of 1089. If the quality job shows misses, the full
+  search is the fallback (about 142 M sample differences per 1080p frame, serial).
+- Seeds in the order stack, zero, pre-pass, rounded to whole samples (ties up), invalid and
+  repeated ones dropped. Integer stage: `satd_cost( 8 * SAD, rate, lambda )` (the units of
+  step 3's search) with the rate to the `RefMvIdx` 0 predictor; the diamond tries above, left,
+  right, below and moves to the cheapest strictly cheaper one. Sub-pixel: the 8 neighbours at
+  half a sample around the integer best, then at a quarter around the half best, each scored
+  by `satd_cost( SATD, rate, lambda )`; a neighbour wins only when strictly cheaper. With
+  `force_integer_mv` (never set today) there is no sub-pixel step. The `NEWMV` vector is then
+  coded at the `RefMvIdx` with the least mode and MV rate, as in step 3; a block where no seed
+  is in range has no `NEWMV` candidate.
+- The diamond steps along the axes only. On a planar area the SAD is near zero along a line,
+  and the diamond stops on the first point of that line it reaches, which can be samples from
+  the true vector; step 4's full search did not. Smooth gradients therefore depend on a good
+  stack or pre-pass seed. The unit test uses value noise for this reason. If the quality job
+  shows a loss on smooth content, a diagonal step is the first change.
+- Dead-zone exit: the dead zone is the quantizer's, `dz = q - ( q * ROUND_INTRA_Q8 >> 8 )` of
+  the luma AC `q`, in the domain of `|c| << dqShift`, which is 8 times the sample scale, so a
+  candidate skips its residual trial when its skip SSE over all planes times 64 is below
+  `dz^2` times the block's samples (`inter::DEAD_ZONE_SSE_SCALE`, for step 11). At the
+  default qindex that is about 19 per sample at 8 bit and 347 at 10 bit. The samples are the
+  whole block's, so at the frame edge the exit is a little looser. It is a mean energy, not a
+  per-coefficient test: an error concentrated in DC (a constant offset of 4 at 8 bit) passes
+  although its DC coefficient is far above the dead zone, and at `Default` and faster such a
+  `GLOBALMV` skip also ends the intra and partition search. A DC or SATD term is the fix if
+  the quality job shows it.
+- Intra exit in `TileEncoder::code_block`, partition exit in `partition::search` after the
+  `PARTITION_NONE` trial; both on `InterDec::ends_search` (`skip` with `GLOBALMV` or
+  `NEARESTMV`). The partition exit applies at `Fast` too, where no gate exists, and not at the
+  frame edge, where the first partition is not `PARTITION_NONE`. `Slow` takes none of the three
+  exits, so it differs from step 4 by the search alone.
+- `DebugHooks::inter_skip` returns before the search and runs no pre-pass, so the `v-` streams
+  of step 2 keep their bytes; still and key-frame bytes are unchanged (no inter block, no
+  pre-pass).
+- Tests: the five of `src/enc/motion.rs` (the two box filters, the pre-pass and the per-block
+  search on known whole, half and quarter sample shifts, the same vector on every tier of the
+  host, vectors in range), `video_still_inter_round_trip` (a still picture at every speed), and
+  the failed-frame test now also checks `last_quarter`.
+- Not measured when written: the split of an inter frame's time (no profile ran), the bench,
+  the bytes and the quality gate; their numbers are in the PR.
+- What a later step needs for the interim target, by reading (none is in 4.5 or 4.6):
+  - A profile of `encbench video` first: the share of the filter search, pass 2, loop filter
+    and CDEF in an inter frame is unknown, and none of them got faster here.
+  - SIMD motion compensation (`docs/inter-decode.md` step 8): `block_inter_prediction` is
+    scalar with a clamp per tap, and the search now calls it up to 17 times per block on top
+    of every trial.
+  - `NEWMV` is searched before the exits can fire. Trying `GLOBALMV` and `NEARESTMV` skip
+    first and not searching when one ends the block changes results, so it needs the quality
+    job.
+  - A candidate whose skip SSE is far above the best one's still runs its residual trial (for
+    example `GLOBALMV` on a pan); a SAD pre-screen would drop it.
+  - Every trial predicts chroma, also for candidates that luma already rules out.
+  - Content where the exits do not fire (zoom, cuts, noise above the dead zone) still runs the
+    full intra search and partition tree of a key frame. Pruning intra or the tree by the
+    inter cost or the pre-pass SAD is outside 4.6.
+  - The serial pre-pass and the two quarter-scale reductions (inference: 10 to 20 ms per 1080p
+    frame) weigh at 4 threads, as does the row imbalance of the 1x4 tiles (4.9).
 
 **Step 6. Four references.**
 Scope: the slot plan of 4.1 (LAST, LAST2, LAST3, GOLDEN, golden every 16 frames into slots 3 to

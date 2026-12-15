@@ -1327,7 +1327,7 @@ mod video {
 
     /// On content shifted by whole samples, an inter frame costs less than 3/4 of the key frame.
     /// Not less: at 64x48 the strips that enter at the edges are 9% of the samples, and the 4:2:0
-    /// chroma moves 1.5 samples, which the whole-sample search leaves to the residual.
+    /// chroma moves 1.5 samples, whose interpolated prediction leaves a residual.
     #[test]
     fn video_inter_smaller_than_key() {
         let fmt = (64, 48, 8, Layout::Yuv420);
@@ -1340,6 +1340,26 @@ mod video {
                 "{} bytes, key {key}",
                 u.obus.len()
             );
+        }
+    }
+
+    /// A still picture repeated, K P P at 128x128 at the speeds with the early exits of
+    /// docs/inter-encoder.md 4.6 (`Default`, `Quick`, `Fast`) and at `Slow`: the inter frames
+    /// round trip and cost less than 1/4 of the key frame. The RD search alone also chooses
+    /// skip here, so this checks that the exits leave a valid stream, not that they fire.
+    #[test]
+    fn video_still_inter_round_trip() {
+        let fmt = (128, 128, 8, Layout::Yuv420);
+        let still: Moving = |_, p, x, y| tex(p, x, y);
+        for speed in [Speed::Default, Speed::Quick, Speed::Fast, Speed::Slow] {
+            let what = format!("still {speed:?}");
+            let units = moving(fmt, (speed, 0), still, 3);
+            check(&units, &[true, false, false], &what);
+            let key = units[0].0.obus.len();
+            for (u, _) in &units[1..] {
+                let n = u.obus.len();
+                assert!(n < key / 4, "{what}: {n} bytes, key {key}");
+            }
         }
     }
 }

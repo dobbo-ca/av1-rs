@@ -14,9 +14,10 @@
 //!
 //! In an inter frame each block is also tried as an inter block on `LAST_FRAME`
 //! (`crate::enc::inter::search_inter`), with or without residual, against the intra search;
-//! the cheaper is coded ([`TileEncoder::code_inter`] for an inter block). With the test hook
-//! `DebugHooks::inter_skip` every block of an inter frame is `skip` with `GLOBALMV` on
-//! `LAST_FRAME`.
+//! the cheaper is coded ([`TileEncoder::code_inter`] for an inter block). Except at `Slow`, a
+//! block whose inter search picks `GLOBALMV` or `NEARESTMV` skip tries no intra mode
+//! (docs/inter-encoder.md 4.6). With the test hook `DebugHooks::inter_skip` every block of an
+//! inter frame is `skip` with `GLOBALMV` on `LAST_FRAME`.
 
 use super::blocks::Records;
 use super::coefw::{
@@ -184,14 +185,19 @@ pub(crate) struct TileEncoder<'a> {
     /// ([`TileEncoder::write_cdef`]).
     cdef_pending: Option<i8>,
     /// The scratch of [`TileEncoder::predict_inter_block`] in an inter frame
-    /// ([`TileEncoder::start_inter`]).
-    inter_pred: Option<Vec<i32>>,
+    /// ([`TileEncoder::start_inter`]), also the scratch of the motion search
+    /// (`crate::enc::inter`).
+    pub inter_pred: Option<Vec<i32>>,
     /// `DebugHooks::inter_skip`: every block of the inter frame is `skip` with `GLOBALMV` on
     /// `LAST_FRAME`, with no search.
     inter_skip: bool,
     /// The costs of the motion vector symbols for the CDFs of the superblock being searched
     /// (inter frames).
     pub mv_cost: MvCost,
+    /// The pre-pass vector of each 64x64 superblock of the frame in raster order, in 1/8
+    /// samples (`crate::enc::motion::prepass`); empty where the frame has none (pass 2, key
+    /// frames, `inter_skip`).
+    pub prepass: &'a [[i16; 2]],
 
     /// Ledger bytes of the symbol encoder's buffer, of the reconstruction scratch and of `cdf`.
     out_charged: usize,
@@ -312,6 +318,7 @@ impl<'a> TileEncoder<'a> {
             inter_pred: None,
             inter_skip: false,
             mv_cost,
+            prepass: &[],
             out_charged: itx_bytes,
             _charged: charged,
         })
@@ -481,7 +488,10 @@ impl<'a> TileEncoder<'a> {
         // as it is; without a decision the inter search runs first, then the intra search,
         // and the inter winner is coded again over the intra state when it costs less (ties
         // to intra), with the coefficient contexts put back as they were before the intra
-        // search, so its residual is coded on the contexts the write pass sees.
+        // search, so its residual is coded on the contexts the write pass sees. Except at
+        // `Slow`, an inter winner that ends the search (`InterDec::ends_search`) is coded
+        // without the intra search; the trials of the inter search left the contexts as they
+        // were.
         let searched = match dec {
             Some(d) => match d.inter {
                 Some(i) => return Ok((self.code_inter(i, write)?, d)),
@@ -493,6 +503,12 @@ impl<'a> TileEncoder<'a> {
             }
             None => inter::search_inter(self)?,
         };
+        if self.speed != Speed::Slow
+            && let Some((_, i)) = searched
+            && i.ends_search()
+        {
+            return Ok((self.code_inter(i, write)?, inter_block(i)));
+        }
         let mut saved = [[[0u8; 16]; 4]; 3];
         self.block_coef_ctx(&mut saved, false);
         let (cost, d) = self.code_intra(dec, write)?;
