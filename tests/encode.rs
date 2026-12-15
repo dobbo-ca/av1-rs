@@ -1035,14 +1035,14 @@ mod video {
     use av1::{Unit, VideoEncoder, VideoFormat, VideoFrame, VideoOptions};
 
     /// The units of `n` frames of `w` x `h` (`photo`, a seed per frame) with `inter_skip`,
-    /// `key_interval` and the tile layout `tiles`, under `limits`, each with the
-    /// reconstruction of its frame.
+    /// `key_interval` and the tile layout `tiles`, frame `t` under `limits[t % limits.len()]`,
+    /// each with the reconstruction of its frame.
     fn stream(
         (w, h, bit_depth, layout): (u32, u32, u8, Layout),
         n: u64,
         key_interval: u32,
         tiles: Option<(u8, u8)>,
-        limits: &Limits,
+        limits: &[Limits],
     ) -> Vec<(Unit, Vec<Vec<u16>>)> {
         let format = VideoFormat {
             width: w,
@@ -1067,7 +1067,7 @@ mod video {
             tile_layout_log2: tiles,
             ..DebugHooks::default()
         };
-        let mut e = VideoEncoder::new(&format, &opts, limits).unwrap();
+        let mut e = VideoEncoder::new(&format, &opts, &limits[0]).unwrap();
         let cancel = AtomicBool::new(false);
         (0..n)
             .map(|t| {
@@ -1078,6 +1078,7 @@ mod video {
                     force_key: false,
                     metadata: &[],
                 };
+                let limits = &limits[t as usize % limits.len()];
                 encode_video_debug(&mut e, &frame, limits, &cancel, &hooks).unwrap()
             })
             .collect()
@@ -1123,7 +1124,7 @@ mod video {
             for layout in [Layout::Yuv420, Layout::Mono] {
                 for bit_depth in [8, 10] {
                     let what = format!("{w}x{h} {layout:?} {bit_depth}-bit");
-                    let s = stream((w, h, bit_depth, layout), 3, 0, None, &Limits::default());
+                    let s = stream((w, h, bit_depth, layout), 3, 0, None, &[Limits::default()]);
                     check(&s, &[true, false, false], &what);
                 }
             }
@@ -1133,24 +1134,27 @@ mod video {
     /// K P K P: `key_interval` 2.
     #[test]
     fn video_kpkp_round_trip() {
-        let s = stream((96, 72, 8, Layout::Yuv420), 4, 2, None, &Limits::default());
+        let limits = [Limits::default()];
+        let s = stream((96, 72, 8, Layout::Yuv420), 4, 2, None, &limits);
         check(&s, &[true, false, true, false], "K P K P");
     }
 
-    /// Two tile columns: the same units and reconstructions at 1, 2, 3, 4 and 8 threads.
+    /// Two tile columns: the same units and reconstructions at 1, 2, 3, 4 and 8 threads, and
+    /// with 1, 4 and 2 threads for the three frames.
     #[test]
     fn video_threads_same_units() {
-        let at = |max_threads| {
-            let limits = Limits {
+        let at = |threads: [usize; 3]| {
+            let limits = threads.map(|max_threads| Limits {
                 max_threads,
                 ..Limits::default()
-            };
+            });
             stream((256, 192, 8, Layout::Yuv420), 3, 0, Some((1, 0)), &limits)
         };
-        let one = at(1);
+        let one = at([1; 3]);
         check(&one, &[true, false, false], "two tile columns");
         for t in [2, 3, 4, 8] {
-            assert_eq!(at(t), one, "{t} threads");
+            assert_eq!(at([t; 3]), one, "{t} threads");
         }
+        assert_eq!(at([1, 4, 2]), one, "1, 4, 2 threads");
     }
 }

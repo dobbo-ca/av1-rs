@@ -188,7 +188,9 @@ impl VideoEncoder {
         Ledger::default().reset(limits.max_alloc, stream_bytes)?;
         let mut recent = VecDeque::new();
         let n = timing.max_frames_per_second as usize;
-        recent.try_reserve_exact(n).map_err(|_| Error::OutOfMemory)?;
+        recent
+            .try_reserve_exact(n)
+            .map_err(|_| Error::OutOfMemory)?;
         Ok(VideoEncoder {
             format: *format,
             opts: *opts,
@@ -496,6 +498,32 @@ mod tests {
         e.encode(&frame, limits, &AtomicBool::new(cancel))
     }
 
+    /// `put_with` with `DebugHooks::inter_skip`: the frames after a key frame are inter frames.
+    fn put_inter(
+        e: &mut VideoEncoder,
+        t: usize,
+        pts: u64,
+        force_key: bool,
+        metadata: &[Metadata],
+        limits: &Limits,
+        cancel: bool,
+    ) -> Result<Unit, Error> {
+        let f = e.format;
+        let pl = planes(&f, t);
+        let frame = VideoFrame {
+            image: image(&f, &pl),
+            pts,
+            force_key,
+            metadata,
+        };
+        let hooks = DebugHooks {
+            inter_skip: true,
+            ..DebugHooks::default()
+        };
+        e.encode_with(&frame, limits, &AtomicBool::new(cancel), &hooks)
+            .map(|(u, _)| u)
+    }
+
     fn put(e: &mut VideoEncoder, t: usize, pts: u64) -> Result<Unit, Error> {
         put_with(e, t, pts, false, &[], &Limits::default(), false)
     }
@@ -553,10 +581,7 @@ mod tests {
     /// every decoded frame equals it.
     #[test]
     fn key_fallback_round_trip() {
-        for (w, h, bit_depth, layout) in [
-            (64, 64, 8, Layout::Yuv420),
-            (65, 33, 10, Layout::Mono),
-        ] {
+        for (w, h, bit_depth, layout) in [(64, 64, 8, Layout::Yuv420), (65, 33, 10, Layout::Mono)] {
             let f = format(w, h, bit_depth, layout);
             let mut e = VideoEncoder::new(&f, &options(2), &Limits::default()).unwrap();
             let (mut units, mut recons) = (Vec::new(), Vec::new());
@@ -591,8 +616,8 @@ mod tests {
         assert_eq!(slot_plan(32), (0xf8 | 0x02, [0, 2, 1, 3, 3, 3, 3]));
     }
 
-    /// An error or a cancel in frame 3 leaves the encoder as it was: the next call's unit is
-    /// that of a stream where frame 3 was never tried.
+    /// An error or a cancel in frame 3, an inter frame, leaves the encoder as it was: the next
+    /// call's unit is that of a stream where frame 3 was never tried.
     #[test]
     fn failed_frame_leaves_no_trace() {
         let f = format(64, 64, 8, Layout::Yuv420);
@@ -601,17 +626,20 @@ mod tests {
         let mut b = VideoEncoder::new(&f, &options(0), &limits).unwrap();
         for t in 0..2 {
             let pts = t as u64 * 20;
-            assert_eq!(put(&mut a, t, pts), put(&mut b, t, pts));
+            let u = put_inter(&mut a, t, pts, false, &[], &limits, false).unwrap();
+            assert_eq!(u.key, t == 0);
+            let r = put_inter(&mut b, t, pts, false, &[], &limits, false);
+            assert_eq!(r, Ok(u));
         }
         let before = state(&b);
-        let r = put_with(&mut b, 2, 40, false, &[], &limits, true);
+        let r = put_inter(&mut b, 2, 40, false, &[], &limits, true);
         assert_eq!(r, Err(Error::Cancelled));
         assert_eq!(state(&b), before);
         let bad = [Metadata {
             metadata_type: 0,
             payload: Vec::new(),
         }];
-        let r = put_with(&mut b, 2, 40, false, &bad, &limits, false);
+        let r = put_inter(&mut b, 2, 40, false, &bad, &limits, false);
         assert!(matches!(r, Err(Error::InvalidInput(_))));
         assert_eq!(state(&b), before);
         // Room for the stream's buffers, not for the frame.
@@ -619,28 +647,33 @@ mod tests {
             max_alloc: b.stream_bytes + SMALL,
             ..limits
         };
-        let r = put_with(&mut b, 2, 40, false, &[], &small, false);
+        let r = put_inter(&mut b, 2, 40, false, &[], &small, false);
         assert_eq!(r, Err(Error::AllocLimit));
         assert_eq!(state(&b), before);
-        assert_eq!(put(&mut a, 3, 60), put(&mut b, 3, 60));
+        let u = put_inter(&mut a, 3, 60, false, &[], &limits, false).unwrap();
+        assert!(!u.key);
+        let r = put_inter(&mut b, 3, 60, false, &[], &limits, false);
+        assert_eq!(r, Ok(u));
         assert_eq!(
             (a.refs, a.since_key, a.recent),
             (b.refs, b.since_key, b.recent)
         );
     }
 
-    /// A forced key frame that is cancelled leaves no trace; the next frame encodes and
-    /// decodes after the first.
+    /// A forced key frame that is cancelled leaves no trace; the next frame, an inter frame,
+    /// encodes and decodes after the first.
     #[test]
     fn cancelled_forced_key() {
         let f = format(64, 64, 8, Layout::Yuv420);
-        let mut e = VideoEncoder::new(&f, &options(0), &Limits::default()).unwrap();
-        let first = put(&mut e, 0, 0).unwrap();
+        let limits = Limits::default();
+        let mut e = VideoEncoder::new(&f, &options(0), &limits).unwrap();
+        let first = put_inter(&mut e, 0, 0, false, &[], &limits, false).unwrap();
         let before = state(&e);
-        let r = put_with(&mut e, 1, 20, true, &[], &Limits::default(), true);
+        let r = put_inter(&mut e, 1, 20, true, &[], &limits, true);
         assert_eq!(r, Err(Error::Cancelled));
         assert_eq!(state(&e), before);
-        let next = put(&mut e, 1, 20).unwrap();
+        let next = put_inter(&mut e, 1, 20, false, &[], &limits, false).unwrap();
+        assert!(!next.key);
         let frames = decode_all(&[first, next]);
         assert_eq!(frames.len(), 2);
         let got: Vec<Vec<u16>> = frames[1].planes.iter().map(samples).collect();
