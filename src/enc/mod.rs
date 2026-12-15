@@ -18,6 +18,8 @@ pub(crate) mod rdo;
 pub(crate) mod symbol;
 mod tile;
 mod txfm;
+#[cfg(feature = "unstable-video")]
+mod video;
 
 #[cfg(feature = "fuzzing")]
 pub use api::DebugHooks;
@@ -26,6 +28,8 @@ pub(crate) use api::encode_frame;
 pub use api::{
     EncodeOptions, Encoded, Image, Speed, VideoTiming, choose_level, encode, encode_with_metadata,
 };
+#[cfg(feature = "unstable-video")]
+pub use video::{RateCap, Unit, VideoEncoder, VideoFormat, VideoFrame, VideoOptions};
 
 /// The sample layout of an image.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -15,12 +15,12 @@ use crate::bits::BitReader;
 use crate::cdef::{cdef_alloc, cdef_on};
 use crate::cdf::CdfContext;
 use crate::consts::{
-    METADATA_TYPE_HDR_CLL, METADATA_TYPE_HDR_MDCV, METADATA_TYPE_ITUT_T35, MI_SIZE, OBU_FRAME,
-    OBU_METADATA, OBU_SEQUENCE_HEADER,
+    METADATA_TYPE_HDR_CLL, METADATA_TYPE_HDR_MDCV, METADATA_TYPE_ITUT_T35, MI_SIZE, NUM_REF_FRAMES,
+    OBU_FRAME, OBU_METADATA, OBU_SEQUENCE_HEADER, REFS_PER_FRAME,
 };
 use crate::decoder::check_cancel;
 use crate::error::Error;
-use crate::frame::FrameState;
+use crate::frame::{FrameState, RefFrame};
 use crate::header::{FrameHeader, RefState};
 use crate::ledger::Ledger;
 use crate::lf::loop_filter_frame;
@@ -381,29 +381,46 @@ pub(crate) struct FrameOut {
     pub max_live_threads: usize,
     /// The frame header parameters written, the filter strengths among them.
     pub fp: FrameParams,
+    /// The decoder's parse of the frame header written.
+    #[cfg_attr(not(feature = "unstable-video"), allow(dead_code))]
+    pub fh: FrameHeader,
+}
+
+/// What a frame of a video stream adds to [`encode_frame_in`]: the header fields of order hints
+/// and inter frames, and the reference slots. [`encode_frame`] passes those of a lone key frame.
+pub(crate) struct FrameCtx<'a> {
+    /// [`SeqParams::order_hints`].
+    pub order_hints: bool,
+    /// [`FrameParams::order_hint`].
+    pub order_hint: u8,
+    /// [`FrameParams::inter`]; `None` for a key frame.
+    pub inter: Option<(u8, [u8; REFS_PER_FRAME])>,
+    /// The header half of the slots, which the frame header is parsed against (a clone of it:
+    /// the parse changes what it is given).
+    pub refs: &'a RefState,
+    /// The pixel half of the slots: an inter frame's `FrameState::refs` are those its
+    /// `ref_frame_idx` name.
+    pub store: &'a [Option<Arc<RefFrame>>; NUM_REF_FRAMES],
+    /// Bytes of `max_alloc` the caller holds already (a stream's buffers).
+    pub preload: usize,
 }
 
 /// The bytes of one tile, the ledger bytes charged for them, its RD cost and its block records.
 type TileOut = (Vec<u8>, usize, u64, Records);
 
 /// The frame header of `fp` (with `byte_alignment( )`, as in an `OBU_FRAME`), and the
-/// decoder's parse of it, which the decoder processes take.
+/// decoder's parse of it against a clone of `refs`, which the decoder processes take.
 fn frame_header_bytes(
     sp: &SeqParams,
     fp: &FrameParams,
     seq: &SequenceHeader,
+    refs: &RefState,
 ) -> Result<(Vec<u8>, FrameHeader), Error> {
     let mut w = BitWriter::new();
     frame_header(&mut w, sp, fp)?;
     w.f(((8 - w.bit_len() % 8) % 8) as u32, 0);
     let header = w.into_bytes();
-    let fh = FrameHeader::parse(
-        &mut BitReader::new(&header),
-        seq,
-        &mut RefState::default(),
-        0,
-        0,
-    )?;
+    let fh = FrameHeader::parse(&mut BitReader::new(&header), seq, &mut refs.clone(), 0, 0)?;
     Ok((header, fh))
 }
 
@@ -453,6 +470,29 @@ pub(crate) fn encode_frame(
     cancel: &AtomicBool,
     hooks: &DebugHooks,
 ) -> Result<(Encoded, FrameOut), Error> {
+    let (refs, store) = (RefState::default(), Default::default());
+    let ctx = FrameCtx {
+        order_hints: false,
+        order_hint: 0,
+        inter: None,
+        refs: &refs,
+        store: &store,
+        preload: 0,
+    };
+    encode_frame_in(img, opts, metadata, limits, cancel, hooks, &ctx)
+}
+
+/// [`encode_frame`] for a frame of a video stream: the header fields, the reference slots and
+/// the bytes already held of `ctx`. Only a key frame's unit carries the sequence header.
+pub(crate) fn encode_frame_in(
+    img: &Image<'_>,
+    opts: &EncodeOptions,
+    metadata: &[Metadata],
+    limits: &Limits,
+    cancel: &AtomicBool,
+    hooks: &DebugHooks,
+    ctx: &FrameCtx<'_>,
+) -> Result<(Encoded, FrameOut), Error> {
     // Nothing is read or allocated for an image over the limits.
     check_limits(img.width, img.height, limits)?;
     let mut sp = SeqParams {
@@ -463,6 +503,7 @@ pub(crate) fn encode_frame(
         color: img.color,
         still_picture: opts.still_picture,
         level: None,
+        order_hints: ctx.order_hints,
     };
     check_input(img, opts, &sp)?;
     // Counted as the decoder counts what it keeps, so a stream encoded under `limits` also
@@ -507,13 +548,24 @@ pub(crate) fn encode_frame(
         cdef_y: [0; 8],
         cdef_uv: [0; 8],
         tiles,
+        order_hint: ctx.order_hint,
+        inter: ctx.inter,
     };
     let seq_payload = sequence_header(&sp)?;
     let seq = SequenceHeader::parse(&seq_payload, 0)?;
-    let (_, fh) = frame_header_bytes(&sp, &fp, &seq)?;
+    let (_, fh) = frame_header_bytes(&sp, &fp, &seq, ctx.refs)?;
     let ledger = Arc::new(Ledger::default());
-    ledger.reset(limits.max_alloc, 0)?;
+    ledger.reset(limits.max_alloc, ctx.preload)?;
     let mut fs = FrameState::new(&fh, &seq, &ledger)?;
+    // The references of an inter frame, in the frame state and in every tile state, as the
+    // decoder gives them.
+    let refs: [Option<Arc<RefFrame>>; REFS_PER_FRAME] = if fh.frame_is_intra {
+        Default::default()
+    } else {
+        let slot = |i: usize| ctx.store.get(i).and_then(Option::clone);
+        fh.ref_frame_idx.map(slot)
+    };
+    fs.refs = refs.clone();
     ledger.reserve(size_of::<CdfContext>())?;
     let mut frame_cdf = CdfContext::new_boxed();
     frame_cdf.init_non_coeff_cdfs();
@@ -550,6 +602,7 @@ pub(crate) fn encode_frame(
             peak.fetch_max(live.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
             let (row, col) = (t / ti.tile_cols, t % ti.tile_cols);
             let r = FrameState::new_tile(&fh, &seq, &ledger, row, col).and_then(|mut tfs| {
+                tfs.refs = refs.clone();
                 let src = sub_image(img, tfs.mi_col0 * MI_SIZE, tfs.mi_row0 * MI_SIZE)?;
                 let out = tile(&mut tfs, &src, (0, 0))?;
                 let mut f = frame.lock().unwrap_or_else(|e| e.into_inner());
@@ -566,7 +619,7 @@ pub(crate) fn encode_frame(
         let lambda = lambda(fh.base_q_idx, seq.bit_depth);
         filters::search(&mut fs, &seq, &fh, img, opts.speed, lambda, &mut fp, cancel)?;
     }
-    let (header, fh) = frame_header_bytes(&sp, &fp, &seq)?;
+    let (header, fh) = frame_header_bytes(&sp, &fp, &seq, ctx.refs)?;
     if fp.cdef_bits > 0 {
         // Pass 2: the same blocks with `cdef_idx`, from the records.
         for (t, out) in outs.iter_mut().enumerate() {
@@ -610,10 +663,16 @@ pub(crate) fn encode_frame(
     // A few dozen bytes, inside the ledger's allowance for small allocations.
     let mut sequence_header = Vec::new();
     write_obu(&mut sequence_header, OBU_SEQUENCE_HEADER, &seq_payload)?;
+    // A key frame's unit carries the sequence header, an inter frame's does not.
+    let seq_obu: &[u8] = if fh.frame_is_intra {
+        &sequence_header
+    } else {
+        &[]
+    };
     // `obus`, exactly: the temporal delimiter, the sequence header OBU, the metadata OBUs and
     // the frame OBU, whose payload is written in place.
     let obus_len = 2usize
-        .saturating_add(sequence_header.len())
+        .saturating_add(seq_obu.len())
         .saturating_add(metadata_len)
         .saturating_add(frame_head.len())
         .saturating_add(payload_len);
@@ -623,7 +682,7 @@ pub(crate) fn encode_frame(
         .map_err(|_| Error::OutOfMemory)?;
     // The temporal delimiter OBU: obu_type 2, obu_has_size_field, size 0.
     obus.extend_from_slice(&[0x12, 0x00]);
-    obus.extend_from_slice(&sequence_header);
+    obus.extend_from_slice(seq_obu);
     for m in metadata {
         obus.extend_from_slice(&metadata_head(m)?);
         obus.extend_from_slice(&m.payload);
@@ -656,6 +715,7 @@ pub(crate) fn encode_frame(
         rd_cost,
         max_live_threads: peak.load(Ordering::Relaxed),
         fp,
+        fh,
     };
     Ok((encoded, out))
 }

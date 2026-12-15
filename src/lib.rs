@@ -138,6 +138,8 @@ pub use enc::{
     EncodeOptions, Encoded, Image, Layout, Speed, VideoTiming, choose_level, encode,
     encode_with_metadata,
 };
+#[cfg(feature = "unstable-video")]
+pub use enc::{RateCap, Unit, VideoEncoder, VideoFormat, VideoFrame, VideoOptions};
 pub use error::Error;
 pub use facts::{FrameFacts, HeaderReader, SequenceFacts, UnitFacts};
 pub use isobmff;

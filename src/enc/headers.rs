@@ -20,7 +20,13 @@ pub(crate) struct SeqParams {
     pub still_picture: bool,
     /// The `seq_level_idx` to write (`seq_tier` 0); `None`: [`level_for`] of the size.
     pub level: Option<u8>,
+    /// `enable_order_hint` with `OrderHintBits` [`ORDER_HINT_BITS`] (a video stream); needs
+    /// `still_picture` false.
+    pub order_hints: bool,
 }
+
+/// `OrderHintBits` of a sequence with [`SeqParams::order_hints`].
+pub(crate) const ORDER_HINT_BITS: u32 = 7;
 
 /// Uniform tile spacing, as the two `increment_tile_*_log2` runs of spec 5.9.15.
 #[derive(Debug, Clone, Copy)]
@@ -47,6 +53,11 @@ pub(crate) struct FrameParams {
     pub cdef_y: [u8; 8],
     pub cdef_uv: [u8; 8],
     pub tiles: TileLayout,
+    /// `order_hint`, coded when the sequence has [`SeqParams::order_hints`]; below 128.
+    pub order_hint: u8,
+    /// `None`: a shown `KEY_FRAME`. `Some((refresh_frame_flags, ref_frame_idx))`: a shown
+    /// `INTER_FRAME` (full sequence header only), each `ref_frame_idx` below 8.
+    pub inter: Option<(u8, [u8; REFS_PER_FRAME])>,
 }
 
 /// The colour rules of `color_config()` (spec 5.5.2): the identity matrix needs 4:4:4,
@@ -190,13 +201,17 @@ pub(crate) fn level_for_rate(
 }
 
 /// The checks every header writer runs first: width and height in 1..=65536 (16-bit
-/// `frame_*_minus_1`), bit depth 8 or 10, and [`check_color`].
+/// `frame_*_minus_1`), bit depth 8 or 10, order hints only in a full header, and
+/// [`check_color`].
 pub(crate) fn check_seq(p: &SeqParams) -> Result<(), Error> {
     if !(1..=65536).contains(&p.width) || !(1..=65536).contains(&p.height) {
         return Err(Error::InvalidInput("width or height outside 1..=65536"));
     }
     if p.bit_depth != 8 && p.bit_depth != 10 {
         return Err(Error::InvalidInput("bit depth not 8 or 10"));
+    }
+    if p.order_hints && p.still_picture {
+        return Err(Error::InvalidInput("order hints need still_picture false"));
     }
     check_color(p.layout, &p.color)
 }
@@ -288,9 +303,16 @@ pub(crate) fn sequence_header(p: &SeqParams) -> Result<Vec<u8>, Error> {
         w.f(1, 0); // enable_masked_compound
         w.f(1, 0); // enable_warped_motion
         w.f(1, 0); // enable_dual_filter
-        w.f(1, 0); // enable_order_hint
+        w.f(1, u64::from(p.order_hints)); // enable_order_hint
+        if p.order_hints {
+            w.f(1, 0); // enable_jnt_comp
+            w.f(1, 0); // enable_ref_frame_mvs
+        }
         w.f(1, 0); // seq_choose_screen_content_tools
         w.f(1, 0); // seq_force_screen_content_tools
+        if p.order_hints {
+            w.f(3, u64::from(ORDER_HINT_BITS - 1)); // order_hint_bits_minus_1
+        }
     }
     w.f(1, 0); // enable_superres
     w.f(1, 1); // enable_cdef
@@ -454,10 +476,13 @@ fn tile_info(w: &mut BitWriter, width: u32, height: u32, t: TileLayout) {
     }
 }
 
-/// `uncompressed_header()` (spec 5.9.2) of a shown KEY_FRAME, without trailing bits.
+/// `uncompressed_header()` (spec 5.9.2) of a shown KEY_FRAME, or of a shown INTER_FRAME
+/// (`f.inter`) with `primary_ref_frame` `PRIMARY_REF_NONE`, no error resilience, the sequence's
+/// frame size, `EIGHTTAP`, no high precision MVs, no switchable motion mode, no reference
+/// select and identity global motion; without trailing bits.
 ///
 /// Fails with `InvalidInput` when `s` fails [`check_seq`], a field is out of its coded range,
-/// or `f.tiles` fails [`tile_layout_valid`].
+/// `f.tiles` fails [`tile_layout_valid`], or an inter frame has a reduced sequence header.
 pub(crate) fn frame_header(w: &mut BitWriter, s: &SeqParams, f: &FrameParams) -> Result<(), Error> {
     check_seq(s)?;
     let in_range = |d: i8| (-64..=63).contains(&d);
@@ -476,21 +501,62 @@ pub(crate) fn frame_header(w: &mut BitWriter, s: &SeqParams, f: &FrameParams) ->
     if !tile_layout_valid(s.width, s.height, f.tiles) {
         return Err(Error::InvalidInput("tile layout out of range"));
     }
+    if s.order_hints && u32::from(f.order_hint) >= 1 << ORDER_HINT_BITS {
+        return Err(Error::InvalidInput("order_hint out of range"));
+    }
+    if let Some((_, idx)) = f.inter {
+        if s.still_picture {
+            return Err(Error::InvalidInput("inter frame needs the full sequence header"));
+        }
+        if idx.iter().any(|&i| usize::from(i) >= NUM_REF_FRAMES) {
+            return Err(Error::InvalidInput("ref_frame_idx out of range"));
+        }
+    }
     let reduced = s.still_picture;
     let planes_gt1 = s.layout != Layout::Mono;
     if !reduced {
         w.f(1, 0); // show_existing_frame
-        w.f(2, u64::from(KEY_FRAME)); // frame_type
+        let frame_type = if f.inter.is_some() {
+            INTER_FRAME
+        } else {
+            KEY_FRAME
+        };
+        w.f(2, u64::from(frame_type));
         w.f(1, 1); // show_frame
+        if f.inter.is_some() {
+            w.f(1, 0); // error_resilient_mode
+        }
     }
     w.f(1, 0); // disable_cdf_update
     if reduced {
         // seq_force_screen_content_tools is SELECT_SCREEN_CONTENT_TOOLS in a reduced header.
         w.f(1, 0); // allow_screen_content_tools
     } else {
+        // seq_force_screen_content_tools is 0 in a full one: nothing coded.
         w.f(1, 0); // frame_size_override_flag
     }
-    w.f(1, 0); // render_and_frame_size_different
+    if s.order_hints {
+        w.f(ORDER_HINT_BITS, u64::from(f.order_hint));
+    }
+    if let Some((refresh_frame_flags, ref_frame_idx)) = f.inter {
+        w.f(3, PRIMARY_REF_NONE as u64); // primary_ref_frame
+        w.f(8, u64::from(refresh_frame_flags));
+        if s.order_hints {
+            w.f(1, 0); // frame_refs_short_signaling
+        }
+        for idx in ref_frame_idx {
+            w.f(3, u64::from(idx));
+        }
+        // frame_size( ) codes nothing without frame_size_override_flag and superres.
+        w.f(1, 0); // render_and_frame_size_different
+        w.f(1, 0); // allow_high_precision_mv
+        w.f(1, 0); // is_filter_switchable
+        w.f(2, u64::from(EIGHTTAP)); // interpolation_filter
+        w.f(1, 0); // is_motion_mode_switchable
+        // use_ref_frame_mvs is not coded: enable_ref_frame_mvs is 0.
+    } else {
+        w.f(1, 0); // render_and_frame_size_different
+    }
     if !reduced {
         w.f(1, 1); // disable_frame_end_update_cdf
     }
@@ -535,7 +601,16 @@ pub(crate) fn frame_header(w: &mut BitWriter, s: &SeqParams, f: &FrameParams) ->
         }
         w.f(1, 1); // tx_mode_select
     }
+    if f.inter.is_some() {
+        // skip_mode_present is not coded without reference_select, allow_warped_motion not
+        // without enable_warped_motion.
+        w.f(1, 0); // reference_select
+    }
     w.f(1, 0); // reduced_tx_set
+    if f.inter.is_some() {
+        // global_motion_params( ): is_global 0 for LAST_FRAME to ALTREF_FRAME.
+        w.f(REFS_PER_FRAME as u32, 0);
+    }
     Ok(())
 }
 
@@ -582,6 +657,7 @@ mod tests {
                                 color,
                                 still_picture,
                                 level: None,
+                                order_hints: false,
                             });
                         }
                     }
@@ -654,6 +730,7 @@ mod tests {
                         color: colors(layout)[0],
                         still_picture,
                         level: None,
+                        order_hints: false,
                     };
                     let f = FrameParams {
                         base_q_idx: 100,
@@ -669,6 +746,8 @@ mod tests {
                             cols_log2,
                             rows_log2,
                         },
+                        order_hint: 0,
+                        inter: None,
                     };
                     v.push((s, f));
                 }
@@ -791,6 +870,148 @@ mod tests {
                 assert_eq!(h.tx_mode, tx_mode);
             }
         }
+    }
+
+    /// [`parse_back`] against the slot state `refs`, which the parse may change.
+    fn parse_with(
+        p: &SeqParams,
+        f: &FrameParams,
+        seq: &SequenceHeader,
+        refs: &mut RefState,
+    ) -> FrameHeader {
+        let mut w = BitWriter::new();
+        frame_header(&mut w, p, f).unwrap();
+        let bits = w.bit_len();
+        let bytes = w.into_bytes();
+        let mut r = BitReader::new(&bytes);
+        let h = FrameHeader::parse(&mut r, seq, refs, 0, 0).unwrap();
+        assert_eq!(r.get_position(), bits);
+        h
+    }
+
+    /// The headers of a video stream (`order_hints`), and inter frames without order hints:
+    /// the sequence header has `enable_order_hint` with 7 bits and no other inter tool; a key
+    /// frame, then inter frames parsed against the slots the key frame left, field for field,
+    /// every bit read, the slots unchanged by the parse.
+    #[test]
+    fn inter_headers_parse() {
+        for (p, f) in frame_cases() {
+            if p.still_picture {
+                continue;
+            }
+            for (order_hints, bit_depth) in [(true, 8u8), (true, 10), (false, 8)] {
+                let p = SeqParams {
+                    order_hints,
+                    bit_depth,
+                    ..p
+                };
+                let seq = SequenceHeader::parse(&sequence_header(&p).unwrap(), 0).unwrap();
+                assert_eq!(seq.enable_order_hint, order_hints);
+                assert_eq!(seq.order_hint_bits, if order_hints { 7 } else { 0 });
+                assert!(!seq.enable_jnt_comp && !seq.enable_ref_frame_mvs);
+                assert!(!seq.enable_warped_motion && !seq.enable_dual_filter);
+                assert!(!seq.enable_interintra_compound && !seq.enable_masked_compound);
+                let mut refs = RefState::default();
+                let key = parse_with(&p, &f, &seq, &mut refs);
+                assert_eq!((key.frame_type, key.order_hint), (KEY_FRAME, 0));
+                assert_eq!(key.refresh_frame_flags, 0xff);
+                refs.update(&key, &seq);
+                for (order_hint, refresh, idx) in [
+                    (1u8, 0x01u8, [2u8, 1, 0, 3, 3, 3, 3]),
+                    (16, 0xf9, [0, 2, 1, 3, 3, 3, 3]),
+                    (127, 0x04, [7, 6, 5, 4, 3, 2, 1]),
+                ] {
+                    let g = FrameParams {
+                        order_hint,
+                        inter: Some((refresh, idx)),
+                        ..f
+                    };
+                    let mut parsed = refs.clone();
+                    let h = parse_with(&p, &g, &seq, &mut parsed);
+                    assert_eq!(parsed, refs);
+                    let hint = if order_hints {
+                        u32::from(order_hint)
+                    } else {
+                        0
+                    };
+                    assert_eq!((h.frame_type, h.order_hint), (INTER_FRAME, hint));
+                    assert!(h.show_frame && h.showable_frame && !h.error_resilient_mode);
+                    assert!(!h.frame_is_intra && !h.disable_cdf_update);
+                    assert!(!h.frame_size_override_flag && !h.allow_screen_content_tools);
+                    assert_eq!(h.primary_ref_frame, PRIMARY_REF_NONE);
+                    assert_eq!(h.refresh_frame_flags, refresh);
+                    assert_eq!(h.ref_frame_idx, idx.map(usize::from));
+                    assert_eq!((h.frame_width, h.frame_height), (p.width, p.height));
+                    assert_eq!((h.render_width, h.render_height), (p.width, p.height));
+                    assert!(!h.allow_high_precision_mv && !h.force_integer_mv);
+                    assert_eq!(h.interpolation_filter, EIGHTTAP);
+                    assert!(!h.is_motion_mode_switchable && !h.use_ref_frame_mvs);
+                    assert!(h.disable_frame_end_update_cdf);
+                    assert!(!h.reference_select && !h.skip_mode_present);
+                    assert!(!h.allow_warped_motion && !h.reduced_tx_set);
+                    assert_eq!(h.gm_type, [IDENTITY; TOTAL_REFS_PER_FRAME]);
+                    // Every slot holds the key frame, order hint 0: a backward reference only
+                    // once the 7-bit distance wraps.
+                    assert_eq!(h.order_hints[LAST_FRAME..], [0u32; REFS_PER_FRAME]);
+                    let backward = order_hints && order_hint > 64;
+                    assert_eq!(
+                        h.ref_frame_sign_bias[LAST_FRAME..],
+                        [backward; REFS_PER_FRAME]
+                    );
+                    assert_eq!(h.ref_scaled, [false; TOTAL_REFS_PER_FRAME]);
+                    // The rest as in the key frame.
+                    assert_eq!(h.tile_info, key.tile_info);
+                    assert_eq!(h.base_q_idx, key.base_q_idx);
+                    assert_eq!(h.loop_filter_level, key.loop_filter_level);
+                    assert_eq!(h.cdef_y_pri_strength, key.cdef_y_pri_strength);
+                    assert_eq!(h.tx_mode, key.tx_mode);
+                }
+            }
+        }
+    }
+
+    /// An inter frame needs the full sequence header, slots below 8 and an order hint below
+    /// 128; order hints need the full sequence header.
+    #[test]
+    fn inter_header_rejects() {
+        let (p, f) = frame_cases()[0];
+        assert!(p.still_picture);
+        let bad = |s: &SeqParams, g: FrameParams| {
+            assert!(matches!(
+                frame_header(&mut BitWriter::new(), s, &g),
+                Err(Error::InvalidInput(_))
+            ));
+        };
+        let inter = FrameParams {
+            inter: Some((1, [0; REFS_PER_FRAME])),
+            ..f
+        };
+        bad(&p, inter);
+        let video = SeqParams {
+            still_picture: false,
+            order_hints: true,
+            ..p
+        };
+        assert!(frame_header(&mut BitWriter::new(), &video, &inter).is_ok());
+        bad(
+            &video,
+            FrameParams {
+                inter: Some((1, [0, 0, 0, 8, 0, 0, 0])),
+                ..f
+            },
+        );
+        bad(
+            &video,
+            FrameParams {
+                order_hint: 128,
+                ..f
+            },
+        );
+        let still = SeqParams {
+            order_hints: true,
+            ..p
+        };
+        assert!(matches!(sequence_header(&still), Err(Error::InvalidInput(_))));
     }
 
     #[test]

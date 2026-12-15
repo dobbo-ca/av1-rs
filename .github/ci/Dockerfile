@@ -26,7 +26,9 @@ RUN --mount=type=cache,id=av1-rs-target-ci,sharing=locked,target=/src/target \
     find src examples tests -name '*.rs' -exec touch {} + && cargo fmt --check
 RUN --mount=type=cache,id=av1-rs-target-ci,sharing=locked,target=/src/target \
     find src examples tests -name '*.rs' -exec touch {} + && cargo clippy --locked --all-targets -- -D warnings \
-    && cargo clippy --locked --lib --test encode --example encx --features fuzzing -- -D warnings
+    && cargo clippy --locked --lib --test encode --example encx --features fuzzing -- -D warnings \
+    && cargo clippy --locked --all-targets --features unstable-video -- -D warnings \
+    && cargo clippy --locked --lib --test encode --example encx --features fuzzing,unstable-video -- -D warnings
 # The fuzz targets (their own workspace, built for fuzzing only by fuzz.yml) must still compile.
 RUN --mount=type=cache,id=av1-rs-target-ci,sharing=locked,target=/src/target \
     find src examples tests -name '*.rs' -exec touch {} + \
@@ -34,6 +36,7 @@ RUN --mount=type=cache,id=av1-rs-target-ci,sharing=locked,target=/src/target \
 RUN --mount=type=cache,id=av1-rs-target-ci,sharing=locked,target=/src/target \
     find src examples tests -name '*.rs' -exec touch {} + && cargo test --locked --no-fail-fast \
     && cargo test --locked --features fuzzing --test encode \
+    && cargo test --locked --features unstable-video --lib enc::video \
     && cargo test --locked --lib -- --nocapture simd_is_detected
 # The whole suite again with each lower SIMD tier forced (src/simd; the default run above uses
 # the best tier: AVX-512 when the runner's CPU has it, else AVX2). The cross-tier kernel tests
@@ -48,8 +51,10 @@ RUN --mount=type=cache,id=av1-rs-target-ci,sharing=locked,target=/src/target \
 FROM src AS arm64
 RUN --mount=type=cache,id=av1-rs-target-arm64,sharing=locked,target=/src/target \
     find src examples tests -name '*.rs' -exec touch {} + && cargo clippy --locked --all-targets -- -D warnings \
+    && cargo clippy --locked --all-targets --features unstable-video -- -D warnings \
     && cargo test --locked --no-fail-fast && cargo test --locked --lib -- --nocapture simd_is_detected \
     && cargo test --locked --features fuzzing --test encode \
+    && cargo test --locked --features unstable-video --lib enc::video \
     && AV1_SIMD=scalar cargo test --locked --no-fail-fast \
     && AV1_SIMD=scalar cargo test --locked --features fuzzing --test encode
 

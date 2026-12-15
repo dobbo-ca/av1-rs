@@ -1,0 +1,734 @@
+//! The video encoder (feature `unstable-video`, docs/inter-encoder.md): frames in presentation
+//! order, one temporal unit out per frame at once; key frames where the caller asks and at an
+//! interval; the reference slots, both halves, kept from frame to frame and changed only when a
+//! frame is done.
+
+use super::Layout;
+use super::api::{
+    DebugHooks, EncodeOptions, FrameCtx, FrameOut, Image, Speed, VideoTiming, choose_level,
+    encode_frame_in,
+};
+use super::bitwriter::write_obu;
+use super::headers::{ORDER_HINT_BITS, SeqParams, av1c, sequence_header};
+use crate::consts::{NUM_REF_FRAMES, OBU_SEQUENCE_HEADER, REFS_PER_FRAME};
+use crate::error::Error;
+use crate::frame::{RefFrame, Saved};
+use crate::header::RefState;
+use crate::ledger::Ledger;
+use crate::seq::SequenceHeader;
+use crate::{ColorInfo, Limits, Metadata};
+use std::collections::VecDeque;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+
+/// Distinct frames the reference slots hold at most (docs/inter-encoder.md 4.1): the three
+/// latest and the golden frame.
+const HELD_FRAMES: usize = 4;
+
+/// Inter frames from one golden frame to the next.
+const GOLDEN_INTERVAL: u64 = 16;
+
+/// The picture format of a video stream: every frame has it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VideoFormat {
+    /// Width in luma samples, 1 to 65536.
+    pub width: u32,
+    /// Height in luma samples, 1 to 65536.
+    pub height: u32,
+    /// 8 or 10.
+    pub bit_depth: u8,
+    /// `Yuv420` or `Mono` (profile 0); `Yuv444` is `InvalidInput`.
+    pub layout: Layout,
+    /// Written to the sequence header as given, under the rules of [`crate::encode`].
+    pub color: ColorInfo,
+}
+
+/// How a video stream is coded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VideoOptions {
+    /// 0 (smallest) to 100 (best, still lossy), the scale of [`crate::EncodeOptions`] (85 is its
+    /// default).
+    pub quality: u8,
+    pub speed: Speed,
+    /// The timing the level is chosen for ([`crate::choose_level`]), which every frame's `pts`
+    /// holds to; `min_gap` must be `Some`.
+    pub timing: VideoTiming,
+    /// Most frames from one key frame to the next; 0: key frames only where forced.
+    pub key_interval: u32,
+    /// A byte cap over a sliding window of presentation time; `None`: no cap. Its buffers are
+    /// booked at [`VideoEncoder::new`]; the cap itself is not applied yet.
+    pub rate_cap: Option<RateCap>,
+}
+
+/// At most `max_bytes` bytes of the units whose `pts` lie in the `window` ticks up to and
+/// including a frame's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RateCap {
+    /// Not 0.
+    pub max_bytes: u64,
+    /// In `timing.timescale` ticks; not 0.
+    pub window: u64,
+}
+
+/// One frame of a video stream.
+#[derive(Debug, Clone, Copy)]
+pub struct VideoFrame<'a> {
+    /// The samples; size, bit depth, layout and colour are the stream's [`VideoFormat`].
+    pub image: Image<'a>,
+    /// Presentation time in `timing.timescale` ticks, above the previous frame's by at least
+    /// `timing.min_gap`.
+    pub pts: u64,
+    /// Code a key frame (the first frame is always one).
+    pub force_key: bool,
+    /// Metadata OBUs written before the frame, as [`crate::encode_with_metadata`] writes them.
+    pub metadata: &'a [Metadata],
+}
+
+/// The temporal unit of one frame.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unit {
+    /// The temporal delimiter, on a key frame the sequence header, the metadata OBUs and one
+    /// `OBU_FRAME` (spec Section 5 format).
+    pub obus: Vec<u8>,
+    /// A key frame: a sync sample, which decodes on its own; every other unit depends on the
+    /// units before it.
+    pub key: bool,
+    /// `base_q_idx` of the frame.
+    pub base_q_idx: u8,
+}
+
+impl Unit {
+    /// `obus` without its temporal delimiter: an ISOBMFF sample.
+    pub fn sample(&self) -> &[u8] {
+        self.obus.get(2..).unwrap_or_default()
+    }
+}
+
+/// A video stream encoder: one [`VideoEncoder::encode`] call per frame, in presentation order,
+/// each returning the frame's temporal unit (no delay, no flush). Until inter blocks are coded,
+/// every frame is a key frame.
+#[derive(Debug)]
+pub struct VideoEncoder {
+    format: VideoFormat,
+    opts: VideoOptions,
+    seq: SequenceHeader,
+    /// The whole sequence header OBU.
+    sequence_header: Vec<u8>,
+    av1c: [u8; 4],
+    /// Bytes booked for the stream's buffers ([`stream_charge`]), held against `max_alloc` in
+    /// every call.
+    stream_bytes: usize,
+    /// Whether frames after a key frame may be inter frames: not before inter blocks are
+    /// coded, so `key_interval` is 1 in effect.
+    inter: bool,
+    /// The header half of the reference slots (spec 7.20).
+    refs: RefState,
+    /// The pixel half; the slots that took the same frame share it.
+    store: [Option<Arc<RefFrame>>; NUM_REF_FRAMES],
+    /// Frames since the last key frame; `None` before the first frame.
+    since_key: Option<u64>,
+    /// The `pts` of the frames in the last `timescale` ticks, oldest first; the last frame's is
+    /// the newest.
+    recent: VecDeque<u64>,
+    /// The ledger peak of the last frame.
+    #[cfg(test)]
+    peak: u64,
+}
+
+impl VideoEncoder {
+    /// Starts a stream of `format` frames coded with `opts`.
+    ///
+    /// The size is checked against `limits` first. The stream's buffers (the reference frames,
+    /// the quarter-scale planes of the latest one and the presentation time windows) are booked
+    /// against `max_alloc` here, so a stream whose buffers do not fit fails before its first
+    /// frame.
+    ///
+    /// # Errors
+    /// `WidthLimit`, `HeightLimit`, `PixelLimit` for a size over `limits`; the errors of
+    /// [`crate::choose_level`] (`InvalidInput` for a size outside 1..=65536 or `timescale` 0,
+    /// `LevelLimit`); `InvalidInput` for `timing.min_gap` `None`, a `rate_cap` with a 0,
+    /// `quality` above 100, `Yuv444`, a bit depth other than 8 or 10 or a colour description
+    /// `color_config` cannot carry; `AllocLimit`, `OutOfMemory`.
+    pub fn new(
+        format: &VideoFormat,
+        opts: &VideoOptions,
+        limits: &Limits,
+    ) -> Result<VideoEncoder, Error> {
+        let timing = &opts.timing;
+        let level = choose_level(format.width, format.height, timing, None, limits)?;
+        if timing.min_gap.is_none() {
+            return Err(Error::InvalidInput("timing.min_gap is None"));
+        }
+        let zero = |c: RateCap| c.max_bytes == 0 || c.window == 0;
+        if opts.rate_cap.is_some_and(zero) {
+            return Err(Error::InvalidInput("rate_cap with a 0"));
+        }
+        if opts.quality > 100 {
+            return Err(Error::InvalidInput("quality above 100"));
+        }
+        if format.layout == Layout::Yuv444 {
+            return Err(Error::InvalidInput("inter frames need profile 0"));
+        }
+        // What `encode_frame_in` writes for every key frame.
+        let sp = SeqParams {
+            width: format.width,
+            height: format.height,
+            bit_depth: format.bit_depth,
+            layout: format.layout,
+            color: format.color,
+            still_picture: false,
+            level: Some(level),
+            order_hints: true,
+        };
+        let payload = sequence_header(&sp)?;
+        let seq = SequenceHeader::parse(&payload, 0)?;
+        let mut seq_obu = Vec::new();
+        write_obu(&mut seq_obu, OBU_SEQUENCE_HEADER, &payload)?;
+        let stream_bytes = stream_charge(format, opts).ok_or(Error::AllocLimit)?;
+        Ledger::default().reset(limits.max_alloc, stream_bytes)?;
+        let mut recent = VecDeque::new();
+        let n = timing.max_frames_per_second as usize;
+        recent.try_reserve_exact(n).map_err(|_| Error::OutOfMemory)?;
+        Ok(VideoEncoder {
+            format: *format,
+            opts: *opts,
+            seq,
+            sequence_header: seq_obu,
+            av1c: av1c(&sp)?,
+            stream_bytes,
+            inter: false,
+            refs: RefState::default(),
+            store: Default::default(),
+            since_key: None,
+            recent,
+            #[cfg(test)]
+            peak: 0,
+        })
+    }
+
+    /// Codes `frame`, the next frame of the stream, and returns its temporal unit.
+    ///
+    /// A frame is a shown key frame when it is the first, when `force_key` is set, or when
+    /// `key_interval` frames have passed since the last key frame (for now every frame is). The
+    /// stream's buffers and the frame's working memory are charged to `limits.max_alloc`
+    /// together; `max_threads` may change from call to call (the bytes do not depend on it) and
+    /// `max_metadata` caps `frame.metadata`. Cancel is checked as in [`crate::encode`].
+    ///
+    /// Any error, cancel included, leaves the encoder as it was before the call: the frame may
+    /// be tried again or dropped.
+    ///
+    /// # Errors
+    /// `InvalidInput` for an image not of the stream's format or one [`crate::encode`] refuses,
+    /// a `pts` not above the previous frame's, a gap below `timing.min_gap`, or more than
+    /// `timing.max_frames_per_second` frames in the window `(pts - timescale, pts]`; the
+    /// metadata errors of [`crate::encode_with_metadata`]; the limit errors of
+    /// [`crate::encode`]; `AllocLimit`, `OutOfMemory`; `Cancelled`.
+    pub fn encode(
+        &mut self,
+        frame: &VideoFrame<'_>,
+        limits: &Limits,
+        cancel: &AtomicBool,
+    ) -> Result<Unit, Error> {
+        let (f, img) = (&self.format, &frame.image);
+        if (img.width, img.height, img.bit_depth, img.layout, img.color)
+            != (f.width, f.height, f.bit_depth, f.layout, f.color)
+        {
+            return Err(Error::InvalidInput("image not of the stream's format"));
+        }
+        let timing = self.opts.timing;
+        if let Some(&last) = self.recent.back() {
+            if frame.pts <= last {
+                return Err(Error::InvalidInput("pts not above the previous frame's"));
+            }
+            if timing.min_gap.is_some_and(|g| frame.pts - last < g) {
+                return Err(Error::InvalidInput("pts gap below timing.min_gap"));
+            }
+        }
+        // The frames in (pts - timescale, pts], this one included: at most
+        // `max_frames_per_second`.
+        let start = frame.pts.checked_sub(u64::from(timing.timescale));
+        let in_window = |p: &&u64| start.is_none_or(|s| **p > s);
+        let recent = self.recent.iter().filter(in_window).count();
+        if recent >= timing.max_frames_per_second as usize {
+            return Err(Error::InvalidInput("more than max_frames_per_second frames in 1 s"));
+        }
+        // Frames since the last key frame, this one included, if it is not one.
+        let n = self.since_key.map_or(0, |k| k.saturating_add(1));
+        let interval = u64::from(self.opts.key_interval);
+        let key = !self.inter
+            || frame.force_key
+            || self.since_key.is_none()
+            || (interval > 0 && n >= interval);
+        let (order_hint, inter) = if key {
+            (0, None)
+        } else {
+            ((n % (1 << ORDER_HINT_BITS)) as u8, Some(slot_plan(n)))
+        };
+        let opts = EncodeOptions {
+            quality: self.opts.quality,
+            speed: self.opts.speed,
+            still_picture: false,
+            video: Some(timing),
+        };
+        let ctx = FrameCtx {
+            order_hints: true,
+            order_hint,
+            inter,
+            refs: &self.refs,
+            store: &self.store,
+            preload: self.stream_bytes,
+        };
+        let hooks = DebugHooks::default();
+        let (encoded, out) =
+            encode_frame_in(img, &opts, frame.metadata, limits, cancel, &hooks, &ctx)?;
+
+        // Commit: nothing above changed the encoder.
+        let FrameOut { mut fs, fh, fp, .. } = out;
+        // The slots keep the reconstruction at the decoder's `LrFrame` size, with the padding
+        // of `CurrFrame` left in the row stride.
+        let mut planes = std::mem::take(&mut fs.curr_frame);
+        for (i, p) in planes.iter_mut().enumerate() {
+            let (sx, sy) = if i == 0 {
+                (0, 0)
+            } else {
+                (fs.subsampling_x, fs.subsampling_y)
+            };
+            p.width = (fs.upscaled_width + sx) >> sx;
+            p.height = (fs.frame_height + sy) >> sy;
+        }
+        #[cfg(test)]
+        {
+            self.peak = fs.ledger.peak();
+        }
+        // The frame's ledger lives on in the planes; what it pooled goes now.
+        let ledger = Arc::clone(&fs.ledger);
+        drop(fs);
+        ledger.evict();
+        let frame_ref = Arc::new(RefFrame {
+            planes,
+            saved: Saved::default(),
+        });
+        for (i, slot) in self.store.iter_mut().enumerate() {
+            if (fh.refresh_frame_flags >> i) & 1 != 0 {
+                *slot = Some(Arc::clone(&frame_ref));
+            }
+        }
+        self.refs.update(&fh, &self.seq);
+        self.since_key = Some(if key { 0 } else { n });
+        if let Some(s) = start {
+            while self.recent.front().is_some_and(|&p| p <= s) {
+                self.recent.pop_front();
+            }
+        }
+        self.recent.push_back(frame.pts);
+        Ok(Unit {
+            obus: encoded.obus,
+            key,
+            base_q_idx: fp.base_q_idx,
+        })
+    }
+
+    /// The whole sequence header OBU, the same in every key frame's unit: with
+    /// [`VideoEncoder::av1c`], what an `av1C` box needs (`configOBUs`).
+    pub fn sequence_header(&self) -> &[u8] {
+        &self.sequence_header
+    }
+
+    /// The first four bytes of an `av1C` box (AV1-ISOBMFF 2.3.3).
+    pub fn av1c(&self) -> [u8; 4] {
+        self.av1c
+    }
+}
+
+/// `(refresh_frame_flags, ref_frame_idx)` of inter frame `n` (1 for the first after the key
+/// frame) by the slot plan of docs/inter-encoder.md 4.1: slots 0 to 2 hold the three latest
+/// frames, frame `n` going to slot `(n - 1) % 3`, and every [`GOLDEN_INTERVAL`]th frame also
+/// to slots 3 to 7, the golden frame (a key frame fills all eight). LAST, LAST2 and LAST3 are
+/// the latest, second and third latest frames; GOLDEN, BWDREF, ALTREF2 and ALTREF slot 3.
+fn slot_plan(n: u64) -> (u8, [u8; REFS_PER_FRAME]) {
+    // The slot of frame `n - j`, `j` at most 3: `(n - j - 1) % 3`.
+    let latest = |j: u64| ((n % 3 + 5 - j) % 3) as u8;
+    let golden = if n.is_multiple_of(GOLDEN_INTERVAL) {
+        0xf8
+    } else {
+        0
+    };
+    let refresh = (1 << latest(0)) | golden;
+    (refresh, [latest(1), latest(2), latest(3), 3, 3, 3, 3])
+}
+
+/// Bytes of the `u16` planes of a `w` x `h` frame of `layout` (chroma sizes rounded up), each
+/// side first rounded up to a multiple of `round`; `None` on overflow.
+fn planes_bytes(w: usize, h: usize, layout: Layout, round: usize) -> Option<usize> {
+    let w = w.checked_next_multiple_of(round)?;
+    let h = h.checked_next_multiple_of(round)?;
+    let luma = w.checked_mul(h)?;
+    let chroma = match layout {
+        Layout::Yuv420 => w.div_ceil(2).checked_mul(h.div_ceil(2))?,
+        Layout::Yuv444 => luma,
+        Layout::Mono => 0,
+    };
+    luma.checked_add(chroma.checked_mul(2)?)?.checked_mul(2)
+}
+
+/// Bytes of a stream's buffers (docs/inter-encoder.md 4.11): [`HELD_FRAMES`] reference frames
+/// at the size of `CurrFrame` (rounded up to 128), the quarter-scale planes of the latest
+/// frame, the `pts` of 1 s of frames and, with a rate cap, the `(pts, bytes)` of the frames of
+/// its window; `None` on overflow.
+fn stream_charge(format: &VideoFormat, opts: &VideoOptions) -> Option<usize> {
+    let (w, h, layout) = (format.width as usize, format.height as usize, format.layout);
+    let refs = planes_bytes(w, h, layout, 128)?.checked_mul(HELD_FRAMES)?;
+    let quarter = planes_bytes(w.div_ceil(4), h.div_ceil(4), layout, 1)?;
+    let ts = u64::from(opts.timing.timescale.max(1));
+    let seconds = opts.rate_cap.map_or(0, |c| c.window.div_ceil(ts));
+    let fps = u64::from(opts.timing.max_frames_per_second);
+    let cap = fps.checked_mul(seconds)?.checked_mul(16)?;
+    let rings = fps.checked_mul(8)?.checked_add(cap)?;
+    let rings = usize::try_from(rings).ok()?;
+    refs.checked_add(quarter)?.checked_add(rings)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ledger::SMALL;
+
+    fn format(width: u32, height: u32, bit_depth: u8, layout: Layout) -> VideoFormat {
+        let color = ColorInfo {
+            color_primaries: 2,
+            transfer_characteristics: 2,
+            matrix_coefficients: 2,
+            color_range: false,
+            chroma_sample_position: 0,
+        };
+        VideoFormat {
+            width,
+            height,
+            bit_depth,
+            layout,
+            color,
+        }
+    }
+
+    /// At most 30 frames per second, at least 20 ticks of 1/600 s apart.
+    fn options(key_interval: u32) -> VideoOptions {
+        VideoOptions {
+            quality: 85,
+            speed: Speed::Default,
+            timing: VideoTiming {
+                timescale: 600,
+                min_gap: Some(20),
+                max_frames_per_second: 30,
+            },
+            key_interval,
+            rate_cap: None,
+        }
+    }
+
+    /// The planes of frame `t` of an `f` stream: gradients that move with `t`.
+    fn planes(f: &VideoFormat, t: usize) -> Vec<Vec<u16>> {
+        let max = (1usize << f.bit_depth) - 1;
+        let np = if f.layout == Layout::Mono { 1 } else { 3 };
+        let plane = |p: usize| {
+            let s = usize::from(p > 0);
+            let (w, h) = ((f.width as usize + s) >> s, (f.height as usize + s) >> s);
+            let v = (0..w * h).map(|i| (i % w * 3 + i / w * 2 + t * 5 + p * 40) % (max + 1));
+            v.map(|x| x as u16).collect()
+        };
+        (0..np).map(plane).collect()
+    }
+
+    fn image<'a>(f: &VideoFormat, planes: &'a [Vec<u16>]) -> Image<'a> {
+        let mut pl: [&[u16]; 3] = [&[]; 3];
+        let mut strides = [0usize; 3];
+        for (p, v) in planes.iter().enumerate() {
+            let s = usize::from(p > 0);
+            pl[p] = v;
+            strides[p] = (f.width as usize + s) >> s;
+        }
+        Image {
+            width: f.width,
+            height: f.height,
+            bit_depth: f.bit_depth,
+            layout: f.layout,
+            planes: pl,
+            strides,
+            color: f.color,
+        }
+    }
+
+    /// Encodes frame `t` of `e`'s format at `pts` under `limits`, the cancel flag `cancel`.
+    fn put_with(
+        e: &mut VideoEncoder,
+        t: usize,
+        pts: u64,
+        force_key: bool,
+        metadata: &[Metadata],
+        limits: &Limits,
+        cancel: bool,
+    ) -> Result<Unit, Error> {
+        let f = e.format;
+        let pl = planes(&f, t);
+        let frame = VideoFrame {
+            image: image(&f, &pl),
+            pts,
+            force_key,
+            metadata,
+        };
+        e.encode(&frame, limits, &AtomicBool::new(cancel))
+    }
+
+    fn put(e: &mut VideoEncoder, t: usize, pts: u64) -> Result<Unit, Error> {
+        put_with(e, t, pts, false, &[], &Limits::default(), false)
+    }
+
+    /// The latest frame the slots keep, cropped, one `Vec` per plane.
+    fn recon(e: &VideoEncoder) -> Vec<Vec<u16>> {
+        let n = e.since_key.unwrap();
+        let slot = if n == 0 { 0 } else { ((n - 1) % 3) as usize };
+        let planes = &e.store[slot].as_ref().unwrap().planes;
+        let crop = |p: &crate::frame::Plane| {
+            let mut v = Vec::new();
+            for y in 0..p.height {
+                v.extend_from_slice(&p.px[y * p.stride..y * p.stride + p.width]);
+            }
+            v
+        };
+        planes.iter().map(crop).collect()
+    }
+
+    fn decode_all(units: &[Unit]) -> Vec<crate::Frame> {
+        let data: Vec<u8> = units.iter().flat_map(|u| u.obus.clone()).collect();
+        crate::decode(
+            &data,
+            crate::Format::Section5,
+            &crate::Options::default(),
+            &Limits::default(),
+            &AtomicBool::new(false),
+        )
+        .unwrap()
+    }
+
+    fn samples(p: &crate::Plane) -> Vec<u16> {
+        match &p.data {
+            crate::PlaneData::U8(v) => v.iter().map(|&x| u16::from(x)).collect(),
+            crate::PlaneData::U16(v) => v.clone(),
+        }
+    }
+
+    /// What a failed call must leave as it was.
+    type State = (RefState, Vec<Option<usize>>, Option<u64>, Vec<u64>);
+
+    fn state(e: &VideoEncoder) -> State {
+        let ptr = |s: &Option<Arc<RefFrame>>| s.as_ref().map(|a| Arc::as_ptr(a) as usize);
+        let store: Vec<_> = e.store.iter().map(ptr).collect();
+        (
+            e.refs.clone(),
+            store,
+            e.since_key,
+            e.recent.iter().copied().collect(),
+        )
+    }
+
+    /// K P K P (`key_interval` 2) through the decoder: every frame is a key frame until inter
+    /// blocks are coded, each unit carries the sequence header, the slots keep the frame, and
+    /// every decoded frame equals it.
+    #[test]
+    fn key_fallback_round_trip() {
+        for (w, h, bit_depth, layout) in [
+            (64, 64, 8, Layout::Yuv420),
+            (65, 33, 10, Layout::Mono),
+        ] {
+            let f = format(w, h, bit_depth, layout);
+            let mut e = VideoEncoder::new(&f, &options(2), &Limits::default()).unwrap();
+            let (mut units, mut recons) = (Vec::new(), Vec::new());
+            for t in 0..4 {
+                let u = put(&mut e, t, t as u64 * 20).unwrap();
+                assert!(u.key);
+                assert_eq!(u.sample(), &u.obus[2..]);
+                assert!(u.sample().starts_with(e.sequence_header()));
+                assert!(e.store.iter().all(Option::is_some));
+                assert_eq!(e.refs.slots[7].ref_order_hint, 0);
+                units.push(u);
+                recons.push(recon(&e));
+            }
+            let frames = decode_all(&units);
+            assert_eq!(frames.len(), 4);
+            for (fr, r) in frames.iter().zip(&recons) {
+                assert_eq!(fr.frame_type, 0);
+                let got: Vec<Vec<u16>> = fr.planes.iter().map(samples).collect();
+                assert_eq!(&got, r);
+            }
+        }
+    }
+
+    /// The slot plan of docs/inter-encoder.md 4.1 for the first frames after a key frame.
+    #[test]
+    fn slot_plan_rule() {
+        assert_eq!(slot_plan(1), (0x01, [2, 1, 0, 3, 3, 3, 3]));
+        assert_eq!(slot_plan(2), (0x02, [0, 2, 1, 3, 3, 3, 3]));
+        assert_eq!(slot_plan(3), (0x04, [1, 0, 2, 3, 3, 3, 3]));
+        assert_eq!(slot_plan(4), (0x01, [2, 1, 0, 3, 3, 3, 3]));
+        assert_eq!(slot_plan(16), (0xf8 | 0x01, [2, 1, 0, 3, 3, 3, 3]));
+        assert_eq!(slot_plan(32), (0xf8 | 0x02, [0, 2, 1, 3, 3, 3, 3]));
+    }
+
+    /// An error or a cancel in frame 3 leaves the encoder as it was: the next call's unit is
+    /// that of a stream where frame 3 was never tried.
+    #[test]
+    fn failed_frame_leaves_no_trace() {
+        let f = format(64, 64, 8, Layout::Yuv420);
+        let limits = Limits::default();
+        let mut a = VideoEncoder::new(&f, &options(0), &limits).unwrap();
+        let mut b = VideoEncoder::new(&f, &options(0), &limits).unwrap();
+        for t in 0..2 {
+            let pts = t as u64 * 20;
+            assert_eq!(put(&mut a, t, pts), put(&mut b, t, pts));
+        }
+        let before = state(&b);
+        let r = put_with(&mut b, 2, 40, false, &[], &limits, true);
+        assert_eq!(r, Err(Error::Cancelled));
+        assert_eq!(state(&b), before);
+        let bad = [Metadata {
+            metadata_type: 0,
+            payload: Vec::new(),
+        }];
+        let r = put_with(&mut b, 2, 40, false, &bad, &limits, false);
+        assert!(matches!(r, Err(Error::InvalidInput(_))));
+        assert_eq!(state(&b), before);
+        // Room for the stream's buffers, not for the frame.
+        let small = Limits {
+            max_alloc: b.stream_bytes + SMALL,
+            ..limits
+        };
+        let r = put_with(&mut b, 2, 40, false, &[], &small, false);
+        assert_eq!(r, Err(Error::AllocLimit));
+        assert_eq!(state(&b), before);
+        assert_eq!(put(&mut a, 3, 60), put(&mut b, 3, 60));
+        assert_eq!(
+            (a.refs, a.since_key, a.recent),
+            (b.refs, b.since_key, b.recent)
+        );
+    }
+
+    /// A forced key frame that is cancelled leaves no trace; the next frame encodes and
+    /// decodes after the first.
+    #[test]
+    fn cancelled_forced_key() {
+        let f = format(64, 64, 8, Layout::Yuv420);
+        let mut e = VideoEncoder::new(&f, &options(0), &Limits::default()).unwrap();
+        let first = put(&mut e, 0, 0).unwrap();
+        let before = state(&e);
+        let r = put_with(&mut e, 1, 20, true, &[], &Limits::default(), true);
+        assert_eq!(r, Err(Error::Cancelled));
+        assert_eq!(state(&e), before);
+        let next = put(&mut e, 1, 20).unwrap();
+        let frames = decode_all(&[first, next]);
+        assert_eq!(frames.len(), 2);
+        let got: Vec<Vec<u16>> = frames[1].planes.iter().map(samples).collect();
+        assert_eq!(got, recon(&e));
+    }
+
+    /// `InvalidInput` at `new` for `min_gap` `None`, a rate cap with a 0, `quality` above 100
+    /// and 4:4:4; at `encode` for a `pts` that does not increase, a gap below `min_gap`, one
+    /// frame too many in 1 s and an image of another size, each with the state unchanged.
+    #[test]
+    fn invalid_input() {
+        let f = format(64, 64, 8, Layout::Yuv420);
+        let limits = Limits::default();
+        let o = options(0);
+        let new = |o: VideoOptions, f: VideoFormat| VideoEncoder::new(&f, &o, &limits).map(|_| ());
+        let invalid = |r: Result<(), Error>| matches!(r, Err(Error::InvalidInput(_)));
+        let timing = VideoTiming {
+            min_gap: None,
+            ..o.timing
+        };
+        assert!(invalid(new(VideoOptions { timing, ..o }, f)));
+        for (max_bytes, window) in [(0, 600), (1000, 0)] {
+            let rate_cap = Some(RateCap { max_bytes, window });
+            assert!(invalid(new(VideoOptions { rate_cap, ..o }, f)));
+        }
+        assert!(invalid(new(VideoOptions { quality: 101, ..o }, f)));
+        let yuv444 = VideoFormat {
+            layout: Layout::Yuv444,
+            ..f
+        };
+        assert!(invalid(new(o, yuv444)));
+        let rate_cap = Some(RateCap {
+            max_bytes: 1,
+            window: 1,
+        });
+        assert_eq!(new(VideoOptions { rate_cap, ..o }, f), Ok(()));
+
+        // At most 2 frames in any (pts - 600, pts].
+        let two = VideoOptions {
+            timing: VideoTiming {
+                max_frames_per_second: 2,
+                ..o.timing
+            },
+            ..o
+        };
+        let mut e = VideoEncoder::new(&f, &two, &limits).unwrap();
+        put(&mut e, 0, 100).unwrap();
+        let before = state(&e);
+        // The same pts, an earlier one, a gap of 19.
+        for pts in [100, 99, 119] {
+            assert!(invalid(put(&mut e, 1, pts).map(|_| ())));
+            assert_eq!(state(&e), before);
+        }
+        put(&mut e, 1, 120).unwrap();
+        let before = state(&e);
+        // A third frame within 600 ticks of the first: also at 699, not at 700.
+        for pts in [140, 699] {
+            assert!(invalid(put(&mut e, 2, pts).map(|_| ())));
+            assert_eq!(state(&e), before);
+        }
+        let other = format(64, 48, 8, Layout::Yuv420);
+        let pl = planes(&other, 0);
+        let frame = VideoFrame {
+            image: image(&other, &pl),
+            pts: 700,
+            force_key: false,
+            metadata: &[],
+        };
+        let r = e.encode(&frame, &limits, &AtomicBool::new(false));
+        assert!(invalid(r.map(|_| ())));
+        assert_eq!(state(&e), before);
+        put(&mut e, 2, 700).unwrap();
+        assert_eq!(e.recent, [120, 700]);
+    }
+
+    /// The stream's buffers count in every frame's ledger, whose peak is the most the stream
+    /// needs: with `max_alloc` at the peak the same units come out; with less than the stream's
+    /// buffers `new` fails with `AllocLimit`. The buffers of 200x120 4:2:0: 4 frames of 256x128
+    /// luma `u16` samples and their chroma (393,216 bytes), the quarter-scale planes of 50x30
+    /// (4,500) and 30 `pts` (240).
+    #[test]
+    fn ledger_peak() {
+        let f = format(200, 120, 10, Layout::Yuv420);
+        let o = options(2);
+        let one = Limits {
+            max_threads: 1,
+            ..Limits::default()
+        };
+        let mut e = VideoEncoder::new(&f, &o, &one).unwrap();
+        assert_eq!(e.stream_bytes, 393_216 + 4_500 + 240);
+        let (mut units, mut peak) = (Vec::new(), 0);
+        for t in 0..3 {
+            units.push(put_with(&mut e, t, t as u64 * 20, false, &[], &one, false).unwrap());
+            peak = peak.max(e.peak);
+        }
+        let held = e.stream_bytes + SMALL;
+        let peak = usize::try_from(peak).unwrap();
+        assert!(peak > held);
+        let at = |max_alloc: usize| Limits { max_alloc, ..one };
+        let mut e = VideoEncoder::new(&f, &o, &at(peak)).unwrap();
+        for (t, u) in units.iter().enumerate() {
+            let r = put_with(&mut e, t, t as u64 * 20, false, &[], &at(peak), false);
+            assert_eq!(r.as_ref(), Ok(u));
+        }
+        let r = VideoEncoder::new(&f, &o, &at(held - 1));
+        assert_eq!(r.map(|_| ()), Err(Error::AllocLimit));
+        assert!(VideoEncoder::new(&f, &o, &at(held)).is_ok());
+    }
+}
