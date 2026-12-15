@@ -203,7 +203,7 @@ pub(crate) mod tests {
 
     /// A full sequence header (not a still picture): 128x32, 8-bit 4:2:0, 64x64 superblocks;
     /// no order hints, screen content tools, superres, CDEF or loop restoration.
-    fn video_seq() -> Vec<u8> {
+    pub(crate) fn video_seq() -> Vec<u8> {
         let mut w = BitWriter::default();
         w.put(3, 0); // seq_profile
         w.put(1, 0); // still_picture
@@ -287,7 +287,7 @@ pub(crate) mod tests {
     }
 
     /// An `OBU_FRAME_HEADER` with `show_existing_frame` of slot `idx`.
-    fn show_existing(idx: u64) -> Vec<u8> {
+    pub(crate) fn show_existing(idx: u64) -> Vec<u8> {
         let mut w = BitWriter::default();
         w.put(1, 1); // show_existing_frame
         w.put(3, idx); // frame_to_show_map_idx
@@ -632,15 +632,15 @@ pub(crate) mod tests {
 
     /// An `OBU_FRAME` that follows `encode_flat(128, 64, ..)` in its sequence (CDEF on, no order
     /// hints): a shown inter frame that refreshes slot 1, or a shown switch frame. Every
-    /// reference is slot 0.
-    pub(crate) fn inter_frame(switch: bool) -> Vec<u8> {
+    /// reference is slot `slot`.
+    pub(crate) fn inter_frame(switch: bool, slot: u64) -> Vec<u8> {
         let mut w = BitWriter::default();
         w.put(1, 0); // show_existing_frame
         if switch {
             w.put(2, u64::from(SWITCH_FRAME));
             w.put(1, 1); // show_frame
             w.put(1, 0); // disable_cdf_update
-            w.put(21, 0); // ref_frame_idx
+            w.put(21, slot * 0x49249); // ref_frame_idx: `slot` seven times
             w.put(7, 127); // frame_width_minus_1
             w.put(6, 63); // frame_height_minus_1
         } else {
@@ -651,7 +651,7 @@ pub(crate) mod tests {
             w.put(1, 0); // frame_size_override_flag
             w.put(3, 7); // primary_ref_frame
             w.put(8, 0x02); // refresh_frame_flags
-            w.put(21, 0); // ref_frame_idx
+            w.put(21, slot * 0x49249); // ref_frame_idx: `slot` seven times
         }
         w.put(1, 0); // render_and_frame_size_different
         w.put(1, 0); // allow_high_precision_mv
@@ -686,8 +686,8 @@ pub(crate) mod tests {
         let e = encode_flat(128, 64, 8, &[]);
         let units = [
             e.obus.clone(),
-            [td.clone(), inter_frame(false)].concat(),
-            [td, inter_frame(true)].concat(),
+            [td.clone(), inter_frame(false, 0)].concat(),
+            [td, inter_frame(true, 0)].concat(),
         ];
         let cancel = AtomicBool::new(false);
         let limits = Limits::default();
@@ -702,7 +702,7 @@ pub(crate) mod tests {
         }
         assert_eq!(got, [(0, 0xff), (1, 0x02), (3, 0xff)]);
         // Without the key frame the references are missing.
-        let alone = [e.sequence_header.clone(), inter_frame(false)].concat();
+        let alone = [e.sequence_header.clone(), inter_frame(false, 0)].concat();
         assert_eq!(
             read(&alone),
             Err(Error::Invalid("reference to an empty or invalid slot"))
