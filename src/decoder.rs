@@ -3906,11 +3906,11 @@ mod tests {
         let key = encode_flat(128, 64, 8, &[]).obus;
         let td = obu(OBU_TEMPORAL_DELIMITER, &[]);
         let inter = [td, inter_frame(false, 0)].concat();
-        let cases: [(Error, fn(&mut Decoder)); 4] = [
-            (
-                Error::InterFrame,
-                |d| d.seq.as_mut().unwrap().seq_profile = 1,
-            ),
+        type Refuse = fn(&mut Decoder);
+        let cases: [(Error, Refuse); 4] = [
+            (Error::InterFrame, |d| {
+                d.seq.as_mut().unwrap().seq_profile = 1
+            }),
             (Error::WidthLimit, |d| d.limits.max_width = 127),
             (Error::HeightLimit, |d| d.limits.max_height = 63),
             (Error::PixelLimit, |d| d.limits.max_pixels = 128 * 64 - 1),
