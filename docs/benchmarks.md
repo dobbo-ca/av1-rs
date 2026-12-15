@@ -215,7 +215,7 @@ local or global warp, each seen in the first inter frame unless said otherwise.
 | `av1-1-b8-00-quantizer-{16,31,48}` | 2 / 2 each | 352x288; masks, OBMC/warp at three quantizers |
 | `av1-1-b10-00-quantizer-{16,31,48}` | 2 / 2 each | the same at 10 bit |
 | `av1-1-b8-01-size-{16x16,64x64}` | 2 / 2 each | no mask, OBMC or warp: plain MC on tiny frames |
-| `av1-1-b8-01-size-{18x18,34x34,66x66}` | 2 / 2 each | off the 8 pixel grid; masks, no OBMC/warp |
+| `av1-1-b8-01-size-{18x18,34x34,66x66}` | 2 / 2 each | off the 8 pixel grid; OBMC/warp, no masks |
 | `av1-1-b8-01-size-{200x226,226x200}` | 2 / 2 each | masks, OBMC/warp, non-square |
 | `av1-1-b8-03-sizeup` (`dtd/8-bit/resize/`) | 22 / 20 | scaled references; masks, OBMC/warp |
 

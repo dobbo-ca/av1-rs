@@ -433,8 +433,8 @@ and quality jobs do not run on pull requests, so each step merges after a green
 Shared code. A step that changes, or adds an encoder caller to, a function the decoder uses
 carries the callgrind A/B of `bench.yml` (`base=<main SHA>`) under `docs/benchmarks.md` "Speed
 rule for decoder changes" (which covers a second caller on a hot path, `docs/benchmarks.md:207`):
-class totals at most +0.1% for the intra streams and the AVIF photo files, x86_64 and arm64;
-times below +1% (one rerun, else a per-function review); the inter stream class is reported. A
+class totals at most +0.1% for the intra streams, the AVIF photo files and the inter streams;
+times below +1% (one rerun, else a per-function review); x86_64 and arm64. A
 function on the intra path that the encoder also calls gets one instance per caller through a
 const generic parameter, not forced inlining. The steps that add such callers say so in their
 Must-pass line.
