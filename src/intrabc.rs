@@ -505,7 +505,7 @@ impl TileDecoder<'_> {
                 let (src, _) = reference(fs, r, plane).ok_or(missing)?;
                 block_warp(&src, &params, (pos_x, pos_y), sub, (w, h), round, pred);
             } else {
-                predict_translation(&block, r, mv, pred, tmp)?;
+                predict_translation::<false>(&block, r, mv, pred, tmp)?;
             }
         }
         let n = w * h;
@@ -547,7 +547,7 @@ impl TileDecoder<'_> {
         } else if is_compound {
             mc::compound(p0, p1, weights, round.post_round);
         }
-        mc::put_pred(&mut dst.px, dst.stride, (x, y), (w, h), p0, bit_depth);
+        mc::put_pred::<false>(&mut dst.px, dst.stride, (x, y), (w, h), p0, bit_depth);
         Ok(())
     }
 }
@@ -612,11 +612,13 @@ pub(crate) struct PlaneBlock<'a> {
 /// prediction 7.11.3.4) of `b` from the reference `r` with the vector `mv`: writes the
 /// `w x h` prediction `pred` (row stride `w`), before any compound step, mask or `Clip1`. `tmp`
 /// is the `intermediate` scratch of [`mc::block_inter_prediction`]. The warp, the masks and OBMC
-/// are the decoder's (`TileDecoder::predict_inter`); an encoder calls this without them.
+/// are the decoder's (`TileDecoder::predict_inter`); an encoder calls this without them. `ENC`
+/// is true for the encoder's calls, so the decoder's instance is compiled as before
+/// (docs/benchmarks.md, "Speed rule for decoder changes").
 ///
 /// # Errors
 /// `Invalid` for a reference without the plane.
-pub(crate) fn predict_translation(
+pub(crate) fn predict_translation<const ENC: bool>(
     b: &PlaneBlock,
     r: i8,
     mv: [i16; 2],
@@ -881,7 +883,8 @@ mod tests {
                     round: mc::rounding(bit_depth, false),
                     intrabc: false,
                 };
-                predict_translation(&block, LAST_FRAME as i8, MV, &mut pred, &mut tmp).unwrap();
+                predict_translation::<false>(&block, LAST_FRAME as i8, MV, &mut pred, &mut tmp)
+                    .unwrap();
                 samples.extend(pred[..n * n].iter().map(|&v| v.clamp(0, max) as u16));
             }
             assert_eq!(samples, predict_at(tile, SIMPLE, NEWMV).0, "tile {tile}");

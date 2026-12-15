@@ -37,6 +37,7 @@ RUN --mount=type=cache,id=av1-rs-target-ci,sharing=locked,target=/src/target \
     find src examples tests -name '*.rs' -exec touch {} + && cargo test --locked --no-fail-fast \
     && cargo test --locked --features fuzzing --test encode \
     && cargo test --locked --features unstable-video --lib enc::video \
+    && cargo test --locked --features fuzzing,unstable-video --test encode video:: \
     && cargo test --locked --lib -- --nocapture simd_is_detected
 # The whole suite again with each lower SIMD tier forced (src/simd; the default run above uses
 # the best tier: AVX-512 when the runner's CPU has it, else AVX2). The cross-tier kernel tests
@@ -55,6 +56,7 @@ RUN --mount=type=cache,id=av1-rs-target-arm64,sharing=locked,target=/src/target 
     && cargo test --locked --no-fail-fast && cargo test --locked --lib -- --nocapture simd_is_detected \
     && cargo test --locked --features fuzzing --test encode \
     && cargo test --locked --features unstable-video --lib enc::video \
+    && cargo test --locked --features fuzzing,unstable-video --test encode video:: \
     && AV1_SIMD=scalar cargo test --locked --no-fail-fast \
     && AV1_SIMD=scalar cargo test --locked --features fuzzing --test encode
 
@@ -126,7 +128,7 @@ FROM oracles AS enc-oracle
 COPY . .
 RUN --mount=type=cache,id=av1-rs-target-enc-oracle,sharing=locked,target=/src/target \
     find src examples tests -name '*.rs' -exec touch {} + \
-    && cargo build --locked --release --features fuzzing --example encx && cp target/release/examples/encx /usr/local/bin/av1-encx
+    && cargo build --locked --release --features fuzzing,unstable-video --example encx && cp target/release/examples/encx /usr/local/bin/av1-encx
 RUN mkdir -p /report && { sh tests/parity/enc-oracle.sh /usr/local/bin/av1-encx /report; echo $? > /report/status; } && rm -rf /work-enc
 
 FROM scratch AS enc-oracle-report

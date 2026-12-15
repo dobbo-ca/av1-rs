@@ -473,3 +473,27 @@ pub fn encode_debug(
     };
     Ok((encoded, recon, stats))
 }
+
+/// [`crate::VideoEncoder::encode`] of the next frame with test `hooks` (feature
+/// `unstable-video`): with [`DebugHooks::inter_skip`] the frames after a key frame are inter
+/// frames whose blocks are all `skip` with `GLOBALMV` on `LAST_FRAME`. Also returns the
+/// encoder's reconstruction after the in-loop filters, one `Vec` per plane cropped to the image
+/// (rows packed), which a decode of the stream must give for this frame.
+#[cfg(feature = "unstable-video")]
+pub fn encode_video_debug(
+    e: &mut crate::VideoEncoder,
+    frame: &crate::VideoFrame<'_>,
+    limits: &crate::Limits,
+    cancel: &std::sync::atomic::AtomicBool,
+    hooks: &DebugHooks,
+) -> Result<(crate::Unit, Vec<Vec<u16>>), crate::Error> {
+    let (unit, kept) = e.encode_with(frame, limits, cancel, hooks)?;
+    let crop = |p: &crate::frame::Plane| -> Vec<u16> {
+        (0..p.height)
+            .filter_map(|y| p.px.get(y * p.stride..y * p.stride + p.width))
+            .flatten()
+            .copied()
+            .collect()
+    };
+    Ok((unit, kept.planes.iter().map(crop).collect()))
+}

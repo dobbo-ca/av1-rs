@@ -503,6 +503,25 @@ Oracle streams added: all-skip K P P at 64x64, 65x33 (odd), 200x120 4:2:0 and `M
 bit; K P K P; a two-tile-column stream; about 12 streams.
 Must pass: `enc-oracle` with the `v-` floor; the count A/B (new encoder callers of
 `find_mv_stack`, the `src/ctx.rs` contexts and the step 1 prediction function).
+As built, where it differs from the above:
+- The hook is `DebugHooks::inter_skip` (it implies `fixed_partition`), and
+  `av1::fuzzing::encode_video_debug` is the video encode with hooks and the reconstruction, for
+  `tests/encode.rs` (module `video`) and `examples/encx.rs`. 14 `v-` streams: the 12 K P P, one
+  K P K P and one of two tile columns, so `MIN_V` is 14 from the start.
+- `.github/workflows/ci.yml` is unchanged: the clippy and test commands live in
+  `.github/ci/Dockerfile`, which also builds `encx` with `unstable-video` for `enc-oracle`.
+- `predict_translation` and `mc::put_pred` take a const generic, the encoder calling its own
+  instance, so the decoder's (intra block copy runs both) is compiled as before.
+- The sub-8x8 chroma rule of 5.11.33 is not in the encoder yet: the chroma of a 4x4 block is
+  predicted as one block, which gives the decoder's samples while every block has the same
+  vector on `LAST_FRAME`. Step 3 needs the rule.
+- `read_cdef( )` reads nothing for a skip block, so the decoder leaves `cdef_idx` at -1 on an
+  all-skip 64x64, where the encoder's filter search still stores an index. The output is the
+  same (CDEF leaves an 8x8 whose blocks are all skip as it is); step 3 writes `cdef_idx` at
+  the first non-skip block of the 64x64 instead of its first block.
+- `new` books the stream's buffers only; a `max_alloc` that holds them but not a frame's
+  working set fails at the frame's `encode` (state unchanged), not at `new`, because the
+  working set has no bound before the frame is coded.
 
 **Step 3. Inter block syntax, single reference.**
 Scope: section 4.4 for one reference: `NEARESTMV`, `NEARMV` with DRL, `GLOBALMV`, `NEWMV`;

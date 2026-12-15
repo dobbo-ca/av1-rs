@@ -229,6 +229,24 @@ impl VideoEncoder {
         limits: &Limits,
         cancel: &AtomicBool,
     ) -> Result<Unit, Error> {
+        let hooks = DebugHooks::default();
+        self.encode_with(frame, limits, cancel, &hooks)
+            .map(|(u, _)| u)
+    }
+
+    /// [`VideoEncoder::encode`] with test `hooks`; also returns the frame the slots keep (the
+    /// reconstruction). With `DebugHooks::inter_skip` the frames after a key frame are inter
+    /// frames.
+    ///
+    /// # Errors
+    /// As [`VideoEncoder::encode`].
+    pub(crate) fn encode_with(
+        &mut self,
+        frame: &VideoFrame<'_>,
+        limits: &Limits,
+        cancel: &AtomicBool,
+        hooks: &DebugHooks,
+    ) -> Result<(Unit, Arc<RefFrame>), Error> {
         let (f, img) = (&self.format, &frame.image);
         if (img.width, img.height, img.bit_depth, img.layout, img.color)
             != (f.width, f.height, f.bit_depth, f.layout, f.color)
@@ -255,7 +273,7 @@ impl VideoEncoder {
         // Frames since the last key frame, this one included, if it is not one.
         let n = self.since_key.map_or(0, |k| k.saturating_add(1));
         let interval = u64::from(self.opts.key_interval);
-        let key = !self.inter
+        let key = !(self.inter || hooks.inter_skip)
             || frame.force_key
             || self.since_key.is_none()
             || (interval > 0 && n >= interval);
@@ -278,9 +296,8 @@ impl VideoEncoder {
             store: &self.store,
             preload: self.stream_bytes,
         };
-        let hooks = DebugHooks::default();
         let (encoded, out) =
-            encode_frame_in(img, &opts, frame.metadata, limits, cancel, &hooks, &ctx)?;
+            encode_frame_in(img, &opts, frame.metadata, limits, cancel, hooks, &ctx)?;
 
         // Commit: nothing above changed the encoder.
         let FrameOut { mut fs, fh, fp, .. } = out;
@@ -321,11 +338,12 @@ impl VideoEncoder {
             }
         }
         self.recent.push_back(frame.pts);
-        Ok(Unit {
+        let unit = Unit {
             obus: encoded.obus,
             key,
             base_q_idx: fp.base_q_idx,
-        })
+        };
+        Ok((unit, frame_ref))
     }
 
     /// The whole sequence header OBU, the same in every key frame's unit: with
