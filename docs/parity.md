@@ -48,9 +48,8 @@ The total, 2033 frames, is the floor of the frames compared against dav1d.
 ## Layered streams
 
 The layered inputs (those whose `operating_point_idc[0]` is not 0, among them the `svc-L2*`
-streams and the Xiph AVIF items) are decoded again with
-`--all-layers`, with one thread and with default threads, and that output is compared with
-dav1d, which outputs every spatial layer. The default output (the highest spatial layer of each
+streams and the Xiph AVIF items) are decoded again with `--all-layers`, with one thread and
+with default threads, and that output is compared with dav1d, which outputs every spatial layer. The default output (the highest spatial layer of each
 temporal unit) is compared with aomdec and, for the libaom vectors, the published md5. A layered
 name whose `operating_point_idc[0]` is 0 would output every shown frame by default; it is
 compared with dav1d only (risk 5 of docs/inter-decode.md).

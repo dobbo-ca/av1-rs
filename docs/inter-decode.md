@@ -857,8 +857,8 @@ As built (step 7b). Inter decode is on by default:
   loop of an intra frame has no branch for it, and intra block copy calls
   `find_mv_stack::<false>`, which compiles out the temporal scan, the compound candidates and
   the contexts of the inter syntax. What intra block copy still does more than before: one
-  `motion_mode` test in `local_warp_params` and the `motion_field` slice in `block()`.
-  The inter CDF arrays are always in `CdfContext` (about 2.3 KB more per copy, so a CDF set is
+  `motion_mode` test in `local_warp_params`, the `motion_field` slice in `block()` and the larger
+  `MvStack` it fills (about 190 bytes more). The inter CDF arrays are always in `CdfContext` (about 2.3 KB more per copy, so a CDF set is
   about 16 KB). `tests/alloc.rs` keeps one uncharged bound, 72 KiB: at its peak two CDF sets are
   alive (the frame's and the tile decoder's, about 32 KB), with the two palette colour maps
   (8 KB), the tile and plane lists and the output `Vec`s. The 64 KiB of the intra-only build
