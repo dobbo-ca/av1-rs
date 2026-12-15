@@ -569,9 +569,9 @@ Must pass: `enc-oracle`; quality gate (no cap in it, so unchanged).
 
 **First ship point.** Steps 1 to 8. The rate cap is in it because the caller needs the cap for
 level conformance before any copy is used. The API stays behind `unstable-video` until step 11,
-but from here every stream passes the `enc-oracle` and quality gates and conforms to its level,
-so a caller that builds with the feature may use the streams. Steps 9 to 11 improve bytes and
-speed.
+but from here every stream passes the `enc-oracle` and quality gates and conforms to its level
+(with `rate_cap` set to the level's bitrate), so a caller that builds with the feature may use
+the streams. Steps 9 to 11 improve bytes and speed.
 
 **Step 9. Inter transforms.**
 Scope: `txfm_split` search to depth 2 for inter blocks; the other inter transform types of
@@ -666,7 +666,7 @@ Measured by a `video` mode of `enc-bench.yml` (`tests/parity/bench.sh enc` with
 `examples/encbench.rs`) from step 4: a 2 s clip (1 key and 59 inter frames) of 1920x1080 10-bit
 4:2:0, a pan with noise over a cached 16-bit photograph, at 1 and 4 threads, on `ubuntu-24.04` and
 `ubuntu-24.04-arm`, the runner CPU recorded. Reported: minutes of encode per minute of 1080p30
-10-bit video (the clip's time x 30) at 1 and 4 threads, as in the table above, then seconds per
+10-bit video (encode time over the clip's duration) at 1 and 4 threads, as in the table above, then seconds per
 key frame and per inter frame, with the bytes, and the bytes of the same clip at one tile
 (section 4.9). Not a failing check, as the intra bench; the PRs of steps 4 to 11 carry its
 numbers. If `Default` misses the interim target at step 11, the order is that of
