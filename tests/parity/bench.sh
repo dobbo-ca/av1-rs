@@ -5,6 +5,9 @@
 # bar (docs/benchmarks.md). Wall time of the whole class, best of 5. No decoder writes samples.
 # On aarch64: dav1d (with its NEON asm and with --cpumask none) and av1-rs with AV1_SIMD=scalar
 # and with NEON, no aomdec and no v4 build.
+# A/B mode (av1-oracle-base on PATH, bench.yml input `base`): the A/B time table at
+# BENCH_THREADS threads, and at 1 thread the instruction counts of both builds; any failure in
+# this mode exits 1.
 #
 # bench.sh <report-dir> enc <slow|default|quick|fast> <threads>: the encoder instead (enc-bench.yml).
 # examples/encbench.rs at that speed and thread count on the photographs of `enc_photos`
@@ -19,6 +22,7 @@ set -u
 W=/work
 REP=$1
 NT=$(nproc)
+TH=${BENCH_THREADS:-1}
 ARCH=$(uname -m)
 CPU=$(lscpu 2>/dev/null | sed -n 's/^Model name: *//p' | head -n 1)
 # The v4 build and the avx512 tier need AVX-512 (F, BW, VL, DQ, CD); not every hosted x86_64
@@ -266,15 +270,9 @@ neon() {
   echo "$ARCH, ${CPU:-unknown CPU}, $NT threads (nproc). Classes: tests/parity/bench-lib.sh. Best of 5 wall times; no decoder writes samples."
   echo
   if command -v av1-oracle-base >/dev/null; then
-    echo "### A/B: this commit against the base $(cat /ab-base.rev 2>/dev/null) (default build, best of 7 rounds)"
+    echo "### A/B: this commit against the base $(cat /ab-base.rev 2>/dev/null) (default build, best of 7 rounds, $TH thread(s))"
     echo
-    echo "1 thread:"
-    echo
-    ab 1
-    echo
-    echo "default threads ($NT):"
-    echo
-    ab $NT
+    ab "$TH"
     echo
   fi
   if command -v av1-oracle-pgo >/dev/null; then
@@ -315,5 +313,91 @@ neon() {
     tiers
   fi
 } > "$REP/summary.md"
+
+# Instruction counts (A/B mode, 1-thread cell): this build and the base build under callgrind,
+# 1 thread, one oracle run per input of the fixed subset tests/parity/bench-count.txt; almost
+# free of runner noise. An input must give the same frame count and decode result in both builds
+# (at least one frame) and a count from both, else it is a failure. callgrind cannot run AVX-512
+# code: on a host whose default tier is avx512 the counts run with AV1_SIMD=avx2.
+#  ic.tsv: class input base this; fn.tsv: group build instructions function (self)
+# icount <this|base> <group> <out-dir>: the instructions of one oracle run on $W/ic/in; adds the
+# functions to $W/ic/fn.new.
+icount() {
+  o=av1-oracle; [ "$1" = base ] && o=av1-oracle-base
+  rm -rf "$3" $W/ic/cg; mkdir -p "$3"
+  valgrind --tool=callgrind --callgrind-out-file=$W/ic/cg $o --null --threads 1 $W/ic/in "$3" >/dev/null 2>&1 || return 1
+  callgrind_annotate --threshold=99.9 $W/ic/cg 2>/dev/null | awk -v g="$2" -v v="$1" '
+    /PROGRAM TOTALS/ { next }
+    /^ *[0-9][0-9,]* +(\( *[0-9.]+%\) +)?[^ ]/ {
+      c = $1; gsub(/,/, "", c); sub(/^ *[0-9,]+ +(\( *[0-9.]+%\) +)?/, ""); sub(/ \[[^]]*\]$/, "")
+      sub(/^[^:]*:/, ""); print g "\t" v "\t" c "\t" $0 }' | sed -E 's/::h[0-9a-f]{16}$//' >> $W/ic/fn.new
+  awk '/^(summary|totals):/ { n = $2 } END { if (n > 0) print n; else exit 1 }' $W/ic/cg
+}
+# sig <out-stem>: the frame count and the error class of one oracle decode.
+sig() { echo "$(cat "$1.frames" 2>/dev/null | wc -l) $(cat "$1.err" 2>/dev/null)"; }
+if command -v av1-oracle-base >/dev/null && [ "$TH" = 1 ]; then
+  simd="the default dispatch of $ARCH"
+  if [ "$ARCH" = x86_64 ] && [ -n "$AVX512" ]; then
+    export AV1_SIMD=avx2
+    simd="AV1_SIMD=avx2 (this host's default is avx512, which callgrind cannot run)"
+  fi
+  mkdir -p $W/ic; : > $W/ic.tsv; : > $W/fn.tsv
+  while read -r c re; do
+    case $c in '' | '#'*) continue ;; esac
+    g=intra; [ "$c" = avif ] && g=avif
+    s=$W/ic/sel; rm -rf $s; mkdir -p $s
+    if [ "$c" = avif ]; then
+      pick $s "$re"
+    else
+      for p in $W/c/$c/*; do basename "$p" | grep -Eq "$re" && cp "$p" $s/; done
+    fi
+    [ -n "$(ls $s)" ] || echo "count: no input of $c matches $re" >> "$REP/failures.txt"
+    for p in $s/*; do
+      [ -f "$p" ] || continue
+      n=$(basename "$p"); rm -rf $W/ic/in; mkdir -p $W/ic/in; cp "$p" $W/ic/in/
+      : > $W/ic/fn.new
+      if t=$(icount this $g $W/ic/ot) && b=$(icount base $g $W/ic/ob); then
+        y=$(sig "$W/ic/ot/${n%.*}"); z=$(sig "$W/ic/ob/${n%.*}")
+        if [ "$y" = "$z" ] && [ "${y%% *}" -gt 0 ]; then
+          printf '%s\t%s\t%s\t%s\n' "$c" "$n" "$b" "$t" >> $W/ic.tsv
+          cat $W/ic/fn.new >> $W/fn.tsv
+        else
+          echo "count: $c $n decodes differently (frames, error): this '$y', base '$z'" >> "$REP/failures.txt"
+        fi
+      else
+        echo "count: callgrind failed on $c $n" >> "$REP/failures.txt"
+      fi
+    done
+  done < tests/parity/bench-count.txt
+  unset AV1_SIMD
+  {
+    echo
+    echo "### A/B: instructions, base build vs this build (callgrind, 1 thread, fixed subset)"
+    echo
+    echo "$(valgrind --version), $simd. Inputs: tests/parity/bench-count.txt. Change: (this - base) / base."
+    echo
+    echo "| class | inputs | base instructions | this instructions | change |"
+    echo "|---|---|---|---|---|"
+    awk -F'\t' '
+      function row(k, l) { if (N[k]) printf "| %s | %d | %.0f | %.0f | %+.3f%% |\n", l, N[k], B[k], H[k], 100 * (H[k] - B[k]) / B[k] }
+      { if (!($1 in N)) O[++m] = $1; N[$1]++; B[$1] += $3; H[$1] += $4
+        g = ($1 == "avif" ? "AVIF files" : "intra streams"); N[g]++; B[g] += $3; H[g] += $4 }
+      END { for (i = 1; i <= m; i++) row(O[i], O[i]); row("intra streams", "**intra streams**"); row("AVIF files", "**AVIF files**") }' $W/ic.tsv
+    for g in intra avif; do
+      echo
+      echo "Self instructions per function, $g, the 25 largest changes (base, this, change in % of the base total):"
+      echo
+      echo '```'
+      awk -F'\t' -v g=$g '$1 == g { if ($2 == "base") { B[$4] += $3; T += $3 } else H[$4] += $3; S[$4] = 1 }
+        END { if (T > 0) for (f in S) { d = H[f] - B[f]
+          printf "%.0f\t%14.0f %14.0f %+8.3f%%  %s\n", (d < 0 ? -d : d), B[f], H[f], 100 * d / T, f } }' \
+        $W/fn.tsv | sort -rn | head -n 25 | cut -f2- | cut -c1-220
+      echo '```'
+    done
+  } >> "$REP/summary.md"
+fi
+
 [ -s "$REP/failures.txt" ] && { echo; echo "WARNING: a command failed, its times are not meaningful:"; sed 's/^/    /' "$REP/failures.txt"; } >> "$REP/summary.md"
 cat "$REP/summary.md"
+# A/B mode: a failed cell is never a pass.
+if command -v av1-oracle-base >/dev/null && [ -s "$REP/failures.txt" ]; then exit 1; fi

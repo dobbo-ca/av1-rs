@@ -1,6 +1,7 @@
 # Benchmarks
 
-Information only: there is no speed bar. `.github/workflows/bench.yml` runs
+Information only: there is no speed bar (decoder changes not made for speed follow the
+[speed rule](#speed-rule-for-decoder-changes)). `.github/workflows/bench.yml` runs
 `tests/parity/bench.sh` in the `bench` image (push to `main` and dispatch). dav1d 1.0.0, aomdec
 3.6.0 and av1-rs (`examples/oracle.rs --null`) decode the same frames of each bench class, once
 with one thread and once with the default threads (`nproc`). av1-rs runs twice: the default
@@ -150,17 +151,63 @@ list and the asm, to recheck on a new rustc.
 
 Each decoder decodes the frames that av1-rs outputs (the leading intra frames of a stream).
 
-A dispatch with the input `base` (a branch, a tag or a full commit SHA: `actions/checkout`
-cannot fetch a short SHA) also builds the default build of that
-commit in the same image and puts an A/B table first in the summary: the base and this commit,
-one run of each after the other in each of 7 rounds, best of the 7, with one thread and with the
-default threads, the ratio in tenths of a percent. Both builds run on the same machine minutes
-apart, so the A/B ratio is the figure for a change of a few percent, where two separate runs
-differ by more than the change. The base must have the same `Cargo.lock` (the build is offline).
+A/B mode: `gh workflow run bench.yml --ref <branch> -f base=<ref>` (`<ref>` a branch, a tag or
+a full commit SHA: `actions/checkout` cannot fetch a short SHA) also builds the default build of
+`<ref>` in the same image, beside the branch's. The base must have the same `Cargo.lock` (the
+build is offline). Each job then runs once per thread count, so there are four cells: x86_64
+(`bench 1t`, `bench 4t`) and arm64 (`bench-arm64 1t`, `bench-arm64 4t`), each on one host, which
+builds and times both commits. Each summary puts an A/B time table first: the base and this
+commit, one run of each after the other in each of 7 rounds, best of the 7, at the cell's thread
+count, the ratio in tenths of a percent. Both builds run on the same machine minutes apart, so
+the A/B ratio is the figure for a change of a few percent, where two separate runs differ by
+more than the change.
+
+The 1-thread cells also count the instructions of both builds: `valgrind --tool=callgrind`
+(bookworm's valgrind; the summary prints its version) on `av1-oracle --null --threads 1`, one
+run per input of the fixed subset `tests/parity/bench-count.txt`: 2 streams each of q8, q10 and
+size, the aom copy of allintra, both grain streams, tiles8 and tiles10 (the intra streams), and
+the 8 AVIF files behind avif8 and avifhi, decoded whole by `decode_avif` (the AVIF files). The
+counts run with the default SIMD dispatch of each arch: avx2 on x86_64, NEON on arm64. callgrind
+cannot run AVX-512 code, so on an x86_64 host whose default tier is avx512 the counts run with
+`AV1_SIMD=avx2`, and the summary says so. The summary gives:
+
+- a table per class (inputs, base instructions, this, change in % with 3 decimals) with the
+  totals of the intra streams and of the AVIF files;
+- per group (intra, avif), the 25 functions whose self instructions changed most
+  (`callgrind_annotate` of both builds, joined by function name): base, this, and the change in
+  % of the group's base total.
+
+Counts are almost free of runner noise: they show whether a change adds work, where a time
+difference of 1% may be the runner. An input that decodes to a different frame count or error
+in the two builds (or to no frame), and a count that fails, fail the cell. In A/B mode any
+failure listed in the summary fails the cell. A 1-thread cell takes the callgrind runs on top of
+the bench: the subset decodes in about 1.3 s natively at 1 thread on x86_64 (the class times
+above), so at about 50 times native under callgrind the two builds take about 2 to 4 minutes
+with valgrind's start per input, well inside the 90 minute timeout.
 
 The result is the job summary of the `bench` run (`summary.md`). A command that exits non-zero
 is listed in the summary as a warning, and the times of that run mean nothing. The table of the
 latest run on `main` is the record; the speed PRs copy theirs into the PR description.
+
+## Speed rule for decoder changes
+
+Decoder changes that keep the output and are not made for speed (moved or shared code, or inter
+decoding switched on). Instruction counts decide, times are a check; all of it holds on the
+final head with the parity jobs green.
+
+Counts (callgrind, 1 thread, the fixed subset, in the A/B mode of bench.yml): the class totals
+are at most +0.1% against the base for the intra streams and for the AVIF photo files, on
+x86_64 and arm64; a cell that failed is not a pass; above +0.1%, the per-function table shows
+where the work is; an `#[inline(always)]` needs a count that shows the need. A decoder function
+that new code (the encoder, or the inter path) also calls on a hot path gets one instance per
+caller: a const generic parameter on it and on the functions it calls that were inlined when the
+old caller was the only one, so each instance is compiled as before; forced inlining level by
+level is not used for this.
+
+Times: all streams together below +1% in every cell, and AVIF on arm64 below +1% at 1 and 4
+threads; an arm64 AVIF cell at or above +1% runs once more, and if it is there again the change
+does not merge before a review of the per-function counts. x86_64 AVIF times are information
+only.
 
 ## Profile
 

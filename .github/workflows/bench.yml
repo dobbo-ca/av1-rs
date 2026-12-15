@@ -7,7 +7,7 @@ on:
         type: boolean
         default: false
       base:
-        description: A commit or branch to time against this one (A/B table, default build)
+        description: A/B mode, a commit or branch built and timed beside this one (default build; x86_64 and arm64, 1 and 4 threads, same host per cell; 1-thread cells count instructions)
         default: ''
   push: { branches: [main] }
 permissions:
@@ -20,8 +20,15 @@ jobs:
   # Not a required check, no gate. The decoders decode the same corpus in one container, so the
   # ratio compares the same machine. GitHub-hosted runners (docs/benchmarks.md): bench on
   # ubuntu-24.04 (x86_64), bench-arm64 on ubuntu-24.04-arm (NEON against scalar and dav1d).
+  # A/B mode (input base): each job runs once per thread count, 1 and 4 (BENCH_THREADS); the
+  # 1-thread cell also counts instructions (tests/parity/bench.sh).
   bench:
+    name: ${{ inputs.base != '' && format('bench {0}t', matrix.threads) || 'bench' }}
     runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        threads: ${{ fromJSON(inputs.base != '' && '[1, 4]' || '[1]') }}
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -52,7 +59,9 @@ jobs:
           target: bench-report
           push: false
           outputs: type=local,dest=bench-out
-          build-args: BENCH_RUN=${{ github.run_id }}
+          build-args: |
+            BENCH_RUN=${{ github.run_id }}
+            BENCH_THREADS=${{ matrix.threads }}
           cache-from: type=gha,scope=av1-rs-bench
           cache-to: type=gha,mode=max,scope=av1-rs-bench
       - if: always()
@@ -60,14 +69,19 @@ jobs:
       - if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: bench
+          name: ${{ inputs.base != '' && format('bench-{0}t', matrix.threads) || 'bench' }}
           path: bench-out
           if-no-files-found: ignore
       - run: exit "$(cat bench-out/status)"
 
   bench-arm64:
     if: ${{ !inputs.avx512 }}
+    name: ${{ inputs.base != '' && format('bench-arm64 {0}t', matrix.threads) || 'bench-arm64' }}
     runs-on: ubuntu-24.04-arm
+    strategy:
+      fail-fast: false
+      matrix:
+        threads: ${{ fromJSON(inputs.base != '' && '[1, 4]' || '[1]') }}
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -89,7 +103,9 @@ jobs:
           target: bench-report
           push: false
           outputs: type=local,dest=bench-out
-          build-args: BENCH_RUN=${{ github.run_id }}
+          build-args: |
+            BENCH_RUN=${{ github.run_id }}
+            BENCH_THREADS=${{ matrix.threads }}
           cache-from: type=gha,scope=av1-rs-bench-arm64
           cache-to: type=gha,mode=max,scope=av1-rs-bench-arm64
       - if: always()
@@ -97,7 +113,7 @@ jobs:
       - if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: bench-arm64
+          name: ${{ inputs.base != '' && format('bench-arm64-{0}t', matrix.threads) || 'bench-arm64' }}
           path: bench-out
           if-no-files-found: ignore
       - run: exit "$(cat bench-out/status)"

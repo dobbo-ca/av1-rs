@@ -1,0 +1,13 @@
+# The fixed subset of the instruction counts (tests/parity/bench.sh, A/B mode, 1-thread cells;
+# docs/benchmarks.md). One line per selection: <class> <ERE>. A bench class (bench-lib.sh): its
+# files whose name matches. Class avif: the corpus files (/data.list) whose path matches, decoded
+# whole by decode_avif (the photographs behind avif8 and avifhi). A line that matches nothing
+# fails the job. Changing this list changes the counts: compare only runs with the same list.
+q8 ^aom__av1-1-b8-00-quantizer-(00|63)\.ivf$
+q10 ^aom__av1-1-b10-00-quantizer-(00|63)\.ivf$
+allintra ^aom__av1-1-b8-02-allintra\.ivf$
+size ^aom__av1-1-b8-01-size-(196x196|226x226)\.ivf$
+grain ^aom__av1-1-b(8|10)-23-film_grain-50\.ivf$
+tiles8 \.ivf$
+tiles10 \.ivf$
+avif /(fox\.profile0\.8bpc\.yuv420|kimono|kodim03_yuv420_8bpc|kodim23_yuv420_8bpc|fox\.profile0\.10bpc\.yuv420|fox\.profile2\.12bpc\.yuv444|cosmos1650_yuv444_10bpc_p3pq|hato\.profile0\.10bpc\.yuv420\.no-cdef\.no-restoration)\.avif$
