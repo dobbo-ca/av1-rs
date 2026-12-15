@@ -21,16 +21,12 @@ COPY . .
 # The checks run in the build, so a red check fails the build. The target dir is a cache mount;
 # every RUN touches the .rs files first, because the cache is shared by all branches and cargo
 # compares mtimes.
-# The hidden feature unstable-inter (reference state for the inter decode work) gets clippy, the
-# alloc and decode tests and the unit tests of the modules it changes; the rest of the suite does
-# not depend on it.
 FROM src AS ci
 RUN --mount=type=cache,id=av1-rs-target-ci,sharing=locked,target=/src/target \
     find src examples tests -name '*.rs' -exec touch {} + && cargo fmt --check
 RUN --mount=type=cache,id=av1-rs-target-ci,sharing=locked,target=/src/target \
     find src examples tests -name '*.rs' -exec touch {} + && cargo clippy --locked --all-targets -- -D warnings \
-    && cargo clippy --locked --lib --test encode --example encx --features fuzzing -- -D warnings \
-    && cargo clippy --locked --lib --tests --example oracle --features unstable-inter -- -D warnings
+    && cargo clippy --locked --lib --test encode --example encx --features fuzzing -- -D warnings
 # The fuzz targets (their own workspace, built for fuzzing only by fuzz.yml) must still compile.
 RUN --mount=type=cache,id=av1-rs-target-ci,sharing=locked,target=/src/target \
     find src examples tests -name '*.rs' -exec touch {} + \
@@ -38,10 +34,7 @@ RUN --mount=type=cache,id=av1-rs-target-ci,sharing=locked,target=/src/target \
 RUN --mount=type=cache,id=av1-rs-target-ci,sharing=locked,target=/src/target \
     find src examples tests -name '*.rs' -exec touch {} + && cargo test --locked --no-fail-fast \
     && cargo test --locked --features fuzzing --test encode \
-    && cargo test --locked --lib -- --nocapture simd_is_detected \
-    && cargo test --locked --no-fail-fast --features unstable-inter --test alloc --test decode \
-    && cargo test --locked --no-fail-fast --features unstable-inter --lib -- decoder:: frame:: tile:: cdf:: facts:: \
-       mvpred:: mfmv:: ctx:: inter:: intrabc:: mc:: warp::
+    && cargo test --locked --lib -- --nocapture simd_is_detected
 # The whole suite again with each lower SIMD tier forced (src/simd; the default run above uses
 # the best tier: AVX-512 when the runner's CPU has it, else AVX2). The cross-tier kernel tests
 # compare every available tier anyway.
@@ -100,23 +93,19 @@ RUN --mount=type=cache,id=av1-rs-data,target=/data,sharing=locked \
     && (cd /data && find . -type f \( -name '*.ivf' -o -name '*.obu' -o -name '*.avif' \) | sort) > /data.list && wc -l /data.list
 
 # Parity gate (tests/parity/run.sh full): av1-rs vs dav1d and aomdec on the corpus, and one
-# thread vs default threads, and the tile exit report of av1-oracle-inter (the oracle built with
-# the feature unstable-inter, in its own target dir so the two builds do not evict each other);
-# then the header pass (run.sh info) on the whole streams, into the same report. The stage does
-# not fail on a diff: the report (summary.md, *.diff,
-# status) is the build output (target parity-report), and the workflow fails on `status`. Job
-# `parity` builds it on x86_64, job `parity-arm64` on aarch64 (NEON, and the scalar tier). The
-# scratch dir of the run (/work, several GB of decoded output; /work-tr for the transform gate,
-# /work for the bench) is removed in the same RUN, so it never reaches the layer that the
-# workflow exports to the Actions cache.
+# thread vs default threads, and the tile exit report; then the header pass (run.sh info) on
+# the whole streams, into the same report. The stage does not fail on a diff: the report
+# (summary.md, *.diff, status) is the build output (target parity-report), and the workflow
+# fails on `status`. Job `parity` builds it on x86_64, job `parity-arm64` on aarch64 (NEON, and
+# the scalar tier). The scratch dir of the run (/work, several GB of decoded output; /work-tr for
+# the transform gate, /work for the bench) is removed in the same RUN, so it never reaches the
+# layer that the workflow exports to the Actions cache.
 FROM oracles AS parity
 COPY . .
 COPY --from=data /data.list /data.list
 RUN --mount=type=cache,id=av1-rs-target-parity,sharing=locked,target=/src/target \
     find src examples tests -name '*.rs' -exec touch {} + \
-    && cargo build --locked --release --example oracle --example avifx && cp target/release/examples/oracle /usr/local/bin/av1-oracle && cp target/release/examples/avifx /usr/local/bin/av1-avifx \
-    && cargo build --locked --release --features unstable-inter --example oracle --target-dir target/inter \
-    && cp target/inter/release/examples/oracle /usr/local/bin/av1-oracle-inter
+    && cargo build --locked --release --example oracle --example avifx && cp target/release/examples/oracle /usr/local/bin/av1-oracle && cp target/release/examples/avifx /usr/local/bin/av1-avifx
 RUN --mount=type=cache,id=av1-rs-data,target=/data,sharing=locked \
     sh tests/parity/fetch.sh tests/parity/corpus.txt /data \
     && mkdir -p /report && { sh tests/parity/run.sh full /report; a=$?; sh tests/parity/run.sh info /report; echo $((a | $?)) > /report/status; } && rm -rf /work

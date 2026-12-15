@@ -1,6 +1,7 @@
 # Design
 
-av1-rs is an AV1 intra-only decoder. The AV1 specification (AV1 Bitstream & Decoding Process
+av1-rs is an AV1 decoder: AVIF stills, and profile 0 video with its intra and inter frames (in
+profile 1 and 2 the intra frames only). The AV1 specification (AV1 Bitstream & Decoding Process
 Specification, v1.0.0 with errata, `github.com/AOMediaCodec/av1-spec`) is the source of truth.
 The decoder is bit-exact to it; dav1d and libaom are the CI oracles (docs/parity.md).
 
@@ -52,8 +53,15 @@ cdf_tables.rs default CDF tables transcribed from the spec
 tile.rs       tile group decode (5.11): partition, intra frame mode info, palette, filter intra,
               tx size, residual, read_cdef, read_lr, delta q/lf, segmentation ids; calls predict
               and recon in spec order (decode_block -> compute_prediction / residual)
-intrabc.rs    intra block copy: find_mv_stack for an intra frame (7.10.2), assign_mv / read_mv (5.11.26,
-              5.11.32), compute_prediction (5.11.33) and the inter prediction of 7.11.3 for refIdx -1
+intrabc.rs    intra block copy and inter prediction: assign_mv / read_mv (5.11.26, 5.11.32),
+              compute_prediction (5.11.33) and the inter prediction of 7.11.3 (refIdx -1 for
+              intra block copy), with OBMC and warp
+inter.rs      inter frame mode info (5.11.18 and below): segment id, skip mode, is_inter,
+              reference frames, modes, MVs, motion mode, compound type, filters
+mvpred.rs     MV prediction (7.10.2), overlappable candidates (7.10.3), warp samples (7.10.4)
+mfmv.rs       motion field estimation (7.9) and motion field MV storage (7.19)
+warp.rs       warp estimation, setup shear and block warp (7.11.3.5 to 7.11.3.8)
+mc.rs         motion compensation (7.11.3.2 to 7.11.3.4), masks and blends (7.11.3.9 to 7.11.3.15)
 coef.rs       coefficients syntax (5.11.39), transform type (5.11.47), contexts (8.3.2),
               transform_tree (5.11.36) for inter (intrabc) blocks
 scan.rs       scan tables
@@ -79,7 +87,7 @@ decoder.rs    the frame decode process (7.x "decode frame wrapup"), reference sl
 The spec keeps decode state in global arrays. Here they are fields of `FrameState`, named by
 the rule above, each a `Vec` of `mi_rows * mi_cols` entries in row-major order
 (index `row * mi_cols + col`), charged to the ledger before allocation. Examples:
-`mi_sizes`, `skips`, `segment_ids`, `y_modes`, `uv_modes`, `ref_frames` (always INTRA_FRAME),
+`mi_sizes`, `skips`, `segment_ids`, `y_modes`, `uv_modes`, `ref_frames0`/`ref_frames1`, `mvs`,
 `is_inters`, `palette_sizes`, `palette_colors`, `tx_sizes`, `inter_tx_sizes`,
 `loopfilter_tx_sizes[plane]`, `delta_lfs`, `cdef_idx` (per 64x64), `lr_type`/`lr_wiener`/
 `lr_sgr_set`/`lr_sgr_xqd` (per restoration unit and plane).
@@ -106,23 +114,22 @@ OBUs -> seq header -> frame header -> tile groups -> (per tile) blocks:
 Tiles decode (`TileDecoder`, one per tile) in tile group order, or in parallel on up to
 `max_threads` threads, each on a tile-sized state merged into the frame state (docs/threading.md;
 an `allow_intrabc` frame is serial); the frame CDFs are the defaults for `base_q_idx` (an intra
-frame has `primary_ref_frame == NONE`). In the default build the tile CDFs the exit process
-returns are dropped: only a later frame that loads them would need the frame end update, and no
-intra frame does. With the hidden feature `unstable-inter` every frame saves its frame-end CDFs
-(those of tile `context_update_tile_id`) and its segment map in its reference slots, and an
-inter frame loads those of its primary reference (docs/inter-decode.md, step 2). The wrapup
-(`decoder.rs`) runs `loop_filter_frame` on
+frame has `primary_ref_frame == NONE`), or for an inter frame those saved with the reference
+`primary_ref_frame` names (`load_cdfs`). A frame of a profile 0 sequence that is not a still
+picture saves its frame-end CDFs (those of tile `context_update_tile_id`), its segment map and,
+for an inter frame, its MV field (7.19) in its reference slots; a still picture and a profile 1
+or 2 sequence save none, as no frame of theirs loads them (`decoder::saves`). An inter frame
+first sets up its motion field (7.9). The wrapup (`decoder.rs`) runs `loop_filter_frame` on
 `CurrFrame` in place, `cdef_alloc` into `CdefFrame`, then, with `use_superres`, `upscale` of
 `CdefFrame` (and of the deblocked `CurrFrame` when `UsesLr`), then `lr_frame`. `LrFrame` is
 allocated exactly `UpscaledWidth` x `FrameHeight` (chroma `(size + ss) >> ss`) and is what the
 reference slots store and the output reads; film grain runs at output on a copy. Large scale
 tile is `Error::Unsupported`; intra block copy is decoded (`intrabc.rs`).
 
-Frames that are not KEY_FRAME or INTRA_ONLY_FRAME stop the decode with `Error::InterFrame`, after
-their header is parsed and before any buffer of the frame is allocated; frames decoded before it
-are returned by the streaming `Decoder`. `probe` and `HeaderReader` decode no tile and read on.
-With `unstable-inter` the refusal comes later, where the tiles of the inter frame would decode
-(docs/limits.md, "Reference slots").
+An inter or switch frame of a profile 1 or 2 sequence stops the decode with
+`Error::InterFrame`, after its header is parsed and before any buffer of the frame is
+allocated; frames decoded before it are returned by the streaming `Decoder`. `probe` and
+`HeaderReader` decode no tile and read on.
 
 ## Untrusted input
 
@@ -140,7 +147,13 @@ decoder. `decode_avif` parses the file with `isobmff::Limits` taken from ours (`
 `max_threads`, `max_pixels`) and decodes the primary image and its alpha image the same way. A
 coded `av01` item is one Section 5 temporal unit, the `av1C` configOBUs followed by the item
 data, decoded by a fresh `Decoder`; the last output frame is the image (`Options::operating_point`
-picks the layer of a layered item). A grid decodes its tiles on up to `max_threads` threads and pastes each
+picks the layer of a layered item). The layer properties are read as libavif reads them: `a1op`
+gives the operating point of the item's decoder, an `lsel` other than 0xFFFF turns
+`all_layers` on and its layer's first frame is the image (`Error::Invalid` when the temporal unit
+has no frame of that layer), and `a1lx` is not used (the whole item is decoded, with no
+progressive output). An `a1op` at or above the sequence's operating point count is clamped to
+the last point, as `Options::operating_point` is (dav1d decodes point 0 there, and libavif
+rejects an `a1op` above 31). A grid decodes its tiles on up to `max_threads` threads and pastes each
 into the output at `col * tile_w`, `row * tile_h` (chroma positions scaled by the subsampling),
 clipped to the grid width and height; the tiles must agree on size, bit depth and subsampling,
 and the output cannot be larger than `columns * tile_w` x `rows * tile_h`. An identity image is

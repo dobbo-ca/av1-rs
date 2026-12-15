@@ -1,4 +1,4 @@
-//! The mode info of a block of an inter frame (hidden feature `unstable-inter`): spec 5.11.18
+//! The mode info of a block of an inter frame: spec 5.11.18
 //! `inter_frame_mode_info( )` and everything under it, `inter_segment_id( )` with
 //! `get_segment_id( )`, `read_skip_mode( )`, `read_is_inter( )`, `intra_block_mode_info( )`,
 //! `inter_block_mode_info( )` with `read_ref_frames( )`, the DRL index, `assign_mv( isCompound )`,
@@ -7,9 +7,7 @@
 //! are read by the `read_mv` of `src/intrabc.rs`.
 //!
 //! The prediction is in `src/intrabc.rs` (`compute_prediction( )`), which takes the
-//! `LocalWarpParams` of a `LOCALWARP` block from here ([`TileDecoder::local_warp_params`]). Each
-//! block records the coding tools it uses in `FrameState::tools`, for the census of the syntax
-//! pass (docs/inter-decode.md, section 4).
+//! `LocalWarpParams` of a `LOCALWARP` block from here ([`TileDecoder::local_warp_params`]).
 
 use crate::consts::*;
 use crate::ctx::{self, RefNeighbours};
@@ -24,31 +22,12 @@ use crate::tables::{
 use crate::tile::TileDecoder;
 use crate::warp::{setup_shear, warp_estimation};
 
-/// The names of the bits of `FrameState::tools`, bit 0 first: a scaled reference, compound
-/// average, distance weights, skip mode, wedge, difference weight, inter-intra, OBMC, local warp
-/// and global warp.
-pub(crate) const TOOLS: [&str; 10] = [
-    "scaled",
-    "average",
-    "distance",
-    "skip-mode",
-    "wedge",
-    "diffwtd",
-    "interintra",
-    "obmc",
-    "localwarp",
-    "globalwarp",
-];
-const SCALED: u16 = 1 << 0;
-const AVERAGE: u16 = 1 << 1;
-const DISTANCE: u16 = 1 << 2;
-const SKIP_MODE: u16 = 1 << 3;
-const WEDGE: u16 = 1 << 4;
-const DIFFWTD: u16 = 1 << 5;
-const INTERINTRA: u16 = 1 << 6;
-const OBMC_TOOL: u16 = 1 << 7;
-const LOCAL_WARP: u16 = 1 << 8;
-const GLOBAL_WARP: u16 = 1 << 9;
+#[cfg(test)]
+thread_local! {
+    /// The `motion_mode` values of the inter blocks this thread decoded, bit `motion_mode` each:
+    /// the tests check that random tile data reaches OBMC and local warp.
+    pub(crate) static MOTION_MODES: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
 
 /// `get_mode( refList )` (spec 5.11.30) of a block with `YMode` equal to `y_mode`.
 fn get_mode(y_mode: usize, ref_list: usize) -> usize {
@@ -249,7 +228,7 @@ impl TileDecoder<'_> {
         self.palette_size_uv = 0;
         self.read_ref_frames(n);
         let is_compound = self.ref_frame[1] > INTRA_FRAME as i8;
-        let st = find_mv_stack(&self.block());
+        let st = find_mv_stack::<true>(&self.block());
         self.y_mode = if self.skip_mode {
             NEAREST_NEARESTMV
         } else if self.seg_feature_active(SEG_LVL_SKIP) || self.seg_feature_active(SEG_LVL_GLOBALMV)
@@ -289,9 +268,10 @@ impl TileDecoder<'_> {
         self.assign_inter_mv(&st, is_compound, ref_mv_idx)?;
         let wedge_interintra = self.read_interintra_mode(is_compound);
         self.read_motion_mode(is_compound);
+        #[cfg(test)]
+        MOTION_MODES.with(|m| m.set(m.get() | (1 << self.motion_mode)));
         self.read_compound_type(n, is_compound, wedge_interintra);
         self.read_interp_filters(n);
-        self.record_tools(is_compound);
         Ok(())
     }
 
@@ -604,11 +584,6 @@ impl TileDecoder<'_> {
         }
     }
 
-    /// Adds the coding tools of this inter block to `FrameState::tools` ([`TOOLS`]).
-    fn record_tools(&mut self, is_compound: bool) {
-        self.fs.tools |= self.tools(is_compound);
-    }
-
     /// `LocalWarpParams` of this block when `LocalValid` is 1 (spec 7.11.3.1, steps 2 and 3):
     /// for `motion_mode` `LOCALWARP`, the warp estimation (7.11.3.8) from the samples of 7.10.4,
     /// whose positions are in the frame, at the block's position in the frame, then the shear
@@ -625,48 +600,6 @@ impl TileDecoder<'_> {
         let params = warp_estimation(samples, at, self.mi_size, mv)?;
         setup_shear(&params)?;
         Some(params)
-    }
-
-    /// The coding tools of this inter block ([`TOOLS`]). Global warp is counted when `useWarp`
-    /// (spec 7.11.3.1) is 2 for the luma plane, so with the shear check of `globalValid`; local
-    /// warp is counted for `motion_mode` `LOCALWARP`, without the `LocalValid` of the warp
-    /// estimation.
-    fn tools(&self, is_compound: bool) -> u16 {
-        let mut t = 0;
-        let large = BLOCK_WIDTH[self.mi_size].min(BLOCK_HEIGHT[self.mi_size]) >= 8;
-        let global = self.y_mode == GLOBALMV || self.y_mode == GLOBAL_GLOBALMV;
-        for &r in &self.ref_frame[..1 + usize::from(is_compound)] {
-            let r = ref_index(r);
-            if self.fh.ref_scaled[r] {
-                t |= SCALED;
-            } else if large
-                && global
-                && !self.fh.force_integer_mv
-                && self.fh.gm_type[r] > TRANSLATION
-                && setup_shear(&self.fh.gm_params[r]).is_some()
-            {
-                t |= GLOBAL_WARP;
-            }
-        }
-        if self.skip_mode {
-            t |= SKIP_MODE;
-        }
-        t |= match self.compound_type {
-            COMPOUND_AVERAGE if is_compound => AVERAGE,
-            COMPOUND_DISTANCE => DISTANCE,
-            COMPOUND_WEDGE => WEDGE,
-            COMPOUND_DIFFWTD => DIFFWTD,
-            _ => 0,
-        };
-        if self.interintra {
-            t |= INTERINTRA;
-        }
-        t |= match self.motion_mode {
-            OBMC => OBMC_TOOL,
-            LOCALWARP => LOCAL_WARP,
-            _ => 0,
-        };
-        t
     }
 }
 

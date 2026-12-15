@@ -147,8 +147,8 @@ rm -rf $W; mkdir -p "$REP" $W
 : > "$REP/failures.txt"
 classes $W/c 2>> "$REP/failures.txt"
 
-# The frames av1-rs outputs per stream (the leading intra frames); dav1d and aomdec decode the
-# same number.
+# The frames av1-rs outputs per stream (every frame of profile 0, the leading intra frames of
+# profile 1 and 2); dav1d and aomdec decode the same number.
 for c in $CLASSES; do
   av1-oracle --null --threads 1 $W/c/$c $W/f/$c >/dev/null 2>&1 || echo "av1-oracle exited non-zero on $c" >> "$REP/failures.txt"
 done

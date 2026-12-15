@@ -38,7 +38,6 @@ impl TileDecoder<'_> {
             mi_col: self.mi_col,
             mi_size: self.mi_size,
             ref_frame: self.ref_frame,
-            #[cfg(feature = "unstable-inter")]
             motion_field: self
                 .fs
                 .motion_field
@@ -53,7 +52,7 @@ impl TileDecoder<'_> {
     /// # Errors
     /// `Invalid` for a vector outside the range of `is_mv_valid( )`.
     pub(crate) fn intrabc_mode_info(&mut self) -> Result<(), Error> {
-        let st = find_mv_stack(&self.block());
+        let st = find_mv_stack::<false>(&self.block());
         self.assign_mv(&st)
     }
 
@@ -176,11 +175,7 @@ impl TileDecoder<'_> {
     /// `Invalid` if the chroma block size is `BLOCK_INVALID` (a 4:2:2 stream the spec forbids) or
     /// a reference has no samples for the plane.
     pub(crate) fn compute_prediction(&mut self) -> Result<(), Error> {
-        #[cfg(feature = "unstable-inter")]
         let local = self.local_warp_params();
-        // Only an inter frame has LOCALWARP blocks.
-        #[cfg(not(feature = "unstable-inter"))]
-        let local = None;
         let planes = if self.has_chroma { 3 } else { 1 };
         for plane in 0..planes {
             let (sub_x, sub_y) = if plane > 0 {
@@ -620,9 +615,7 @@ mod tests {
     use super::*;
     use crate::cdf::CdfContext;
     use crate::enc::symbol::SymbolEncoder;
-    use crate::frame::FrameState;
-    #[cfg(feature = "unstable-inter")]
-    use crate::frame::{Plane, RefFrame, Saved};
+    use crate::frame::{FrameState, Plane, RefFrame, Saved};
     use crate::header::{FrameHeader, Starts, TileInfo};
     use crate::ledger::Ledger;
     use crate::seq::SequenceHeader;
@@ -677,13 +670,11 @@ mod tests {
     }
 
     /// `Mv[ 0 ]` of the block of [`predict_at`].
-    #[cfg(feature = "unstable-inter")]
     const MV: [i16; 2] = [8, 16];
 
     /// Writes an inter block of `size` at the frame's mode info (`row`, `col`) into `fs`, whose
     /// origin is (`mi_row0`, `mi_col0`): `LAST_FRAME` with `mv` and the filters `EIGHTTAP`
     /// (vertical) and `EIGHTTAP_SHARP` (horizontal).
-    #[cfg(feature = "unstable-inter")]
     fn put(fs: &mut FrameState, (row, col): (usize, usize), size: usize, mv: [i16; 2]) {
         let (row, col) = (row - fs.mi_row0, col - fs.mi_col0);
         for r in row..row + NUM_4X4_BLOCKS_HIGH[size] {
@@ -706,7 +697,6 @@ mod tests {
     /// neighbours, with vectors close to [`MV`]: 16x16 above left, above and above right, two
     /// 8x8 on the left. Returns the predicted samples (luma, then each chroma plane, row by row)
     /// and the `LocalWarpParams` the block found.
-    #[cfg(feature = "unstable-inter")]
     fn predict_at(tile: bool, motion_mode: usize, y_mode: usize) -> (Vec<u16>, Option<[i32; 6]>) {
         let mut h = FrameHeader {
             frame_width: 128,
@@ -787,7 +777,6 @@ mod tests {
     /// the frame state. The OBMC neighbours are read in the tile's coordinates and predicted at
     /// their frame position; the warp samples, the warp estimation and the block warp take frame
     /// positions. Each tool changes the prediction of the block's translation alone.
-    #[cfg(feature = "unstable-inter")]
     #[test]
     fn obmc_and_warp_predict_the_same_at_a_tile_origin() {
         let (plain, none) = predict_at(false, SIMPLE, NEWMV);

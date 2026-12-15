@@ -3,7 +3,8 @@
 //! `read_cdef`, the delta q / delta lf syntax, intra modes, CFL alphas, palette mode info and
 //! tokens, filter intra, the transform size, `read_lr` / `read_lr_unit`, with the CDF selection
 //! process of spec 9.3 for each syntax element. The mode info of an inter frame
-//! (`inter_frame_mode_info( )`, hidden feature `unstable-inter`) is in `src/inter.rs`.
+//! (`inter_frame_mode_info( )`) is in `src/inter.rs`. `decode_partition` and `decode_block` take
+//! `FrameIsIntra` as a constant, so the block loop of an intra frame has no branch for it.
 //!
 //! The residual (`residual( )`, transform blocks, coefficients, transform type) is not here:
 //! `decode_block` calls `self.residual( )`, which `src/coef.rs` implements as an
@@ -652,7 +653,11 @@ impl<'a> TileDecoder<'a> {
                     self.mi_col_end,
                 );
                 self.read_lr(r, c, sb_size)?;
-                self.decode_partition(r, c, sb_size)?;
+                if self.fh.frame_is_intra {
+                    self.decode_partition::<true>(r, c, sb_size)?;
+                } else {
+                    self.decode_partition::<false>(r, c, sb_size)?;
+                }
             }
         }
         let TileDecoder {
@@ -759,8 +764,13 @@ impl<'a> TileDecoder<'a> {
         }
     }
 
-    /// Spec 5.11.4 `decode_partition( r, c, bSize )`.
-    fn decode_partition(&mut self, r: usize, c: usize, b_size: usize) -> Result<(), Error> {
+    /// Spec 5.11.4 `decode_partition( r, c, bSize )`, with `INTRA` equal to `FrameIsIntra`.
+    fn decode_partition<const INTRA: bool>(
+        &mut self,
+        r: usize,
+        c: usize,
+        b_size: usize,
+    ) -> Result<(), Error> {
         if r >= self.fs.mi_rows || c >= self.fs.mi_cols {
             return Ok(());
         }
@@ -799,9 +809,9 @@ impl<'a> TileDecoder<'a> {
             ctx::partition_blocks(partition, r, c, b_size, self.fs.mi_rows, self.fs.mi_cols);
         for &(br, bc, bs) in blocks.iter().take(n) {
             if partition == PARTITION_SPLIT {
-                self.decode_partition(br, bc, bs)?;
+                self.decode_partition::<INTRA>(br, bc, bs)?;
             } else {
-                self.decode_block(br, bc, bs)?;
+                self.decode_block::<INTRA>(br, bc, bs)?;
             }
         }
         Ok(())
@@ -838,8 +848,13 @@ impl<'a> TileDecoder<'a> {
         self.sd.read_symbol(&mut tmp) != 0
     }
 
-    /// Spec 5.11.5 `decode_block( r, c, subSize )`.
-    fn decode_block(&mut self, r: usize, c: usize, sub_size: usize) -> Result<(), Error> {
+    /// Spec 5.11.5 `decode_block( r, c, subSize )`, with `INTRA` equal to `FrameIsIntra`.
+    fn decode_block<const INTRA: bool>(
+        &mut self,
+        r: usize,
+        c: usize,
+        sub_size: usize,
+    ) -> Result<(), Error> {
         self.mi_row = r;
         self.mi_col = c;
         self.mi_size = sub_size;
@@ -864,14 +879,11 @@ impl<'a> TileDecoder<'a> {
             self.avail_u_chroma = false;
             self.avail_l_chroma = false;
         }
-        #[cfg(feature = "unstable-inter")]
-        if self.fh.frame_is_intra {
+        if INTRA {
             self.intra_frame_mode_info()?;
         } else {
             self.inter_frame_mode_info()?;
         }
-        #[cfg(not(feature = "unstable-inter"))]
-        self.intra_frame_mode_info()?;
         self.palette_tokens();
         self.read_block_tx_size();
         if self.skip {

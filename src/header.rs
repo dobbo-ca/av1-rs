@@ -2,8 +2,8 @@
 //! updates (7.20, 7.21), and the tile group header (5.11.1).
 //!
 //! The header of an `INTER_FRAME` or `SWITCH_FRAME` is parsed in full, with the checks on its
-//! references (6.8.2, 6.8.6); the decoder refuses the frame after the parse
-//! (`Error::InterFrame`), while [`probe`](crate::probe) and
+//! references (6.8.2, 6.8.6); the decoder refuses the frame of a profile 1 or 2 sequence after
+//! the parse (`Error::InterFrame`), while [`probe`](crate::probe) and
 //! [`HeaderReader`](crate::HeaderReader) go on.
 #![allow(dead_code)]
 

@@ -1,9 +1,9 @@
 # Inter frame decoding: design and plan
 
-Status: design note. Steps 1 to 6 and step 7a (OBMC and warp, "As built (step 7a)") are
-implemented (what they keep for inter frames only with the hidden feature `unstable-inter`); the
-later steps are not. Section numbers are those of the
-AV1 Bitstream & Decoding Process Specification (https://aomediacodec.github.io/av1-spec/).
+Status: design note. Steps 1 to 7 are implemented ("As built (step 7a)", "As built (step 7b)"):
+profile 0 inter frames decode by default. Step 8 (SIMD motion compensation) is not. Section
+numbers are those of the AV1 Bitstream & Decoding Process Specification
+(https://aomediacodec.github.io/av1-spec/).
 
 Goal: decode every inter stream of profile 0 (Main: 8- and 10-bit 4:2:0, and monochrome, which
 the intra decoder already handles) bit-exactly against dav1d and aomdec and against the per-frame
@@ -836,6 +836,63 @@ removes the feature and `inter-frames.txt`, and closes the two limits above. Ste
   that OBMC, local warp and global warp blocks occur. `warp::tests` has a unit test for each warp
   process.
 
+As built (step 7b). Inter decode is on by default:
+- The feature. `unstable-inter` is gone from `Cargo.toml`, the code, the tests, the oracle, the
+  fuzz targets, the Dockerfile and `ci.yml`, with the second oracle build (`av1-oracle-inter`
+  and its target dir), the census (`FrameState::tools`, `inter::TOOLS`, `Decoder::take_census`,
+  `<stem>.census`) and `tests/parity/inter-frames.txt`. The one oracle writes `<stem>.exits`.
+  The test of OBMC and warp in random tile data reads the `motion_mode` of each block from a
+  thread-local of the tests (`inter::MOTION_MODES`) and the scaled reference and global warp
+  from the frame state's arrays, in place of the census bits.
+- Refusal. `InterFrame` only for an inter or switch frame of profile 1 or 2, right after its
+  header, before any buffer of the frame.
+- Intra path. What a later inter frame inherits (frame-end CDFs, segment map, MV field) is made
+  only when the sequence is profile 0 and not a still picture (`decoder::saves`): a still
+  picture and a profile 1 or 2 stream make, charge and copy none of it, as before the step. An
+  intra frame of profile 0 video saves its CDFs (about 16 KB, charged, one copy per frame into
+  the reused buffer of its slot entry) and, with segmentation, its segment map: that is the cost
+  of a stream whose later frames may be inter. An AVIF item whose sequence header has
+  `still_picture` 0 pays it too, as a multi-frame item (a layered or progressive one) needs it.
+  `decode_partition` and `decode_block` take `FrameIsIntra` as a const generic, so the block
+  loop of an intra frame has no branch for it, and intra block copy calls
+  `find_mv_stack::<false>`, which compiles out the temporal scan, the compound candidates and
+  the contexts of the inter syntax. What intra block copy still does more than before: one
+  `motion_mode` test in `local_warp_params`, the `motion_field` slice in `block()` and the larger
+  `MvStack` it fills (about 190 bytes more). The inter CDF arrays are always in `CdfContext`
+  (about 2.3 KB more per copy, so a CDF set is about 16 KB). `tests/alloc.rs` keeps one
+  uncharged bound, 72 KiB: at its peak two CDF sets are alive (the frame's and the tile
+  decoder's, about 32 KB), with the two palette colour maps (8 KB), the tile and plane lists and
+  the output `Vec`s. The 64 KiB of the intra-only build left about 31 KB for the lists; the
+  larger CDF sets cut that to about 26 KB, so the bound is the 72 KiB the feature build already
+  passed with.
+- Batch estimate. `frame_estimate` counts a frame's saved CDFs and, with a new segment map, the
+  map; an inter frame decodes alone, so its MV field is left out
+  (`batch_estimate_counts_saved_cdfs_and_segment_maps`).
+- Refused frames. A frame that fails after its header (tile group error, `AllocLimit`, cancel,
+  a refused inter frame of profile 1 or 2, `WidthLimit`, `HeightLimit`, `PixelLimit`) leaves
+  the slots it refreshes invalid in `RefState` (`Decoder::invalidate_refs`): at its header
+  (`frame_header`), in the loop where its decode or its tile group fails (`finish_frame`,
+  `decode_obus`), in a batch where its queueing or its decode fails (`queue_frame`, `job_failed`,
+  `batch_failed`). Only `RefState`
+  changes: the slots emptied before the decode stay empty, and a slot that still holds the old
+  frame (a failure before the decode) is never read, because every frame header and
+  `show_existing_frame` that names it is `Invalid` first. A header reader keeps its slots
+  (`refused_inter_frame_leaves_no_readable_slot`).
+- Gate (`run.sh full`, docs/parity.md). One oracle run with `--threads 1` and one with default
+  threads; the layered inputs again with `--all-layers`. Gate `frames` checks every stream and
+  item against `stream-counts.txt` (section 4); dav1d runs without `--limit` (with
+  `--all-layers` output for a layered input), aomdec and the md5 on the default output, both
+  with `--limit` only for profile 1 and 2. The syntax and pixel passes are folded into that one
+  decode. Frame floor 2033 (was 604). AVIF file floors 138 and 139 (were 133 and 134), from the
+  first green run (49470048395).
+- Fuzz. The work budgets of the `decode`, `frames_threads` and `alloc` targets count every
+  frame, as inter frames now decode.
+- Corrections to the text above: the step 7 file list leaves out what the feature touched
+  (`src/frame.rs`, `src/cdf.rs`, `src/ctx.rs`, `src/inter.rs`, `src/mvpred.rs`,
+  `src/intrabc.rs`, `src/facts.rs`, `src/lib.rs`, `src/error.rs`, `src/fuzzing.rs`,
+  `tests/alloc.rs`, the fuzz targets, `README.md`); the two limits were closed in the same
+  change as the feature removal, not before it.
+
 **Step 8. SIMD motion compensation.**
 Scope: section 3.12; `av1::fuzzing::mc` and the `simd_mc` target; `docs/fuzzing.md`,
 `docs/safety.md`, `docs/benchmarks.md`.
@@ -846,11 +903,10 @@ x86_64 and NEON against scalar on aarch64; `simd_mc` clean in the weekly fuzz ru
 
 **When an inter encoder may start.** Development of an inter encoder may start after step 5, with
 single-reference and average-compound translational prediction only, and the tools of steps 6 and 7
-switched off in its headers. It is built with `unstable-inter` (`encx` and `tests/encode.rs` too),
-and its gate is the encoder oracle (`tests/parity/enc-oracle.sh`) on its inter streams: dav1d and
-aomdec against the encoder's reconstruction. No writer may ship inter streams to consumers before
-step 7, because consumers read them with the default decoder, which refuses inter frames until
-then.
+switched off in its headers. Its gate is the encoder oracle (`tests/parity/enc-oracle.sh`) on its
+inter streams: dav1d and aomdec against the encoder's reconstruction. Since step 7b the default
+decoder reads the profile 0 inter streams it writes; it still refuses the inter frames of
+profile 1 and 2.
 
 ## 6. Risks and open questions
 

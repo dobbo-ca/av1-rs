@@ -149,7 +149,8 @@ list and the asm, to recheck on a new rustc.
 | avifhi | the AV1 items of `fox.profile0.10bpc.yuv420`, `fox.profile2.12bpc.yuv444`, `cosmos1650_yuv444_10bpc_p3pq`, `hato.profile0.10bpc.yuv420.no-cdef.no-restoration` |
 | tiles8, tiles10 | the fox picture (8-bit, 10-bit) 8 times, every frame a key frame, 4 x 2 tiles, encoded in CI by aomenc (the corpus has no large multi-tile intra stream) |
 
-Each decoder decodes the frames that av1-rs outputs (the leading intra frames of a stream).
+Each decoder decodes the frames that av1-rs outputs (every frame of a profile 0 stream, the
+leading intra frames of a profile 1 or 2 stream).
 
 A/B mode: `gh workflow run bench.yml --ref <branch> -f base=<ref>` (`<ref>` a branch, a tag or
 a full commit SHA: `actions/checkout` cannot fetch a short SHA) also builds the default build of

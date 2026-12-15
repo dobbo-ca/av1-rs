@@ -27,11 +27,11 @@ use std::sync::atomic::AtomicBool;
 ///   `show_existing_frame` (spec 6.8.1: `SeenFrameHeader` must be 1);
 /// - a temporal delimiter anywhere but first in the unit (spec 7.5).
 ///
-/// It does not stop at an inter or switch frame, which [`crate::Decoder`] refuses: a caller that
-/// needs intra frames only must check `info.frame_type` of every [`FrameFacts`] (0 and 2 are
-/// intra, 1 and 3 are not) and not rely on an error. The header of such a frame is parsed with its
-/// references, so a unit whose references were not read before it (a stream joined in the middle,
-/// or a unit left out) is [`Error::Invalid`].
+/// It does not stop at an inter or switch frame, which [`crate::Decoder`] refuses in a profile 1
+/// or 2 sequence: a caller that needs intra frames only must check `info.frame_type` of every
+/// [`FrameFacts`] (0 and 2 are intra, 1 and 3 are not) and not rely on an error. The header of
+/// such a frame is parsed with its references, so a unit whose references were not read before
+/// it (a stream joined in the middle, or a unit left out) is [`Error::Invalid`].
 #[derive(Debug)]
 pub struct HeaderReader {
     dec: Decoder,
@@ -162,8 +162,8 @@ impl SequenceFacts {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FrameFacts {
     /// What [`crate::probe`] reports; for a `show_existing_frame` the type and sizes are those
-    /// of the frame shown. `info.frame_type` tells an intra frame (0 key, 2 intra only) from one
-    /// the decoder refuses (1 inter, 3 switch).
+    /// of the frame shown. `info.frame_type` tells an intra frame (0 key, 2 intra only) from an
+    /// inter one (1 inter, 3 switch), which the decoder refuses in a profile 1 or 2 sequence.
     pub info: FrameInfo,
     /// The frame's `OBU_FRAME` or `OBU_FRAME_HEADER` in the unit's `data`.
     pub obu: Range<usize>,
@@ -188,7 +188,6 @@ pub(crate) mod tests {
     use super::*;
     use crate::consts::*;
     use crate::enc::headers::tile_layout;
-    use crate::frame::UNSTABLE_INTER;
     use crate::seq::tests::BitWriter;
     use crate::{
         EncodeOptions, Encoded, Image, Layout, Options, VideoTiming, choose_level, decode,
@@ -204,7 +203,7 @@ pub(crate) mod tests {
 
     /// A full sequence header (not a still picture): 128x32, 8-bit 4:2:0, 64x64 superblocks;
     /// no order hints, screen content tools, superres, CDEF or loop restoration.
-    fn video_seq() -> Vec<u8> {
+    pub(crate) fn video_seq() -> Vec<u8> {
         let mut w = BitWriter::default();
         w.put(3, 0); // seq_profile
         w.put(1, 0); // still_picture
@@ -288,7 +287,7 @@ pub(crate) mod tests {
     }
 
     /// An `OBU_FRAME_HEADER` with `show_existing_frame` of slot `idx`.
-    fn show_existing(idx: u64) -> Vec<u8> {
+    pub(crate) fn show_existing(idx: u64) -> Vec<u8> {
         let mut w = BitWriter::default();
         w.put(1, 1); // show_existing_frame
         w.put(3, idx); // frame_to_show_map_idx
@@ -633,15 +632,15 @@ pub(crate) mod tests {
 
     /// An `OBU_FRAME` that follows `encode_flat(128, 64, ..)` in its sequence (CDEF on, no order
     /// hints): a shown inter frame that refreshes slot 1, or a shown switch frame. Every
-    /// reference is slot 0.
-    pub(crate) fn inter_frame(switch: bool) -> Vec<u8> {
+    /// reference is slot `slot`.
+    pub(crate) fn inter_frame(switch: bool, slot: u64) -> Vec<u8> {
         let mut w = BitWriter::default();
         w.put(1, 0); // show_existing_frame
         if switch {
             w.put(2, u64::from(SWITCH_FRAME));
             w.put(1, 1); // show_frame
             w.put(1, 0); // disable_cdf_update
-            w.put(21, 0); // ref_frame_idx
+            w.put(21, slot * 0x49249); // ref_frame_idx: `slot` seven times
             w.put(7, 127); // frame_width_minus_1
             w.put(6, 63); // frame_height_minus_1
         } else {
@@ -652,7 +651,7 @@ pub(crate) mod tests {
             w.put(1, 0); // frame_size_override_flag
             w.put(3, 7); // primary_ref_frame
             w.put(8, 0x02); // refresh_frame_flags
-            w.put(21, 0); // ref_frame_idx
+            w.put(21, slot * 0x49249); // ref_frame_idx: `slot` seven times
         }
         w.put(1, 0); // render_and_frame_size_different
         w.put(1, 0); // allow_high_precision_mv
@@ -682,13 +681,13 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn inter_and_switch_frames_are_read_but_not_decoded() {
+    fn inter_and_switch_frames_are_read_and_not_refused() {
         let td = obu(OBU_TEMPORAL_DELIMITER, &[]);
         let e = encode_flat(128, 64, 8, &[]);
         let units = [
             e.obus.clone(),
-            [td.clone(), inter_frame(false)].concat(),
-            [td, inter_frame(true)].concat(),
+            [td.clone(), inter_frame(false, 0)].concat(),
+            [td, inter_frame(true, 0)].concat(),
         ];
         let cancel = AtomicBool::new(false);
         let limits = Limits::default();
@@ -703,7 +702,7 @@ pub(crate) mod tests {
         }
         assert_eq!(got, [(0, 0xff), (1, 0x02), (3, 0xff)]);
         // Without the key frame the references are missing.
-        let alone = [e.sequence_header.clone(), inter_frame(false)].concat();
+        let alone = [e.sequence_header.clone(), inter_frame(false, 0)].concat();
         assert_eq!(
             read(&alone),
             Err(Error::Invalid("reference to an empty or invalid slot"))
@@ -713,14 +712,8 @@ pub(crate) mod tests {
         let p = probe(&stream, Format::Section5, &limits).unwrap();
         assert_eq!((p.frames.len(), p.stopped), (3, None));
         let options = Options::default();
-        // Without unstable-inter the inter frame is refused; with it, profile 0, it decodes.
-        let inter = |err: Option<Error>| {
-            if UNSTABLE_INTER {
-                assert_ne!(err, Some(Error::InterFrame));
-            } else {
-                assert_eq!(err, Some(Error::InterFrame));
-            }
-        };
+        // A profile 0 inter frame is not refused (its tile data may still be invalid syntax).
+        let inter = |err: Option<Error>| assert_ne!(err, Some(Error::InterFrame));
         let all = decode(&stream, Format::Section5, &options, &limits, &cancel);
         inter(all.err());
         let all = decode(&alone, Format::Section5, &options, &limits, &cancel);
@@ -741,9 +734,6 @@ pub(crate) mod tests {
             let batch: Vec<&[u8]> = units.iter().map(Vec::as_slice).collect();
             let all = d.decode_temporal_units(&batch, Format::Section5, &cancel);
             inter(all.err());
-            if !UNSTABLE_INTER {
-                assert_eq!(d.take_frames().len(), 1);
-            }
         }
     }
 

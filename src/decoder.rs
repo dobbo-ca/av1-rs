@@ -11,9 +11,7 @@ use crate::cdf::CdfContext;
 use crate::consts::*;
 use crate::error::Error;
 use crate::facts::{FrameFacts, SequenceFacts, UnitFacts};
-use crate::frame::{
-    FrameState, Plane as WorkPlane, RefFrame, Saved, SegmentMap, UNSTABLE_INTER, View,
-};
+use crate::frame::{FrameState, Plane as WorkPlane, RefFrame, Saved, SegmentMap, View};
 use crate::grain::{GrainInput, apply_film_grain};
 use crate::header::{FrameHeader, RefInfo, RefState, TileRange, parse_tile_group};
 use crate::ledger::Ledger;
@@ -150,6 +148,13 @@ fn save_end_cdfs(
     }
 }
 
+/// True when the frames of `seq` keep what a later inter frame inherits ([`Saved`]). A still
+/// picture has one frame, and an inter frame of profile 1 or 2 is refused, so in those sequences
+/// no frame loads it: their frames make, charge and copy none of it.
+fn saves(seq: &SequenceHeader) -> bool {
+    !seq.still_picture && seq.seq_profile == 0
+}
+
 /// What the slot entry `spare` ([`Decoder::empty_slots`]) kept beside its planes, for the next
 /// frame to fill again.
 fn take_saved(spare: &mut Option<Arc<RefFrame>>) -> Saved {
@@ -182,11 +187,25 @@ fn plan(max_threads: usize, queued: usize, left: usize, est: usize) -> (usize, u
 }
 
 /// An upper estimate of the working memory of one frame decode: three sets of 16-bit planes
-/// (`CurrFrame`, `CdefFrame`, `LrFrame`) of three times the luma area, with a margin.
-fn frame_estimate(h: &FrameHeader) -> usize {
+/// (`CurrFrame`, `CdefFrame`, `LrFrame`) of three times the luma area, with a margin, and what
+/// the frame saves for later inter frames ([`saves`]): its frame-end CDFs and, with a new
+/// segment map, the map (a byte per mode info unit). An inter frame decodes alone, so its
+/// motion field is left out.
+fn frame_estimate(h: &FrameHeader, seq: &SequenceHeader) -> usize {
     let w = (h.frame_width.max(h.upscaled_width) as usize + 127) & !127;
     let rows = (h.frame_height as usize + 127) & !127;
-    w.saturating_mul(rows).saturating_mul(18)
+    let planes = w.saturating_mul(rows).saturating_mul(18);
+    if !saves(seq) {
+        return planes;
+    }
+    let map = if h.segmentation_enabled && h.segmentation_update_map {
+        (h.mi_rows as usize).saturating_mul(h.mi_cols as usize)
+    } else {
+        0
+    };
+    planes
+        .saturating_add(size_of::<CdfContext>())
+        .saturating_add(map)
 }
 
 /// Most plane lists of recycled frames a decoder keeps.
@@ -259,7 +278,7 @@ fn same_sequence(a: &SequenceHeader, b: &SequenceHeader) -> bool {
     a == b
 }
 
-/// A streaming AV1 intra decoder. Feed it one temporal unit at a time; frames decoded before an
+/// A streaming AV1 decoder. Feed it one temporal unit at a time; frames decoded before an
 /// error are still available through [`Decoder::take_frames`].
 ///
 /// A [`Decoder`] keeps the reference slots between calls, so the temporal units of one stream go
@@ -307,12 +326,6 @@ pub struct Decoder {
     /// Tiles of the frames decoded so far, and those whose exit check failed
     /// ([`FrameState::tile_exits`]).
     tile_exits: (u64, u64),
-    /// The census of the syntax pass: per frame decoded since [`Decoder::take_census`], its
-    /// tiles and its `FrameState::tools`, with `census_bytes` booked in the ledger.
-    #[cfg(feature = "unstable-inter")]
-    census: Vec<(u64, u16)>,
-    #[cfg(feature = "unstable-inter")]
-    census_bytes: usize,
     /// True while [`Decoder::decode_temporal_units`] runs frames in parallel: a finished frame
     /// is queued in `jobs` instead of decoded.
     batching: bool,
@@ -390,10 +403,6 @@ impl Decoder {
             spare_planes: Vec::new(),
             reuse: true,
             tile_exits: (0, 0),
-            #[cfg(feature = "unstable-inter")]
-            census: Vec::new(),
-            #[cfg(feature = "unstable-inter")]
-            census_bytes: 0,
             batching: false,
             jobs: Vec::new(),
             parse_unit: 0,
@@ -416,8 +425,8 @@ impl Decoder {
     ///
     /// # Errors
     /// `Truncated` or `Invalid` for a broken stream, `Unsupported` for a feature this decoder
-    /// does not handle (large scale tile lists), `InterFrame` at the
-    /// first inter frame, `WidthLimit`, `HeightLimit`, `PixelLimit`, `AllocLimit`,
+    /// does not handle (large scale tile lists), `InterFrame` at the first inter frame of a
+    /// profile 1 or 2 sequence, `WidthLimit`, `HeightLimit`, `PixelLimit`, `AllocLimit`,
     /// `OutOfMemory` and `MetadataLimit` from the limits, and `Cancelled` when `cancel` is set
     /// (checked before every OBU and by the tile decode). Frames of this temporal unit that were
     /// finished before the error are returned by [`Decoder::take_frames`].
@@ -449,6 +458,7 @@ impl Decoder {
         self.batch_done.clear();
         for (i, obu) in ObuIter::new(data, format).enumerate() {
             if cancel.load(Ordering::Relaxed) {
+                self.refuse_pending();
                 return Err(Error::Cancelled);
             }
             let r = obu.and_then(|o| {
@@ -462,6 +472,7 @@ impl Decoder {
             if let Err(e) = r {
                 // After an error the decoder keeps no frame state, only pooled buffers.
                 self.spare = None;
+                self.refuse_pending();
                 return Err(e);
             }
         }
@@ -500,10 +511,11 @@ impl Decoder {
     /// With more threads the headers are parsed and the reference slots updated in stream order
     /// on the calling thread, while the pixels of up to `W` frames decode at once, each with
     /// `max_threads / W` threads (`W * threads <= max_threads`, and `W` is lowered while the
-    /// frames in flight would not fit in `max_alloc`). A frame never reads another frame's
-    /// pixels (every frame is intra with default CDFs), so the output is the same for every
-    /// thread count. A `show_existing_frame` and a sequence header that changes the sequence
-    /// wait for the frames before them. Frames are decoded in groups of at most `max_threads`.
+    /// frames in flight would not fit in `max_alloc`). An intra frame never reads another
+    /// frame's pixels, and an inter frame waits for the frames before it and decodes alone, so
+    /// the output is the same for every thread count. A `show_existing_frame` and a sequence
+    /// header that changes the sequence wait for the frames before them too. Frames are decoded
+    /// in groups of at most `max_threads`.
     ///
     /// The output frames stay charged against `Limits::max_alloc` until the call returns, so
     /// pass a few units at a time to stream a long file.
@@ -687,7 +699,10 @@ impl Decoder {
         self.spare = None;
         let e = match self.flush(units, cancel, b) {
             Err(first) => first,
-            Ok(()) => e,
+            Ok(()) => {
+                self.refuse_pending();
+                e
+            }
         };
         let last = b.stop_unit.unwrap_or(u);
         self.advance_unit(b, last)?;
@@ -709,7 +724,13 @@ impl Decoder {
         self.jobs.try_reserve(1).map_err(|_| Error::OutOfMemory)?;
         // Before the update. No frame is queued before an inter frame (a barrier), so `store`
         // holds the frames that its slots name.
-        let snapshot = RefSnapshot::take(&header, &self.refs, &self.store)?;
+        let snapshot = match RefSnapshot::take(&header, &self.refs, &self.store) {
+            Ok(s) => s,
+            Err(e) => {
+                self.invalidate_refs(&header);
+                return Err(e);
+            }
+        };
         let refs = self.refs.clone();
         self.refs.update(&header, &seq);
         // A shown frame takes the metadata before it; a hidden one leaves it for the next.
@@ -754,7 +775,7 @@ impl Decoder {
         let threads = self.limits.max_threads.max(1);
         let est = jobs
             .iter()
-            .map(|j| frame_estimate(&j.header))
+            .map(|j| frame_estimate(&j.header, &j.seq))
             .max()
             .unwrap_or(1);
         let (w, t) = plan(threads, jobs.len(), self.ledger.left(), est);
@@ -877,15 +898,44 @@ impl Decoder {
     }
 
     /// A frame failed in a flush: the references are as a loop of single decodes leaves them
-    /// (`updated` once the frame went into the slots), and nothing after it runs.
+    /// (`updated` once the frame went into the slots, else its slots invalid), and nothing after
+    /// it runs.
     fn job_failed(&mut self, job: &QueuedFrame, e: Error, updated: bool, b: &mut Batch) -> Error {
         self.refs = job.refs.clone();
         if updated {
             self.refs.update(&job.header, &job.seq);
+        } else {
+            self.invalidate_refs(&job.header);
         }
         b.stop_unit = Some(job.unit);
         self.spare = None;
+        // A frame still in progress comes after the failed one: a loop never reaches it.
+        self.pending = None;
         e
+    }
+
+    /// Marks the slots a frame with `h` refreshes invalid (`RefValid` 0) when the frame failed
+    /// after its header (a tile group error, `AllocLimit`, cancel, `InterFrame`, `WidthLimit`,
+    /// `HeightLimit`, `PixelLimit`): a later frame header or `show_existing_frame` that names one
+    /// is `Invalid`, never the slot's old frame. dav1d empties them too. A probe decodes no tile
+    /// and keeps the slots.
+    fn invalidate_refs(&mut self, h: &FrameHeader) {
+        if self.probe_only {
+            return;
+        }
+        for (i, slot) in self.refs.slots.iter_mut().enumerate() {
+            if (h.refresh_frame_flags >> i) & 1 != 0 {
+                slot.ref_valid = false;
+            }
+        }
+    }
+
+    /// Drops the frame whose tile groups were still coming when its unit failed, and invalidates
+    /// its slots ([`Decoder::invalidate_refs`]).
+    fn refuse_pending(&mut self) {
+        if let Some(p) = self.pending.take() {
+            self.invalidate_refs(&p.header);
+        }
     }
 
     /// Empties the slots a frame with `h` refreshes (a frame that fails leaves them empty, as in
@@ -907,30 +957,10 @@ impl Decoder {
 
     /// The slot entry of the decoded frame `fs`, which gives up its final planes and what it
     /// saved, in the allocation `spare` ([`Decoder::empty_slots`]) when there is one. Counts the
-    /// frame's tile exits, and with the feature adds it to the census (an entry the ledger cannot
-    /// book is left out).
+    /// frame's tile exits.
     fn ref_frame(&mut self, spare: Option<Arc<RefFrame>>, fs: &mut FrameState) -> Arc<RefFrame> {
         self.tile_exits.0 += fs.tile_exits.0;
         self.tile_exits.1 += fs.tile_exits.1;
-        #[cfg(feature = "unstable-inter")]
-        {
-            // The whole capacity is charged: it grows by doubling, from 4 entries.
-            let cap = self.census.capacity();
-            let grow = if self.census.len() < cap {
-                0
-            } else {
-                cap.max(4)
-            };
-            let cost = grow * size_of::<(u64, u16)>();
-            if self.ledger.reserve(cost).is_ok() {
-                if self.census.try_reserve_exact(grow).is_ok() {
-                    self.census.push((fs.tile_exits.0, fs.tools));
-                    self.census_bytes += cost;
-                } else {
-                    self.ledger.release(cost);
-                }
-            }
-        }
         let frame = RefFrame {
             planes: std::mem::take(&mut fs.lr_frame),
             saved: std::mem::take(&mut fs.saved),
@@ -951,36 +981,9 @@ impl Decoder {
     /// the frames decoded so far, and how many of them broke the conformance requirement of the
     /// symbol decoder's exit process (spec 8.2.4), which libaom enforces and this decoder does
     /// not.
-    #[cfg(feature = "unstable-inter")]
     #[doc(hidden)]
     pub fn tile_exits(&self) -> (u64, u64) {
         self.tile_exits
-    }
-
-    /// The census of the syntax pass, for this repository's oracle only (docs/inter-decode.md,
-    /// section 4): one line per frame decoded since the last call, in decode order, `tiles
-    /// tools`, where `tools` lists the coding tools its blocks used (`scaled`, `average`,
-    /// `distance`, `skip-mode`, `wedge`, `diffwtd`, `interintra`, `obmc`, `localwarp`,
-    /// `globalwarp`) separated by commas, or is `-`.
-    #[cfg(feature = "unstable-inter")]
-    #[doc(hidden)]
-    pub fn take_census(&mut self) -> Vec<String> {
-        self.ledger.release(std::mem::take(&mut self.census_bytes));
-        let line = |&(tiles, tools): &(u64, u16)| {
-            let names = crate::inter::TOOLS
-                .iter()
-                .enumerate()
-                .filter(|&(i, _)| (tools >> i) & 1 != 0)
-                .map(|(_, &name)| name)
-                .collect::<Vec<_>>();
-            let names = if names.is_empty() {
-                "-".to_string()
-            } else {
-                names.join(",")
-            };
-            format!("{tiles} {names}")
-        };
-        std::mem::take(&mut self.census).iter().map(line).collect()
     }
 
     /// Hands frames returned by this decoder back for reuse: their sample buffers, the plane
@@ -1281,12 +1284,16 @@ impl Decoder {
             }
             return self.show_existing(h, cancel);
         }
-        // With `UNSTABLE_INTER` the inter frame of a profile 0 stream decodes; the parity gates
-        // of the inter steps cover only those (docs/inter-decode.md, section 4).
-        if !h.frame_is_intra && !self.probe_only && (!UNSTABLE_INTER || seq.seq_profile != 0) {
+        // An inter frame decodes in profile 0 only, the one the parity gates cover
+        // (docs/inter-decode.md, section 4); it is refused before any buffer of the frame.
+        if !h.frame_is_intra && !self.probe_only && seq.seq_profile != 0 {
+            self.invalidate_refs(&h);
             return Err(Error::InterFrame);
         }
-        self.check_limits(&h)?;
+        if let Err(e) = self.check_limits(&h) {
+            self.invalidate_refs(&h);
+            return Err(e);
+        }
         if self.probe_only {
             self.push_facts(&h, obu)?;
         }
@@ -1383,35 +1390,17 @@ impl Decoder {
             return self.queue_frame(p.header, seq, p.tiles);
         }
         let h = p.header;
-        let mut tiles = p.tiles;
-        let mut stored = None;
-        if !self.probe_only {
-            // The references first: the frame may refresh a slot it predicts from.
-            let refs = RefSnapshot::take(&h, &self.refs, &self.store)?;
-            // The slots this frame refreshes are emptied first, as dav1d does (a frame that fails
-            // leaves them empty), so the planes of a frame no slot keeps any more are free for this
-            // one, and its `RefFrame` holds the new frame.
-            let mut spare_ref = self.empty_slots(&h);
-            let spare = self.spare.take().filter(|_| self.reuse);
-            let mut fs = FrameState::reuse(spare, &h, &seq, &self.ledger)?;
-            fs.saved = take_saved(&mut spare_ref);
-            self.state = Some(fs);
-            let decoded = self.decode_frame_tiles(&h, &seq, refs.as_deref(), data, &tiles, cancel);
-            tiles.clear();
-            self.tile_buf = tiles;
-            decoded?;
-            let mut state = self
-                .state
-                .take()
-                .ok_or(Error::Invalid("frame decode left no state"))?;
-            if state.lr_frame.len() != usize::from(seq.num_planes) {
-                return Err(Error::Invalid("frame decode produced no output planes"));
+        let stored = if self.probe_only {
+            None
+        } else {
+            match self.decode_pending(&h, &seq, data, p.tiles, cancel) {
+                Ok(f) => Some(f),
+                Err(e) => {
+                    self.invalidate_refs(&h);
+                    return Err(e);
+                }
             }
-            stored = Some(self.ref_frame(spare_ref, &mut state));
-            // `CurrFrame` goes to the pool; the arrays wait for the next frame.
-            state.curr_frame.clear();
-            self.spare = Some(state);
-        }
+        };
         self.refs.update(&h, &seq);
         for (i, slot) in self.store.iter_mut().enumerate() {
             if (h.refresh_frame_flags >> i) & 1 != 0 {
@@ -1426,6 +1415,44 @@ impl Decoder {
             self.ready.push(frame);
         }
         Ok(())
+    }
+
+    /// The pixels of the frame of header `h` whose `tiles` are all in, in the slot entry it goes
+    /// into. On an error the slots it refreshes may be empty, and the caller invalidates them.
+    fn decode_pending(
+        &mut self,
+        h: &FrameHeader,
+        seq: &SequenceHeader,
+        data: &[u8],
+        mut tiles: Vec<TileRange>,
+        cancel: &AtomicBool,
+    ) -> Result<Arc<RefFrame>, Error> {
+        // The references first: the frame may refresh a slot it predicts from.
+        let refs = RefSnapshot::take(h, &self.refs, &self.store)?;
+        // The slots this frame refreshes are emptied first, as dav1d does (a frame that fails
+        // leaves them empty), so the planes of a frame no slot keeps any more are free for this
+        // one, and its `RefFrame` holds the new frame.
+        let mut spare_ref = self.empty_slots(h);
+        let spare = self.spare.take().filter(|_| self.reuse);
+        let mut fs = FrameState::reuse(spare, h, seq, &self.ledger)?;
+        fs.saved = take_saved(&mut spare_ref);
+        self.state = Some(fs);
+        let decoded = self.decode_frame_tiles(h, seq, refs.as_deref(), data, &tiles, cancel);
+        tiles.clear();
+        self.tile_buf = tiles;
+        decoded?;
+        let mut state = self
+            .state
+            .take()
+            .ok_or(Error::Invalid("frame decode left no state"))?;
+        if state.lr_frame.len() != usize::from(seq.num_planes) {
+            return Err(Error::Invalid("frame decode produced no output planes"));
+        }
+        let stored = self.ref_frame(spare_ref, &mut state);
+        // `CurrFrame` goes to the pool; the arrays wait for the next frame.
+        state.curr_frame.clear();
+        self.spare = Some(state);
+        Ok(stored)
     }
 
     /// Decodes the tiles of the current frame (spec 5.11.1 `decode_tile()` for every tile in
@@ -1657,12 +1684,11 @@ impl Decoder {
 ///
 /// `refs` has the references of an inter frame and is `None` for an intra frame. The frame CDFs
 /// are those saved with the reference `primary_ref_frame` names, or the defaults for
-/// `base_q_idx` ([`init_frame_cdfs`]; an intra frame names none). With [`UNSTABLE_INTER`]
+/// `base_q_idx` ([`init_frame_cdfs`]; an intra frame names none). When the sequence [`saves`],
 /// `fs.saved` gets what a later frame inherits: the frame-end CDFs, the segment map and, for an
-/// inter frame, the MV field of 7.19. Without it the exit CDFs of the tiles are dropped, as no
-/// intra frame loads them. An inter frame (only with the feature) sets up its motion field (7.9,
-/// with `use_ref_frame_mvs`) before its tiles, which read it, and the previous segment map, from
-/// the frame state; a tile state shares both.
+/// inter frame, the MV field of 7.19; else the exit CDFs of the tiles are dropped. An inter frame
+/// sets up its motion field (7.9, with `use_ref_frame_mvs`) before its tiles, which read it, and
+/// the previous segment map, from the frame state; a tile state shares both.
 ///
 /// With one thread ([`team_size`]) the tiles decode in order straight into `fs` and
 /// [`wrapup`] runs on the whole frame, spawning nothing. Otherwise one team of threads
@@ -1690,8 +1716,11 @@ fn decode_frame(
     let mut frame_cdf = fs.frame_cdf.take().unwrap_or_else(CdfContext::new_boxed);
     init_frame_cdfs(&mut frame_cdf, h, prev.map(|(_, f)| &f.saved))?;
     fs.prev_segment_ids = load_previous_segment_ids(h, prev);
-    fs.prepare_saved(h, &frame_cdf)?;
-    #[cfg(feature = "unstable-inter")]
+    if saves(seq) {
+        fs.prepare_saved(h, &frame_cdf)?;
+    } else {
+        fs.saved = Saved::default();
+    }
     if let Some(r) = refs {
         motion_field(&mut fs, h, seq, r, cancel)?;
     }
@@ -1710,7 +1739,6 @@ fn decode_frame(
         fs.lr_frame = wrapup(&mut fs, seq, h, cancel)?;
         fs.frame_cdf = Some(frame_cdf);
         fs.finish_saved(h);
-        #[cfg(feature = "unstable-inter")]
         crate::mfmv::motion_field_storage(&mut fs, h, seq);
         return Ok(fs);
     }
@@ -1725,7 +1753,6 @@ fn decode_frame(
         threads,
         refs,
         prev_segment_ids: fs.prev_segment_ids.clone(),
-        #[cfg(feature = "unstable-inter")]
         motion_field: fs.motion_field.clone(),
         tiles_fs: Mutex::new(Some(fs)),
         fs: OnceLock::new(),
@@ -1751,7 +1778,6 @@ fn decode_frame(
             drop((w.curr, w.cdef, w.up_cdef, w.up_curr, w.out));
             // The tile states are gone: the motion field is the frame state's alone again.
             drop(w.prev_segment_ids);
-            #[cfg(feature = "unstable-inter")]
             drop(w.motion_field);
             let spare =
                 w.fs.into_inner()
@@ -1771,7 +1797,6 @@ fn decode_frame(
     fs.lr_frame = planes;
     fs.frame_cdf = Some(w.frame_cdf);
     fs.finish_saved(h);
-    #[cfg(feature = "unstable-inter")]
     crate::mfmv::motion_field_storage(&mut fs, h, seq);
     Ok(fs)
 }
@@ -1792,7 +1817,6 @@ fn share_refs(fs: &mut FrameState, refs: Option<&RefSnapshot>) {
 /// # Errors
 /// `Cancelled`, `AllocLimit`, `OutOfMemory`, and `Invalid` from
 /// [`crate::mfmv::motion_field_estimation`].
-#[cfg(feature = "unstable-inter")]
 fn motion_field(
     fs: &mut FrameState,
     h: &FrameHeader,
@@ -1916,7 +1940,6 @@ struct Wrap<'a> {
     refs: Option<&'a RefSnapshot>,
     /// `PrevSegmentIds` and `MotionFieldMvs` of the frame, which the tile states share.
     prev_segment_ids: Option<Arc<SegmentMap>>,
-    #[cfg(feature = "unstable-inter")]
     motion_field: Option<Arc<crate::frame::MotionField>>,
     /// The frame state while the tiles merge into it.
     tiles_fs: Mutex<Option<FrameState>>,
@@ -2065,10 +2088,7 @@ impl Wrap<'_> {
         let mut local = FrameState::new_tile(h, seq, self.ledger, row, col)?;
         local.prev_segment_ids = self.prev_segment_ids.clone();
         share_refs(&mut local, self.refs);
-        #[cfg(feature = "unstable-inter")]
-        {
-            local.motion_field = self.motion_field.clone();
-        }
+        local.motion_field = self.motion_field.clone();
         decode_tile(
             &mut local,
             &self.frame_cdf,
@@ -2678,7 +2698,7 @@ pub(crate) fn check_threads(data: &[u8], threads: &[usize]) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::facts::tests::{encode_flat, inter_frame};
+    use crate::facts::tests::{encode_flat, inter_frame, show_existing, video_seq};
     use crate::header::tests::still_frame_header;
     use crate::seq::tests::{BitWriter, still_sequence_header};
     use crate::{decode, probe};
@@ -3017,7 +3037,8 @@ mod tests {
         threads: usize,
         max_alloc: usize,
     ) -> (Result<FrameState, Error>, Arc<Ledger>) {
-        let seq = SequenceHeader::parse(&still_sequence_header(), 0).unwrap();
+        let mut seq = SequenceHeader::parse(&still_sequence_header(), 0).unwrap();
+        seq.still_picture = false; // a video frame, which saves what an inter frame inherits
         let ledger = Arc::new(Ledger::default());
         ledger.reset(max_alloc, 0).unwrap();
         let fs = match FrameState::new(h, &seq, &ledger) {
@@ -3069,15 +3090,11 @@ mod tests {
         assert!(cdfs(a) == cdfs(b));
         let map = |s: &FrameState| s.saved.segment_ids.as_ref().map(|m| m.v.clone());
         assert_eq!(map(a), map(b));
-        #[cfg(feature = "unstable-inter")]
-        {
-            assert_eq!(a.tools, b.tools);
-            let field = |s: &FrameState| {
-                let f = s.saved.mv_field.as_ref().map(|f| &f.v);
-                f.map(|f| (f.ref_frames.clone(), f.mvs.clone()))
-            };
-            assert_eq!(field(a), field(b));
-        }
+        let field = |s: &FrameState| {
+            let f = s.saved.mv_field.as_ref().map(|f| &f.v);
+            f.map(|f| (f.ref_frames.clone(), f.mvs.clone()))
+        };
+        assert_eq!(field(a), field(b));
         for (x, y) in [(&a.curr_frame, &b.curr_frame), (&a.lr_frame, &b.lr_frame)] {
             assert_eq!(x.len(), y.len());
             for (p, q) in x.iter().zip(y) {
@@ -3124,9 +3141,9 @@ mod tests {
 
     /// The sequence header of [`inter_tiles`]: order hints of 7 bits and every inter tool the
     /// syntax reads.
-    #[cfg(feature = "unstable-inter")]
     fn inter_sequence_header() -> SequenceHeader {
         let mut seq = SequenceHeader::parse(&still_sequence_header(), 0).unwrap();
+        seq.still_picture = false;
         seq.enable_order_hint = true;
         seq.order_hint_bits = 7;
         seq.enable_interintra_compound = true;
@@ -3138,7 +3155,6 @@ mod tests {
 
     /// The planes of a 4:2:0 reference of `w x h` luma samples, with a pattern that differs from
     /// one sample to the next and from plane to plane.
-    #[cfg(feature = "unstable-inter")]
     fn ref_planes(w: usize, h: usize, ledger: &Arc<Ledger>) -> Vec<WorkPlane> {
         (0..3)
             .map(|p| {
@@ -3159,7 +3175,6 @@ mod tests {
     /// (slot 0); and its references: frames of the same size, each with a segment map, a motion
     /// field towards its `LAST_FRAME` and the default CDFs, but for `GOLDEN_FRAME`, a frame 1.5
     /// times the size (scaled) without them.
-    #[cfg(feature = "unstable-inter")]
     fn inter_tiles(
         seed: u64,
         ledger: &Arc<Ledger>,
@@ -3236,9 +3251,9 @@ mod tests {
     /// motion field and the references, read them at the position in the frame, and predict
     /// the same samples, from the scaled reference, with OBMC and with global warp (local warp:
     /// see the assert).
-    #[cfg(feature = "unstable-inter")]
     #[test]
     fn inter_tiles_decode_the_same_for_every_thread_count() {
+        use crate::tables::{BLOCK_HEIGHT, BLOCK_WIDTH};
         let seq = inter_sequence_header();
         let (mut decoded, mut inter, mut segmented, mut scaled) = (0, 0, 0, 0);
         let (mut obmc, mut local, mut global) = (0, 0, 0);
@@ -3261,7 +3276,9 @@ mod tests {
                     &go,
                 )
             };
+            crate::inter::MOTION_MODES.with(|m| m.set(0));
             let serial = run(1);
+            let modes = crate::inter::MOTION_MODES.with(|m| m.get());
             for threads in [2, 3, 6, 8] {
                 match (&serial, &run(threads)) {
                     (Ok(a), Ok(b)) => assert_same_state(a, b),
@@ -3278,13 +3295,23 @@ mod tests {
                     .count();
                 // A frame whose blocks took segment ids other than 0.
                 segmented += usize::from(fs.segment_ids.iter().any(|&s| s > 0));
-                // Frames with a block that predicts from the scaled reference, with OBMC, local
-                // warp or global warp (bits 0, 7, 8 and 9 of crate::inter::TOOLS).
-                let tool = |bit: u16| usize::from(((fs.tools >> bit) & 1) != 0);
-                scaled += tool(0);
-                obmc += tool(7);
-                local += tool(8);
-                global += tool(9);
+                // Frames with a block that predicts from the scaled reference (`GOLDEN_FRAME`),
+                // with OBMC or local warp (the `motion_mode` bits of the one-thread decode), or
+                // with global warp: a GLOBALMV block of at least 8 x 8 from `LAST_FRAME`, whose
+                // ROTZOOM parameters pass the shear check.
+                let golden = GOLDEN_FRAME as i8;
+                let refs = fs.ref_frames0.iter().zip(&fs.ref_frames1);
+                scaled += usize::from(refs.clone().any(|(&a, &b)| a == golden || b == golden));
+                obmc += usize::from(modes & (1 << OBMC) != 0);
+                local += usize::from(modes & (1 << LOCALWARP) != 0);
+                let mut cells = refs.zip(&fs.y_modes).zip(&fs.mi_sizes);
+                let warped = cells.any(|(((&a, &b), &y), &s)| {
+                    let s = usize::from(s);
+                    let last = a == LAST_FRAME as i8 || b == LAST_FRAME as i8;
+                    let gmv = y == GLOBALMV as u8 || y == GLOBAL_GLOBALMV as u8;
+                    last && gmv && BLOCK_WIDTH[s].min(BLOCK_HEIGHT[s]) >= 8
+                });
+                global += usize::from(warped);
             }
         }
         // Random tile data is mostly valid syntax; this guards against comparing nothing.
@@ -3296,7 +3323,6 @@ mod tests {
 
     /// The motion field stage (7.9) of a frame without `use_ref_frame_mvs` does nothing: it
     /// reads no reference and leaves the kept field as it is.
-    #[cfg(feature = "unstable-inter")]
     #[test]
     fn motion_field_stage_without_use_ref_frame_mvs_does_nothing() {
         let seq = inter_sequence_header();
@@ -3658,7 +3684,7 @@ mod tests {
     /// after it, in an `OBU_FRAME_HEADER` or an `OBU_REDUNDANT_FRAME_HEADER`, and a key frame.
     fn inter_units() -> [Vec<Vec<u8>>; 3] {
         let key = encode_flat(128, 64, 8, &[]).obus;
-        let frame = inter_frame(false);
+        let frame = inter_frame(false, 0);
         let (header, tile) = frame[2..].split_at(frame.len() - 6); // 4 bytes of tile data
         let mut header = header.to_vec();
         *header.last_mut().unwrap() |= 2; // trailing_one_bit: the header ends at bit 6
@@ -3674,32 +3700,294 @@ mod tests {
         })
     }
 
-    /// The frames before an inter frame are flushed before it is parsed, and with
-    /// `unstable-inter` it is flushed alone. Without the feature it is refused; with it, as a
-    /// profile 0 frame, it decodes. Either way a batch leaves what a loop of units leaves.
+    /// The frames before an inter frame are flushed before it is parsed, and it is flushed
+    /// alone. As a profile 0 frame it is not refused, and a batch leaves what a loop of units
+    /// leaves.
     #[test]
     fn an_inter_frame_is_alone_in_its_flush_in_every_header_obu() {
         for units in inter_units() {
             let (want, want_err, want_d) = run_loop(&units, 64 << 20);
-            if UNSTABLE_INTER {
-                assert_ne!(want_err, Some(Error::InterFrame));
-            } else {
-                assert_eq!((want.len(), want_err), (2, Some(Error::InterFrame)));
-            }
+            assert_ne!(want_err, Some(Error::InterFrame));
             for threads in [2, 4, 8] {
                 let (got, err, d) = run_batch(&units, threads, 64 << 20);
                 assert_eq!(got, want, "{threads} threads");
                 assert_eq!(err, want_err, "{threads} threads");
                 assert_eq!(d.refs, want_d.refs, "{threads} threads");
-                let mut flushes = vec![vec![KEY_FRAME; 2]];
-                if UNSTABLE_INTER {
-                    flushes.push(vec![INTER_FRAME]);
-                    if want_err.is_none() {
-                        flushes.push(vec![KEY_FRAME]);
-                    }
+                let mut flushes = vec![vec![KEY_FRAME; 2], vec![INTER_FRAME]];
+                if want_err.is_none() {
+                    flushes.push(vec![KEY_FRAME]);
                 }
                 assert_eq!(d.flushes, flushes, "{threads} threads");
             }
+        }
+    }
+
+    /// A temporal unit of [`video_seq`] (its sequence header first when `with_seq`) with a shown
+    /// key frame of 128x32 whose segmentation is on, with `SEG_LVL_ALT_Q` on segment 7: the
+    /// frame saves its frame-end CDFs and a segment map. `tile` is its tile data.
+    fn segmented_unit(tile: &[u8], with_seq: bool) -> Vec<u8> {
+        let mut w = BitWriter::default();
+        w.put(1, 0); // show_existing_frame
+        w.put(2, u64::from(KEY_FRAME));
+        w.put(1, 1); // show_frame
+        w.put(1, 0); // disable_cdf_update
+        w.put(1, 0); // frame_size_override_flag
+        w.put(1, 0); // render_and_frame_size_different
+        w.put(1, 0); // disable_frame_end_update_cdf
+        w.put(1, 1); // uniform_tile_spacing_flag
+        w.put(1, 0); // increment_tile_cols_log2
+        w.put(8, 100); // base_q_idx
+        w.put(4, 0); // DeltaQYDc, DeltaQUDc, DeltaQUAc not coded; using_qmatrix 0
+        w.put(1, 1); // segmentation_enabled; update_map and update_data are implied
+        for segment in 0..8 {
+            for feature in 0..8 {
+                let on = segment == 7 && feature == 0;
+                w.put(1, u64::from(on)); // feature_enabled
+                if on {
+                    w.put(9, 20); // feature_value of SEG_LVL_ALT_Q: a sign and 8 bits
+                }
+            }
+        }
+        w.put(1, 0); // delta_q_present
+        w.put(12, 0); // loop_filter_level[0], loop_filter_level[1]
+        w.put(3, 0); // loop_filter_sharpness
+        w.put(1, 0); // loop_filter_delta_enabled
+        w.put(1, 1); // tx_mode_select
+        w.put(1, 0); // reduced_tx_set
+        w.align();
+        let mut payload = w.bytes;
+        payload.extend_from_slice(tile);
+        let mut v = obu(OBU_TEMPORAL_DELIMITER, &[]);
+        if with_seq {
+            v.extend(obu(OBU_SEQUENCE_HEADER, &video_seq()));
+        }
+        v.extend(obu(OBU_FRAME, &payload));
+        v
+    }
+
+    /// Step 7 of docs/inter-decode.md: the batch estimate of a frame counts what it saves, its
+    /// frame-end CDFs and, with a new segment map, the map. At every `max_alloc` stepped through,
+    /// from too small for one frame to enough for several at once, a parallel batch of segmented
+    /// frames gives the output, the error and the slots of a loop of units (frames that do not
+    /// fit together decode one at a time). The ledger refuses any booking over `max_alloc`, so
+    /// its peak needs no check here.
+    #[test]
+    fn batch_estimate_counts_saved_cdfs_and_segment_maps() {
+        let still = SequenceHeader::parse(&still_sequence_header(), 0).unwrap();
+        let video = SequenceHeader::parse(&video_seq(), 0).unwrap();
+        let (mut h, _, _) = six_tiles(1);
+        let planes = frame_estimate(&h, &still);
+        let cdfs = size_of::<CdfContext>();
+        assert_eq!(frame_estimate(&h, &video), planes + cdfs);
+        h.segmentation_enabled = true;
+        h.segmentation_update_map = true;
+        let map = (h.mi_rows * h.mi_cols) as usize;
+        assert_eq!(frame_estimate(&h, &video), planes + cdfs + map);
+        // The first candidate tile whose syntax is valid.
+        let tiles: [&[u8]; 7] = [
+            &[1, 2, 3, 4],
+            &[0],
+            &[0x80, 0x00],
+            &[0x55; 16],
+            &[0x12, 0x34, 0x56, 0x78, 0x9a],
+            &[0; 64],
+            &[0xff; 8],
+        ];
+        let tile = tiles
+            .into_iter()
+            .find(|t| run_loop(&[segmented_unit(t, true)], 64 << 20).1.is_none())
+            .unwrap();
+        let units: Vec<Vec<u8>> = (0..6).map(|i| segmented_unit(tile, i == 0)).collect();
+        let (all, err, d) = run_loop(&units, 64 << 20);
+        assert_eq!((all.len(), err), (6, None));
+        let saved = &d.store[0].as_ref().unwrap().saved;
+        assert!(saved.cdfs.is_some() && saved.segment_ids.is_some());
+        let (mut parallel, mut refused) = (false, 0);
+        for max_alloc in (crate::ledger::SMALL..1536 << 10).step_by(8 << 10) {
+            let (want, want_err, want_d) = run_batch(&units, 1, max_alloc);
+            refused += usize::from(want_err == Some(Error::AllocLimit));
+            for threads in [2, 3, 8] {
+                let (got, err, d) = run_batch(&units, threads, max_alloc);
+                assert_eq!(err, want_err, "{threads} threads at {max_alloc}");
+                assert_eq!(got, want, "{threads} threads at {max_alloc}");
+                assert_eq!(d.refs, want_d.refs, "{threads} threads at {max_alloc}");
+                parallel |= d.jobs_peak > 1;
+            }
+        }
+        // The sweep has refusals and frames decoded side by side: it compares something.
+        assert!(parallel && refused > 0, "{parallel} {refused}");
+    }
+
+    /// Step 7 of docs/inter-decode.md: after an inter frame is refused (a tile group error,
+    /// `AllocLimit`, cancel), the slot it refreshes (1) is invalid, and a later frame that
+    /// predicts from it or a `show_existing_frame` of it is `Invalid`, never a panic or the
+    /// slot's old frame, in a loop of units (1 thread) and in a batch (4 threads).
+    #[test]
+    fn refused_inter_frame_leaves_no_readable_slot() {
+        let key = encode_flat(128, 64, 8, &[]).obus;
+        let td = obu(OBU_TEMPORAL_DELIMITER, &[]);
+        let frame = inter_frame(false, 0);
+        let whole = [td.clone(), frame.clone()].concat();
+        // The header alone, then a tile group without its tile.
+        let (header, _) = frame[2..].split_at(frame.len() - 6); // 4 bytes of tile data
+        let mut header = header.to_vec();
+        *header.last_mut().unwrap() |= 2; // trailing_one_bit: the header ends at bit 6
+        let header = obu(OBU_FRAME_HEADER, &header);
+        let broken = [td.clone(), header, obu(OBU_TILE_GROUP, &[])].concat();
+        let names_slot_1 = [td.clone(), inter_frame(false, 1)].concat();
+        let shows_slot_1 = [td, show_existing(1)].concat();
+        let decoder = |threads: usize, max_alloc: usize| {
+            let limits = Limits {
+                max_threads: threads,
+                max_alloc,
+                ..Limits::default()
+            };
+            Decoder::new(Options::default(), limits)
+        };
+        let after = |d: &mut Decoder, what: &str| {
+            assert!(!d.refs.slots[1].ref_valid, "{what}");
+            assert!(d.refs.slots[0].ref_valid, "{what}");
+            for (unit, why) in [
+                (&names_slot_1, "reference to an empty or invalid slot"),
+                (&shows_slot_1, "show_existing_frame of an empty slot"),
+            ] {
+                let r = d.decode_temporal_units(&[unit.as_slice()], Format::Section5, &cancel());
+                assert_eq!(r, Err(Error::Invalid(why)), "{what}");
+            }
+        };
+        for threads in [1, 4] {
+            // A tile group error.
+            let mut d = decoder(threads, 64 << 20);
+            let units = [key.as_slice(), broken.as_slice()];
+            let r = d.decode_temporal_units(&units, Format::Section5, &cancel());
+            assert_eq!(r, Err(Error::Invalid("empty tile")), "{threads} threads");
+            after(&mut d, &format!("tile group error, {threads} threads"));
+            // Cancel while the frame decodes (for the batch, in its flush).
+            let mut d = decoder(threads, 64 << 20);
+            let r = d.decode_temporal_units(&[key.as_slice()], Format::Section5, &cancel());
+            assert_eq!(r.map(|f| f.len()), Ok(1));
+            let stop = AtomicBool::new(true);
+            let mut obus = ObuIter::new(&whole, Format::Section5);
+            let first = obus.next().unwrap().unwrap();
+            d.handle_obu(&whole, first, &cancel()).unwrap();
+            d.batching = threads > 1;
+            let mut r = d.handle_obu(&whole, obus.next().unwrap().unwrap(), &stop);
+            if d.batching && r.is_ok() {
+                r = d.flush(&[whole.as_slice()], &stop, &mut Batch::default());
+            }
+            d.batching = false;
+            assert_eq!(r, Err(Error::Cancelled), "{threads} threads");
+            after(&mut d, &format!("cancel, {threads} threads"));
+            // AllocLimit: the key frame fits and the inter frame does not, at some `max_alloc`.
+            let mut refused = 0;
+            for max_alloc in (64 << 10..2 << 20).step_by(16 << 10) {
+                let mut d = decoder(threads, max_alloc);
+                let units = [key.as_slice(), whole.as_slice()];
+                let r = d.decode_temporal_units(&units, Format::Section5, &cancel());
+                // The inter frame failed in its decode, which empties its slot (not in its
+                // output, after its slot update).
+                if r == Err(Error::AllocLimit) && d.take_frames().len() == 1 && d.store[1].is_none()
+                {
+                    refused += 1;
+                    let what = format!("AllocLimit at {max_alloc}, {threads} threads");
+                    after(&mut d, &what);
+                }
+            }
+            assert!(refused > 0, "{threads} threads");
+        }
+    }
+
+    /// An inter frame refused right after its header, as an inter frame of profile 1 (the
+    /// sequence header is marked profile 1 after the key frame: the frame header syntax does not
+    /// depend on it) or over a size limit, leaves the slot it refreshes (1) invalid and the
+    /// others valid, in a loop of units (1 thread) and in a batch (4 threads).
+    #[test]
+    fn frame_refused_after_its_header_leaves_its_slot_invalid() {
+        let key = encode_flat(128, 64, 8, &[]).obus;
+        let td = obu(OBU_TEMPORAL_DELIMITER, &[]);
+        let inter = [td, inter_frame(false, 0)].concat();
+        type Refuse = fn(&mut Decoder);
+        let cases: [(Error, Refuse); 4] = [
+            (Error::InterFrame, |d| {
+                d.seq.as_mut().unwrap().seq_profile = 1
+            }),
+            (Error::WidthLimit, |d| d.limits.max_width = 127),
+            (Error::HeightLimit, |d| d.limits.max_height = 63),
+            (Error::PixelLimit, |d| d.limits.max_pixels = 128 * 64 - 1),
+        ];
+        for (want, refuse) in cases {
+            for threads in [1, 4] {
+                let what = format!("{want:?}, {threads} threads");
+                let limits = Limits {
+                    max_threads: threads,
+                    ..Limits::default()
+                };
+                let mut d = Decoder::new(Options::default(), limits);
+                let r = d.decode_temporal_units(&[key.as_slice()], Format::Section5, &cancel());
+                assert_eq!(r.map(|f| f.len()), Ok(1), "{what}");
+                refuse(&mut d);
+                let r = d.decode_temporal_units(&[inter.as_slice()], Format::Section5, &cancel());
+                assert_eq!(r, Err(want), "{what}");
+                let valid = |i: usize| d.refs.slots[i].ref_valid;
+                assert_eq!(
+                    (valid(0), valid(1), valid(2)),
+                    (true, false, true),
+                    "{what}"
+                );
+            }
+        }
+    }
+
+    /// A queued frame that fails in a flush while the header of a later frame is in (that frame
+    /// still waits for its tiles) leaves the slots a loop of units leaves: the failed frame's
+    /// slot (1) invalid and the later frame's (2) valid, as a loop never reaches that frame. The
+    /// flush is called by hand at 1, 2 and 4 threads: cancel fails the queued inter frame, then
+    /// `refuse_pending` runs as in `batch_failed`.
+    #[test]
+    fn a_failed_flush_drops_the_frame_in_progress() {
+        let key = encode_flat(128, 64, 8, &[]).obus;
+        let frame = inter_frame(false, 0);
+        let whole = [obu(OBU_TEMPORAL_DELIMITER, &[]), frame.clone()].concat();
+        // The header of the inter frame alone, with refresh_frame_flags (bits 10 to 17) 0x04.
+        let (header, _) = frame[2..].split_at(frame.len() - 6); // 4 bytes of tile data
+        let mut header = header.to_vec();
+        *header.last_mut().unwrap() |= 2; // trailing_one_bit: the header ends at bit 6
+        header[1] |= 0x01;
+        header[2] &= !0x80;
+        let next = obu(OBU_FRAME_HEADER, &header);
+        for threads in [1, 2, 4] {
+            let limits = Limits {
+                max_threads: threads,
+                ..Limits::default()
+            };
+            let mut d = Decoder::new(Options::default(), limits);
+            let r = d.decode_temporal_units(&[key.as_slice()], Format::Section5, &cancel());
+            assert_eq!(r.map(|f| f.len()), Ok(1), "{threads} threads");
+            d.batching = true;
+            for o in ObuIter::new(&whole, Format::Section5) {
+                d.handle_obu(&whole, o.unwrap(), &cancel()).unwrap();
+            }
+            let o = ObuIter::new(&next, Format::Section5)
+                .next()
+                .unwrap()
+                .unwrap();
+            d.handle_obu(&next, o, &cancel()).unwrap();
+            assert_eq!(
+                (d.jobs.len(), d.pending.is_some()),
+                (1, true),
+                "{threads} threads"
+            );
+            let stop = AtomicBool::new(true);
+            let r = d.flush(&[whole.as_slice()], &stop, &mut Batch::default());
+            assert_eq!(r, Err(Error::Cancelled), "{threads} threads");
+            d.refuse_pending();
+            d.batching = false;
+            let valid = |i: usize| d.refs.slots[i].ref_valid;
+            assert_eq!(
+                (valid(0), valid(1), valid(2)),
+                (true, false, true),
+                "{threads} threads"
+            );
         }
     }
 
@@ -3784,7 +4072,6 @@ mod tests {
 
     /// The frame-end CDFs are the exit CDFs of the `context_update_tile_id` tile, for one thread
     /// and several, or the frame's own CDFs without the frame end update.
-    #[cfg(feature = "unstable-inter")]
     #[test]
     fn saved_cdfs_come_from_the_context_update_tile() {
         let seq = SequenceHeader::parse(&still_sequence_header(), 0).unwrap();
@@ -3819,7 +4106,6 @@ mod tests {
     }
 
     /// `load_cdfs( )`: the saved values with the counters at 0.
-    #[cfg(feature = "unstable-inter")]
     #[test]
     fn frame_cdfs_are_the_saved_ones_of_the_primary_reference() {
         let seq = SequenceHeader::parse(&still_sequence_header(), 0).unwrap();
@@ -3840,7 +4126,6 @@ mod tests {
     }
 
     /// With a new segment map the frame saves the ids its blocks stored, for every thread count.
-    #[cfg(feature = "unstable-inter")]
     #[test]
     fn saved_segment_map_is_the_one_of_the_frame() {
         let mut used = 0;
@@ -3867,7 +4152,6 @@ mod tests {
     }
 
     /// The rules of section 7.4 and of `load_previous_segment_ids( )`.
-    #[cfg(feature = "unstable-inter")]
     #[test]
     fn segment_map_is_inherited_by_its_rules() {
         let seq = SequenceHeader::parse(&still_sequence_header(), 0).unwrap();

@@ -1,7 +1,7 @@
-//! An AV1 decoder for intra frames: AVIF stills and key frames, bit-exact to the AV1
-//! Bitstream & Decoding Process Specification. A stream with inter frames is decoded up to the
-//! first one, which stops the decode with [`Error::InterFrame`]; use [`Decoder`] to keep the
-//! frames before it.
+//! An AV1 decoder, bit-exact to the AV1 Bitstream & Decoding Process Specification: AVIF stills,
+//! and video of profile 0 (4:2:0 and monochrome) with its intra and inter frames. In a profile 1
+//! or 2 sequence only intra frames decode: the first inter frame stops the decode with
+//! [`Error::InterFrame`]; use [`Decoder`] to keep the frames before it.
 //!
 //! ```no_run
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -53,9 +53,9 @@
 //! `refresh_frame_flags`, and its metadata OBUs. Its working memory is charged to `max_alloc` and
 //! given back when each call returns.
 //!
-//! Neither stops at an inter frame, which the decoder refuses: a caller that needs intra frames
-//! only checks [`FrameInfo::frame_type`] (0 key and 2 intra only; 1 inter and 3 switch frames are
-//! not intra).
+//! Neither stops at an inter frame, which the decoder refuses in a profile 1 or 2 sequence: a
+//! caller that needs intra frames only checks [`FrameInfo::frame_type`] (0 key and 2 intra only;
+//! 1 inter and 3 switch frames are not intra).
 //!
 //! Unlike [`decode`] and [`probe`], [`HeaderReader`] refuses with [`Error::Invalid`] a unit that
 //! ends inside a frame or drops one, an `OBU_FRAME_HEADER` while a frame is in progress and an
@@ -100,7 +100,6 @@ mod facts;
 mod frame;
 mod grain;
 mod header;
-#[cfg(feature = "unstable-inter")]
 mod inter;
 mod intrabc;
 mod ledger;
@@ -108,7 +107,6 @@ mod lf;
 mod limits;
 mod lr;
 mod mc;
-#[cfg(feature = "unstable-inter")]
 mod mfmv;
 mod mvpred;
 mod obu;
@@ -162,6 +160,8 @@ pub enum Format {
 pub struct Options {
     /// The operating point to decode (default 0), clamped to the sequence header's
     /// `operating_points_cnt_minus_1`. It selects which spatial and temporal layers are decoded.
+    /// An AVIF item with an `a1op` property decodes the operating point `a1op` gives, and one
+    /// whose `lsel` selects a layer outputs that layer ([`decode_avif`]).
     pub operating_point: usize,
     /// Output every shown frame of every layer (default `false`: only the highest spatial layer
     /// frame of each temporal unit when the stream uses layers).
@@ -260,8 +260,9 @@ pub struct Frame {
     /// Whether film grain synthesis was applied to `planes`.
     pub film_grain_applied: bool,
     /// `frame_type`: 0 key frame, 1 inter frame, 2 intra only frame, 3 switch frame (the type of
-    /// the frame; for a `show_existing_frame` the type of the frame shown). The decoder only
-    /// returns 0 and 2, because an inter or switch frame is [`Error::InterFrame`].
+    /// the frame; for a `show_existing_frame` the type of the frame shown). In a profile 1 or 2
+    /// sequence the decoder only returns 0 and 2, because an inter or switch frame there is
+    /// [`Error::InterFrame`].
     pub frame_type: u8,
     pub temporal_id: u8,
     pub spatial_id: u8,
@@ -271,8 +272,9 @@ pub struct Frame {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FrameInfo {
     /// `frame_type` (spec 6.8.2): 0 key frame, 1 inter frame, 2 intra only frame, 3 switch frame.
-    /// 1 and 3 are predicted from other frames, so [`decode`] and [`Decoder`] refuse them with
-    /// [`Error::InterFrame`]. For a `show_existing_frame` the type of the frame shown.
+    /// 1 and 3 are predicted from other frames; [`decode`] and [`Decoder`] refuse them with
+    /// [`Error::InterFrame`] in a profile 1 or 2 sequence. For a `show_existing_frame` the type
+    /// of the frame shown.
     pub frame_type: u8,
     pub show_frame: bool,
     pub show_existing_frame: bool,
@@ -304,9 +306,10 @@ pub struct Probe {
 
 /// Decodes a whole stream and returns its output frames.
 ///
-/// Decoding stops at the first inter frame with [`Error::InterFrame`] and the frames before it
-/// are not returned: use [`Decoder`] to keep them. An inter frame whose header is broken, or whose
-/// references were not decoded before it, is `Truncated` or `Invalid` instead.
+/// In a profile 1 or 2 sequence decoding stops at the first inter frame with
+/// [`Error::InterFrame`] and the frames before it are not returned: use [`Decoder`] to keep them.
+/// An inter frame whose header is broken, or whose references were not decoded before it, is
+/// `Truncated` or `Invalid` instead.
 /// The frames it collects and the list of temporal units (16 bytes each) stay charged against
 /// `max_alloc` until it returns, so a stream whose output is larger than `max_alloc` is
 /// `AllocLimit`: use [`Decoder`] to stream it.
