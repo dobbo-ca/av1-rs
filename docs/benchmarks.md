@@ -160,7 +160,10 @@ builds and times both commits. Each summary puts an A/B time table first: the ba
 commit, one run of each after the other in each of 7 rounds, best of the 7, at the cell's thread
 count, the ratio in tenths of a percent. Both builds run on the same machine minutes apart, so
 the A/B ratio is the figure for a change of a few percent, where two separate runs differ by
-more than the change.
+more than the change. Below the class rows, `all` sums every class, `streams (all but AVIF)`
+every class but avif8 and avifhi, and `AVIF (avif8 + avifhi)` those two. The time table runs
+each build on whole streams: when the branch decodes more frames than the base (inter decoding
+switched on), its rows for those classes compare different work.
 
 The 1-thread cells also count the instructions of both builds: `valgrind --tool=callgrind`
 (bookworm's valgrind; the summary prints its version) on `av1-oracle --null --threads 1`, one
@@ -178,8 +181,10 @@ cannot run AVX-512 code, so on an x86_64 host whose default tier is avx512 the c
   % of the group's base total.
 
 Counts are almost free of runner noise: they show whether a change adds work, where a time
-difference of 1% may be the runner. An input that decodes to a different frame count or error
-in the two builds (or to no frame), and a count that fails, fail the cell. In A/B mode any
+difference of 1% may be the runner. Each IVF input is first cut to the frames the base build
+outputs, so a branch that decodes more (inter decoding switched on) is counted on the same
+frames. An input that then decodes to a different frame count or error in the two builds (or to
+no frame), a count that fails, and a build with no function rows fail the cell. In A/B mode any
 failure listed in the summary fails the cell. A 1-thread cell takes the callgrind runs on top of
 the bench: the subset decodes in about 1.3 s natively at 1 thread on x86_64 (the class times
 above), so at about 50 times native under callgrind the two builds take about 2 to 4 minutes

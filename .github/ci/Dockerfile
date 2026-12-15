@@ -286,9 +286,10 @@ RUN --mount=type=cache,id=av1-rs-target-bench,sharing=locked,target=/src/target 
     && rm -rf /pgo /pgo-c /pgo-o /pgo.profdata
 
 # Benchmark: dav1d, aomdec and av1-rs on the bench classes, in one container, so the ratio
-# compares the same machine. Information only (no speed bar). BENCH_RUN changes per run, so a
-# cache hit of the same source does not reuse an old timing. BENCH_THREADS: the threads of the
-# A/B time table (bench.yml matrix); its 1-thread cells also count instructions (callgrind).
+# compares the same machine. Information only (no speed bar). BENCH_RUN changes per run and per
+# attempt, so a cache hit of the same source (or a rerun) does not reuse an old timing.
+# BENCH_THREADS: the threads of the A/B time table (bench.yml matrix); its 1-thread cells also
+# count instructions (callgrind).
 FROM bench-pgo AS bench
 ARG BENCH_RUN=0
 ARG BENCH_THREADS=1
@@ -330,11 +331,11 @@ FROM scratch AS enc-bench-report
 COPY --from=enc-bench /report /
 
 # Profile (profile.yml): the oracle and examples/encbench.rs with line tables and frame pointers,
-# perf and valgrind, and the bench classes and the encoder bench's photographs copied into the
-# image (the workflow runs it with `docker run --privileged`, because perf_event_open is not
-# allowed inside a BuildKit RUN).
+# perf and valgrind (from bench-bin), and the bench classes and the encoder bench's photographs
+# copied into the image (the workflow runs it with `docker run --privileged`, because
+# perf_event_open is not allowed inside a BuildKit RUN).
 FROM bench-bin AS profile
-RUN apt-get update && apt-get install -y --no-install-recommends linux-perf valgrind \
+RUN apt-get update && apt-get install -y --no-install-recommends linux-perf \
     && rm -rf /var/lib/apt/lists/*
 # dav1d's symbols for its profile: the dbgsym package of the installed libdav1d6 (the same
 # version), from the Debian debug archive. Without it the dav1d profile has addresses only.

@@ -204,7 +204,7 @@ permille() { num "$1" && num "$2" && [ "$2" -gt 0 ] && { x=$(($1 * 1000 / $2)); 
 ab() {
   echo "| class | base ms | this ms | this / base |"
   echo "|---|---|---|---|"
-  sb=0 st=0
+  sb=0 st=0 vb=0 vt=0
   for c in $CLASSES; do
     b= t=
     for _ in 1 2 3 4 5 6 7; do
@@ -212,9 +212,12 @@ ab() {
       x=$(ms rs av1-oracle $1 $c); { [ -z "$t" ] || [ "$x" -lt "$t" ]; } && t=$x
     done
     sb=$((sb + b)) st=$((st + t))
+    case $c in avif*) vb=$((vb + b)) vt=$((vt + t)) ;; esac
     echo "| $c | $b | $t | $(permille $t $b) |"
   done
   echo "| all | $sb | $st | $(permille $st $sb) |"
+  echo "| streams (all but AVIF) | $((sb - vb)) | $((st - vt)) | $(permille $((st - vt)) $((sb - vb))) |"
+  echo "| AVIF (avif8 + avifhi) | $vb | $vt | $(permille $vt $vb) |"
 }
 
 # pgo <threads>: the PGO build of this commit (av1-oracle-pgo, Dockerfile bench-pgo) against its
@@ -316,8 +319,10 @@ neon() {
 
 # Instruction counts (A/B mode, 1-thread cell): this build and the base build under callgrind,
 # 1 thread, one oracle run per input of the fixed subset tests/parity/bench-count.txt; almost
-# free of runner noise. An input must give the same frame count and decode result in both builds
-# (at least one frame) and a count from both, else it is a failure. callgrind cannot run AVX-512
+# free of runner noise. An IVF input is first cut to the frames the base build outputs, so a
+# branch that decodes more (inter decoding switched on) is counted on the same frames. An input
+# must then give the same frame count and decode result in both builds (at least one frame), a
+# count and function rows from both, else it is a failure. callgrind cannot run AVX-512
 # code: on a host whose default tier is avx512 the counts run with AV1_SIMD=avx2.
 #  ic.tsv: class input base this; fn.tsv: group build instructions function (self)
 # icount <this|base> <group> <out-dir>: the instructions of one oracle run on $W/ic/in; adds the
@@ -332,6 +337,16 @@ icount() {
       c = $1; gsub(/,/, "", c); sub(/^ *[0-9,]+ +(\( *[0-9.]+%\) +)?/, ""); sub(/ \[[^]]*\]$/, "")
       sub(/^[^:]*:/, ""); print g "\t" v "\t" c "\t" $0 }' | sed -E 's/::h[0-9a-f]{16}$//' >> $W/ic/fn.new
   awk '/^(summary|totals):/ { n = $2 } END { if (n > 0) print n; else exit 1 }' $W/ic/cg
+}
+# ivfcut <file> <frames>: keeps the IVF file header (its length at bytes 6-7, at least 32, as
+# examples/oracle.rs reads it) and the first <frames> frames (a 12 byte header whose first 4
+# bytes are the little-endian size, then the data). od reads in host order: both hosts are
+# little-endian.
+ivfcut() {
+  o=$(od -An -tu2 -j6 -N2 "$1" | tr -d ' '); [ "$o" -ge 32 ] || o=32
+  i=0
+  while [ $i -lt "$2" ]; do o=$((o + 12 + $(od -An -tu4 -j$o -N4 "$1" | tr -d ' '))); i=$((i + 1)); done
+  head -c $o "$1" > "$1.cut" && mv "$1.cut" "$1"
 }
 # sig <out-stem>: the frame count and the error class of one oracle decode.
 sig() { echo "$(cat "$1.frames" 2>/dev/null | wc -l) $(cat "$1.err" 2>/dev/null)"; }
@@ -354,11 +369,16 @@ if command -v av1-oracle-base >/dev/null && [ "$TH" = 1 ]; then
     [ -n "$(ls $s)" ] || echo "count: no input of $c matches $re" >> "$REP/failures.txt"
     for p in $s/*; do
       [ -f "$p" ] || continue
-      n=$(basename "$p"); rm -rf $W/ic/in; mkdir -p $W/ic/in; cp "$p" $W/ic/in/
+      n=$(basename "$p"); rm -rf $W/ic/in $W/ic/pre; mkdir -p $W/ic/in; cp "$p" $W/ic/in/
+      av1-oracle-base --null --threads 1 $W/ic/in $W/ic/pre >/dev/null 2>&1
+      k=$(cat "$W/ic/pre/${n%.*}.frames" 2>/dev/null | wc -l)
+      case $n in *.ivf) [ "$k" -gt 0 ] && ivfcut "$W/ic/in/$n" "$k" ;; esac
       : > $W/ic/fn.new
       if t=$(icount this $g $W/ic/ot) && b=$(icount base $g $W/ic/ob); then
         y=$(sig "$W/ic/ot/${n%.*}"); z=$(sig "$W/ic/ob/${n%.*}")
-        if [ "$y" = "$z" ] && [ "${y%% *}" -gt 0 ]; then
+        if [ "$(cut -f2 $W/ic/fn.new | sort -u | wc -l)" -ne 2 ]; then
+          echo "count: no function table for $c $n" >> "$REP/failures.txt"
+        elif [ "$y" = "$z" ] && [ "${y%% *}" -gt 0 ]; then
           printf '%s\t%s\t%s\t%s\n' "$c" "$n" "$b" "$t" >> $W/ic.tsv
           cat $W/ic/fn.new >> $W/fn.tsv
         else
