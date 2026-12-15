@@ -18,6 +18,7 @@
 //! split, or the split and the one partition whose first half is inside (spec 5.11.4).
 
 use super::Speed;
+use super::inter::InterDec;
 use super::mode::PlaneMode;
 use super::rdo::rd_cost;
 use super::tile::{TileEncoder, copy_rect, put};
@@ -28,13 +29,15 @@ use crate::error::Error;
 use crate::tables::{BLOCK_HEIGHT, BLOCK_WIDTH, NUM_4X4_BLOCKS_WIDE, PARTITION_SUBSIZE};
 
 /// The decisions of one block: the luma prediction, the U and V predictions (`DC_PRED` without
-/// chroma), `tx_depth` and the luma transform type of each transform block in coding order.
+/// chroma), `tx_depth` and the luma transform type of each transform block in coding order;
+/// for an inter block, its inter decision instead (the other fields are not read).
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct BlockDec {
     pub y: PlaneMode,
     pub uv: [PlaneMode; 2],
     pub tx_depth: usize,
     pub tx_types: [u8; MAX_TX_BLOCKS],
+    pub inter: Option<InterDec>,
 }
 
 /// One entry of the decision list: the partition of a block (`decode_partition( )`), or the
@@ -428,15 +431,23 @@ const RECT_LEAF: bool = true;
 const BREAKOUT_MBPP: u64 = 64;
 
 /// What a trial changes in the area of a block, saved so that it can be put back: the mode
-/// info arrays of the frame state the context derivations read, the above and left
-/// coefficient contexts, `BlockDecoded` and the samples of `CurrFrame`.
+/// info arrays of the frame state the context derivations, `find_mv_stack` and the inter
+/// prediction read, the above and left coefficient contexts, `BlockDecoded` and the samples of
+/// `CurrFrame`. The arrays an inter frame leaves at one value in this encoder are not saved:
+/// `SkipModes` (0), `InterpFilters` (`EIGHTTAP`), `TxTypes` (`DCT_DCT`), and `CompGroupIdxs`
+/// and `CompoundIdxs`, which only compound blocks read. Arrays the frame does not have (the
+/// inter ones in an intra frame) are skipped by `copy_rect`.
 struct Snapshot {
     r: usize,
     c: usize,
     /// The side of the area in units of 4 luma samples.
     n4: usize,
-    /// `YModes`, `UVModes`, `TxSizes`, `MiSizes`, rows of `n4`.
-    mi: [[u8; 256]; 4],
+    /// `YModes`, `UVModes`, `TxSizes`, `MiSizes`, `InterTxSizes`, rows of `n4`.
+    mi: [[u8; 256]; 5],
+    /// `RefFrames[ ][ ][ 0 ]` and `[ 1 ]`.
+    refs: [[i8; 256]; 2],
+    is_inters: [bool; 256],
+    mvs: [[[i16; 2]; 2]; 256],
     skips: [bool; 256],
     /// Per plane: `AboveLevelContext`, `AboveDcContext`, `LeftLevelContext`, `LeftDcContext`.
     ctx: [[[u8; 16]; 4]; 3],
@@ -453,7 +464,10 @@ impl Snapshot {
             r,
             c,
             n4,
-            mi: [[0; 256]; 4],
+            mi: [[0; 256]; 5],
+            refs: [[0; 256]; 2],
+            is_inters: [false; 256],
+            mvs: [[[0; 2]; 2]; 256],
             skips: [false; 256],
             ctx: [[[0; 16]; 4]; 3],
             bd: te.block_decoded,
@@ -462,10 +476,21 @@ impl Snapshot {
         let fs = &*te.fs;
         let at = (r * fs.mi_cols + c, fs.mi_cols);
         let dims = s.mi_dims(te);
-        let arrays = [&fs.y_modes, &fs.uv_modes, &fs.tx_sizes, &fs.mi_sizes];
+        let arrays = [
+            &fs.y_modes,
+            &fs.uv_modes,
+            &fs.tx_sizes,
+            &fs.mi_sizes,
+            &fs.inter_tx_sizes,
+        ];
         for (d, a) in s.mi.iter_mut().zip(arrays) {
             copy_rect(d, (0, n4), a, at, dims);
         }
+        for (d, a) in s.refs.iter_mut().zip([&fs.ref_frames0, &fs.ref_frames1]) {
+            copy_rect(d, (0, n4), a, at, dims);
+        }
+        copy_rect(&mut s.is_inters, (0, n4), &fs.is_inters, at, dims);
+        copy_rect(&mut s.mvs, (0, n4), &fs.mvs, at, dims);
         copy_rect(&mut s.skips, (0, n4), &fs.skips, at, dims);
         for plane in 0..fs.num_planes.min(3) {
             let ((x4, w4), (y4, h4)) = s.ctx_spans(te, plane);
@@ -500,10 +525,17 @@ impl Snapshot {
             &mut fs.uv_modes,
             &mut fs.tx_sizes,
             &mut fs.mi_sizes,
+            &mut fs.inter_tx_sizes,
         ];
         for (a, s) in arrays.into_iter().zip(&self.mi) {
             copy_rect(a, at, s, (0, n4), dims);
         }
+        let refs = [&mut fs.ref_frames0, &mut fs.ref_frames1];
+        for (a, s) in refs.into_iter().zip(&self.refs) {
+            copy_rect(a, at, s, (0, n4), dims);
+        }
+        copy_rect(&mut fs.is_inters, at, &self.is_inters, (0, n4), dims);
+        copy_rect(&mut fs.mvs, at, &self.mvs, (0, n4), dims);
         copy_rect(&mut fs.skips, at, &self.skips, (0, n4), dims);
         for plane in 0..fs.num_planes.min(3) {
             let ((x4, w4), (y4, h4)) = spans[plane];

@@ -39,7 +39,7 @@ use crate::tile::{TileDecoder, fill_cols, fill_rows};
 use crate::transform::{DQ_LEN, DQ_STRIDE};
 
 /// `Tx_Type_Inter_Inv_Set1` (spec 5.11.47).
-const TX_TYPE_INTER_INV_SET1: [usize; 16] = [
+pub(crate) const TX_TYPE_INTER_INV_SET1: [usize; 16] = [
     IDTX,
     V_DCT,
     H_DCT,
@@ -59,7 +59,7 @@ const TX_TYPE_INTER_INV_SET1: [usize; 16] = [
 ];
 
 /// `Tx_Type_Inter_Inv_Set2` (spec 5.11.47).
-const TX_TYPE_INTER_INV_SET2: [usize; 12] = [
+pub(crate) const TX_TYPE_INTER_INV_SET2: [usize; 12] = [
     IDTX,
     V_DCT,
     H_DCT,
@@ -75,7 +75,7 @@ const TX_TYPE_INTER_INV_SET2: [usize; 12] = [
 ];
 
 /// `Tx_Type_Inter_Inv_Set3` (spec 5.11.47).
-const TX_TYPE_INTER_INV_SET3: [usize; 2] = [IDTX, DCT_DCT];
+pub(crate) const TX_TYPE_INTER_INV_SET3: [usize; 2] = [IDTX, DCT_DCT];
 
 /// `Filter_Intra_Mode_To_Intra_Dir` (spec 9.3, `intra_tx_type`).
 const FILTER_INTRA_MODE_TO_INTRA_DIR: [usize; 5] = [DC_PRED, V_PRED, H_PRED, D157_PRED, DC_PRED];

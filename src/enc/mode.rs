@@ -199,9 +199,16 @@ fn staged_search(
 /// # Errors
 /// `AllocLimit` / `OutOfMemory`, `Invalid` from the transform block path.
 pub(crate) fn search_luma(te: &mut TileEncoder<'_>) -> Result<PlaneMode, Error> {
-    let (above, left) = ctx::intra_y_mode_ctx(te.fs, te.mi_row, te.mi_col, te.avail_u, te.avail_l);
-    let y_cost: [u32; INTRA_MODES] =
-        std::array::from_fn(|m| symbol_cost(&te.cdf.intra_frame_y_mode_cdf[above][left], m));
+    // `intra_frame_y_mode` by the neighbours' modes, or in an inter frame `y_mode` by the
+    // block size (spec 5.11.22).
+    let y_cdf: &[u16] = if te.fh.frame_is_intra {
+        let (above, left) =
+            ctx::intra_y_mode_ctx(te.fs, te.mi_row, te.mi_col, te.avail_u, te.avail_l);
+        &te.cdf.intra_frame_y_mode_cdf[above][left]
+    } else {
+        &te.cdf.y_mode_cdf[ctx::y_mode_ctx(te.mi_size)]
+    };
+    let y_cost: [u32; INTRA_MODES] = std::array::from_fn(|m| symbol_cost(y_cdf, m));
     let angle_cost = angle_costs(te);
     let (mi_size, fixed, speed) = (te.mi_size, te.fixed_modes, te.speed);
     let mut best = (u64::MAX, DC);

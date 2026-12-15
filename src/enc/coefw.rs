@@ -7,6 +7,7 @@ use super::cost::{MAX_COST, symbol_cost};
 use super::quantize::{dq_err, tdist};
 use super::symbol::SymbolEncoder;
 use crate::cdf::CdfContext;
+use crate::coef::{TX_TYPE_INTER_INV_SET1, TX_TYPE_INTER_INV_SET2, TX_TYPE_INTER_INV_SET3};
 use crate::consts::*;
 use crate::ctx::{
     LEVELS_LEN, LevelCtx, TX_PAD, TX_TYPE_INTRA_INV_SET1, TX_TYPE_INTRA_INV_SET2,
@@ -32,6 +33,8 @@ pub(crate) struct CoefCtx {
     pub qindex: i32,
     /// The `intraDir` of the transform type CDF: `YMode` (no filter intra).
     pub intra_dir: usize,
+    /// `is_inter` of the block: `tx_set` is an inter set and the luma type is `inter_tx_type`.
+    pub is_inter: bool,
 }
 
 /// Where the syntax goes: the range encoder, or a cost sum.
@@ -154,7 +157,12 @@ pub(crate) fn write_coeffs(
     let scan = get_scan(tx_sz, tx_type)
         .get(..eob)
         .ok_or(Error::Invalid("eob past the scan"))?;
-    if plane == 0 && !is_tx_type_in_set(ctx.tx_set, tx_type) {
+    let in_set = if ctx.is_inter {
+        inter_tx_sym(ctx.tx_set, tx_type).is_some()
+    } else {
+        is_tx_type_in_set(ctx.tx_set, tx_type)
+    };
+    if plane == 0 && !in_set {
         return Err(Error::Invalid("luma transform type outside the set"));
     }
     if scan
@@ -202,6 +210,20 @@ pub(crate) fn coeff_cost(
     (cost.0, word)
 }
 
+/// The `inter_tx_type` symbol of `tx_type` in the inter set `tx_set` (its index in
+/// `Tx_Type_Inter_Inv_Set1` to `Set3`, spec 5.11.47), 0 for `DCT_DCT` in `TX_SET_DCTONLY`;
+/// `None` for a type outside the set.
+fn inter_tx_sym(tx_set: usize, tx_type: usize) -> Option<usize> {
+    let set: &[usize] = match tx_set {
+        TX_SET_DCTONLY => &[DCT_DCT],
+        TX_SET_INTER_1 => &TX_TYPE_INTER_INV_SET1,
+        TX_SET_INTER_2 => &TX_TYPE_INTER_INV_SET2,
+        TX_SET_INTER_3 => &TX_TYPE_INTER_INV_SET3,
+        _ => return None,
+    };
+    set.iter().position(|&t| t == tx_type)
+}
+
 /// The level of `coefs[ pos ]`, 0 outside.
 fn level_at(coefs: &[i32], pos: usize) -> u32 {
     coefs.get(pos).map_or(0, |v| v.unsigned_abs())
@@ -231,11 +253,19 @@ fn code<S: Sink>(
     };
 
     // transform_type( ) for luma (spec 5.11.47). Set 1 is only chosen for 4x4 and 8x8
-    // squares, set 2 for at most 16x16 (get_tx_set).
+    // squares, set 2 for at most 16x16 (get_tx_set); inter set 1 for a `TX_SIZE_SQR` of at most
+    // 8x8 and inter set 3 for one of at most 32x32.
     if plane == 0 && ctx.tx_set != TX_SET_DCTONLY && ctx.qindex > 0 {
         let sqr = TX_SIZE_SQR[tx_sz];
         let sym = |set: &[usize]| set.iter().position(|&t| t == tx_type).unwrap_or(0);
-        if ctx.tx_set == TX_SET_INTRA_1 {
+        if ctx.is_inter {
+            let sym = inter_tx_sym(ctx.tx_set, tx_type).unwrap_or(0);
+            match ctx.tx_set {
+                TX_SET_INTER_1 => s.symbol(sym, &mut cdf.inter_tx_type_set1_cdf[sqr]),
+                TX_SET_INTER_2 => s.symbol(sym, &mut cdf.inter_tx_type_set2_cdf),
+                _ => s.symbol(sym, &mut cdf.inter_tx_type_set3_cdf[sqr]),
+            }
+        } else if ctx.tx_set == TX_SET_INTRA_1 {
             let row = &mut cdf.intra_tx_type_set1_cdf[sqr][ctx.intra_dir];
             s.symbol(sym(&TX_TYPE_INTRA_INV_SET1), row);
         } else {
@@ -688,6 +718,7 @@ mod tests {
             tx_set: TX_SET_DCTONLY,
             qindex: 100,
             intra_dir: DC_PRED,
+            is_inter: false,
         };
         for tx_sz in 0..TX_SIZES_ALL {
             let mut cdf = CdfContext::new_boxed();
@@ -743,6 +774,7 @@ mod tests {
             tx_set: TX_SET_INTRA_1,
             qindex: 100,
             intra_dir: DC_PRED,
+            is_inter: false,
         };
         let mut cdf = CdfContext::new_boxed();
         cdf.init_coeff_cdfs(100);
@@ -790,6 +822,7 @@ mod tests {
             tx_set: TX_SET_DCTONLY,
             qindex: 100,
             intra_dir: DC_PRED,
+            is_inter: false,
         };
         let mut cdf = CdfContext::new_boxed();
         cdf.init_coeff_cdfs(100);
@@ -855,6 +888,7 @@ mod tests {
             tx_set: TX_SET_DCTONLY,
             qindex: 100,
             intra_dir: DC_PRED,
+            is_inter: false,
         };
         let mut states = Vec::new();
         for q in [0, 60, 120, 200, 255] {
@@ -927,6 +961,7 @@ mod tests {
         tx_set: TX_SET_DCTONLY,
         qindex: 100,
         intra_dir: DC_PRED,
+        is_inter: false,
     };
 
     /// The types of the RDOQ tests (every class) and the plane each is written for.

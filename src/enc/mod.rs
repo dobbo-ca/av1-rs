@@ -11,6 +11,7 @@ mod cost;
 pub(crate) mod fdct;
 mod filters;
 pub(crate) mod headers;
+mod inter;
 mod mode;
 mod partition;
 pub(crate) mod quantize;

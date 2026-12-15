@@ -105,8 +105,8 @@ impl Unit {
 }
 
 /// A video stream encoder: one [`VideoEncoder::encode`] call per frame, in presentation order,
-/// each returning the frame's temporal unit (no delay, no flush). Until inter blocks are coded,
-/// every frame is a key frame.
+/// each returning the frame's temporal unit (no delay, no flush). The frames between key frames
+/// are inter frames.
 #[derive(Debug)]
 pub struct VideoEncoder {
     format: VideoFormat,
@@ -118,9 +118,6 @@ pub struct VideoEncoder {
     /// Bytes booked for the stream's buffers ([`stream_charge`]), held against `max_alloc` in
     /// every call.
     stream_bytes: usize,
-    /// Whether frames after a key frame may be inter frames: not before inter blocks are
-    /// coded, so `key_interval` is 1 in effect.
-    inter: bool,
     /// The header half of the reference slots (spec 7.20).
     refs: RefState,
     /// The pixel half; the slots that took the same frame share it.
@@ -198,7 +195,6 @@ impl VideoEncoder {
             sequence_header: seq_obu,
             av1c: av1c(&sp)?,
             stream_bytes,
-            inter: false,
             refs: RefState::default(),
             store: Default::default(),
             since_key: None,
@@ -211,10 +207,11 @@ impl VideoEncoder {
     /// Codes `frame`, the next frame of the stream, and returns its temporal unit.
     ///
     /// A frame is a shown key frame when it is the first, when `force_key` is set, or when
-    /// `key_interval` frames have passed since the last key frame (for now every frame is). The
-    /// stream's buffers and the frame's working memory are charged to `limits.max_alloc`
-    /// together; `max_threads` may change from call to call (the bytes do not depend on it) and
-    /// `max_metadata` caps `frame.metadata`. Cancel is checked as in [`crate::encode`].
+    /// `key_interval` frames have passed since the last key frame; every other frame is an
+    /// inter frame. The stream's buffers and the frame's working memory are charged to
+    /// `limits.max_alloc` together; `max_threads` may change from call to call (the bytes do
+    /// not depend on it) and `max_metadata` caps `frame.metadata`. Cancel is checked as in
+    /// [`crate::encode`].
     ///
     /// Any error, cancel included, leaves the encoder as it was before the call: the frame may
     /// be tried again or dropped.
@@ -237,8 +234,7 @@ impl VideoEncoder {
     }
 
     /// [`VideoEncoder::encode`] with test `hooks`; also returns the frame the slots keep (the
-    /// reconstruction). With `DebugHooks::inter_skip` the frames after a key frame are inter
-    /// frames.
+    /// reconstruction).
     ///
     /// # Errors
     /// As [`VideoEncoder::encode`].
@@ -277,10 +273,7 @@ impl VideoEncoder {
         // Frames since the last key frame, this one included, if it is not one.
         let n = self.since_key.map_or(0, |k| k.saturating_add(1));
         let interval = u64::from(self.opts.key_interval);
-        let key = !(self.inter || hooks.inter_skip)
-            || frame.force_key
-            || self.since_key.is_none()
-            || (interval > 0 && n >= interval);
+        let key = frame.force_key || self.since_key.is_none() || (interval > 0 && n >= interval);
         let (order_hint, inter) = if key {
             (0, None)
         } else {
@@ -500,7 +493,8 @@ mod tests {
         e.encode(&frame, limits, &AtomicBool::new(cancel))
     }
 
-    /// `put_with` with `DebugHooks::inter_skip`: the frames after a key frame are inter frames.
+    /// `put_with` with `DebugHooks::inter_skip`: every block of an inter frame is `skip` with
+    /// `GLOBALMV`.
     fn put_inter(
         e: &mut VideoEncoder,
         t: usize,
@@ -578,20 +572,20 @@ mod tests {
         )
     }
 
-    /// K P K P (`key_interval` 2) through the decoder: every frame is a key frame until inter
-    /// blocks are coded, each unit carries the sequence header, the slots keep the frame, and
-    /// every decoded frame equals it.
+    /// K P K P (`key_interval` 2) through the decoder, inter frames coded by the search: each
+    /// key unit carries the sequence header and an inter unit does not, the slots keep the
+    /// frame, and every decoded frame equals it.
     #[test]
-    fn key_fallback_round_trip() {
+    fn key_interval_round_trip() {
         for (w, h, bit_depth, layout) in [(64, 64, 8, Layout::Yuv420), (65, 33, 10, Layout::Mono)] {
             let f = format(w, h, bit_depth, layout);
             let mut e = VideoEncoder::new(&f, &options(2), &Limits::default()).unwrap();
             let (mut units, mut recons) = (Vec::new(), Vec::new());
             for t in 0..4 {
                 let u = put(&mut e, t, t as u64 * 20).unwrap();
-                assert!(u.key);
+                assert_eq!(u.key, t.is_multiple_of(2));
                 assert_eq!(u.sample(), &u.obus[2..]);
-                assert!(u.sample().starts_with(e.sequence_header()));
+                assert_eq!(u.sample().starts_with(e.sequence_header()), u.key);
                 assert!(e.store.iter().all(Option::is_some));
                 assert_eq!(e.refs.slots[7].ref_order_hint, 0);
                 units.push(u);
@@ -599,8 +593,8 @@ mod tests {
             }
             let frames = decode_all(&units);
             assert_eq!(frames.len(), 4);
-            for (fr, r) in frames.iter().zip(&recons) {
-                assert_eq!(fr.frame_type, 0);
+            for (t, (fr, r)) in frames.iter().zip(&recons).enumerate() {
+                assert_eq!(fr.frame_type == 0, t.is_multiple_of(2));
                 let got: Vec<Vec<u16>> = fr.planes.iter().map(samples).collect();
                 assert_eq!(&got, r);
             }
