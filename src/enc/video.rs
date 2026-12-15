@@ -583,7 +583,13 @@ mod tests {
     }
 
     /// What a failed call must leave as it was.
-    type State = (RefState, Vec<Option<usize>>, Option<u64>, Vec<u64>, Vec<u16>);
+    type State = (
+        RefState,
+        Vec<Option<usize>>,
+        Option<u64>,
+        Vec<u64>,
+        Vec<u16>,
+    );
 
     fn state(e: &VideoEncoder) -> State {
         let ptr = |s: &Option<Arc<RefFrame>>| s.as_ref().map(|a| Arc::as_ptr(a) as usize);

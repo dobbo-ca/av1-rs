@@ -16,8 +16,8 @@
 //! the 4-sample sides (down to 4x4) and `PARTITION_HORZ_A` / `_B`, `PARTITION_VERT_A` / `_B`,
 //! `PARTITION_HORZ_4` and `PARTITION_VERT_4`. At the frame edge the syntax allows only the
 //! split, or the split and the one partition whose first half is inside (spec 5.11.4). Except
-//! at `Slow`, a block whose `PARTITION_NONE` is an inter block coded as `GLOBALMV` or
-//! `NEARESTMV` skip tries no other partition (docs/inter-encoder.md 4.6).
+//! at `Slow`, a block whose `PARTITION_NONE` is an inter block coded as a settled `GLOBALMV`
+//! or `NEARESTMV` skip tries no other partition (docs/inter-encoder.md 4.6).
 
 use super::Speed;
 use super::inter::InterDec;
@@ -112,8 +112,8 @@ fn search(te: &mut TileEncoder<'_>, r: usize, c: usize, b_size: usize) -> Result
         if gated && i == 2 && !rect_gate(none_cost, split_cost, leaf) {
             break;
         }
-        // docs/inter-encoder.md 4.6: a NONE block coded as `GLOBALMV` or `NEARESTMV` skip tries
-        // no smaller partition.
+        // docs/inter-encoder.md 4.6: a NONE block coded as a settled `GLOBALMV` or `NEARESTMV`
+        // skip tries no smaller partition.
         if i == 1 && ends {
             break;
         }

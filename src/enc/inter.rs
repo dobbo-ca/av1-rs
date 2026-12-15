@@ -10,15 +10,13 @@
 //! The inter decision of a block ([`search_inter`], docs/inter-encoder.md 4.6, one reference):
 //! `GLOBALMV`, `NEARESTMV`, `NEARMV` and `NEWMV` on `LAST_FRAME`, each with and without
 //! residual, the `NEWMV` vector from the motion search of `crate::enc::motion` ([`new_vector`]),
-//! and the dead-zone exit of 4.6 ([`below_dead_zone`]). The CDFs are frozen while a superblock
-//! is searched, so the writers without `write` and [`MvCost`] are its mode and vector cost
-//! tables.
+//! and the skip exit of 4.6 ([`skip_settled`]). The CDFs are frozen while a superblock is
+//! searched, so the writers without `write` and [`MvCost`] are its mode and vector cost tables.
 
 use super::Speed;
 use super::cost::symbol_cost;
 use super::mode;
 use super::motion::{self, Luma, Search};
-use super::quantize::ROUND_INTRA_Q8;
 use super::rdo::rd_cost;
 use super::symbol::SymbolEncoder;
 use super::tile::{TileEncoder, put};
@@ -30,7 +28,6 @@ use crate::error::Error;
 use crate::header::FrameHeader;
 use crate::mc::PRED_LEN;
 use crate::mvpred::{MvStack, narrow_mv};
-use crate::quant::ac_q;
 use std::ops::RangeInclusive;
 
 /// The inter decision of one block with one reference (`RefFrame[ 1 ]` is `NONE`).
@@ -46,14 +43,20 @@ pub(crate) struct InterDec {
     pub mv: [i16; 2],
     /// `skip`: no residual.
     pub skip: bool,
+    /// The encoder's, not coded: `skip` taken by the exit of docs/inter-encoder.md 4.6
+    /// ([`skip_settled`], not at `Slow`), the prediction's error worth less than the rate any
+    /// residual adds.
+    pub settled: bool,
 }
 
 impl InterDec {
     /// Whether a block that chose `self` ends its search by the exits of docs/inter-encoder.md
-    /// 4.6 (not at `Slow`): `skip` with `GLOBALMV` or `NEARESTMV`, which tries no intra mode
-    /// and, as `PARTITION_NONE`, no smaller partition.
+    /// 4.6 (not at `Slow`): a `settled` skip with `GLOBALMV` or `NEARESTMV`, which tries no
+    /// intra mode and, as `PARTITION_NONE`, no smaller partition. Its squared error over the
+    /// whole block is at most `lambda` times a few bits ([`skip_settled`]), so no alternative
+    /// can be visibly better.
     pub(crate) fn ends_search(&self) -> bool {
-        self.skip && matches!(usize::from(self.mode), GLOBALMV | NEARESTMV)
+        self.settled && matches!(usize::from(self.mode), GLOBALMV | NEARESTMV)
     }
 }
 
@@ -488,35 +491,17 @@ fn new_vector(te: &mut TileEncoder<'_>, st: &MvStack, pred: [i32; 2]) -> Option<
     motion::search_block(&s, seeds.get(..n)?, p, tmp)
 }
 
-/// The scale of the dead-zone exit ([`below_dead_zone`]): the squared error of the samples is
-/// about 1/64 of that of the quantizer's domain (`|c| << dqShift`, `crate::enc::quantize`).
-/// Step 11 tunes the exit by the quality job.
-const DEAD_ZONE_SSE_SCALE: u128 = 64;
-
-/// The early exit of docs/inter-encoder.md 4.6, not at `Slow`: whether `sse`, the squared
-/// error of the prediction of the current block of `te` over its planes, is below the dead zone
-/// of the frame's quantizer per sample, so that the candidate is coded as `skip` without the
-/// residual trial. This is a mean energy, not a test that every coefficient quantizes to zero:
-/// an error concentrated in a few coefficients (a DC offset) can pass and still be worth coding.
-/// The dead zone is that of
-/// `quantize::quantize`, `dz = q - ( q * ROUND_INTRA_Q8 >> 8 )` with `q` the luma AC
-/// quantizer (U and V have the same), and the test `sse * 64 < dz^2 * samples`.
-fn below_dead_zone(te: &TileEncoder<'_>, sse: u64) -> bool {
-    if te.speed == Speed::Slow {
-        return false;
-    }
-    let (qindex, bd) = (i32::from(te.fh.base_q_idx), u32::from(te.seq.bit_depth));
-    let q = i64::from(ac_q(qindex, bd));
-    let dz = u128::from((q - ((q * ROUND_INTRA_Q8) >> 8)).unsigned_abs());
-    let (w, h) = block_dims(te);
-    let (ssx, ssy) = (te.fs.subsampling_x, te.fs.subsampling_y);
-    let chroma = if te.has_chroma {
-        2 * (w >> ssx) * (h >> ssy)
-    } else {
-        0
-    };
-    let samples = (w * h + chroma) as u128;
-    u128::from(sse) * DEAD_ZONE_SSE_SCALE < dz * dz * samples
+/// The early exit of docs/inter-encoder.md 4.6, not at `Slow`: whether a candidate of the
+/// current block of `te` whose prediction has the squared error `sse` over the block's planes
+/// is coded as `skip` without the residual trial, from the rates of `skip` (`skip_rate`) and of
+/// `txfm_split` 0 (`split_rate`). With `R` the rest of the candidate's rate, the residual costs
+/// at least `rd_cost( 0, R + skip_rate[ 0 ] + split_rate )` (no error, no coefficient bits) and
+/// skip costs `rd_cost( sse, R + skip_rate[ 1 ] )`; when skip's cost is at most that bound the
+/// residual cannot win (ties go to `skip`), so the decision is the one the trial would give.
+/// Far below `u64::MAX`, `rd_cost` adds the rates linearly and `R` cancels.
+fn skip_settled(te: &TileEncoder<'_>, sse: u64, skip_rate: [u32; 2], split_rate: u32) -> bool {
+    let bound = rd_cost(0, skip_rate[0].saturating_add(split_rate), te.lambda);
+    te.speed != Speed::Slow && rd_cost(sse, skip_rate[1], te.lambda) <= bound
 }
 
 /// One inter candidate of [`search_inter`]: the decision and the rate of its mode info after
@@ -533,8 +518,8 @@ const MAX_CANDS: usize = 6;
 /// the rate to the predictor of `RefMvIdx` 0; none when the search finds none) at the
 /// `RefMvIdx` whose mode info costs least, ties to the lower; each with `skip` (the squared
 /// error of the prediction) and with the residual (the largest transform, `DCT_DCT`,
-/// `txfm_split` 0), the residual not tried for a candidate below the dead zone
-/// ([`below_dead_zone`]). The rates are those of the writers from the CDFs of the superblock
+/// `txfm_split` 0), the residual not tried for a candidate whose skip is settled
+/// ([`skip_settled`]). The rates are those of the writers from the CDFs of the superblock
 /// (`skip`, `is_inter` 1, the mode info, `txfm_split`, the coefficients). Candidates with the
 /// same vector share one prediction and one residual trial. The least `D + lambda * R` wins,
 /// ties to the earlier candidate and to `skip`. Each trial stores the block's `YModes`,
@@ -572,6 +557,7 @@ pub(crate) fn search_inter(te: &mut TileEncoder<'_>) -> Result<Option<(u64, Inte
         ref_mv_idx: ref_mv_idx as u8,
         mv,
         skip: false,
+        settled: false,
     };
 
     // The candidates in order, with the rates of their mode info.
@@ -605,15 +591,16 @@ pub(crate) fn search_inter(te: &mut TileEncoder<'_>) -> Result<Option<(u64, Inte
     }
     let cands = cands.get(..k).unwrap_or_default();
 
-    // (skip, residual) cost of each candidate, from one trial per vector.
+    // (skip, residual) cost of each candidate and whether its skip is settled, from one trial
+    // per vector.
     let lambda = te.lambda;
-    let mut costs = [(u64::MAX, u64::MAX); MAX_CANDS];
+    let mut costs = [(u64::MAX, u64::MAX, false); MAX_CANDS];
     let mut done = [false; MAX_CANDS];
     for (i, &(d, _)) in cands.iter().enumerate() {
         if done.get(i).is_none_or(|&f| f) {
             continue;
         }
-        let (skip_sse, coded) = trial(te, &d)?;
+        let (skip_sse, coded) = trial(te, &d, skip_rate, split_rate)?;
         for (j, &(e, rate)) in cands.iter().enumerate().skip(i) {
             if e.mv != d.mv {
                 continue;
@@ -621,7 +608,7 @@ pub(crate) fn search_inter(te: &mut TileEncoder<'_>) -> Result<Option<(u64, Inte
             if let (Some(f), Some(cost)) = (done.get_mut(j), costs.get_mut(j)) {
                 *f = true;
                 let base = inter_rate.saturating_add(rate);
-                // Below the dead zone only `skip` is a candidate.
+                // A settled skip (`skip_settled`) beats the residual, which is not tried.
                 let res = coded.map_or(u64::MAX, |(sse, coef_rate)| {
                     let res = base
                         .saturating_add(skip_rate[0])
@@ -630,15 +617,17 @@ pub(crate) fn search_inter(te: &mut TileEncoder<'_>) -> Result<Option<(u64, Inte
                     rd_cost(sse, res, lambda)
                 });
                 let skip = rd_cost(skip_sse, base.saturating_add(skip_rate[1]), lambda);
-                *cost = (skip, res);
+                *cost = (skip, res, coded.is_none());
             }
         }
     }
     let mut best: Option<(u64, InterDec)> = None;
-    for (&(d, _), &(skip_cost, res_cost)) in cands.iter().zip(&costs) {
+    for (&(d, _), &(skip_cost, res_cost, settled)) in cands.iter().zip(&costs) {
         for (cost, skip) in [(skip_cost, true), (res_cost, false)] {
             if best.is_none_or(|(b, _)| cost < b) {
-                best = Some((cost, InterDec { skip, ..d }));
+                let mut e = InterDec { skip, ..d };
+                e.settled = skip && settled;
+                best = Some((cost, e));
             }
         }
     }
@@ -659,13 +648,18 @@ fn mode_rate(
 }
 
 /// One trial of [`search_inter`]: the current block of `te` predicted for `d`, then the
-/// squared error of the prediction (`skip`) and, unless that is below the dead zone
-/// ([`below_dead_zone`]), the squared error and the coefficient rate of the residual coded over
-/// it (the largest transform, `DCT_DCT`), each plane as a trial pass.
+/// squared error of the prediction (`skip`) and, unless skip is settled by the rates
+/// `skip_rate` and `split_rate` ([`skip_settled`]), the squared error and the coefficient rate
+/// of the residual coded over it (the largest transform, `DCT_DCT`), each plane as a trial pass.
 ///
 /// # Errors
 /// As [`search_inter`].
-fn trial(te: &mut TileEncoder<'_>, d: &InterDec) -> Result<(u64, Option<(u64, u32)>), Error> {
+fn trial(
+    te: &mut TileEncoder<'_>,
+    d: &InterDec,
+    skip_rate: [u32; 2],
+    split_rate: u32,
+) -> Result<(u64, Option<(u64, u32)>), Error> {
     te.set_inter_arrays(d);
     te.predict_inter_block()?;
     te.is_inter = true;
@@ -682,7 +676,7 @@ fn trial(te: &mut TileEncoder<'_>, d: &InterDec) -> Result<(u64, Option<(u64, u3
         skip_sse = skip_sse.saturating_add(s);
     }
     te.skip = false;
-    if below_dead_zone(te, skip_sse) {
+    if skip_settled(te, skip_sse, skip_rate, split_rate) {
         return Ok((skip_sse, None));
     }
     let (mut sse, mut rate) = (0u64, 0u32);
@@ -943,6 +937,7 @@ mod tests {
                                 ref_mv_idx: idx as u8,
                                 mv,
                                 skip: blocks.len().is_multiple_of(3),
+                                settled: false,
                             };
                             let skip_ctx = ctx::skip_ctx(&fs, r, c, au, al);
                             let skip = usize::from(d.skip);
@@ -970,6 +965,7 @@ mod tests {
                     ref_mv_idx: 0,
                     mv: pred,
                     skip: false,
+                    settled: false,
                 };
                 let new = InterDec {
                     mode: NEWMV as u8,

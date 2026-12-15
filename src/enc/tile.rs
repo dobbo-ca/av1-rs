@@ -15,7 +15,7 @@
 //! In an inter frame each block is also tried as an inter block on `LAST_FRAME`
 //! (`crate::enc::inter::search_inter`), with or without residual, against the intra search;
 //! the cheaper is coded ([`TileEncoder::code_inter`] for an inter block). Except at `Slow`, a
-//! block whose inter search picks `GLOBALMV` or `NEARESTMV` skip tries no intra mode
+//! block whose inter search picks a settled `GLOBALMV` or `NEARESTMV` skip tries no intra mode
 //! (docs/inter-encoder.md 4.6). With the test hook `DebugHooks::inter_skip` every block of an
 //! inter frame is `skip` with `GLOBALMV` on `LAST_FRAME`.
 
@@ -833,6 +833,7 @@ impl<'a> TileEncoder<'a> {
             ref_mv_idx: 0,
             mv: narrow_mv(st.global_mvs[0])?,
             skip: true,
+            settled: false,
         })
     }
 

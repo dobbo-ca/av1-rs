@@ -1,7 +1,7 @@
 //! The motion search of docs/inter-encoder.md 4.5, on luma against `LAST_FRAME`: the per-frame
 //! pre-pass on planes reduced to a quarter each way ([`reduce4`], [`prepass`]) and the per-block
-//! search ([`search_block`]): the best seed, a small diamond of whole samples by SAD plus the MV
-//! rate, then half and quarter samples by the SATD of the decoder's prediction
+//! search ([`search_block`]): the best seed, a window and a small diamond of whole samples by
+//! SAD plus the MV rate, then half and quarter samples by the SATD of the decoder's prediction
 //! (`mc::block_inter_prediction`) plus the MV rate.
 //!
 //! Integer arithmetic in a fixed order with fixed tie breaks (the lower score, then the earlier
@@ -206,6 +206,34 @@ where
     }
 }
 
+/// The whole-sample window searched in full around the best seed, in samples each way (at most
+/// the diamond's radius): the pre-pass vector is known to one quarter-scale sample (4 luma
+/// samples), and a textured block's SAD has local minima a sample apart that the small diamond
+/// does not cross.
+const WINDOW: i32 = 4;
+
+/// Every whole-sample vector within `r` samples of `start` in raster order (row, then column),
+/// each scored by `score` as in [`best_seed`]; one strictly cheaper than the best so far
+/// replaces it.
+fn window<F>(start: Scored, r: i32, score: &mut F) -> Scored
+where
+    F: FnMut([i32; 2], u64) -> Option<u64>,
+{
+    let mut best = start;
+    for dy in -r..=r {
+        for dx in -r..=r {
+            let v = [start.0[0] + dy * 8, start.0[1] + dx * 8];
+            if v == start.0 {
+                continue;
+            }
+            if let Some(c) = score(v, best.1).filter(|&c| c < best.1) {
+                best = (v, c);
+            }
+        }
+    }
+    best
+}
+
 /// The pre-pass of docs/inter-encoder.md 4.5: per 64x64 superblock (16x16 at the quarter scale,
 /// cut at the edge) in raster order of the frame, the SAD search of `src4` against `last4` (both
 /// from [`reduce4`]) within [`PREPASS_RANGE`] quarter samples of zero, the reference block within
@@ -329,8 +357,9 @@ fn pred_satd(s: &Search<'_>, v: [i32; 2], pred: &mut [i32], tmp: &mut [i32]) -> 
 /// samples, from `seeds` (1/8 samples, in the order stack, zero, pre-pass):
 /// - the seeds rounded to whole samples (ties up), each scored by `satd_cost( 8 * SAD, rate,
 ///   lambda )` with the rate of [`Search::rate`]; the cheapest, ties to the earlier;
-/// - from it the small diamond of whole samples within a radius by speed (`Slow` 32, `Default`
-///   16, `Quick` 8, `Fast` 4 samples of the best seed), until the centre wins;
+/// - every whole sample within [`WINDOW`] of it ([`window`]), then from the best of those the
+///   small diamond of whole samples within a radius by speed (`Slow` 32, `Default` 16, `Quick`
+///   8, `Fast` 4 samples of the best seed), until the centre wins;
 /// - without `integer`, the 8 neighbours at half a sample, then (not at `Fast`) at a quarter,
 ///   in raster order around the best, each scored by `satd_cost( SATD, rate, lambda )` of the
 ///   decoder's prediction ([`pred_satd`]); a neighbour replaces the best only when strictly
@@ -370,7 +399,8 @@ pub(crate) fn search_block(
         Speed::Quick => 8,
         Speed::Fast => 4,
     };
-    let int = diamond(start, 8, (start.0, radius * 8), &mut sad_score).0;
+    let from = window(start, WINDOW.min(radius), &mut sad_score);
+    let int = diamond(from, 8, (start.0, radius * 8), &mut sad_score).0;
     let n = w.checked_mul(h)?;
     let need = h.checked_add(7)?.checked_mul(w)?;
     let sub = !s.integer && w <= MAX_SB_SIZE && h <= MAX_SB_SIZE && tmp.len() >= need;
@@ -682,6 +712,23 @@ mod tests {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    /// The pattern of period 17 of `tests/encode.rs` (`tex`) shifted 2 down and 3 across: its
+    /// SAD has a local minimum a sample from zero, where the small diamond alone stops.
+    #[test]
+    fn search_crosses_local_minima() {
+        let (w, h) = (64, 48);
+        let tex = |x: i32, y: i32| (40 + (x + y / 2) / 2 + (7 * x + 13 * y) % 17) as u16;
+        let last = plane(w, h, tex);
+        let src = plane(w, h, |x, y| tex(x + 3, y + 2));
+        let case = Case::new(src, last, (w, h), 8);
+        for at in [(0, 0), (16, 0), (16, 16), (32, 16)] {
+            for speed in [Speed::Slow, Speed::Default, Speed::Quick, Speed::Fast] {
+                let got = case.find(at, (16, 16), speed, Simd::scalar(), &[[0; 2]]);
+                assert_eq!(got, Some([16, 24]), "{at:?} {speed:?}");
             }
         }
     }

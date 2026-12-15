@@ -1362,4 +1362,65 @@ mod video {
             }
         }
     }
+
+    /// The squared error of the planes `recon` against `src`, and the number of samples.
+    fn sse(recon: &[Vec<u16>], src: &[Vec<u16>]) -> (u64, u64) {
+        let (mut e, mut n) = (0u64, 0u64);
+        for (a, b) in recon.iter().zip(src) {
+            assert_eq!(a.len(), b.len());
+            for (&x, &y) in a.iter().zip(b) {
+                let d = u64::from(x.abs_diff(y));
+                e += d * d;
+                n += 1;
+            }
+        }
+        (e, n)
+    }
+
+    /// Inter frames do not hide error behind skip: K and 7 P at `Default`, 128x96 4:2:0 at 8 and
+    /// 10 bit, of the shift, the moving block, the pan, a slide (a textured 64x48 window moving 6
+    /// across and 2 down per frame over a still texture) and a fade (a flat luma 4 brighter per
+    /// frame, flat chroma). Each inter frame is above 30 dB PSNR, and the fade's error is at most
+    /// 1 squared step per sample (8-bit units): a skip of its DC step (MSE 10.7 over the planes)
+    /// fails, where the RD decision codes the step for a few bits a block.
+    #[test]
+    fn video_inter_quality_holds() {
+        let slide: Moving = |t, p, x, y| {
+            let (bx, by) = (8 + 6 * t, 8 + 2 * t);
+            if (bx..bx + 64).contains(&x) && (by..by + 48).contains(&y) {
+                tex(p, 2 * (x - bx), 2 * (y - by))
+            } else {
+                tex(p, x, y)
+            }
+        };
+        let fade: Moving = |t, p, _, _| {
+            let step = if p == 0 { 4 * t } else { 0 };
+            (100 + p * 30 + step) as u16
+        };
+        let contents = [
+            MOVING[0],
+            MOVING[4],
+            MOVING[5],
+            ("slide", slide),
+            ("fade", fade),
+        ];
+        for bit_depth in [8, 10] {
+            let fmt = (128, 96, bit_depth, Layout::Yuv420);
+            let unit = 1u64 << (2 * (bit_depth - 8));
+            for (name, f) in contents {
+                let inter = moving(fmt, (Speed::Default, 0), f, 8);
+                for t in 1..8 {
+                    let src = moving_frame(f, t as u64, fmt);
+                    let (e, n) = sse(&inter[t].1, &src);
+                    let what = format!("{name} {bit_depth}-bit frame {t}: SSE {e}, {n} samples");
+                    assert!(!inter[t].0.key, "{what}");
+                    // MSE at most 255^2 / 1000 in 8-bit units.
+                    assert!(e * 1000 <= 65_025 * n * unit, "{what}");
+                    if name == "fade" {
+                        assert!(e <= n * unit, "{what}");
+                    }
+                }
+            }
+        }
+    }
 }
