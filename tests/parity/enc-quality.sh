@@ -21,12 +21,31 @@
 # against aomenc are skipped; the gates are the same.
 # Percentiles are nearest-rank: p5 is the ceil(n / 20)-th lowest, the median the
 # ceil(n / 2)-th. Jobs run on every CPU (xargs -P).
+# Video mode, ENCQ_VIDEO=8 or 10 (the same arguments; docs/inter-encoder.md 6.1), instead of the
+# above: the photographs of that bit depth only, as VFRAMES-frame clips at 30 fps of each motion
+# of `encq vclip` (pan, zoom, noise, cut, slide), VN360 photographs at 640x360 and VN720 at
+# 1280x720 (the first in list order of at least 5/4 of the clip's width and height; photograph
+# B of the cut and the slide is the next of the same set), coded by VideoEncoder at the default
+# quality with key_interval 60 (one key frame per clip), one thread per clip, decoded by dav1d,
+# every frame converted back to RGB and scored by ssimulacra2 against its source frame. Exit
+# status 1 when a corpus line or any job fails, fewer than (VN360 + VN720) * 5 * VFRAMES frames
+# are scored, the hash of the first 640x360 clip's frames differs from its pin (VHASH8 or
+# VHASH10; not checked while empty) or from the hash of the same clip built again in another
+# process (`encq vy4m`), or over all frames the minimum SSIMULACRA2 is below 60 or
+# the 1st percentile (the ceil(n / 100)-th lowest) below 70. When a floor fails, the clips with
+# a frame below it are coded again at key_interval 1 (all intra) and scored: a clip whose
+# all-intra coding also fails is a content error of the clip, else an encoder failure.
 set -u
 CROP=512
 SWEEP="60 65 70 75 80 85 90"
 CQS="4 8 12 16 20 24 28 32 36 40"
 MIN8=30
 MIN16=10
+VFRAMES=30
+VN360=8
+VN720=2
+VHASH8=f15156b598a4f1e7
+VHASH10=4fcf84faec5203fe
 W=/work-q
 export ENCQ_CROP=$CROP
 SPEED=${ENCQ_SPEED:-default}
@@ -81,6 +100,29 @@ if [ "${1:-}" = job ]; then
       p=$("$ENCQ" psnr "$src" "$o.yuv" "$w" "$h" "$bd") || { echo "FAIL mono $n $bd $q: psnr"; exit 0; }
       echo "mono $bd 400 $q $n $(stat -c %s "$o.obu") $((w * h)) $p"
       rm -f "$o.obu" "$o.yuv" ;;
+    vclip) # <bit depth> <w> <h> <motion> <png a> <png b> <photo name> <key interval>
+      # Prints `vclip <bit depth> <clip> <key interval> <quality> <hash>`, then per frame
+      # `video <bit depth> <w>x<h> <motion> <photo> <key interval> <frame> <key 0|1> <bytes>
+      # <pixels> <score> <base_q_idx>`.
+      bd=$1 w=$2 h=$3 m=$4 a=$5 b=$6 n=$7 ki=$8
+      c=${w}x$h-$m-$n
+      o=$W/v.$c.k$ki
+      # The clips read whole photographs.
+      unset ENCQ_CROP
+      "$ENCQ" vclip "$m" "$w" "$h" $VFRAMES "$a" "$b" default "$ki" "$o" > "$o.txt" \
+        || { echo "FAIL video $c $ki: vclip"; rm -f "$o".*; exit 0; }
+      dav1d -q --threads 1 --demuxer section5 -i "$o.obu" -o "$o.yuv" 2>/dev/null \
+        || { echo "FAIL video $c $ki: dav1d"; rm -f "$o".*; exit 0; }
+      "$ENCQ" torgbn "$o.yuv" "$w" "$h" "$bd" $VFRAMES "$o" \
+        || { echo "FAIL video $c $ki: torgbn"; rm -f "$o".*; exit 0; }
+      echo "vclip $bd $c $ki $(sed -n 's/^quality //p' "$o.txt") $(sed -n 's/^hash //p' "$o.txt")"
+      while read -r tag f key bytes qi; do
+        [ "$tag" = frame ] || continue
+        s=$(ssimulacra2 "$o.$f.ref.ppm" "$o.$f.ppm" 2>/dev/null) && [ -n "$s" ] \
+          || { echo "FAIL video $c $ki $f: ssimulacra2"; continue; }
+        echo "video $bd ${w}x$h $m $n $ki $f $key $bytes $((w * h)) $s $qi"
+      done < "$o.txt"
+      rm -f "$o".* ;;
   esac
   exit 0
 fi
@@ -106,6 +148,154 @@ grep -v '^#' "$LIST" | while read -r kind sum url name lic page; do
 done >> "$W/results"
 n8=$(awk '$2 == 8' "$W/images" | wc -l)
 n16=$(awk '$2 == 10' "$W/images" | wc -l)
+
+if [ -n "${ENCQ_VIDEO:-}" ]; then
+  bd=$ENCQ_VIDEO
+  # Name, path, width and height (the PNG header, big-endian, bytes 16 to 23) of each photograph
+  # of this bit depth.
+  awk -v bd="$bd" '$2 == bd { print $1, $3 }' "$W/images" | while read -r n png; do
+    set -- $(od -An -tu1 -j16 -N8 "$png") 0 0 0 0 0 0 0 0
+    echo "$n $png $((($1 << 24) + ($2 << 16) + ($3 << 8) + $4)) $((($5 << 24) + ($6 << 16) + ($7 << 8) + $8))"
+  done > "$W/vphotos"
+  # vsel <w> <h> <count>: the jobs of the clips of the first <count> photographs of at least 5/4
+  # of <w> x <h>, each with the next of them as photograph B, into jobs.video; prints a FAIL line
+  # when there are fewer.
+  vsel() {
+    awk -v w="$1" -v h="$2" -v k="$3" -v bd="$bd" -v jobs="$W/jobs.video" '
+      $3 * 4 >= w * 5 && $4 * 4 >= h * 5 && c < k + 0 { c++; n[c] = $1; p[c] = $2 }
+      END {
+        if (c < k + 0) printf "FAIL video: %d photographs of at least 5/4 of %dx%d, need %d\n", c, w, h, k
+        split("pan zoom noise cut slide", m, " ")
+        for (i = 1; i <= c; i++) for (j = 1; j <= 5; j++) print "vclip", bd, w, h, m[j], p[i], p[i % c + 1], n[i], 60 >> jobs
+      }' "$W/vphotos"
+  }
+  # The 1280x720 clips first, so the longest jobs start first.
+  : > "$W/jobs.video"
+  vsel 1280 720 $VN720 >> "$W/results"
+  vsel 640 360 $VN360 >> "$W/results"
+  first=$(awk '$3 == 640 { print $3 "x" $4 "-" $5 "-" $8; exit }' "$W/jobs.video")
+  t1=$(date +%s)
+  run "$W/jobs.video"
+  t2=$(date +%s)
+
+  want=$(( (VN360 + VN720) * 5 * VFRAMES ))
+  # The gates over all frames at key_interval 60; `floor` gets the floor the failing clips are
+  # tried against (70 when the 1st percentile fails, else 60 when the minimum fails, else 0)
+  # and 1 when the minimum fails.
+  awk '$1 == "video" && $6 == 60 { print $11 }' "$W/results" | sort -g | awk -v want="$want" -v ff="$W/floor" '
+    { v[++n] = $1 }
+    END {
+      if (!n) { print "FAIL no frame scored"; print 0, 0 > ff; exit }
+      r = int((n + 99) / 100); p1 = v[r]
+      printf "%s minimum SSIMULACRA2 %.2f (floor 60)\n", (v[1] >= 60 ? "PASS" : "FAIL"), v[1]
+      printf "%s 1st percentile SSIMULACRA2 %.2f (floor 70; the %d-th lowest of %d)\n", (p1 >= 70 ? "PASS" : "FAIL"), p1, r, n
+      printf "%s %d frames scored (want %d)\n", (n >= want + 0 ? "PASS" : "FAIL"), n, want
+      f = p1 < 70 ? 70 : (v[1] < 60 ? 60 : 0); mf = v[1] < 60 ? 1 : 0
+      print f, mf > ff
+    }' > "$W/gates"
+  F=0 MF=0
+  [ -s "$W/floor" ] && read -r F MF < "$W/floor"
+
+  # Per clip (key_interval 60): clip, size, motion, min, mean, largest drop from one frame to the
+  # next, the frame after it (-1: none), bytes.
+  awk '$1 == "video" && $6 == 60' "$W/results" | sort -k3,3 -k4,4 -k5,5 -k7,7n | awk '
+    function flush() { if (n) printf "%s %s %s %.2f %.2f %.2f %d %d\n", key, sz, mo, mn, s / n, dr, df, b }
+    { k = $3 "-" $4 "-" $5
+      if (k != key) { flush(); key = k; sz = $3; mo = $4; n = 0; s = 0; mn = $11 + 0; dr = 0; df = -1; b = 0 }
+      else if (prev - $11 > dr) { dr = prev - $11; df = $7 }
+      n++; s += $11; b += $9; if ($11 + 0 < mn) mn = $11 + 0; prev = $11 + 0 }
+    END { flush() }' > "$W/vclips"
+
+  # Per set (all frames, each size, each motion): set, frames, min, p1, mean, key frame mean
+  # bytes, inter frame mean bytes, bits per pixel, bytes.
+  awk '$1 == "video" && $6 == 60 { print "all", $11, $8, $9, $10; print $3, $11, $8, $9, $10; print $4, $11, $8, $9, $10 }' "$W/results" \
+    | sort -k1,1 -k2,2g | awk '
+    function flush() {
+      if (n) printf "%s %d %.2f %.2f %.2f %s %s %.4f %.0f\n", key, n, v[1], v[int((n + 99) / 100)], s / n, (nk ? sprintf("%.0f", kb / nk) : "-"), (ni ? sprintf("%.0f", ib / ni) : "-"), b * 8 / px, b
+      n = 0; s = 0; nk = 0; kb = 0; ni = 0; ib = 0; b = 0; px = 0
+    }
+    { if ($1 != key) { flush(); key = $1 } v[++n] = $2; s += $2; b += $4; px += $5; if ($3 + 0) { nk++; kb += $4 } else { ni++; ib += $4 } }
+    END { flush() }' > "$W/vstats"
+
+  # The failing clips again at key_interval 1.
+  : > "$W/jobs.rerun"
+  if [ "$F" != 0 ]; then
+    awk -v f="$F" 'FILENAME == ARGV[1] { if ($4 + 0 < f + 0) bad[$1] = 1; next }
+      ($3 "x" $4 "-" $5 "-" $8) in bad { $9 = 1; print }' "$W/vclips" "$W/jobs.video" > "$W/jobs.rerun"
+  fi
+  [ -s "$W/jobs.rerun" ] && run "$W/jobs.rerun"
+  t3=$(date +%s)
+
+  # The hash of the first clip against its pin.
+  hash=$(awk -v c="$first" '$1 == "vclip" && $3 == c && $4 == 60 { print $6 }' "$W/results")
+  pin=$VHASH8
+  [ "$bd" = 10 ] && pin=$VHASH10
+  if [ -z "$pin" ]; then
+    hnote="not pinned"
+  elif [ "$hash" = "$pin" ]; then
+    hnote="equal to its pin"
+  else
+    echo "FAIL hash of the first clip $first: $hash, pinned $pin" >> "$W/gates"
+    hnote="pinned $pin"
+  fi
+  # The first clip built again in another process (`encq vy4m`) must give the same hash.
+  set -- $(awk -v c="$first" '($3 "x" $4 "-" $5 "-" $8) == c { print $3, $4, $5, $6, $7; exit }' "$W/jobs.video") - - - - -
+  rehash=$(unset ENCQ_CROP; "$ENCQ" vy4m "$3" "$1" "$2" $VFRAMES "$4" "$5" "$W/first.y4m" | sed -n 's/^hash //p')
+  rm -f "$W/first.y4m"
+  [ -n "$hash" ] && [ "$rehash" = "$hash" ] \
+    || echo "FAIL hash of the first clip $first: $hash, built again $rehash" >> "$W/gates"
+  hnote="$hnote; built again in another process: ${rehash:-none}"
+  vq=$(awk '$1 == "vclip" { print $5; exit }' "$W/results")
+
+  cp "$W/results" "$REP/results.txt"
+  grep '^FAIL' "$W/results" > "$W/failed"
+  {
+    echo "## Encoder video quality, $bd-bit (tests/parity/enc-quality.sh, ENCQ_VIDEO=$bd)"
+    echo
+    echo "$(wc -l < "$W/jobs.video") clips of $VFRAMES frames at 30 fps (pan, zoom, noise, cut, slide): $VN720 photographs at 1280x720 and $VN360 at 640x360, from $(awk '{ print $8 }' "$W/jobs.video" | sort -u | tr '\n' ' ')."
+    echo "VideoEncoder at speed \`$SPEED\`, quality ${vq:-none} (the default), key_interval 60, one thread per clip; dav1d, the inverse BT.601 matrix, then ssimulacra2 per frame against the source frame."
+    echo "Hash of the first clip's frames ($first): ${hash:-none} ($hnote)."
+    echo "Time on $J CPUs: selection $((t1 - t0)) s, clips $((t2 - t1)) s ($(wc -l < "$W/jobs.video") jobs), key_interval 1 rerun $((t3 - t2)) s ($(wc -l < "$W/jobs.rerun") jobs)."
+    echo
+    echo "### Gates (default quality, all frames)"
+    echo
+    sed 's/^/- /' "$W/gates"
+    [ -s "$W/failed" ] && echo "- FAIL $(wc -l < "$W/failed") failed jobs or corpus lines (see results.txt): $(head -n 3 "$W/failed" | tr '\n' ';')"
+    echo
+    echo "### Frames (key_interval 60)"
+    echo
+    echo "The largest drop is the largest fall of the score from one frame to the next in a clip (a cut can carry it)."
+    echo
+    echo "| set | frames | min | p1 | mean | largest drop (clip, frame) | key frame mean bytes | inter frame mean bytes | bits/px | bytes |"
+    echo "|---|---|---|---|---|---|---|---|---|---|"
+    awk 'FILENAME == ARGV[1] { for (i = 0; i < 3; i++) { k = i ? (i == 1 ? $2 : $3) : "all"; if (!(k in D) || $6 + 0 > D[k]) { D[k] = $6 + 0; C[k] = $1 " " $7 } }; next }
+      { printf "| %s | %d | %s | %s | %s | %s | %s | %s | %s | %s |\n", $1, $2, $3, $4, $5, (($1 in D) ? sprintf("%.2f (%s)", D[$1], C[$1]) : "-"), $6, $7, $8, $9 }' "$W/vclips" "$W/vstats"
+    echo
+    echo "### Lowest 10 clips by minimum"
+    echo
+    echo "| clip | min | mean | largest drop (frame) | bytes |"
+    echo "|---|---|---|---|---|"
+    sort -k4,4g "$W/vclips" | head -n 10 | awk '{ printf "| %s | %s | %s | %s (%s) | %s |\n", $1, $4, $5, $6, $7, $8 }'
+    if [ -s "$W/jobs.rerun" ]; then
+      echo
+      echo "### Failing clips at key_interval 1"
+      echo
+      echo "A clip whose all-intra coding also fails its floor is a content error of the clip, not an encoder failure."
+      echo
+      echo "| clip | floor | min (key_interval 60) | min (key_interval 1) | verdict |"
+      echo "|---|---|---|---|---|"
+      awk -v f="$F" -v mf="$MF" 'FILENAME == ARGV[1] { if ($1 == "video" && $6 == 1) { k = $3 "-" $4 "-" $5; if (!(k in m) || $11 + 0 < m[k]) m[k] = $11 + 0 }; next }
+        $4 + 0 < f + 0 {
+          fl = (mf + 0 && $4 + 0 < 60) ? 60 : 70
+          v = !($1 in m) ? "not scored" : (m[$1] < fl ? "content error" : "encoder")
+          printf "| %s | %d | %s | %s | %s |\n", $1, fl, $4, (($1 in m) ? sprintf("%.2f", m[$1]) : "-"), v
+        }' "$W/results" "$W/vclips"
+    fi
+  } > "$REP/summary.md"
+  cat "$REP/summary.md"
+  ! grep -q '^FAIL' "$W/gates" && [ ! -s "$W/failed" ] && exit 0
+  exit 1
+fi
 
 # Masks (alpha sources besides the photographs' luma), at both bit depths.
 for k in edges gradient text; do

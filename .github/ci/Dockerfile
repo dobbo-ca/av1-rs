@@ -28,7 +28,7 @@ RUN --mount=type=cache,id=av1-rs-target-ci,sharing=locked,target=/src/target \
     find src examples tests -name '*.rs' -exec touch {} + && cargo clippy --locked --all-targets -- -D warnings \
     && cargo clippy --locked --lib --test encode --example encx --features fuzzing -- -D warnings \
     && cargo clippy --locked --all-targets --features unstable-video -- -D warnings \
-    && cargo clippy --locked --lib --test encode --example encx --features fuzzing,unstable-video -- -D warnings
+    && cargo clippy --locked --lib --test encode --example encx --example encbench --features fuzzing,unstable-video -- -D warnings
 # The fuzz targets (their own workspace, built for fuzzing only by fuzz.yml) must still compile.
 RUN --mount=type=cache,id=av1-rs-target-ci,sharing=locked,target=/src/target \
     find src examples tests -name '*.rs' -exec touch {} + \
@@ -171,6 +171,28 @@ RUN --mount=type=cache,id=av1-rs-data,target=/data,sharing=locked \
 FROM scratch AS quality-report
 COPY --from=quality /report /
 
+# Video quality gate (tests/parity/enc-quality.sh with ENCQ_VIDEO, docs/inter-encoder.md 6.1):
+# clips built by examples/encq.rs (`--features unstable-video`) from the photographs of one bit
+# depth, coded by VideoEncoder, decoded by dav1d, every frame scored by ssimulacra2. Only that
+# bit depth's photographs are fetched: the 32 of the 8-bit set (the clips need 8 of at least
+# 800x450 and 2 of 1600x900, picked in list order) or the 10 of the 16-bit set. Same layout
+# as `quality` (target quality-video-report).
+FROM oracles AS quality-video
+COPY --from=ssimulacra2 /usr/local/bin/ssimulacra2 /usr/local/bin/ssimulacra2
+COPY . .
+RUN --mount=type=cache,id=av1-rs-target-quality,sharing=locked,target=/src/target \
+    find src examples tests -name '*.rs' -exec touch {} + \
+    && cargo build --locked --release --features unstable-video --example encq && cp target/release/examples/encq /usr/local/bin/av1-encq
+ARG ENCQ_VIDEO=8
+RUN --mount=type=cache,id=av1-rs-data,target=/data,sharing=locked \
+    if [ "$ENCQ_VIDEO" = 8 ]; then grep ' enc/8/' tests/parity/enc-corpus.txt; else grep ' enc/16/' tests/parity/enc-corpus.txt; fi > /encv.txt \
+    && sh tests/parity/fetch.sh /encv.txt /data \
+    && mkdir -p /report && { sh tests/parity/enc-quality.sh /usr/local/bin/av1-encq /encv.txt /data /report; echo $? > /report/status; } \
+    && rm -rf /work-q
+
+FROM scratch AS quality-video-report
+COPY --from=quality-video /report /
+
 # libheif v1.23.7 (LGPL-3.0, commit 12a259a5882d), the oracle of the transform gate (CI only, never
 # linked into the crate): built from git, static, with dav1d from bookworm as its AV1 decoder and
 # no other codec. Only transform_oracle.c is copied, after the library build, so a change to it
@@ -301,14 +323,22 @@ COPY --from=bench /report /
 # and a synthetic 12 MP image; at `default` also aomenc (bookworm's aom-tools, in `oracles`) at
 # a matched SSIMULACRA2 (ssimulacra2 from its stage above). Information only, but the stage
 # reports a failure (status) when encbench fails, as when fewer than 5 such photographs exist.
+# ENC_SPEED=video: the video clip of docs/inter-encoder.md 6.2 instead (1920x1080 10-bit, 60
+# frames, `encq vy4m pan-noise` over the first enc/16 photograph, the only file fetched), timed
+# by av1-encbench-video (`--features fuzzing,unstable-video`, for the one-tile bytes; built in
+# this mode only).
 # BENCH_RUN changes per run, so a cache hit does not reuse an old timing.
 FROM oracles AS enc-bench
 COPY --from=ssimulacra2 /usr/local/bin/ssimulacra2 /usr/local/bin/ssimulacra2
 COPY . .
+ARG ENC_SPEED=default
 RUN --mount=type=cache,id=av1-rs-target-bench,sharing=locked,target=/src/target \
     find src examples tests -name '*.rs' -exec touch {} + \
     && cargo build --locked --release --example encbench --example encq \
     && cp target/release/examples/encbench /usr/local/bin/av1-encbench && cp target/release/examples/encq /usr/local/bin/av1-encq \
+    && if [ "$ENC_SPEED" = video ]; then \
+         cargo build --locked --release --features fuzzing,unstable-video --example encbench \
+         && cp target/release/examples/encbench /usr/local/bin/av1-encbench-video; fi \
     && if [ -f ab-base/Cargo.toml ]; then \
          { ! grep -q 'Quick,' ab-base/src/enc/api.rs || cp examples/encbench.rs ab-base/examples/encbench.rs; } \
          && find ab-base/src ab-base/examples -name '*.rs' -exec touch {} + \
@@ -316,11 +346,12 @@ RUN --mount=type=cache,id=av1-rs-target-bench,sharing=locked,target=/src/target 
          && cp target/ab-base/release/examples/encbench /usr/local/bin/av1-encbench-base \
          && cat ab-base/REV > /ab-base.rev; fi
 ARG BENCH_RUN=0
-ARG ENC_SPEED=default
 ARG ENC_THREADS=1
 ARG ENC_BASE_SPEED=
 RUN --mount=type=cache,id=av1-rs-data,target=/data,sharing=locked \
-    echo "run $BENCH_RUN" && grep -v ' enc/16/' tests/parity/enc-corpus.txt > /enc8.txt && sh tests/parity/fetch.sh /enc8.txt /data \
+    echo "run $BENCH_RUN" \
+    && if [ "$ENC_SPEED" = video ]; then grep -m 1 ' enc/16/' tests/parity/enc-corpus.txt; else grep -v ' enc/16/' tests/parity/enc-corpus.txt; fi > /enc-list.txt \
+    && sh tests/parity/fetch.sh /enc-list.txt /data \
     && mkdir -p /report && { sh tests/parity/bench.sh /report enc "$ENC_SPEED" "$ENC_THREADS"; echo $? > /report/status; }
 
 FROM scratch AS enc-bench-report

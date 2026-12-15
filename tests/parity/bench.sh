@@ -18,6 +18,10 @@
 # against `encq refppm`); "not bracketed" when cq 40 already scores at least ours (a higher cq
 # might too), a failure when no cq does. Exit status: encbench's (1 when fewer than 5
 # photographs are found).
+# bench.sh <report-dir> enc video <threads>: the video bench instead (docs/inter-encoder.md 6.2):
+# `encq vy4m pan-noise` builds 60 frames of 1920x1080 10-bit 4:2:0 from the first enc/16
+# photograph and av1-encbench-video (`--features fuzzing,unstable-video`) times them; the A/B
+# input `base` and aomenc do not apply. Exit status: encbench's (1 when the clip cannot be built).
 set -u
 W=/work
 REP=$1
@@ -35,6 +39,39 @@ if [ "${2:-}" = enc ]; then
   SPEED=$3 T=$4 E=/work-enc
   rm -rf $E; mkdir -p $E/obu "$REP"
   : > "$REP/failures.txt"
+  if [ "$SPEED" = video ]; then
+    # The video bench (docs/inter-encoder.md 6.2): 2 s of 1920x1080 10-bit 4:2:0 at 30 fps, a pan
+    # with noise over the first 16-bit photograph of the corpus (the only file the image fetches
+    # in this mode), built by `encq vy4m` and timed by av1-encbench-video. No A/B, no aomenc.
+    vp=/data/$(awk '$1 == "sha256" && $4 ~ /^enc\/16\// { print $4; exit }' tests/parity/enc-corpus.txt)
+    st=1
+    if av1-encq vy4m pan-noise 1920 1080 60 "$vp" "$vp" $E/clip.y4m > $E/hash 2>> "$REP/failures.txt"; then
+      { av1-encbench-video video $E/clip.y4m "$T"; echo $? > $E/status; } | tee "$REP/encbench.txt"
+      st=$(cat $E/status)
+      [ "$st" = 0 ] || echo "encbench video failed (status $st)" >> "$REP/failures.txt"
+    else
+      echo "encq vy4m failed on $vp" >> "$REP/failures.txt"
+    fi
+    {
+      echo "## av1-rs video encoder bench (information only)"
+      echo
+      echo "$ARCH, ${CPU:-unknown CPU}, $NT vCPU (nproc). \`Speed::Default\`, $T thread(s) (\`Limits::max_threads\`), default quality, \`key_interval\` 60 (examples/encbench.rs \`video\`). Clip: 1920x1080 10-bit 4:2:0, 60 frames at 30 fps (2 s), a pan with noise over $(basename "$vp") (\`encq vy4m pan-noise\`, $(cat $E/hash 2>/dev/null))."
+      echo "The time is the wall time of each \`VideoEncoder::encode\` call; minutes per minute is the encode time over the clip's duration. Targets on ubuntu-24.04 x86_64 (docs/inter-encoder.md 6.2), 1 / 4 threads: interim 60 / 20, final 15 / 5, stretch 10 / 3. The one-tile bytes come from a second, untimed encode with the tile layout forced to 1x1 (\`DebugHooks::tile_layout_log2\`), in the 1-thread job only (the bytes do not depend on the thread count)."
+      echo
+      echo "| min per min of 1080p30 | s per frame | key frames | s per key frame | inter frames | s per inter frame (mean) | bytes | bytes at one tile | tile cost |"
+      echo "|---|---|---|---|---|---|---|---|---|"
+      # video <w>x<h> <bd> <frames> <s> <keys> <s per key> <inters> <s per inter> <bytes>
+      # <min per min>
+      awk '$1 == "video" { split($0, v, " ") } $1 == "onetile" { o = $2 }
+        END { if (!(11 in v)) exit
+          c = (o + 0 > 0 ? sprintf("%.2f%%", (v[10] / o - 1) * 100) : "-")
+          printf "| %.2f | %.3f | %d | %.3f | %d | %.3f | %d | %s | %s |\n", v[11], (v[4] > 0 ? v[5] / v[4] : 0), v[6], v[7], v[8], v[9], v[10], (o == "" ? "-" : o), c }' "$REP/encbench.txt"
+    } > "$REP/summary.md"
+    [ -s "$REP/failures.txt" ] && { echo; echo "WARNING: a command failed:"; sed 's/^/    /' "$REP/failures.txt"; } >> "$REP/summary.md"
+    cat "$REP/summary.md"
+    rm -rf $E
+    exit "$st"
+  fi
   enc_photos $E/y4m 2>> "$REP/failures.txt"
   if command -v av1-encbench-base >/dev/null; then
     # A/B (enc-bench.yml input `base`): each photograph encoded by the base build and by this one

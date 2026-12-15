@@ -3,6 +3,7 @@
 //!
 //! ```text
 //! encbench <y4m-dir> <slow|default|quick|fast> <threads> [<obu-dir>]
+//! encbench video <clip.y4m> <threads>
 //! ```
 //!
 //! Encodes every `.y4m` file of `<y4m-dir>` (one frame, 8-bit 4:2:0, as `encq toyuv` writes
@@ -20,6 +21,17 @@
 //! `ceil(n / 2)`-th lowest).
 //! With `<obu-dir>`, each photograph's output goes to `<obu-dir>/<name>.obu`.
 //! Exit status 1 on a bad photograph, fewer than 5, or a failed encode; 2 on bad arguments.
+//!
+//! `video` (feature `unstable-video`; the video bench of docs/inter-encoder.md 6.2) codes every
+//! frame of a 4:2:0 Y4M clip (`C420` or `C420p10`, as `encq vy4m` writes it; 30 fps) with
+//! `VideoEncoder` at `Speed::Default`, the default quality and `key_interval` 60, with
+//! `Limits::max_threads` = `<threads>`, timing each `encode` call. It prints
+//! `vframe <t> <key|inter> <seconds> <bytes>` per frame, then
+//! `video <w>x<h> <bit_depth> <frames> <seconds> <key frames> <seconds per key frame>
+//! <inter frames> <seconds per inter frame> <bytes> <minutes per minute>` (one line; the last
+//! is the encode time over the clip's duration), then `onetile <bytes>`: the same clip coded
+//! again at one tile (`DebugHooks::tile_layout_log2`, untimed), or `onetile -` in a build
+//! without the feature `fuzzing` or with `<threads>` other than 1.
 
 use av1::{ColorInfo, EncodeOptions, Image, Layout, Limits, Speed, encode};
 use std::path::Path;
@@ -65,14 +77,8 @@ impl Yuv {
     }
 }
 
-/// The first frame of a Y4M file with `C420` (8-bit 4:2:0).
-fn read_y4m(path: &Path) -> Result<Yuv, String> {
-    let data = std::fs::read(path).map_err(|e| e.to_string())?;
-    let end = data
-        .iter()
-        .position(|&b| b == b'\n')
-        .ok_or("no header line")?;
-    let header = std::str::from_utf8(&data[..end]).map_err(|e| e.to_string())?;
+/// The width, height and colour space (the `C` tag) of a Y4M header line.
+fn y4m_header(header: &str) -> Result<(usize, usize, &str), String> {
     let (mut w, mut h, mut c) = (0usize, 0usize, "");
     for t in header.split(' ').skip(1) {
         let (k, v) = t.split_at_checked(1).unwrap_or(("", ""));
@@ -83,6 +89,18 @@ fn read_y4m(path: &Path) -> Result<Yuv, String> {
             _ => {}
         }
     }
+    Ok((w, h, c))
+}
+
+/// The first frame of a Y4M file with `C420` (8-bit 4:2:0).
+fn read_y4m(path: &Path) -> Result<Yuv, String> {
+    let data = std::fs::read(path).map_err(|e| e.to_string())?;
+    let end = data
+        .iter()
+        .position(|&b| b == b'\n')
+        .ok_or("no header line")?;
+    let header = std::str::from_utf8(&data[..end]).map_err(|e| e.to_string())?;
+    let (w, h, c) = y4m_header(header)?;
     if c != "420" {
         return Err(format!("colour space '{c}', want C420 (8-bit 4:2:0)"));
     }
@@ -229,14 +247,233 @@ fn run(dir: &str, speed: &str, threads: &str, out: Option<&str>) -> Result<(), S
     Ok(())
 }
 
+/// `encbench video <clip.y4m> <threads>` (feature `unstable-video`): the video bench of
+/// docs/inter-encoder.md 6.2.
+#[cfg(feature = "unstable-video")]
+mod video {
+    use av1::{
+        EncodeOptions, Image, Layout, Limits, Speed, VideoEncoder, VideoFormat, VideoFrame,
+        VideoOptions, VideoTiming,
+    };
+    use std::fs::File;
+    use std::io::{BufRead, BufReader, Read};
+    use std::sync::atomic::AtomicBool;
+    use std::time::Instant;
+
+    #[cfg(feature = "fuzzing")]
+    use av1::fuzzing::{DebugHooks, encode_video_debug};
+
+    use super::COLOR;
+
+    /// The frame rate of the clip (`F30:1`, as `encq vy4m` writes it).
+    const FPS: u32 = 30;
+
+    /// The planes of one frame: Y, U, V, packed (stride = width).
+    type Planes = [Vec<u16>; 3];
+
+    /// A Y4M clip, `C420` (8 bit) or `C420p10` (10 bit, little-endian), read one frame at a
+    /// time: 2 s of 1080p 10-bit is about 370 MB.
+    struct Clip {
+        r: BufReader<File>,
+        w: usize,
+        h: usize,
+        fmt: VideoFormat,
+    }
+
+    impl Clip {
+        fn open(path: &str) -> Result<Clip, String> {
+            let file = File::open(path).map_err(|e| format!("{path}: {e}"))?;
+            let mut r = BufReader::new(file);
+            let mut line = Vec::new();
+            r.read_until(b'\n', &mut line).map_err(|e| e.to_string())?;
+            let header = std::str::from_utf8(&line).map_err(|e| e.to_string())?;
+            let (w, h, c) = super::y4m_header(header.trim_end())?;
+            let bit_depth = match c {
+                "420" => 8,
+                "420p10" => 10,
+                _ => return Err(format!("colour space '{c}', want C420 or C420p10")),
+            };
+            let fmt = VideoFormat {
+                width: u32::try_from(w).map_err(|e| e.to_string())?,
+                height: u32::try_from(h).map_err(|e| e.to_string())?,
+                bit_depth,
+                layout: Layout::Yuv420,
+                color: COLOR,
+            };
+            Ok(Clip { r, w, h, fmt })
+        }
+
+        /// The next frame; `None` at the end of the file.
+        fn frame(&mut self) -> Result<Option<Planes>, String> {
+            let rest = self.r.fill_buf().map_err(|e| e.to_string())?;
+            if rest.is_empty() {
+                return Ok(None);
+            }
+            let mut tag = [0u8; 6];
+            self.r.read_exact(&mut tag).map_err(|e| e.to_string())?;
+            if tag != *b"FRAME\n" {
+                return Err("no FRAME line".into());
+            }
+            let (cw, ch) = (self.w.div_ceil(2), self.h.div_ceil(2));
+            let (ny, nc) = (self.w * self.h, cw * ch);
+            Ok(Some([self.plane(ny)?, self.plane(nc)?, self.plane(nc)?]))
+        }
+
+        /// `n` samples: bytes at 8 bit, little-endian 16-bit words at 10.
+        fn plane(&mut self, n: usize) -> Result<Vec<u16>, String> {
+            let mut b = vec![0u8; n * usize::from(self.fmt.bit_depth).div_ceil(8)];
+            self.r.read_exact(&mut b).map_err(|e| e.to_string())?;
+            if self.fmt.bit_depth == 8 {
+                return Ok(b.into_iter().map(u16::from).collect());
+            }
+            let (words, _) = b.as_chunks::<2>();
+            Ok(words.iter().map(|&s| u16::from_le_bytes(s)).collect())
+        }
+
+        fn image<'p>(&self, p: &'p Planes) -> Image<'p> {
+            let cw = self.w.div_ceil(2);
+            Image {
+                width: self.fmt.width,
+                height: self.fmt.height,
+                bit_depth: self.fmt.bit_depth,
+                layout: self.fmt.layout,
+                planes: [&p[0], &p[1], &p[2]],
+                strides: [self.w, cw, cw],
+                color: self.fmt.color,
+            }
+        }
+    }
+
+    /// Opens the clip, starts a `VideoEncoder` (`Speed::Default`, the default quality,
+    /// `key_interval` 60: 2 s at 30 fps) with `limits` and calls `code` on each frame in order,
+    /// with its index; returns the number of frames and the format.
+    fn each_frame(
+        path: &str,
+        limits: &Limits,
+        mut code: impl FnMut(usize, &mut VideoEncoder, &VideoFrame<'_>) -> Result<(), String>,
+    ) -> Result<(usize, VideoFormat), String> {
+        let mut clip = Clip::open(path)?;
+        let opts = VideoOptions {
+            quality: EncodeOptions::default().quality,
+            speed: Speed::Default,
+            timing: VideoTiming {
+                timescale: FPS,
+                min_gap: Some(1),
+                max_frames_per_second: FPS,
+            },
+            key_interval: 60,
+            rate_cap: None,
+        };
+        let mut e = VideoEncoder::new(&clip.fmt, &opts, limits)
+            .map_err(|err| format!("VideoEncoder::new: {err:?}"))?;
+        let mut t = 0;
+        while let Some(planes) = clip.frame()? {
+            let frame = VideoFrame {
+                image: clip.image(&planes),
+                pts: t as u64,
+                force_key: false,
+                metadata: &[],
+            };
+            code(t, &mut e, &frame).map_err(|m| format!("{path} frame {t}: {m}"))?;
+            t += 1;
+        }
+        Ok((t, clip.fmt))
+    }
+
+    /// Encodes the clip, timing each `encode` call, prints the lines of the doc comment at the
+    /// top, then (feature `fuzzing`, 1 thread) encodes it again at one tile, untimed, for its
+    /// bytes.
+    pub fn run(path: &str, threads: &str) -> Result<(), String> {
+        let threads: usize = threads.parse().map_err(|_| format!("threads {threads}"))?;
+        let limits = Limits {
+            max_threads: threads,
+            ..Limits::default()
+        };
+        let cancel = AtomicBool::new(false);
+        // Seconds and frames, of the key frames and of the inter frames.
+        let (mut key, mut inter) = ((0.0_f64, 0_usize), (0.0_f64, 0_usize));
+        let mut bytes = 0_usize;
+        let (frames, fmt) = each_frame(path, &limits, |t, e, frame| {
+            let t0 = Instant::now();
+            let unit = e
+                .encode(frame, &limits, &cancel)
+                .map_err(|err| format!("{err:?}"))?;
+            let s = t0.elapsed().as_secs_f64();
+            let n = unit.obus.len();
+            let (kind, sum) = if unit.key {
+                ("key", &mut key)
+            } else {
+                ("inter", &mut inter)
+            };
+            *sum = (sum.0 + s, sum.1 + 1);
+            bytes += n;
+            println!("vframe {t} {kind} {s:.3} {n}");
+            Ok(())
+        })?;
+        if frames == 0 {
+            return Err(format!("{path}: no frames"));
+        }
+        let mean = |(s, n): (f64, usize)| if n > 0 { s / n as f64 } else { 0.0 };
+        let total = key.0 + inter.0;
+        // Minutes of encode per minute of video: the encode time over the clip's duration.
+        let per_min = total / (frames as f64 / f64::from(FPS));
+        println!(
+            "video {}x{} {} {frames} {total:.3} {} {:.3} {} {:.3} {bytes} {per_min:.2}",
+            fmt.width,
+            fmt.height,
+            fmt.bit_depth,
+            key.1,
+            mean(key),
+            inter.1,
+            mean(inter)
+        );
+        // One tile uses one thread and the bytes do not depend on the thread count: only the
+        // 1-thread run pays for the second encode.
+        let one = if threads == 1 {
+            one_tile(path, &limits)?
+        } else {
+            "-".to_string()
+        };
+        println!("onetile {one}");
+        Ok(())
+    }
+
+    /// The bytes of the clip coded at one tile (`DebugHooks::tile_layout_log2`).
+    #[cfg(feature = "fuzzing")]
+    fn one_tile(path: &str, limits: &Limits) -> Result<String, String> {
+        let hooks = DebugHooks {
+            tile_layout_log2: Some((0, 0)),
+            ..DebugHooks::default()
+        };
+        let cancel = AtomicBool::new(false);
+        let mut bytes = 0_usize;
+        each_frame(path, limits, |_, e, frame| {
+            let (unit, _) = encode_video_debug(e, frame, limits, &cancel, &hooks)
+                .map_err(|err| format!("one tile: {err:?}"))?;
+            bytes += unit.obus.len();
+            Ok(())
+        })?;
+        Ok(bytes.to_string())
+    }
+
+    /// `-`: only the `fuzzing` build can force the tile layout.
+    #[cfg(not(feature = "fuzzing"))]
+    fn one_tile(_: &str, _: &Limits) -> Result<String, String> {
+        Ok("-".to_string())
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let a: Vec<&str> = args.iter().map(String::as_str).collect();
     let r = match a.as_slice() {
+        #[cfg(feature = "unstable-video")]
+        ["video", clip, threads] => video::run(clip, threads),
         [dir, speed, threads] => run(dir, speed, threads, None),
         [dir, speed, threads, out] => run(dir, speed, threads, Some(out)),
         _ => {
             eprintln!("usage: encbench <y4m-dir> <slow|default|quick|fast> <threads> [<obu-dir>]");
+            eprintln!("       encbench video <clip.y4m> <threads> (feature unstable-video)");
             std::process::exit(2);
         }
     };
