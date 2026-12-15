@@ -258,8 +258,8 @@ END
   # stream-counts.txt and the shown frames before the first inter frame of the others.
   [ "$cmpd" -ge 289 ] || echo "only $cmpd streams compared against dav1d, want at least 289" >> $W/d-err
   [ "$itemd" -ge 238 ] || echo "only $itemd AVIF items compared against dav1d, want at least 238" >> $W/d-err
-  [ "$avifd" -ge 133 ] || echo "only $avifd AVIF files compared against avifdec, want at least 133" >> $W/d-err
-  [ "$avnd" -ge 134 ] || echo "only $avnd AVIF files compared against avifdec-new, want at least 134" >> $W/d-err
+  [ "$avifd" -ge 138 ] || echo "only $avifd AVIF files compared against avifdec, want at least 138" >> $W/d-err
+  [ "$avnd" -ge 139 ] || echo "only $avnd AVIF files compared against avifdec-new, want at least 139" >> $W/d-err
   [ "$frames" -ge 2033 ] || echo "only $frames frames compared against dav1d, want at least 2033" >> $W/d-err
   diff -r $W/r1 $W/rn > $W/d-threads
   diff -r $W/rl $W/rln >> $W/d-threads
