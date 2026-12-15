@@ -1,12 +1,14 @@
-//! Warped motion: spec 7.11.3.5 warp estimation, 7.11.3.6 setup shear, 7.11.3.7 resolve divisor
-//! and 7.11.3.8 block warp, for local warp (`LocalWarpParams`) and global motion (`gm_params`).
+//! Warped motion: spec 7.11.3.8 warp estimation, 7.11.3.6 setup shear, 7.11.3.7 resolve divisor
+//! and 7.11.3.5 block warp, for local warp (`LocalWarpParams`) and global motion (`gm_params`).
 //!
 //! Free functions on plain arguments, like `src/mc.rs`. The positions they take (the block's
 //! mode info position for the warp estimation, the block's top-left sample for the block warp)
 //! are in the frame, not in a tile's planes (docs/inter-decode.md, sections 3.6 and 3.11).
 
-// The inter prediction of a block calls these in step 7 of docs/inter-decode.md.
-#![allow(dead_code)]
+// The inter prediction of a block (src/intrabc.rs) calls the setup shear and the block warp in
+// every build; the warp estimation reads the samples of 7.10.4, which only the hidden feature
+// `unstable-inter` builds.
+#![cfg_attr(not(feature = "unstable-inter"), allow(dead_code))]
 
 use crate::consts::{
     DIV_LUT, DIV_LUT_BITS, DIV_LUT_PREC_BITS, LEAST_SQUARES_SAMPLES_MAX, LS_MV_MAX, MAX_SB_SIZE,
@@ -67,12 +69,12 @@ pub(crate) fn setup_shear(params: &[i32; 6]) -> Option<[i32; 4]> {
     Some([alpha, beta, gamma, delta].map(|v| v as i32))
 }
 
-/// `ls_product( a, b )` of 7.11.3.5.
+/// `ls_product( a, b )` of 7.11.3.8.
 fn ls_product(a: i64, b: i64) -> i64 {
     ((a * b) >> 2) + (a + b)
 }
 
-/// Spec 7.11.3.5 warp estimation process: `LocalWarpParams` from the `CandList` `samples` of
+/// Spec 7.11.3.8 warp estimation process: `LocalWarpParams` from the `CandList` `samples` of
 /// 7.10.4 (`NumSamples` of them, at most 8 are read) for a block of `mi_size` at mode info
 /// `(mi_row, mi_col)` of the frame with `Mv[ 0 ]` equal to `mv` (`[ row, col ]`), or `None` when
 /// `LocalValid` is 0. A sample used by the fit with an offset of [`LS_OFFSET_MAX`] or more from
@@ -135,14 +137,14 @@ pub(crate) fn warp_estimation(
     Some([p0, p1, p2, p3, p4, p5].map(|v| v as i32))
 }
 
-/// The `Warped_Filters` row of the position `s` (7.11.3.8). With the shear check passed, `s` is
+/// The `Warped_Filters` row of the position `s` (7.11.3.5). With the shear check passed, `s` is
 /// within `( -2^16, 2^17 )`, so the row is within `0..=192`.
 fn warp_taps(s: i64) -> &'static [i32; 8] {
     let offs = (s + (1 << (WARPEDDIFF_PREC_BITS - 1))) >> WARPEDDIFF_PREC_BITS;
     &WARPED_FILTERS[(offs + WARPEDPIXEL_PREC_SHIFTS as i64) as usize]
 }
 
-/// Spec 7.11.3.8 block warp process for every 8x8 of a `w x h` block (the `i8`, `j8` loop of
+/// Spec 7.11.3.5 block warp process for every 8x8 of a `w x h` block (the `i8`, `j8` loop of
 /// 7.11.3.1): writes the prediction `pred` (row stride `w`) from `r` with the model `params`
 /// (`LocalWarpParams`, or `gm_params[ RefFrame[ refList ] ]`). `(x, y)` is the block's top-left
 /// sample in the frame's plane (not in a tile's planes) and `(sub_x, sub_y)` the subsampling of

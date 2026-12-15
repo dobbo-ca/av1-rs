@@ -6,12 +6,10 @@
 //! interpolation filters, with the CDF selection of spec 8.3.2 from `src/ctx.rs`. The vectors
 //! are read by the `read_mv` of `src/intrabc.rs`.
 //!
-//! The prediction is in `src/intrabc.rs` (`compute_prediction( )`, without OBMC and warp, step 6
-//! of docs/inter-decode.md). Each block records the coding tools it uses in `FrameState::tools`,
-//! for the census of the syntax pass (docs/inter-decode.md, section 4); a block with a tool of a
-//! later step ([`TileDecoder::needs_later_step`]) makes the frame `InterFrame`, or in the syntax
-//! pass is set to mid-grey ([`TileDecoder::predict_mid_grey`]), as the syntax does not depend
-//! on sample values.
+//! The prediction is in `src/intrabc.rs` (`compute_prediction( )`), which takes the
+//! `LocalWarpParams` of a `LOCALWARP` block from here ([`TileDecoder::local_warp_params`]). Each
+//! block records the coding tools it uses in `FrameState::tools`, for the census of the syntax
+//! pass (docs/inter-decode.md, section 4).
 
 use crate::consts::*;
 use crate::ctx::{self, RefNeighbours};
@@ -24,6 +22,7 @@ use crate::tables::{
     BLOCK_HEIGHT, BLOCK_WIDTH, NUM_4X4_BLOCKS_HIGH, NUM_4X4_BLOCKS_WIDE, WEDGE_BITS,
 };
 use crate::tile::TileDecoder;
+use crate::warp::{setup_shear, warp_estimation};
 
 /// The names of the bits of `FrameState::tools`, bit 0 first: a scaled reference, compound
 /// average, distance weights, skip mode, wedge, difference weight, inter-intra, OBMC, local warp
@@ -50,8 +49,6 @@ const INTERINTRA: u16 = 1 << 6;
 const OBMC_TOOL: u16 = 1 << 7;
 const LOCAL_WARP: u16 = 1 << 8;
 const GLOBAL_WARP: u16 = 1 << 9;
-/// The tools of step 7 of docs/inter-decode.md, which the prediction does not have yet.
-const LATER_STEPS: u16 = OBMC_TOOL | LOCAL_WARP | GLOBAL_WARP;
 
 /// `get_mode( refList )` (spec 5.11.30) of a block with `YMode` equal to `y_mode`.
 fn get_mode(y_mode: usize, ref_list: usize) -> usize {
@@ -612,18 +609,28 @@ impl TileDecoder<'_> {
         self.fs.tools |= self.tools(is_compound);
     }
 
-    /// True when this inter block uses a tool that the prediction does not have yet: OBMC, local
-    /// or global warp (step 7 of docs/inter-decode.md). The same [`TOOLS`] as the census, so the
-    /// frames this refuses are those that `tests/parity/inter-frames.txt` leaves out of step 6.
-    pub(crate) fn needs_later_step(&self) -> bool {
-        let is_compound = self.ref_frame[1] > INTRA_FRAME as i8;
-        (self.tools(is_compound) & LATER_STEPS) != 0
+    /// `LocalWarpParams` of this block when `LocalValid` is 1 (spec 7.11.3.1, steps 2 and 3):
+    /// for `motion_mode` `LOCALWARP`, the warp estimation (7.11.3.8) from the samples of 7.10.4,
+    /// whose positions are in the frame, at the block's position in the frame, then the shear
+    /// check (7.11.3.6); `None` otherwise. The samples are found again as `read_motion_mode( )`
+    /// found them: they are read from the neighbours only, which the block does not change.
+    pub(crate) fn local_warp_params(&self) -> Option<[i32; 6]> {
+        if self.motion_mode != LOCALWARP {
+            return None;
+        }
+        let mv = self.mv[0].map(i32::from);
+        let ws = find_warp_samples(&self.block(), mv);
+        let samples = ws.cand_list.get(..ws.num_samples)?;
+        let at = (self.fs.mi_row0 + self.mi_row, self.fs.mi_col0 + self.mi_col);
+        let params = warp_estimation(samples, at, self.mi_size, mv)?;
+        setup_shear(&params)?;
+        Some(params)
     }
 
-    /// The coding tools of this inter block ([`TOOLS`]). Global warp is counted from the
-    /// conditions of `useWarp` (spec 7.11.3.1) without the shear check of `globalValid`, so a
-    /// block it names may still predict without warp; local warp is counted without the
-    /// `LocalValid` of the warp estimation.
+    /// The coding tools of this inter block ([`TOOLS`]). Global warp is counted when `useWarp`
+    /// (spec 7.11.3.1) is 2 for the luma plane, so with the shear check of `globalValid`; local
+    /// warp is counted for `motion_mode` `LOCALWARP`, without the `LocalValid` of the warp
+    /// estimation.
     fn tools(&self, is_compound: bool) -> u16 {
         let mut t = 0;
         let large = BLOCK_WIDTH[self.mi_size].min(BLOCK_HEIGHT[self.mi_size]) >= 8;
@@ -636,6 +643,7 @@ impl TileDecoder<'_> {
                 && global
                 && !self.fh.force_integer_mv
                 && self.fh.gm_type[r] > TRANSLATION
+                && setup_shear(&self.fh.gm_params[r]).is_some()
             {
                 t |= GLOBAL_WARP;
             }
@@ -659,29 +667,6 @@ impl TileDecoder<'_> {
             _ => 0,
         };
         t
-    }
-
-    /// The prediction of the syntax pass: the `w` x `h` block at (`x`, `y`) of plane `plane` of
-    /// `CurrFrame` is set to mid-grey (`1 << (BitDepth - 1)`), clipped to the plane.
-    pub(crate) fn predict_mid_grey(
-        &mut self,
-        plane: usize,
-        x: usize,
-        y: usize,
-        w: usize,
-        h: usize,
-    ) {
-        let grey = 1u16 << self.fs.bit_depth.saturating_sub(1).min(15);
-        let Some(p) = self.fs.curr_frame.get_mut(plane) else {
-            return;
-        };
-        let w = w.min(p.width.saturating_sub(x));
-        for row in y..(y + h).min(p.height) {
-            let start = row * p.stride + x;
-            if let Some(s) = p.px.get_mut(start..start + w) {
-                s.fill(grey);
-            }
-        }
     }
 }
 

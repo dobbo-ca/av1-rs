@@ -129,7 +129,6 @@ mod symbol;
 mod tables;
 mod tile;
 mod transform;
-#[cfg(feature = "unstable-inter")]
 mod warp;
 
 use obu::TemporalUnits;

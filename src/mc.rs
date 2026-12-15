@@ -1,8 +1,10 @@
 //! Translational motion compensation: spec 7.11.3.2 rounding variables, 7.11.3.3 motion vector
 //! scaling, 7.11.3.4 block inter prediction, the compound average and distance steps of
 //! 7.11.3.1, 7.11.3.11 wedge mask, 7.11.3.12 difference weight mask, 7.11.3.13 intra mode
-//! variant mask, 7.11.3.14 mask blend and 7.11.3.15 distance weights. The inter prediction of a
-//! block (`src/intrabc.rs`) calls them, for intra block copy as for the blocks of an inter frame.
+//! variant mask, 7.11.3.14 mask blend, 7.11.3.15 distance weights and the masks of 7.11.3.9
+//! overlapped motion compensation, whose blend (7.11.3.10) is the mask blend of an inter-intra
+//! block. The inter prediction of a block (`src/intrabc.rs`) calls them, for intra block copy as
+//! for the blocks of an inter frame. The warp of 7.11.3.5 to 7.11.3.8 is in `src/warp.rs`.
 //!
 //! Free functions on plain arguments (planes, strides, sizes, MV, filter, rounding), so an
 //! encoder can call them too. The block's position in the frame, which the scaling takes, and the
@@ -13,10 +15,11 @@
 use crate::consts::{
     BILINEAR, BLOCK_8X8, BLOCK_SIZES, EIGHTTAP, EIGHTTAP_SHARP, EIGHTTAP_SMOOTH, FILTER_BITS,
     II_H_PRED, II_SMOOTH_PRED, II_V_PRED, II_WEIGHTS_1D, MASK_MASTER_SIZE, MAX_FRAME_DISTANCE,
-    MAX_SB_SIZE, QUANT_DIST_LOOKUP, QUANT_DIST_WEIGHT, REF_SCALE_SHIFT, SCALE_SUBPEL_BITS,
-    SUBPEL_BITS, SUBPEL_FILTERS, SUBPEL_MASK, WEDGE_CODEBOOK, WEDGE_HORIZONTAL,
-    WEDGE_MASTER_OBLIQUE_EVEN, WEDGE_MASTER_OBLIQUE_ODD, WEDGE_MASTER_VERTICAL, WEDGE_OBLIQUE27,
-    WEDGE_OBLIQUE63, WEDGE_OBLIQUE117, WEDGE_OBLIQUE153, WEDGE_TYPES, WEDGE_VERTICAL,
+    MAX_SB_SIZE, OBMC_MASK_2, OBMC_MASK_4, OBMC_MASK_8, OBMC_MASK_16, OBMC_MASK_32,
+    QUANT_DIST_LOOKUP, QUANT_DIST_WEIGHT, REF_SCALE_SHIFT, SCALE_SUBPEL_BITS, SUBPEL_BITS,
+    SUBPEL_FILTERS, SUBPEL_MASK, WEDGE_CODEBOOK, WEDGE_HORIZONTAL, WEDGE_MASTER_OBLIQUE_EVEN,
+    WEDGE_MASTER_OBLIQUE_ODD, WEDGE_MASTER_VERTICAL, WEDGE_OBLIQUE27, WEDGE_OBLIQUE63,
+    WEDGE_OBLIQUE117, WEDGE_OBLIQUE153, WEDGE_TYPES, WEDGE_VERTICAL,
 };
 use crate::mvpred::round2_signed;
 use crate::predict::round2;
@@ -477,6 +480,10 @@ pub(crate) fn mask_blend(p0: &mut [i32], p1: &[i32], mask: &Mask, w: usize, post
 /// inter prediction (row stride `w`). The spec's `Round2( pred, InterPostRound )` is `pred`: a
 /// single prediction has `InterPostRound` 0 at every bit depth (7.11.3.2). Nothing is written when
 /// the block does not fit.
+///
+/// With `pred` the prediction of a neighbour's motion and the weights of [`obmc_mask`] this is
+/// also the overlap blending process (7.11.3.10), which has the same formula after the `Clip1` of
+/// 7.11.3.9.
 pub(crate) fn mask_blend_intra(
     dst: &mut [u16],
     stride: usize,
@@ -500,6 +507,17 @@ pub(crate) fn mask_blend_intra(
             let m = mask.weight((j, i));
             *d = round2(m * i32::from(*d) + (64 - m) * p.clamp(0, max), 6) as u16;
         }
+    }
+}
+
+/// `get_obmc_mask( length )` of spec 7.11.3.9: `Obmc_Mask_2` to `Obmc_Mask_32`.
+pub(crate) fn obmc_mask(length: usize) -> &'static [u8] {
+    match length {
+        2 => &OBMC_MASK_2,
+        4 => &OBMC_MASK_4,
+        8 => &OBMC_MASK_8,
+        16 => &OBMC_MASK_16,
+        _ => &OBMC_MASK_32,
     }
 }
 
@@ -1053,5 +1071,29 @@ mod tests {
         // A block that does not fit writes nothing.
         mask_blend_intra(&mut dst, 2, (1, 0), (2, 2), &[0; 4], &wedge, 10);
         assert_eq!(dst, [350, 638, 1000, 200]);
+    }
+
+    #[test]
+    fn obmc_masks_and_blend() {
+        for len in [2, 4, 8, 16, 32] {
+            let m = obmc_mask(len);
+            assert_eq!(m.len(), len);
+            assert_eq!(m[len - 1], 64);
+            assert!(m.windows(2).all(|w| w[0] <= w[1]));
+        }
+        assert_eq!(obmc_mask(2), [45, 64]);
+        assert_eq!(obmc_mask(4), [39, 50, 59, 64]);
+        assert_eq!(obmc_mask(8), [36, 42, 48, 53, 57, 61, 64, 64]);
+        assert_eq!(obmc_mask(16)[..4], [34, 37, 40, 43]);
+        assert_eq!(obmc_mask(32)[20..25], [60, 60, 61, 62, 64]);
+        // The overlap blend (7.11.3.10) of an above neighbour, 3 x 2, 8 bits: Obmc_Mask_2 by
+        // row over the block's 100, with Clip1 of the neighbour's 200, 300 and -4:
+        // Round2( 45 * 100 + 19 * 200, 6 ) = 130, then 146 and 70; the weight 64 keeps 100.
+        let rows = [45, 45, 45, 64, 64, 64];
+        let above = mask(&rows, 3, (0, 0));
+        let mut dst = [100u16; 6];
+        let obmc = [200, 300, -4, 7, 7, 7];
+        mask_blend_intra(&mut dst, 3, (0, 0), (3, 2), &obmc, &above, 8);
+        assert_eq!(dst, [130, 146, 70, 100, 100, 100]);
     }
 }

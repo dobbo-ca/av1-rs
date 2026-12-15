@@ -67,8 +67,6 @@ struct QueuedFrame {
 struct RefSnapshot {
     info: [RefInfo; REFS_PER_FRAME],
     frames: [Arc<RefFrame>; REFS_PER_FRAME],
-    /// The frame decodes as the syntax pass ([`FrameState::syntax_pass`]).
-    syntax_pass: bool,
 }
 
 impl RefSnapshot {
@@ -81,7 +79,6 @@ impl RefSnapshot {
         h: &FrameHeader,
         refs: &RefState,
         store: &[Option<Arc<RefFrame>>; NUM_REF_FRAMES],
-        syntax_pass: bool,
     ) -> Result<Option<Box<RefSnapshot>>, Error> {
         if h.frame_is_intra {
             return Ok(None);
@@ -93,7 +90,6 @@ impl RefSnapshot {
         Ok(Some(Box::new(RefSnapshot {
             info: h.ref_frame_idx.map(|i| refs.slots[i].clone()),
             frames,
-            syntax_pass,
         })))
     }
 
@@ -308,9 +304,6 @@ pub struct Decoder {
     spare_planes: Vec<Vec<Plane>>,
     /// False only for the `fuzzing` oracle: no frame state is reused.
     pub(crate) reuse: bool,
-    /// Inter frames decode as the syntax pass (`Decoder::set_syntax_pass`, hidden feature
-    /// `unstable-inter`); always false without the feature.
-    syntax_pass: bool,
     /// Tiles of the frames decoded so far, and those whose exit check failed
     /// ([`FrameState::tile_exits`]).
     tile_exits: (u64, u64),
@@ -396,7 +389,6 @@ impl Decoder {
             tile_buf: Vec::new(),
             spare_planes: Vec::new(),
             reuse: true,
-            syntax_pass: false,
             tile_exits: (0, 0),
             #[cfg(feature = "unstable-inter")]
             census: Vec::new(),
@@ -717,7 +709,7 @@ impl Decoder {
         self.jobs.try_reserve(1).map_err(|_| Error::OutOfMemory)?;
         // Before the update. No frame is queued before an inter frame (a barrier), so `store`
         // holds the frames that its slots name.
-        let snapshot = RefSnapshot::take(&header, &self.refs, &self.store, self.syntax_pass)?;
+        let snapshot = RefSnapshot::take(&header, &self.refs, &self.store)?;
         let refs = self.refs.clone();
         self.refs.update(&header, &seq);
         // A shown frame takes the metadata before it; a hidden one leaves it for the next.
@@ -953,16 +945,6 @@ impl Decoder {
             },
             None => Arc::new(frame),
         }
-    }
-
-    /// Makes the inter frames this decoder decodes the syntax pass of this repository's oracle
-    /// (docs/inter-decode.md, section 4): a block that uses an inter tool not implemented yet
-    /// (OBMC, local or global warp) is predicted mid-grey instead of making the frame
-    /// `Error::InterFrame`, so the decode goes on to the end of the stream.
-    #[cfg(feature = "unstable-inter")]
-    #[doc(hidden)]
-    pub fn set_syntax_pass(&mut self, on: bool) {
-        self.syntax_pass = on;
     }
 
     /// The tile exit report, for this repository's oracle only (docs/parity.md): the tiles of
@@ -1405,7 +1387,7 @@ impl Decoder {
         let mut stored = None;
         if !self.probe_only {
             // The references first: the frame may refresh a slot it predicts from.
-            let refs = RefSnapshot::take(&h, &self.refs, &self.store, self.syntax_pass)?;
+            let refs = RefSnapshot::take(&h, &self.refs, &self.store)?;
             // The slots this frame refreshes are emptied first, as dav1d does (a frame that fails
             // leaves them empty), so the planes of a frame no slot keeps any more are free for this
             // one, and its `RefFrame` holds the new frame.
@@ -1794,15 +1776,14 @@ fn decode_frame(
     Ok(fs)
 }
 
-/// Gives the tile decode on `fs` the references of `refs` and its syntax pass flag
-/// ([`FrameState::refs`], [`FrameState::syntax_pass`]); `None` (an intra frame, or the end of
-/// the tiles) leaves none, so the references are not kept alive past the frame's tiles.
+/// Gives the tile decode on `fs` the references of `refs` ([`FrameState::refs`]); `None` (an
+/// intra frame, or the end of the tiles) leaves none, so the references are not kept alive past
+/// the frame's tiles.
 fn share_refs(fs: &mut FrameState, refs: Option<&RefSnapshot>) {
     fs.refs = Default::default();
     if let Some(r) = refs {
         fs.refs = r.frames.clone().map(Some);
     }
-    fs.syntax_pass = refs.is_some_and(|r| r.syntax_pass);
 }
 
 /// Spec 7.9 motion field estimation, a frame stage before the tiles of a frame with
@@ -3173,10 +3154,11 @@ mod tests {
 
     /// The header of [`six_tiles`] as an inter frame with `use_ref_frame_mvs`, a temporally
     /// predicted segment map, skip mode, compound references, switchable filters and motion
-    /// modes, and the CDFs and the segment map of the reference it inherits them from (slot 0);
-    /// and its references, in the syntax pass: frames of the same size, each with a segment
-    /// map, a motion field towards its `LAST_FRAME` and the default CDFs, but for
-    /// `GOLDEN_FRAME`, a frame 1.5 times the size (scaled) without them.
+    /// modes (OBMC and local warp), a global rotation and zoom for `LAST_FRAME` that passes the
+    /// shear check, and the CDFs and the segment map of the reference it inherits them from
+    /// (slot 0); and its references: frames of the same size, each with a segment map, a motion
+    /// field towards its `LAST_FRAME` and the default CDFs, but for `GOLDEN_FRAME`, a frame 1.5
+    /// times the size (scaled) without them.
     #[cfg(feature = "unstable-inter")]
     fn inter_tiles(
         seed: u64,
@@ -3196,6 +3178,8 @@ mod tests {
         h.is_motion_mode_switchable = true;
         h.allow_warped_motion = true;
         h.allow_high_precision_mv = true;
+        h.gm_type[LAST_FRAME] = ROTZOOM;
+        h.gm_params[LAST_FRAME] = [1000, -2000, 65536 + 300, -200, 200, 65536 + 300];
         h.ref_scaled[GOLDEN_FRAME] = true;
         h.segmentation_enabled = true;
         h.segmentation_update_map = true;
@@ -3242,32 +3226,27 @@ mod tests {
                 frame.clone()
             }
         });
-        let refs = RefSnapshot {
-            info,
-            frames,
-            syntax_pass: true,
-        };
+        let refs = RefSnapshot { info, frames };
         (h, data, tiles, refs)
     }
 
-    /// Tile origin test of steps 4 and 5 (docs/inter-decode.md, section 4): the inter frame of
-    /// [`inter_tiles`] decodes the same at every thread count as on one thread, where every
+    /// Tile origin test of steps 4, 5 and 7 (docs/inter-decode.md, section 4): the inter frame
+    /// of [`inter_tiles`] decodes the same at every thread count as on one thread, where every
     /// tile decodes on the frame state: the tile states share the previous segment map, the
     /// motion field and the references, read them at the position in the frame, and predict
-    /// the same samples, from the scaled reference too. In the syntax pass the blocks with a
-    /// tool of a later step are mid-grey; without it such a frame is `InterFrame` at every
-    /// thread count.
+    /// the same samples, from the scaled reference, with OBMC and with local and global warp
+    /// too.
     #[cfg(feature = "unstable-inter")]
     #[test]
     fn inter_tiles_decode_the_same_for_every_thread_count() {
         let seq = inter_sequence_header();
         let (mut decoded, mut inter, mut segmented, mut scaled) = (0, 0, 0, 0);
-        for (seed, syntax_pass) in (1..=8).flat_map(|s| [(s, true), (s, false)]) {
+        let (mut obmc, mut local, mut global) = (0, 0, 0);
+        for seed in 1..=16 {
             let run = |threads: usize| {
                 let ledger = Arc::new(Ledger::default());
                 ledger.reset(64 << 20, 0).unwrap();
-                let (h, data, tiles, mut refs) = inter_tiles(seed, &ledger);
-                refs.syntax_pass = syntax_pass;
+                let (h, data, tiles, refs) = inter_tiles(seed, &ledger);
                 let fs = FrameState::new(&h, &seq, &ledger).unwrap();
                 let go = cancel();
                 decode_frame(
@@ -3290,7 +3269,7 @@ mod tests {
                     _ => panic!("serial and {threads} threads differ in Ok or Err"),
                 }
             }
-            if let (Ok(fs), true) = (&serial, syntax_pass) {
+            if let Ok(fs) = &serial {
                 decoded += 1;
                 inter += fs
                     .ref_frames0
@@ -3299,13 +3278,18 @@ mod tests {
                     .count();
                 // A frame whose blocks took segment ids other than 0.
                 segmented += usize::from(fs.segment_ids.iter().any(|&s| s > 0));
-                // A frame with a block that predicts from the scaled reference (bit 0 of
-                // crate::inter::TOOLS).
-                scaled += usize::from((fs.tools & 1) != 0);
+                // Frames with a block that predicts from the scaled reference, with OBMC, local
+                // warp or global warp (bits 0, 7, 8 and 9 of crate::inter::TOOLS).
+                let tool = |bit: u16| usize::from(((fs.tools >> bit) & 1) != 0);
+                scaled += tool(0);
+                obmc += tool(7);
+                local += tool(8);
+                global += tool(9);
             }
         }
         // Random tile data is mostly valid syntax; this guards against comparing nothing.
         assert!(decoded > 0 && inter > 0 && segmented > 0 && scaled > 0);
+        assert!(obmc > 0 && local > 0 && global > 0, "{obmc} {local} {global}");
     }
 
     /// The motion field stage (7.9) of a frame without `use_ref_frame_mvs` does nothing: it
@@ -3327,7 +3311,6 @@ mod tests {
                 ..RefInfo::default()
             }),
             frames: std::array::from_fn(|_| Arc::default()),
-            syntax_pass: false,
         };
         let mut fs = FrameState::new(&h, &seq, &ledger).unwrap();
         assert_eq!(motion_field(&mut fs, &h, &seq, &refs, &cancel()), Ok(()));
