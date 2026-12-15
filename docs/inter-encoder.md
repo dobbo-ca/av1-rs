@@ -468,8 +468,9 @@ Scope: the translational part of `compute_prediction` / `predict_inter` (`src/in
 `:440`), with `reference` (`:596`), as a free function over `&FrameState`, the block position
 and size, one reference and its MV (warp is decided per reference, so compound calls it twice
 and then `mc::compound`), the filter and a scratch, called by `TileDecoder` and later by the
-encoder; masks, OBMC, warp and the sub-8x8 chroma rule stay in the decoder's path. No behaviour change. The frame CDF
-setup that the encoder repeats (`src/enc/api.rs:519-520`) stays as it is until step 10 needs it.
+encoder; masks, OBMC, warp and the sub-8x8 chroma rule stay in the decoder's path. No behaviour
+change. The frame CDF setup that the encoder repeats (`src/enc/api.rs:519-520`) stays as it is
+until step 10 needs it.
 Files: `src/intrabc.rs`, `src/mc.rs`.
 Tests: unchanged; one unit test that calls the free function on a hand-built two-frame state
 and compares with the decoder's output on the same block.
