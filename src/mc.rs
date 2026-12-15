@@ -1,7 +1,8 @@
 //! Translational motion compensation: spec 7.11.3.2 rounding variables, 7.11.3.3 motion vector
 //! scaling, 7.11.3.4 block inter prediction, the compound average and distance steps of
-//! 7.11.3.1 and 7.11.3.15 distance weights. The inter prediction of a block (`src/intrabc.rs`)
-//! calls them, for intra block copy as for the blocks of an inter frame.
+//! 7.11.3.1, 7.11.3.11 wedge mask, 7.11.3.12 difference weight mask, 7.11.3.13 intra mode
+//! variant mask, 7.11.3.14 mask blend and 7.11.3.15 distance weights. The inter prediction of a
+//! block (`src/intrabc.rs`) calls them, for intra block copy as for the blocks of an inter frame.
 //!
 //! Free functions on plain arguments (planes, strides, sizes, MV, filter, rounding), so an
 //! encoder can call them too. The block's position in the frame, which the scaling takes, and the
@@ -10,12 +11,16 @@
 //! per-sample stepping with `xStep` / `yStep`, which covers unscaled and scaled references.
 
 use crate::consts::{
-    BILINEAR, EIGHTTAP, EIGHTTAP_SHARP, EIGHTTAP_SMOOTH, FILTER_BITS, MAX_FRAME_DISTANCE,
+    BILINEAR, BLOCK_8X8, BLOCK_SIZES, EIGHTTAP, EIGHTTAP_SHARP, EIGHTTAP_SMOOTH, FILTER_BITS,
+    II_H_PRED, II_SMOOTH_PRED, II_V_PRED, II_WEIGHTS_1D, MASK_MASTER_SIZE, MAX_FRAME_DISTANCE,
     MAX_SB_SIZE, QUANT_DIST_LOOKUP, QUANT_DIST_WEIGHT, REF_SCALE_SHIFT, SCALE_SUBPEL_BITS,
-    SUBPEL_BITS, SUBPEL_FILTERS, SUBPEL_MASK,
+    SUBPEL_BITS, SUBPEL_FILTERS, SUBPEL_MASK, WEDGE_CODEBOOK, WEDGE_HORIZONTAL,
+    WEDGE_MASTER_OBLIQUE_EVEN, WEDGE_MASTER_OBLIQUE_ODD, WEDGE_MASTER_VERTICAL, WEDGE_OBLIQUE27,
+    WEDGE_OBLIQUE63, WEDGE_OBLIQUE117, WEDGE_OBLIQUE153, WEDGE_TYPES, WEDGE_VERTICAL,
 };
 use crate::mvpred::round2_signed;
 use crate::predict::round2;
+use crate::tables::{BLOCK_HEIGHT, BLOCK_WIDTH, WEDGE_BITS};
 
 /// The largest `xStep` / `yStep`: a reference twice the size of the frame (the scale limits of
 /// 7.11.3.3) gives `2 << SCALE_SUBPEL_BITS`.
@@ -29,8 +34,9 @@ pub(crate) const INTERMEDIATE_LEN: usize = (2 * (MAX_SB_SIZE - 1) + 8) * MAX_SB_
 pub(crate) const PRED_LEN: usize = MAX_SB_SIZE * MAX_SB_SIZE;
 
 /// The prediction scratch of a tile decoder: two predictions (one per reference of a compound
-/// block), then the `tmp` of [`block_inter_prediction`].
-pub(crate) const SCRATCH_LEN: usize = 2 * PRED_LEN + INTERMEDIATE_LEN;
+/// block), the `Mask` of 7.11.3.11 to 7.11.3.13 (kept from the luma plane to the chroma planes),
+/// then the `tmp` of [`block_inter_prediction`].
+pub(crate) const SCRATCH_LEN: usize = 3 * PRED_LEN + INTERMEDIATE_LEN;
 
 /// The rounding variables of 7.11.3.2.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -257,9 +263,250 @@ pub(crate) fn distance_weights(dist: [i32; 2]) -> [i32; 2] {
     [QUANT_DIST_LOOKUP[i][order], QUANT_DIST_LOOKUP[i][1 - order]]
 }
 
+/// The samples of one mask of each block size with `Wedge_Bits` above 0 (8x8, 8x16, 16x8,
+/// 16x16, 16x32, 32x16, 32x32, 8x32 and 32x8), added up.
+const WEDGE_AREA: usize = 3136;
+
+/// `WedgeMasks` (spec 7.11.3.11) of every block size with wedges: from `offset[ bsize ]`, the
+/// `2 * WEDGE_TYPES` masks of `Block_Width[ bsize ] * Block_Height[ bsize ]` weights (row stride
+/// the width), by `wedge_sign`, then `wedge_index`.
+struct WedgeMasks {
+    offset: [usize; BLOCK_SIZES],
+    masks: [u8; 2 * WEDGE_TYPES * WEDGE_AREA],
+}
+
+/// `Clip3( 0, MASK_MASTER_SIZE - 1, v )` as an index.
+const fn master_clip(v: i32) -> usize {
+    match v {
+        v if v < 0 => 0,
+        v if v >= MASK_MASTER_SIZE as i32 => MASK_MASTER_SIZE - 1,
+        v => v as usize,
+    }
+}
+
+/// The table of `initialise_wedge_mask_table( )` (spec 7.11.3.11), 100352 bytes, built by const
+/// evaluation (under 100 thousand steps): no allocation, no setup at run time and no copy per
+/// decoder, which a table built and charged per `Decoder` would need.
+static WEDGE_MASKS: WedgeMasks = {
+    const N: usize = MASK_MASTER_SIZE;
+    let mut master = [[[0u8; N]; N]; 6];
+    let mut j = 0;
+    while j < N {
+        let mut shift = N as i32 / 4;
+        let mut i = 0;
+        while i < N {
+            let x = master_clip(j as i32 - shift);
+            master[WEDGE_OBLIQUE63][i][j] = WEDGE_MASTER_OBLIQUE_EVEN[x];
+            shift -= 1;
+            let x = master_clip(j as i32 - shift);
+            master[WEDGE_OBLIQUE63][i + 1][j] = WEDGE_MASTER_OBLIQUE_ODD[x];
+            master[WEDGE_VERTICAL][i][j] = WEDGE_MASTER_VERTICAL[j];
+            master[WEDGE_VERTICAL][i + 1][j] = WEDGE_MASTER_VERTICAL[j];
+            i += 2;
+        }
+        j += 1;
+    }
+    let mut i = 0;
+    while i < N {
+        let mut j = 0;
+        while j < N {
+            let msk = master[WEDGE_OBLIQUE63][i][j];
+            master[WEDGE_OBLIQUE27][j][i] = msk;
+            master[WEDGE_OBLIQUE117][i][N - 1 - j] = 64 - msk;
+            master[WEDGE_OBLIQUE153][N - 1 - j][i] = 64 - msk;
+            master[WEDGE_HORIZONTAL][j][i] = master[WEDGE_VERTICAL][i][j];
+            j += 1;
+        }
+        i += 1;
+    }
+    let mut t = WedgeMasks {
+        offset: [0; BLOCK_SIZES],
+        masks: [0; 2 * WEDGE_TYPES * WEDGE_AREA],
+    };
+    let mut start = 0;
+    let mut bsize = BLOCK_8X8;
+    while bsize < BLOCK_SIZES {
+        let (w, h) = (BLOCK_WIDTH[bsize], BLOCK_HEIGHT[bsize]);
+        if WEDGE_BITS[bsize] > 0 {
+            t.offset[bsize] = start;
+            // block_shape( bsize ).
+            let shape = match (h > w, h < w) {
+                (true, _) => 0,
+                (_, true) => 1,
+                _ => 2,
+            };
+            let mut wedge = 0;
+            while wedge < WEDGE_TYPES {
+                let [dir, x8, y8] = WEDGE_CODEBOOK[shape][wedge];
+                let xoff = N / 2 - ((x8 * w) >> 3);
+                let yoff = N / 2 - ((y8 * h) >> 3);
+                let m = &master[dir];
+                let mut sum = 0;
+                let mut i = 0;
+                while i < w {
+                    sum += m[yoff][xoff + i] as usize;
+                    i += 1;
+                }
+                let mut i = 1;
+                while i < h {
+                    sum += m[yoff + i][xoff] as usize;
+                    i += 1;
+                }
+                let avg = (sum + (w + h - 1) / 2) / (w + h - 1);
+                // WedgeMasks[ bsize ][ flipSign ] is the master window, the other sign 64 minus
+                // it; flip is flipSign in masks.
+                let flip = if avg < 32 { WEDGE_TYPES } else { 0 };
+                let same = start + (flip + wedge) * w * h;
+                let other = start + (WEDGE_TYPES - flip + wedge) * w * h;
+                let mut i = 0;
+                while i < h {
+                    let mut j = 0;
+                    while j < w {
+                        let v = m[yoff + i][xoff + j];
+                        t.masks[same + i * w + j] = v;
+                        t.masks[other + i * w + j] = 64 - v;
+                        j += 1;
+                    }
+                    i += 1;
+                }
+                wedge += 1;
+            }
+            start += 2 * WEDGE_TYPES * w * h;
+        }
+        bsize += 1;
+    }
+    t
+};
+
+/// `WedgeMasks[ bsize ][ sign ][ index ]` (spec 7.11.3.11, the wedge mask process): the
+/// `Block_Width[ bsize ] * Block_Height[ bsize ]` weights, row stride the width; `None` for a block
+/// size without wedges (`Wedge_Bits` 0) or an index outside the codebook.
+pub(crate) fn wedge_mask(bsize: usize, sign: bool, index: usize) -> Option<&'static [u8]> {
+    if *WEDGE_BITS.get(bsize)? == 0 || index >= WEDGE_TYPES {
+        return None;
+    }
+    let n = BLOCK_WIDTH[bsize] * BLOCK_HEIGHT[bsize];
+    let start = WEDGE_MASKS.offset[bsize] + (usize::from(sign) * WEDGE_TYPES + index) * n;
+    WEDGE_MASKS.masks.get(start..start + n)
+}
+
+/// Spec 7.11.3.12 difference weight mask process: `mask[ i ]` from the predictions `p0[ i ]` and
+/// `p1[ i ]` of a compound block (any layout, the same for the three), with its `mask_type`, the
+/// `BitDepth` and the compound `InterPostRound`.
+pub(crate) fn diffwtd_mask(
+    p0: &[i32],
+    p1: &[i32],
+    mask_type: bool,
+    bit_depth: u32,
+    post_round: u32,
+    mask: &mut [i32],
+) {
+    let shift = bit_depth.saturating_sub(8) + post_round;
+    for ((m, &a), &b) in mask.iter_mut().zip(p0).zip(p1) {
+        let diff = round2((a - b).abs(), shift);
+        let v = (38 + diff / 16).clamp(0, 64);
+        *m = if mask_type { 64 - v } else { v };
+    }
+}
+
+/// Spec 7.11.3.13 intra mode variant mask process: the `w x h` mask (row stride `w`) of an
+/// inter-intra block with `interintra_mode` equal to `mode`, without a wedge.
+pub(crate) fn ii_mask(mode: usize, (w, h): (usize, usize), mask: &mut [i32]) {
+    if w == 0 || h == 0 {
+        return;
+    }
+    // sizeScale: an i or j below Max( h, w ) times it is below MAX_SB_SIZE, so the min only
+    // keeps a larger block in the table.
+    let size_scale = MAX_SB_SIZE / w.max(h);
+    let weight = |k: usize| i32::from(II_WEIGHTS_1D[(k * size_scale).min(MAX_SB_SIZE - 1)]);
+    for (i, row) in mask.chunks_exact_mut(w).take(h).enumerate() {
+        for (j, m) in row.iter_mut().enumerate() {
+            *m = match mode {
+                II_V_PRED => weight(i),
+                II_H_PRED => weight(j),
+                II_SMOOTH_PRED => weight(i.min(j)),
+                _ => 32,
+            };
+        }
+    }
+}
+
+/// The `Mask` of a block as 7.11.3.14 reads it: the weights `m` (row stride `stride`) are at the
+/// resolution of the plane predicted when `sub` is `(0, 0)` (the luma plane, or the mask of an
+/// inter-intra block without a wedge), else at the luma resolution of a plane subsampled by
+/// `sub` (`subX`, `subY`).
+pub(crate) struct Mask<'a> {
+    pub m: &'a [i32],
+    pub stride: usize,
+    pub sub: (usize, usize),
+}
+
+impl Mask<'_> {
+    /// The weight of the sample (`x`, `y`) of the plane block, 0 outside `m`.
+    fn weight(&self, (x, y): (usize, usize)) -> i32 {
+        let at = |r: usize, c: usize| self.m.get(r * self.stride + c).copied().unwrap_or(0);
+        match self.sub {
+            (0, 0) => at(y, x),
+            (_, 0) => round2(at(y, 2 * x) + at(y, 2 * x + 1), 1),
+            _ => {
+                let (r, c) = (2 * y, 2 * x);
+                round2(at(r, c) + at(r, c + 1) + at(r + 1, c) + at(r + 1, c + 1), 2)
+            }
+        }
+    }
+}
+
+/// Spec 7.11.3.14 mask blend process of a compound block before the final `Clip1`: `p0` becomes
+/// `Round2( m * p0 + (64 - m) * p1, 6 + InterPostRound )` over the prediction of width `w` (row
+/// stride `w`, as long as `p0`). [`put_pred`] then writes it.
+pub(crate) fn mask_blend(p0: &mut [i32], p1: &[i32], mask: &Mask, w: usize, post_round: u32) {
+    if w == 0 {
+        return;
+    }
+    for (i, (r0, r1)) in p0.chunks_exact_mut(w).zip(p1.chunks_exact(w)).enumerate() {
+        for (j, (a, &b)) in r0.iter_mut().zip(r1).enumerate() {
+            let m = mask.weight((j, i));
+            *a = round2(m * *a + (64 - m) * b, 6 + post_round);
+        }
+    }
+}
+
+/// Spec 7.11.3.14 mask blend process of an inter-intra block: the `w x h` block at `(x, y)` of the
+/// plane `dst` (row `stride`), which holds the intra prediction `pred1`, becomes
+/// `Round2( m * pred1 + (64 - m) * pred0, 6 )` with `pred0` equal to `Clip1( pred )`, `pred` the
+/// inter prediction (row stride `w`). The spec's `Round2( pred, InterPostRound )` is `pred`: a
+/// single prediction has `InterPostRound` 0 at every bit depth (7.11.3.2). Nothing is written when
+/// the block does not fit.
+pub(crate) fn mask_blend_intra(
+    dst: &mut [u16],
+    stride: usize,
+    (x, y): (usize, usize),
+    (w, h): (usize, usize),
+    pred: &[i32],
+    mask: &Mask,
+    bit_depth: u32,
+) {
+    if w == 0
+        || x.saturating_add(w) > stride
+        || pred.len() < w.saturating_mul(h)
+        || y.saturating_add(h) > dst.len() / stride
+    {
+        return;
+    }
+    let max = (1i32 << bit_depth) - 1;
+    for (i, src) in pred.chunks_exact(w).take(h).enumerate() {
+        let row = &mut dst[(y + i) * stride + x..][..w];
+        for (j, (d, &p)) in row.iter_mut().zip(src).enumerate() {
+            let m = mask.weight((j, i));
+            *d = round2(m * i32::from(*d) + (64 - m) * p.clamp(0, max), 6) as u16;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::consts::{BLOCK_4X4, BLOCK_8X32, BLOCK_32X8, BLOCK_32X32, BLOCK_64X64, II_DC_PRED};
 
     const UNSCALED: (u32, u32) = (64, 32);
 
@@ -594,5 +841,217 @@ mod tests {
         // Distances clip to MAX_FRAME_DISTANCE: d0 1, d1 31, no i below 3 breaks.
         assert_eq!(distance_weights([i32::MIN, 1]), [3, 13]);
         assert_eq!(QUANT_DIST_WEIGHT[3], [1, 31]);
+    }
+
+    /// The rows of `WedgeMasks[ bsize ][ sign ][ index ]`, `W` weights each.
+    fn wedge_rows<const W: usize>(bsize: usize, sign: bool, index: usize) -> Vec<[u8; W]> {
+        let m = wedge_mask(bsize, sign, index).unwrap();
+        m.as_chunks::<W>().0.to_vec()
+    }
+
+    /// A `Mask` of the weights `m`.
+    fn mask(m: &[i32], stride: usize, sub: (usize, usize)) -> Mask<'_> {
+        Mask { m, stride, sub }
+    }
+
+    #[test]
+    fn wedge_mask_spot_values() {
+        // 8x8, sign 0. Wedge 0 is WEDGE_OBLIQUE27 with flipSign 1: 64 minus the master window.
+        let want: [[u8; 8]; 8] = [
+            [64, 64, 64, 63, 63, 62, 60, 58],
+            [64, 63, 63, 62, 60, 58, 53, 46],
+            [63, 62, 60, 58, 53, 46, 37, 27],
+            [60, 58, 53, 46, 37, 27, 18, 11],
+            [53, 46, 37, 27, 18, 11, 6, 4],
+            [37, 27, 18, 11, 6, 4, 2, 1],
+            [18, 11, 6, 4, 2, 1, 1, 0],
+            [6, 4, 2, 1, 1, 0, 0, 0],
+        ];
+        assert_eq!(wedge_rows::<8>(BLOCK_8X8, false, 0), want);
+        // Wedge 10 is WEDGE_OBLIQUE153 with flipSign 0: the master window.
+        let want: [[u8; 8]; 8] = [
+            [37, 27, 18, 11, 6, 4, 2, 1],
+            [53, 46, 37, 27, 18, 11, 6, 4],
+            [60, 58, 53, 46, 37, 27, 18, 11],
+            [63, 62, 60, 58, 53, 46, 37, 27],
+            [64, 63, 63, 62, 60, 58, 53, 46],
+            [64, 64, 64, 63, 63, 62, 60, 58],
+            [64, 64, 64, 64, 64, 63, 63, 62],
+            [64, 64, 64, 64, 64, 64, 64, 63],
+        ];
+        assert_eq!(wedge_rows::<8>(BLOCK_8X8, false, 10), want);
+        // Wedge 4 (WEDGE_HORIZONTAL, yoff 2) and, sign 1, wedge 7 (WEDGE_VERTICAL): the
+        // Wedge_Master_Vertical values from 28 on, along a column and along a row.
+        let want = [57, 43, 21, 7, 2, 0, 0, 0].map(|v| [v; 8]);
+        assert_eq!(wedge_rows::<8>(BLOCK_8X8, false, 4), want);
+        let want = [[0, 0, 0, 2, 7, 21, 43, 57]; 8];
+        assert_eq!(wedge_rows::<8>(BLOCK_8X8, true, 7), want);
+        // 32x8, sign 0, wedge 12 (WEDGE_OBLIQUE63, xoff 2): rows 0 and 7.
+        let rows = wedge_rows::<32>(BLOCK_32X8, false, 12);
+        let want: [u8; 32] = [
+            0, 0, 0, 0, 0, 0, 1, 4, 11, 27, 46, 58, 62, 63, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64,
+            64, 64, 64, 64, 64, 64, 64, 64,
+        ];
+        assert_eq!(rows[0], want);
+        let want: [u8; 32] = [
+            0, 0, 1, 2, 6, 18, 37, 53, 60, 63, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64,
+            64, 64, 64, 64, 64, 64, 64, 64, 64,
+        ];
+        assert_eq!(rows[7], want);
+        // 32x32, sign 1, wedge 15 (WEDGE_OBLIQUE117, xoff 6): row 16.
+        let want: [u8; 32] = [
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 6, 18, 37, 53, 60,
+            63, 64, 64, 64, 64,
+        ];
+        assert_eq!(wedge_rows::<32>(BLOCK_32X32, true, 15)[16], want);
+        // 8x32, sign 0, wedge 8 (WEDGE_OBLIQUE27, yoff 2): rows 0, 8 and 16.
+        let rows = wedge_rows::<8>(BLOCK_8X32, false, 8);
+        assert_eq!(rows[0], [0; 8]);
+        assert_eq!(rows[8], [11, 18, 27, 37, 46, 53, 58, 60]);
+        assert_eq!(rows[16], [64; 8]);
+        // No wedges below 8x8 or above 32x32, and 16 per size.
+        assert_eq!(wedge_mask(BLOCK_4X4, false, 0), None);
+        assert_eq!(wedge_mask(BLOCK_64X64, false, 0), None);
+        assert_eq!(wedge_mask(BLOCK_8X8, true, WEDGE_TYPES), None);
+    }
+
+    #[test]
+    fn wedge_mask_signs_mirror_and_transpose() {
+        let mut area = 0;
+        for b in (0..BLOCK_SIZES).filter(|&b| WEDGE_BITS[b] > 0) {
+            let (w, h) = (BLOCK_WIDTH[b], BLOCK_HEIGHT[b]);
+            area += w * h;
+            let m = |sign: bool, k: usize| wedge_mask(b, sign, k).unwrap();
+            for k in 0..WEDGE_TYPES {
+                let (s0, s1) = (m(false, k), m(true, k));
+                // The two signs are complements.
+                assert!(s0.iter().zip(s1).all(|(x, y)| x + y == 64));
+                // flipSign makes sign 0 the side whose first row and column average 32 or more.
+                let left = s0[w..].iter().step_by(w);
+                let edge: usize = s0[..w].iter().chain(left).map(|&v| usize::from(v)).sum();
+                assert!((edge + (w + h - 1) / 2) / (w + h - 1) >= 32, "{b} {k}");
+            }
+            // WEDGE_OBLIQUE117 (wedge 2) is WEDGE_OBLIQUE63 (wedge 1) mirrored, sign swapped.
+            for (r2, r1) in m(false, 2).chunks(w).zip(m(true, 1).chunks(w)) {
+                assert!(r2.iter().eq(r1.iter().rev()), "{b}");
+            }
+            // In a square, WEDGE_OBLIQUE27 is WEDGE_OBLIQUE63 transposed, and the horizontal
+            // wedges 4 and 5 are the vertical ones 6 and 7 transposed.
+            if w == h {
+                for (a, t) in [(0, 1), (4, 6), (5, 7)] {
+                    for i in 0..h {
+                        for j in 0..w {
+                            assert_eq!(m(false, a)[i * w + j], m(false, t)[j * w + i], "{b}");
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(area, WEDGE_AREA);
+    }
+
+    #[test]
+    fn difference_weight_mask_by_bit_depth() {
+        // Round2( |p0 - p1|, BitDepth - 8 + InterPostRound ) / 16 turns 1 where the rounding
+        // reaches 16: at 248 in 8 bits (shift 4), at 992 in 10 and 12 bits (shift 6).
+        for (bd, edge) in [(8, 248), (10, 992), (12, 992)] {
+            let post = rounding(bd, true).post_round;
+            let p0 = [500 + edge - 1, 500, 500 - edge, 7];
+            let p1 = [500, 500 + edge, 500, 7];
+            let mut mask = [0; 4];
+            diffwtd_mask(&p0, &p1, false, bd, post, &mut mask);
+            assert_eq!(mask, [38, 39, 39, 38]);
+            diffwtd_mask(&p0, &p1, true, bd, post, &mut mask);
+            assert_eq!(mask, [26, 25, 25, 26]);
+        }
+        // 38 + diff / 16 clips to 64: Round2( 9600, 4 ) is 600 in 8 bits.
+        let post8 = rounding(8, true).post_round;
+        let mut mask = [0; 2];
+        diffwtd_mask(&[9600, 0], &[0, 9600], false, 8, post8, &mut mask);
+        assert_eq!(mask, [64, 64]);
+        diffwtd_mask(&[9600, 0], &[0, 9600], true, 8, post8, &mut mask);
+        assert_eq!(mask, [0, 0]);
+    }
+
+    #[test]
+    fn inter_intra_smooth_weights() {
+        // 8x8: sizeScale 16, so Ii_Weights_1d[ 16 * k ].
+        let w8 = [60, 34, 19, 11, 6, 4, 2, 1];
+        let mut m = [0; 64];
+        ii_mask(II_V_PRED, (8, 8), &mut m);
+        assert_eq!(m.as_chunks::<8>().0, w8.map(|v| [v; 8]));
+        ii_mask(II_H_PRED, (8, 8), &mut m);
+        assert_eq!(m.as_chunks::<8>().0, [w8; 8]);
+        ii_mask(II_SMOOTH_PRED, (8, 8), &mut m);
+        for (i, row) in m.as_chunks::<8>().0.iter().enumerate() {
+            for (j, &v) in row.iter().enumerate() {
+                assert_eq!(v, w8[i.min(j)]);
+            }
+        }
+        assert_eq!(&m[3 * 8..4 * 8], [60, 34, 19, 11, 11, 11, 11, 11]);
+        ii_mask(II_DC_PRED, (8, 8), &mut m);
+        assert_eq!(m, [32; 64]);
+        // 16x32: sizeScale 4, from the larger side.
+        let want = [
+            60, 52, 45, 39, 34, 30, 26, 22, 19, 17, 15, 13, 11, 10, 8, 7, 6, 6, 5, 4, 4, 3, 3, 2,
+            2, 2, 2, 1, 1, 1, 1, 1,
+        ];
+        let mut m = [0; 16 * 32];
+        ii_mask(II_V_PRED, (16, 32), &mut m);
+        for (row, v) in m.chunks(16).zip(want) {
+            assert!(row.iter().all(|&x| x == v));
+        }
+        ii_mask(II_H_PRED, (16, 32), &mut m);
+        assert!(m.chunks(16).all(|row| row == &want[..16]));
+        // The 4:2:0 chroma of an 8x8 block, 4x4: sizeScale 32.
+        let mut m = [0; 16];
+        ii_mask(II_V_PRED, (4, 4), &mut m);
+        assert_eq!(m, [60, 60, 60, 60, 19, 19, 19, 19, 6, 6, 6, 6, 2, 2, 2, 2]);
+    }
+
+    #[test]
+    fn mask_blend_compound_rounding() {
+        let post = rounding(8, true).post_round;
+        // Round2( 40 * 1600 + 24 * 3200, 6 + 4 ) = Round2( 140800, 10 ): 137.5 rounds to 138.
+        let mut p0 = [1600; 4];
+        mask_blend(&mut p0, &[3200; 4], &mask(&[40; 4], 2, (0, 0)), 2, post);
+        assert_eq!(p0, [138; 4]);
+        // A 2x2 block of 4:2:0 chroma on the 4x4 luma mask m: each weight is Round2 of the four
+        // luma weights under it, Round2( 46, 2 ) = 12, Round2( 140, 2 ) = 35,
+        // Round2( 255, 2 ) = 64 and Round2( 1, 2 ) = 0.
+        let m = [10, 11, 20, 30, 12, 13, 40, 50, 64, 64, 0, 0, 64, 63, 0, 1];
+        let mut p0 = [3200; 4];
+        mask_blend(&mut p0, &[1600; 4], &mask(&m, 4, (1, 1)), 2, post);
+        // Round2( 1600 * (m + 64), 10 ).
+        assert_eq!(p0, [119, 155, 200, 100]);
+        // Subsampled across only: Round2( 21, 1 ) = 11, Round2( 50, 1 ) = 25 on row 0,
+        // Round2( 25, 1 ) = 13 and Round2( 90, 1 ) = 45 on row 1.
+        let mut p0 = [3200; 4];
+        mask_blend(&mut p0, &[1600; 4], &mask(&m, 4, (1, 0)), 2, post);
+        assert_eq!(p0, [117, 139, 120, 170]);
+    }
+
+    #[test]
+    fn mask_blend_inter_intra_rounding() {
+        // II_DC_PRED weighs 32 everywhere. Intra 100 with inter 201, 300 and -5, whose Clip1
+        // gives 255 and 0, and 100: Round2( 32 * 100 + 32 * pred0, 6 ) with 150.5 to 151.
+        let mut ii = [0; 4];
+        ii_mask(II_DC_PRED, (2, 2), &mut ii);
+        let dc = mask(&ii, 2, (0, 0));
+        let mut dst = [100u16; 4 * 3];
+        let pred = [201, 300, -5, 100];
+        mask_blend_intra(&mut dst, 4, (1, 1), (2, 2), &pred, &dc, 8);
+        assert_eq!(&dst[4..8], [100, 151, 178, 100]);
+        assert_eq!(&dst[8..12], [100, 50, 100, 100]);
+        // A wedge inter-intra block, 10 bits, 4:2:0 chroma: the weights 12, 35, 64 and 0 of
+        // the luma mask of mask_blend_compound_rounding, intra 1000 and inter 200.
+        let m = [10, 11, 20, 30, 12, 13, 40, 50, 64, 64, 0, 0, 64, 63, 0, 1];
+        let wedge = mask(&m, 4, (1, 1));
+        let mut dst = [1000u16; 4];
+        mask_blend_intra(&mut dst, 2, (0, 0), (2, 2), &[200; 4], &wedge, 10);
+        assert_eq!(dst, [350, 638, 1000, 200]);
+        // A block that does not fit writes nothing.
+        mask_blend_intra(&mut dst, 2, (1, 0), (2, 2), &[0; 4], &wedge, 10);
+        assert_eq!(dst, [350, 638, 1000, 200]);
     }
 }

@@ -957,8 +957,8 @@ impl Decoder {
 
     /// Makes the inter frames this decoder decodes the syntax pass of this repository's oracle
     /// (docs/inter-decode.md, section 4): a block that uses an inter tool not implemented yet
-    /// (OBMC, warp, a masked compound, inter-intra) is predicted mid-grey instead of making the
-    /// frame `Error::InterFrame`, so the decode goes on to the end of the stream.
+    /// (OBMC, local or global warp) is predicted mid-grey instead of making the frame
+    /// `Error::InterFrame`, so the decode goes on to the end of the stream.
     #[cfg(feature = "unstable-inter")]
     #[doc(hidden)]
     pub fn set_syntax_pass(&mut self, on: bool) {

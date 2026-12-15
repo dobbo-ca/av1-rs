@@ -6,8 +6,8 @@
 //! interpolation filters, with the CDF selection of spec 8.3.2 from `src/ctx.rs`. The vectors
 //! are read by the `read_mv` of `src/intrabc.rs`.
 //!
-//! The prediction is in `src/intrabc.rs` (`compute_prediction( )`, translational only, step 5 of
-//! docs/inter-decode.md). Each block records the coding tools it uses in `FrameState::tools`,
+//! The prediction is in `src/intrabc.rs` (`compute_prediction( )`, without OBMC and warp, step 6
+//! of docs/inter-decode.md). Each block records the coding tools it uses in `FrameState::tools`,
 //! for the census of the syntax pass (docs/inter-decode.md, section 4); a block with a tool of a
 //! later step ([`TileDecoder::needs_later_step`]) makes the frame `InterFrame`, or in the syntax
 //! pass is set to mid-grey ([`TileDecoder::predict_mid_grey`]), as the syntax does not depend
@@ -50,8 +50,8 @@ const INTERINTRA: u16 = 1 << 6;
 const OBMC_TOOL: u16 = 1 << 7;
 const LOCAL_WARP: u16 = 1 << 8;
 const GLOBAL_WARP: u16 = 1 << 9;
-/// The tools of steps 6 and 7 of docs/inter-decode.md, which the prediction does not have yet.
-const LATER_STEPS: u16 = WEDGE | DIFFWTD | INTERINTRA | OBMC_TOOL | LOCAL_WARP | GLOBAL_WARP;
+/// The tools of step 7 of docs/inter-decode.md, which the prediction does not have yet.
+const LATER_STEPS: u16 = OBMC_TOOL | LOCAL_WARP | GLOBAL_WARP;
 
 /// `get_mode( refList )` (spec 5.11.30) of a block with `YMode` equal to `y_mode`.
 fn get_mode(y_mode: usize, ref_list: usize) -> usize {
@@ -467,8 +467,7 @@ impl TileDecoder<'_> {
         if !self.interintra {
             return false;
         }
-        // interintra_mode is only read by the prediction (step 6 of docs/inter-decode.md).
-        self.sd.read_cdf(&mut self.cdf.inter_intra_mode_cdf[ctx]);
+        self.interintra_mode = self.sd.read_cdf(&mut self.cdf.inter_intra_mode_cdf[ctx]);
         self.ref_frame[1] = INTRA_FRAME as i8;
         self.angle_delta_y = 0;
         self.angle_delta_uv = 0;
@@ -478,8 +477,10 @@ impl TileDecoder<'_> {
             .read_cdf(&mut self.cdf.wedge_inter_intra_cdf[self.mi_size])
             != 0;
         if wedge_interintra {
-            self.sd
+            self.wedge_index = self
+                .sd
                 .read_cdf(&mut self.cdf.wedge_index_cdf[self.mi_size]);
+            self.wedge_sign = false;
         }
         wedge_interintra
     }
@@ -561,12 +562,12 @@ impl TileDecoder<'_> {
             COMPOUND_AVERAGE
         };
         if self.compound_type == COMPOUND_WEDGE {
-            // wedge_index, wedge_sign and mask_type are only read by the prediction (step 6).
-            self.sd
+            self.wedge_index = self
+                .sd
                 .read_cdf(&mut self.cdf.wedge_index_cdf[self.mi_size]);
-            self.sd.read_literal(1);
+            self.wedge_sign = self.sd.read_literal(1) != 0;
         } else if self.compound_type == COMPOUND_DIFFWTD {
-            self.sd.read_literal(1);
+            self.mask_type = self.sd.read_literal(1) != 0;
         }
     }
 
@@ -611,10 +612,9 @@ impl TileDecoder<'_> {
         self.fs.tools |= self.tools(is_compound);
     }
 
-    /// True when this inter block uses a tool that the prediction does not have yet: wedge,
-    /// difference weight, inter-intra (step 6 of docs/inter-decode.md), OBMC, local or global
-    /// warp (step 7). The same [`TOOLS`] as the census, so the frames this refuses are those
-    /// that `tests/parity/inter-frames.txt` leaves out.
+    /// True when this inter block uses a tool that the prediction does not have yet: OBMC, local
+    /// or global warp (step 7 of docs/inter-decode.md). The same [`TOOLS`] as the census, so the
+    /// frames this refuses are those that `tests/parity/inter-frames.txt` leaves out of step 6.
     pub(crate) fn needs_later_step(&self) -> bool {
         let is_compound = self.ref_frame[1] > INTRA_FRAME as i8;
         (self.tools(is_compound) & LATER_STEPS) != 0

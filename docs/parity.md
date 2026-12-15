@@ -66,24 +66,25 @@ stream with an inter frame of several tiles, or says that none has one.
 
 ## Pixel pass
 
-Gate `pixel` checks the inter prediction of step 5 (docs/inter-decode.md): `av1-oracle-inter
+Gate `pixel` checks the inter prediction of step 6 (docs/inter-decode.md): `av1-oracle-inter
 --all-layers` without `--syntax`, on every stream and AVIF item of
-`tests/parity/inter-frames.txt` (16 of them have inter frames of step 5; 65 inter frames and 522
-output frames in all). There a block with a tool of a later step (OBMC, warp, a wedge or
-difference weight compound, inter-intra) stops the decode with `Error::InterFrame` (class
-`inter`), so each stream must output exactly its `step5-output` frames with no other error, and
-match on them:
+`tests/parity/inter-frames.txt` (17 of them have inter frames of step 6; 66 inter frames and 523
+output frames in all). There a block with a tool of a later step (OBMC, local or global warp)
+stops the decode with `Error::InterFrame` (class `inter`), so each stream must output exactly its
+`step6-output` frames with no other error, and match on them:
 
-- dav1d, with the same command as above (`--limit` the `step5-output` count; dav1d outputs
+- dav1d, with the same command as above (`--limit` the `step6-output` count; dav1d outputs
   every spatial layer, hence `--all-layers`);
 - aomdec and the published md5, as above, except the layered inputs (`operating_point_idc[0]` !=
   0, `svc-L2*`, the Xiph items: aomdec outputs only the top layer of a unit) and monochrome for the
   md5;
 - the same output and reports with `--threads 1` as with default threads.
 
-The floors are those totals: 16 streams with inter frames, 65 inter frames, 522 frames.
+The floors are those totals: 17 streams with inter frames, 66 inter frames, 523 frames.
 `inter-frames.txt` is copied from a CI report and never written by hand; when the syntax pass
-changes it, copy the new one from the report directory.
+changes it, copy the new one from the report directory. `summary.md` also gives the inter frames
+that steps 6 and 7 would open in the other order (the `alt6` columns: OBMC and warp before the
+masks and inter-intra), for the order rule of docs/inter-decode.md, step 5.
 
 ## Header pass
 
