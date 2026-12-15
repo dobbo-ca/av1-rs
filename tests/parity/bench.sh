@@ -367,9 +367,9 @@ if command -v av1-oracle-base >/dev/null && [ "$TH" = 1 ]; then
   mkdir -p $W/ic; : > $W/ic.tsv; : > $W/fn.tsv
   while read -r c re; do
     case $c in '' | '#'*) continue ;; esac
-    g=intra; [ "$c" = avif ] && g=avif
+    g=intra; case $c in avif | inter) g=$c ;; esac
     s=$W/ic/sel; rm -rf $s; mkdir -p $s
-    if [ "$c" = avif ]; then
+    if [ "$g" != intra ]; then
       pick $s "$re"
     else
       for p in $W/c/$c/*; do basename "$p" | grep -Eq "$re" && cp "$p" $s/; done
@@ -409,9 +409,9 @@ if command -v av1-oracle-base >/dev/null && [ "$TH" = 1 ]; then
     awk -F'\t' '
       function row(k, l) { if (N[k]) printf "| %s | %d | %.0f | %.0f | %+.3f%% |\n", l, N[k], B[k], H[k], 100 * (H[k] - B[k]) / B[k] }
       { if (!($1 in N)) O[++m] = $1; N[$1]++; B[$1] += $3; H[$1] += $4
-        g = ($1 == "avif" ? "AVIF files" : "intra streams"); N[g]++; B[g] += $3; H[g] += $4 }
-      END { for (i = 1; i <= m; i++) row(O[i], O[i]); row("intra streams", "**intra streams**"); row("AVIF files", "**AVIF files**") }' $W/ic.tsv
-    for g in intra avif; do
+        g = ($1 == "avif" ? "AVIF files" : $1 == "inter" ? "inter streams" : "intra streams"); N[g]++; B[g] += $3; H[g] += $4 }
+      END { for (i = 1; i <= m; i++) row(O[i], O[i]); row("intra streams", "**intra streams**"); row("AVIF files", "**AVIF files**"); row("inter streams", "**inter streams**") }' $W/ic.tsv
+    for g in intra avif inter; do
       echo
       echo "Self instructions per function, $g, the 25 largest changes (base, this, change in % of the base total):"
       echo
