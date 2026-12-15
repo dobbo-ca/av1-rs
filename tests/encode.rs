@@ -1335,7 +1335,11 @@ mod video {
         check(&units, &[true, false, false], "shift");
         let key = units[0].0.obus.len();
         for (u, _) in &units[1..] {
-            assert!(u.obus.len() < key * 3 / 4, "{} bytes, key {key}", u.obus.len());
+            assert!(
+                u.obus.len() < key * 3 / 4,
+                "{} bytes, key {key}",
+                u.obus.len()
+            );
         }
     }
 }

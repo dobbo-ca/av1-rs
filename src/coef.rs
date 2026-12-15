@@ -559,6 +559,9 @@ impl TileDecoder<'_> {
     }
 
     /// The [`ReconParams`] of a transform block (see [`recon_params`]).
+    /// Inlined into `coeffs` and `transform_block`: without the hint, other changes in the crate
+    /// moved it out of them (+0.2% instructions on the intra streams, docs/benchmarks.md).
+    #[inline]
     fn recon_params(&self, plane: usize, tx_sz: usize, plane_tx_type: usize) -> ReconParams {
         recon_params::<false>(
             self.fh,
