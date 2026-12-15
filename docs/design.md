@@ -147,7 +147,11 @@ decoder. `decode_avif` parses the file with `isobmff::Limits` taken from ours (`
 `max_threads`, `max_pixels`) and decodes the primary image and its alpha image the same way. A
 coded `av01` item is one Section 5 temporal unit, the `av1C` configOBUs followed by the item
 data, decoded by a fresh `Decoder`; the last output frame is the image (`Options::operating_point`
-picks the layer of a layered item). A grid decodes its tiles on up to `max_threads` threads and pastes each
+picks the layer of a layered item). The layer properties are read as libavif reads them: `a1op`
+gives the operating point of the item's decoder, an `lsel` other than 0xFFFF turns
+`all_layers` on and its layer's first frame is the image (`Error::Invalid` when the temporal unit
+has no frame of that layer), and `a1lx` is not used (the whole item is decoded, with no
+progressive output). A grid decodes its tiles on up to `max_threads` threads and pastes each
 into the output at `col * tile_w`, `row * tile_h` (chroma positions scaled by the subsampling),
 clipped to the grid width and height; the tiles must agree on size, bit depth and subsampling,
 and the output cannot be larger than `columns * tile_w` x `rows * tile_h`. An identity image is

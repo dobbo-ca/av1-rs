@@ -9,7 +9,7 @@ use crate::ledger::{Held, Ledger};
 use crate::parallel::run_each;
 use crate::{Decoder, Error, Format, Frame, Limits, Options, Plane, PlaneData};
 use isobmff::{
-    Av1c, Chroma, Codec, CodecConfig, Grid, Heif, Image, ImageKind, PlaneSamples, Transform,
+    Av1c, Chroma, Codec, CodecConfig, Grid, Heif, Image, ImageKind, Layer, PlaneSamples, Transform,
 };
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -382,9 +382,10 @@ fn decode_image(ctx: &Ctx<'_>, image: &Image, nested: bool) -> Result<Frame, Err
 }
 
 /// One coded AV1 item: configOBUs + item data, decoded by a fresh decoder; the last output
-/// frame is the image.
+/// frame is the image (or the frame of the layer `lsel` selects, see [`item_options`]).
 fn decode_coded(ctx: &Ctx<'_>, image: &Image) -> Result<Frame, Error> {
-    let decoder = Decoder::with_ledger(ctx.options.clone(), *ctx.limits, Arc::clone(&ctx.ledger));
+    let options = item_options(ctx.options, image.layer);
+    let decoder = Decoder::with_ledger(options, *ctx.limits, Arc::clone(&ctx.ledger));
     // The frame stays booked for the rest of the call (the alpha item decodes while it is held).
     decode_item(ctx, image, decoder)
 }
@@ -402,7 +403,7 @@ fn decode_item(ctx: &Ctx<'_>, image: &Image, mut decoder: Decoder) -> Result<Fra
     };
     let (unit, _held) = temporal_unit(ctx, image.id, av1c)?;
     let (mut frames, booked) = decoder.decode_unit_booked(&unit, Format::Section5, ctx.cancel)?;
-    let frame = frames.pop();
+    let frame = pick(&mut frames, image.layer);
     drop(frames);
     let Some(frame) = frame else {
         ctx.ledger.release(booked);
@@ -410,6 +411,38 @@ fn decode_item(ctx: &Ctx<'_>, image: &Image, mut decoder: Decoder) -> Result<Fra
     };
     rebook(&ctx.ledger, booked, held_bytes(&frame))?;
     Ok(frame)
+}
+
+/// The spatial layer an `lsel` selects; `layer_id` 0xFFFF (or no `lsel`) selects none.
+fn selected_layer(layer: Option<Layer>) -> Option<u16> {
+    layer?.layer_id.filter(|&l| l != 0xFFFF)
+}
+
+/// The decoder options of a coded item, as libavif sets them (`read.c` of v1.4.2): `a1op` gives
+/// the operating point, and an `lsel` that selects a layer turns `all_layers` on so that the
+/// frame of that layer is output ([`pick`]). An item without these properties decodes with
+/// `options` as given.
+fn item_options(options: &Options, layer: Option<Layer>) -> Options {
+    let mut o = options.clone();
+    if let Some(op) = layer.and_then(|l| l.op_index) {
+        o.operating_point = usize::from(op);
+    }
+    if selected_layer(layer).is_some() {
+        o.all_layers = true;
+    }
+    o
+}
+
+/// The image of an item from the frames its temporal unit output: the first frame of the layer
+/// `lsel` selects (as libavif skips the other layers), else the last frame.
+fn pick(frames: &mut Vec<Frame>, layer: Option<Layer>) -> Option<Frame> {
+    match selected_layer(layer) {
+        Some(id) => {
+            let i = frames.iter().position(|f| u16::from(f.spatial_id) == id)?;
+            Some(frames.swap_remove(i))
+        }
+        None => frames.pop(),
+    }
 }
 
 /// The Section 5 stream of one item: the `av1C` configOBUs, then the item data.
@@ -480,7 +513,8 @@ fn decode_grid(ctx: &Ctx<'_>, grid: &Grid) -> Result<Frame, Error> {
             .ok_or(Error::Invalid("avif grid tile count"))?;
         let tile = ctx.heif.image(*id).map_err(container)?;
         let _list = ctx.book_image(&tile)?;
-        let decoder = Decoder::with_ledger(ctx.options.clone(), inner, Arc::clone(&ctx.ledger));
+        let options = item_options(ctx.options, tile.layer);
+        let decoder = Decoder::with_ledger(options, inner, Arc::clone(&ctx.ledger));
         let frame = decode_item(ctx, &tile, decoder)?;
         // Each tile gets its own transforms before it is pasted at its new size.
         let frame = ctx.transformed_booked(&tile.transforms, frame)?;
@@ -1043,5 +1077,49 @@ mod tests {
             transform(&ON, &Limits::default(), true, &rot),
             Err(Error::Cancelled)
         ));
+    }
+
+    #[test]
+    fn a1op_and_lsel_set_the_decoder_options() {
+        let o = Options::default();
+        let plain = item_options(&o, None);
+        assert_eq!((plain.operating_point, plain.all_layers), (0, false));
+        // quebec_3layer_op2.avif: `a1op` 2, `lsel` 0xFFFF.
+        let op2 = Layer {
+            layer_id: Some(0xFFFF),
+            op_index: Some(2),
+            sizes: None,
+        };
+        let r = item_options(&o, Some(op2));
+        assert_eq!((r.operating_point, r.all_layers), (2, false));
+        let lsel1 = Layer {
+            layer_id: Some(1),
+            ..Layer::default()
+        };
+        let r = item_options(&o, Some(lsel1));
+        assert_eq!((r.operating_point, r.all_layers), (0, true));
+    }
+
+    #[test]
+    fn lsel_picks_its_layer_else_the_last_frame() {
+        let layered = || -> Vec<Frame> {
+            (0..3u8)
+                .map(|s| Frame {
+                    spatial_id: s,
+                    ..frame(2, 2, s, 0)
+                })
+                .collect()
+        };
+        let lsel = |id| {
+            Some(Layer {
+                layer_id: Some(id),
+                ..Layer::default()
+            })
+        };
+        let spatial = |f: Option<Frame>| f.map(|f| f.spatial_id);
+        assert_eq!(spatial(pick(&mut layered(), None)), Some(2));
+        assert_eq!(spatial(pick(&mut layered(), lsel(0xFFFF))), Some(2));
+        assert_eq!(spatial(pick(&mut layered(), lsel(1))), Some(1));
+        assert_eq!(spatial(pick(&mut layered(), lsel(3))), None);
     }
 }

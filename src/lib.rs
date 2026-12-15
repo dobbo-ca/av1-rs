@@ -160,6 +160,8 @@ pub enum Format {
 pub struct Options {
     /// The operating point to decode (default 0), clamped to the sequence header's
     /// `operating_points_cnt_minus_1`. It selects which spatial and temporal layers are decoded.
+    /// An AVIF item with an `a1op` property decodes the operating point `a1op` gives, and one
+    /// whose `lsel` selects a layer outputs that layer ([`decode_avif`]).
     pub operating_point: usize,
     /// Output every shown frame of every layer (default `false`: only the highest spatial layer
     /// frame of each temporal unit when the stream uses layers).

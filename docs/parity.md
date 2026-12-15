@@ -55,6 +55,11 @@ and, for the libaom vectors, the published md5. A layered
 name whose `operating_point_idc[0]` is 0 would output every shown frame by default; it is
 compared with dav1d only (risk 5 of docs/inter-decode.md).
 
+The extracted items are decoded at operating point 0. The AVIF files are decoded as libavif
+decodes them: `quebec_3layer_op2.avif` has `a1op` 2 (and `lsel` 0xFFFF), so its file is decoded
+at operating point 2, the highest spatial layer of that point, and compared with avifdec; its
+`.item1.obu` (operating point 0) is compared with dav1d and aomdec.
+
 ## Tile exit report
 
 The exit process of the symbol decoder (spec 8.2.4) requires a trailing one bit and zero padding
@@ -111,7 +116,7 @@ no Matroska input; dav1d-test-data has the same streams as IVF).
 
 Last green run on `main`: ci run 45722022366 (b023b55, 2026-11-25, GitHub-hosted runners). `parity` (x86_64) and `parity-arm64` (aarch64, natively, the full gate) each: 679 inputs, 604 frames; 289 streams and 238 AVIF items bit-exact against dav1d, 518 inputs against aomdec, 236 libaom vectors against the published md5, 133 AVIF files against avifdec and 134 against avifdec-new; every gate green, `--threads 1` equal to the default threads.
 
-Since step 7b of docs/inter-decode.md (inter frames on by default) every profile 0 stream and item decodes whole: the frame floor is 2033 (the frame counts of `stream-counts.txt`), and the layered inputs are compared as "Layered streams" says. The AVIF file floors (133 against avifdec, 134 against avifdec-new) are those of the intra-only run; the Xiph files, which stopped at their first inter frame before, now decode, so raise them from the first green run.
+Since step 7b of docs/inter-decode.md (inter frames on by default) every profile 0 stream and item decodes whole: the frame floor is 2033 (the frame counts of `stream-counts.txt`), and the layered inputs are compared as "Layered streams" says. The AVIF file floors (133 against avifdec, 134 against avifdec-new) are those of the intra-only run; the Xiph files, which stopped at their first inter frame before, now decode (`quebec_3layer_op2` at the operating point of its `a1op`), so raise them from the first green run.
 
 The `parity` job on `main` gates: 289 streams (240 libaom + 49 dav1d-test-data) against dav1d, and against aomdec and the published md5 where those apply, and 151 AVIF files against avifdec and avifdec-new (a file an avifdec cannot decode must be listed in `tests/parity/avifdec-known-failures.txt` or `tests/parity/avifdec-new-known-failures.txt`, and a listed file that decodes fails the gate as a stale entry) plus every coded item against dav1d and aomdec. The `tiers` gate decodes every input again with `AV1_SIMD=scalar` and `AV1_SIMD=avx2` (on aarch64 `AV1_SIMD=scalar` only) and compares the output with the best tier byte for byte. On x86_64 the best tier is AVX-512 only when the hosted runner has it, else AVX2, so a run on a runner without AVX-512 gates no AVX-512 kernel (the job then has a "No AVX-512" warning; docs/safety.md). `run.sh` fails the job if fewer than 289 streams or 151 AVIF files are present, or if fewer than 289 streams, 238 extracted AVIF items, 2033 frames, 133 AVIF files against avifdec or 134 against avifdec-new were actually compared (items are counted apart from streams). The exact counts of compared frames, streams and files are the first lines of the job `summary.md`; the known differences are listed below. Pin the floors in `run.sh` from the latest green run.
 
