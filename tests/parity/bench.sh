@@ -197,19 +197,37 @@ table() {
   echo "| all | | | $sd | $sa | $sr | $sv | $(ratio $sr $sd) | $(ratio $sv $sd) | $(ratio $sr $sa) |"
 }
 
+permille() { num "$1" && num "$2" && [ "$2" -gt 0 ] && { x=$(($1 * 1000 / $2)); echo "$((x / 10)).$((x % 10))%"; } || echo "-"; }
+# ivfcut <file> <frames>: keeps the IVF file header (its length at bytes 6-7, at least 32, as
+# examples/oracle.rs reads it) and the first <frames> frames (a 12 byte header whose first 4
+# bytes are the little-endian size, then the data). od reads in host order: both hosts are
+# little-endian.
+ivfcut() {
+  o=$(od -An -tu2 -j6 -N2 "$1" | tr -d ' '); [ "$o" -ge 32 ] || o=32
+  i=0
+  while [ $i -lt "$2" ]; do o=$((o + 12 + $(od -An -tu4 -j$o -N4 "$1" | tr -d ' '))); i=$((i + 1)); done
+  head -c $o "$1" > "$1.cut" && mv "$1.cut" "$1"
+}
 # ab <threads>: the default build of the base commit (av1-oracle-base, bench.yml input `base`)
 # against this commit's, the two runs of each round one after the other, best of 7 rounds; the
-# ratio in tenths of a percent.
-permille() { num "$1" && num "$2" && [ "$2" -gt 0 ] && { x=$(($1 * 1000 / $2)); echo "$((x / 10)).$((x % 10))%"; } || echo "-"; }
+# ratio in tenths of a percent. Both decode the same frames: each IVF stream is cut to the frames
+# the base decodes (a base that stops at an inter frame), in a copy of the class in $W/ab.
 ab() {
   echo "| class | base ms | this ms | this / base |"
   echo "|---|---|---|---|"
   sb=0 st=0 vb=0 vt=0
   for c in $CLASSES; do
+    rm -rf $W/ab/$c $W/abf; mkdir -p $W/ab/$c && cp $W/c/$c/* $W/ab/$c/
+    av1-oracle-base --null --threads 1 $W/ab/$c $W/abf >/dev/null 2>&1
+    for p in $W/ab/$c/*.ivf; do
+      [ -f "$p" ] || continue
+      k=$(cat "$W/abf/$(basename "${p%.*}").frames" 2>/dev/null | wc -l)
+      [ "$k" -gt 0 ] && ivfcut "$p" "$k"
+    done
     b= t=
     for _ in 1 2 3 4 5 6 7; do
-      x=$(ms rs av1-oracle-base $1 $c); { [ -z "$b" ] || [ "$x" -lt "$b" ]; } && b=$x
-      x=$(ms rs av1-oracle $1 $c); { [ -z "$t" ] || [ "$x" -lt "$t" ]; } && t=$x
+      x=$(ms av1-oracle-base --null --threads $1 $W/ab/$c $W/o); { [ -z "$b" ] || [ "$x" -lt "$b" ]; } && b=$x
+      x=$(ms av1-oracle --null --threads $1 $W/ab/$c $W/o); { [ -z "$t" ] || [ "$x" -lt "$t" ]; } && t=$x
     done
     sb=$((sb + b)) st=$((st + t))
     case $c in avif*) vb=$((vb + b)) vt=$((vt + t)) ;; esac
@@ -337,16 +355,6 @@ icount() {
       c = $1; gsub(/,/, "", c); sub(/^ *[0-9,]+ +(\( *[0-9.]+%\) +)?/, ""); sub(/ \[[^]]*\]$/, "")
       sub(/^[^:]*:/, ""); print g "\t" v "\t" c "\t" $0 }' | sed -E 's/::h[0-9a-f]{16}$//' >> $W/ic/fn.new
   awk '/^(summary|totals):/ { n = $2 } END { if (n > 0) print n; else exit 1 }' $W/ic/cg
-}
-# ivfcut <file> <frames>: keeps the IVF file header (its length at bytes 6-7, at least 32, as
-# examples/oracle.rs reads it) and the first <frames> frames (a 12 byte header whose first 4
-# bytes are the little-endian size, then the data). od reads in host order: both hosts are
-# little-endian.
-ivfcut() {
-  o=$(od -An -tu2 -j6 -N2 "$1" | tr -d ' '); [ "$o" -ge 32 ] || o=32
-  i=0
-  while [ $i -lt "$2" ]; do o=$((o + 12 + $(od -An -tu4 -j$o -N4 "$1" | tr -d ' '))); i=$((i + 1)); done
-  head -c $o "$1" > "$1.cut" && mv "$1.cut" "$1"
 }
 # sig <out-stem>: the frame count and the error class of one oracle decode.
 sig() { echo "$(cat "$1.frames" 2>/dev/null | wc -l) $(cat "$1.err" 2>/dev/null)"; }

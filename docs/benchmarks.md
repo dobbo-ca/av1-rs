@@ -161,9 +161,9 @@ commit, one run of each after the other in each of 7 rounds, best of the 7, at t
 count, the ratio in tenths of a percent. Both builds run on the same machine minutes apart, so
 the A/B ratio is the figure for a change of a few percent, where two separate runs differ by
 more than the change. Below the class rows, `all` sums every class, `streams (all but AVIF)`
-every class but avif8 and avifhi, and `AVIF (avif8 + avifhi)` those two. The time table runs
-each build on whole streams: when the branch decodes more frames than the base (inter decoding
-switched on), its rows for those classes compare different work.
+every class but avif8 and avifhi, and `AVIF (avif8 + avifhi)` those two. Both builds decode the
+same frames: each IVF stream is first cut to the frames the base decodes, so a base that stops at
+an inter frame and a branch that decodes inter frames time the same work.
 
 The 1-thread cells also count the instructions of both builds: `valgrind --tool=callgrind`
 (bookworm's valgrind; the summary prints its version) on `av1-oracle --null --threads 1`, one
