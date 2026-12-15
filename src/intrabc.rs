@@ -429,7 +429,8 @@ impl TileDecoder<'_> {
     /// copy predicts from `CurrFrame` itself (`refIdx` -1) with the bilinear filter, the blocks of
     /// an inter frame from `FrameState::refs`. Each reference's prediction is the block warp
     /// (7.11.3.5) where `useWarp` is not 0 ([`warp_model`], `local` being the block's
-    /// `LocalWarpParams` when `LocalValid` is 1), else the block inter prediction (7.11.3.4).
+    /// `LocalWarpParams` when `LocalValid` is 1), else the translational one of
+    /// [`predict_translation`] (7.11.3.3, 7.11.3.4).
     ///
     /// The wedge and difference weight masks are made for the luma plane only and kept in the
     /// scratch for the chroma planes, which `compute_prediction( )` predicts after it.
@@ -479,7 +480,18 @@ impl TileDecoder<'_> {
         // 7.11.3.3 takes the block's position in the frame; (x, y) is in this state's planes.
         let pos_x = x + ((fs.mi_col0 * MI_SIZE) >> sub_x);
         let pos_y = y + ((fs.mi_row0 * MI_SIZE) >> sub_y);
-        let frame_size = (self.fh.frame_width, self.fh.frame_height);
+        let sub = (sub_x, sub_y);
+        let block = PlaneBlock {
+            fs,
+            fh: self.fh,
+            plane,
+            sub,
+            pos: (pos_x, pos_y),
+            size: (w, h),
+            filter,
+            round,
+            intrabc: self.use_intrabc,
+        };
         let (p0, rest) = self
             .pred_scratch
             .split_at_mut_checked(PRED_LEN)
@@ -488,28 +500,12 @@ impl TileDecoder<'_> {
         let (mask, tmp) = rest.split_at_mut_checked(PRED_LEN).ok_or(missing)?;
         let lists = refs.into_iter().zip(mvs).zip([&mut *p0, &mut *p1]);
         for ((r, mv), pred) in lists.take(1 + usize::from(is_compound)) {
-            let (src, ref_size) = if self.use_intrabc {
-                // RefUpscaledWidth[ -1 ] and RefFrameHeight[ -1 ] are the frame's size for the
-                // scaling, then MiCols * MI_SIZE and MiRows * MI_SIZE for lastX and lastY, so the
-                // prediction is not cropped to the frame size.
-                let p = fs.curr_frame.get(plane).ok_or(missing)?;
-                let last = |mi: u32, s: usize| ((mi as usize * MI_SIZE + s) >> s).saturating_sub(1);
-                let src = RefPlane {
-                    px: &p.px,
-                    stride: p.stride,
-                    last_x: last(self.fh.mi_cols, sub_x),
-                    last_y: last(self.fh.mi_rows, sub_y),
-                };
-                (src, (self.fh.upscaled_width, self.fh.frame_height))
-            } else {
-                reference(fs, r, plane).ok_or(missing)?
-            };
-            let sub = (sub_x, sub_y);
+            // An intra block copy block never warps: an intra frame has force_integer_mv.
             if let Some(params) = warp_model(self.fh, local, r, self.y_mode, (w, h)) {
+                let (src, _) = reference(fs, r, plane).ok_or(missing)?;
                 block_warp(&src, &params, (pos_x, pos_y), sub, (w, h), round, pred);
             } else {
-                let pos = mc::scale_mv((pos_x, pos_y), mv, sub, ref_size, frame_size);
-                mc::block_inter_prediction(&src, pos, (w, h), filter, round, pred, tmp);
+                predict_translation(&block, r, mv, pred, tmp)?;
             }
         }
         let n = w * h;
@@ -587,6 +583,68 @@ fn warp_model(
     } else {
         None
     }
+}
+
+/// A plane block of an inter block for [`predict_translation`], with what 7.11.3.1 takes from
+/// the block for each reference.
+pub(crate) struct PlaneBlock<'a> {
+    /// The state whose `CurrFrame` (intra block copy) or `refs` the prediction reads.
+    pub fs: &'a FrameState,
+    /// The header of the frame that `fs` codes.
+    pub fh: &'a FrameHeader,
+    /// The plane, 0 for luma.
+    pub plane: usize,
+    /// The subsampling of the plane, `(0, 0)` for luma.
+    pub sub: (usize, usize),
+    /// The block's top-left sample in the frame's plane (not in a tile's planes).
+    pub pos: (usize, usize),
+    /// `( w, h )` in samples of the plane.
+    pub size: (usize, usize),
+    /// `InterpFilters[ candRow ][ candCol ]`, `BILINEAR` for intra block copy.
+    pub filter: [u8; 2],
+    /// The rounding variables of 7.11.3.2.
+    pub round: mc::Rounding,
+    /// `use_intrabc`: the reference is `CurrFrame` itself (`refIdx` -1).
+    pub intrabc: bool,
+}
+
+/// The translational prediction of 7.11.3.1 (motion vector scaling 7.11.3.3, block inter
+/// prediction 7.11.3.4) of `b` from the reference `r` with the vector `mv`: writes the
+/// `w x h` prediction `pred` (row stride `w`), before any compound step, mask or `Clip1`. `tmp`
+/// is the `intermediate` scratch of [`mc::block_inter_prediction`]. The warp, the masks and OBMC
+/// are the decoder's (`TileDecoder::predict_inter`); an encoder calls this without them.
+///
+/// # Errors
+/// `Invalid` for a reference without the plane.
+pub(crate) fn predict_translation(
+    b: &PlaneBlock,
+    r: i8,
+    mv: [i16; 2],
+    pred: &mut [i32],
+    tmp: &mut [i32],
+) -> Result<(), Error> {
+    let missing = Error::Invalid("inter prediction without its reference or scratch");
+    let (fs, fh, plane) = (b.fs, b.fh, b.plane);
+    let (src, ref_size) = if b.intrabc {
+        // RefUpscaledWidth[ -1 ] and RefFrameHeight[ -1 ] are the frame's size for the scaling,
+        // then MiCols * MI_SIZE and MiRows * MI_SIZE for lastX and lastY, so the prediction is
+        // not cropped to the frame size.
+        let p = fs.curr_frame.get(plane).ok_or(missing)?;
+        let last = |mi: u32, s: usize| ((mi as usize * MI_SIZE + s) >> s).saturating_sub(1);
+        let src = RefPlane {
+            px: &p.px,
+            stride: p.stride,
+            last_x: last(fh.mi_cols, b.sub.0),
+            last_y: last(fh.mi_rows, b.sub.1),
+        };
+        (src, (fh.upscaled_width, fh.frame_height))
+    } else {
+        reference(fs, r, plane).ok_or(missing)?
+    };
+    let frame_size = (fh.frame_width, fh.frame_height);
+    let pos = mc::scale_mv(b.pos, mv, b.sub, ref_size, frame_size);
+    mc::block_inter_prediction(&src, pos, b.size, b.filter, b.round, pred, tmp);
+    Ok(())
 }
 
 /// Plane `plane` of the reference `r` (`LAST_FRAME` to `ALTREF_FRAME`) of the frame that `fs`
@@ -690,14 +748,12 @@ mod tests {
         }
     }
 
-    /// `compute_prediction( )` of the 16x16 block at the frame's mode info (24, 24), `LAST_FRAME`
-    /// with [`MV`], in a 128x128 inter frame of 2 x 2 tiles whose `LAST_FRAME` has a rotation
-    /// and zoom that passes the shear check. The block is decoded on the frame state (in tile
-    /// (1, 1)), or with `tile` on the state of tile (1, 1), whose origin is (16, 16). Its inter
-    /// neighbours, with vectors close to [`MV`]: 16x16 above left, above and above right, two
-    /// 8x8 on the left. Returns the predicted samples (luma, then each chroma plane, row by row)
-    /// and the `LocalWarpParams` the block found.
-    fn predict_at(tile: bool, motion_mode: usize, y_mode: usize) -> (Vec<u16>, Option<[i32; 6]>) {
+    /// A 128x128 inter frame of 2 x 2 tiles whose `LAST_FRAME` has a rotation and zoom that
+    /// passes the shear check: its header, sequence header and the frame state, or with `tile`
+    /// the state of tile (1, 1), whose origin is (16, 16). The state holds the 16x16 block at the
+    /// frame's mode info (24, 24), `LAST_FRAME` with [`MV`], and its inter neighbours, with
+    /// vectors close to [`MV`]: 16x16 above left, above and above right, two 8x8 on the left.
+    fn two_frame_state(tile: bool) -> (FrameHeader, SequenceHeader, FrameState) {
         let mut h = FrameHeader {
             frame_width: 128,
             frame_height: 128,
@@ -746,6 +802,15 @@ mod tests {
         put(&mut fs, (24, 22), BLOCK_8X8, [6, 18]);
         put(&mut fs, (26, 22), BLOCK_8X8, [12, 12]);
         put(&mut fs, (24, 24), BLOCK_16X16, MV);
+        (h, seq, fs)
+    }
+
+    /// `compute_prediction( )` of the block of [`two_frame_state`], decoded on the frame state
+    /// (in tile (1, 1)), or with `tile` on the state of tile (1, 1). Returns the predicted
+    /// samples (luma, then each chroma plane, row by row) and the `LocalWarpParams` the block
+    /// found.
+    fn predict_at(tile: bool, motion_mode: usize, y_mode: usize) -> (Vec<u16>, Option<[i32; 6]>) {
+        let (h, seq, mut fs) = two_frame_state(tile);
         let (row0, col0) = (fs.mi_row0, fs.mi_col0);
         let frame_cdf = CdfContext::new_boxed();
         let data = [0u8; 8];
@@ -788,6 +853,38 @@ mod tests {
             assert_eq!(in_frame, in_tile, "{motion_mode} {y_mode}");
             assert_ne!(in_frame.0, plain, "{motion_mode} {y_mode}");
             assert_eq!(in_frame.1.is_some(), motion_mode == LOCALWARP);
+        }
+    }
+
+    /// The translational prediction alone, with no tile decoder, gives the decoder's samples for
+    /// the block of [`two_frame_state`] (one reference, no warp, no OBMC), on the frame state and
+    /// on the state of tile (1, 1): the block's position is the frame's in both.
+    #[test]
+    fn predict_translation_gives_the_decoders_samples() {
+        for tile in [false, true] {
+            let (h, _, fs) = two_frame_state(tile);
+            let bit_depth = u32::from(fs.bit_depth);
+            let max = (1i32 << bit_depth) - 1;
+            let (mut pred, mut tmp) = (vec![0; PRED_LEN], vec![0; mc::INTERMEDIATE_LEN]);
+            let mut samples = Vec::new();
+            for plane in 0..3 {
+                let s = usize::from(plane > 0);
+                let n = 16 >> s;
+                let block = PlaneBlock {
+                    fs: &fs,
+                    fh: &h,
+                    plane,
+                    sub: (s, s),
+                    pos: (96 >> s, 96 >> s),
+                    size: (n, n),
+                    filter: [EIGHTTAP, EIGHTTAP_SHARP],
+                    round: mc::rounding(bit_depth, false),
+                    intrabc: false,
+                };
+                predict_translation(&block, LAST_FRAME as i8, MV, &mut pred, &mut tmp).unwrap();
+                samples.extend(pred[..n * n].iter().map(|&v| v.clamp(0, max) as u16));
+            }
+            assert_eq!(samples, predict_at(tile, SIMPLE, NEWMV).0, "tile {tile}");
         }
     }
 }
