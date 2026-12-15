@@ -13,6 +13,7 @@ mod filters;
 pub(crate) mod headers;
 mod inter;
 mod mode;
+mod motion;
 mod partition;
 pub(crate) mod quantize;
 pub(crate) mod rdo;

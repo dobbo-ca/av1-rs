@@ -83,8 +83,10 @@ pub(crate) struct Position {
 /// the motion vector `[ row, col ]` in 1/8 luma sample and `(sub_x, sub_y)` the subsampling of
 /// the plane (0 for luma). `ref_size` is `( RefUpscaledWidth, RefFrameHeight )` of the reference
 /// and `frame_size` is `( FrameWidth, FrameHeight )`, in luma samples. For intra block copy the
-/// caller gives the frame's own size as `ref_size`, so the scale is 1.
-pub(crate) fn scale_mv(
+/// caller gives the frame's own size as `ref_size`, so the scale is 1. `ENC` is true for the
+/// encoder's calls, so the decoder's instance is compiled as before (docs/benchmarks.md, "Speed
+/// rule for decoder changes").
+pub(crate) fn scale_mv<const ENC: bool>(
     (x, y): (usize, usize),
     mv: [i16; 2],
     (sub_x, sub_y): (usize, usize),
@@ -138,8 +140,8 @@ pub(crate) fn filter_index(filter: u8, size: usize) -> usize {
 /// least `intermediateHeight * w` long ([`INTERMEDIATE_LEN`] fits every block).
 ///
 /// Nothing is written when `w` or `h` is 0 or above 128, a step is outside `1..=2048`, `pred` or
-/// `tmp` is too short, or `last_x` / `last_y` are outside `r.px`.
-pub(crate) fn block_inter_prediction(
+/// `tmp` is too short, or `last_x` / `last_y` are outside `r.px`. `ENC` as in [`scale_mv`].
+pub(crate) fn block_inter_prediction<const ENC: bool>(
     r: &RefPlane,
     pos: Position,
     (w, h): (usize, usize),
@@ -552,7 +554,7 @@ mod tests {
         };
         let mut pred = vec![i32::MIN; size.0 * size.1];
         let mut tmp = vec![0; INTERMEDIATE_LEN];
-        block_inter_prediction(&r, pos, size, filter, round, &mut pred, &mut tmp);
+        block_inter_prediction::<false>(&r, pos, size, filter, round, &mut pred, &mut tmp);
         pred
     }
 
@@ -585,7 +587,7 @@ mod tests {
     fn scale_unscaled_luma_and_chroma() {
         // origX = 8 * 16 + 10 + 8 = 146, baseX = 138 << 14, startX = 138 * 64 + 32.
         // origY = 4 * 16 - 6 + 8 = 66, baseY = 58 << 14, startY = 58 * 64 + 32.
-        let p = scale_mv((8, 4), [-3, 5], (0, 0), UNSCALED, UNSCALED);
+        let p = scale_mv::<false>((8, 4), [-3, 5], (0, 0), UNSCALED, UNSCALED);
         let want = Position {
             start_x: 8864,
             start_y: 3744,
@@ -594,19 +596,19 @@ mod tests {
         };
         assert_eq!(p, want);
         // 4:2:0 chroma: origX = 64 + (10 >> 1) + 8 = 77, origY = 32 + (-6 >> 1) + 8 = 37.
-        let p = scale_mv((4, 2), [-3, 5], (1, 1), UNSCALED, UNSCALED);
+        let p = scale_mv::<false>((4, 2), [-3, 5], (1, 1), UNSCALED, UNSCALED);
         assert_eq!((p.start_x, p.start_y), (69 * 64 + 32, 29 * 64 + 32));
     }
 
     #[test]
     fn scale_scaled_reference() {
         // Twice the size: xScale 32768, origX 146, baseX = 146 * 32768 - (8 << 14) = 4653056.
-        let p = scale_mv((8, 0), [0, 5], (0, 0), (128, 64), UNSCALED);
+        let p = scale_mv::<false>((8, 0), [0, 5], (0, 0), (128, 64), UNSCALED);
         assert_eq!((p.start_x, p.step_x, p.step_y), (18176 + 32, 2048, 2048));
         // 5 / 3: xScale = ((5 << 14) + 1) / 3 = 27307, stepX = Round2Signed(27307, 4) = 1707.
         // origX = -80 + 8 = -72, baseX = -72 * 27307 - (8 << 14) = -2097176,
         // Round2Signed(-2097176, 8) = -8192.
-        let p = scale_mv((0, 0), [0, -40], (0, 0), (5, 3), (3, 3));
+        let p = scale_mv::<false>((0, 0), [0, -40], (0, 0), (5, 3), (3, 3));
         assert_eq!((p.start_x, p.step_x, p.step_y), (-8192 + 32, 1707, 1024));
     }
 
@@ -700,7 +702,7 @@ mod tests {
         let mut pred = [0; 8];
         let mut tmp = vec![0; INTERMEDIATE_LEN];
         let pos = at((9, 2), (0, 0));
-        block_inter_prediction(&r, pos, (4, 2), [BILINEAR; 2], r8, &mut pred, &mut tmp);
+        block_inter_prediction::<false>(&r, pos, (4, 2), [BILINEAR; 2], r8, &mut pred, &mut tmp);
         assert_eq!(pred, [59, 60, 61, 61, 59, 60, 61, 61]);
     }
 
@@ -786,7 +788,7 @@ mod tests {
         // position 72 and the write takes the tile position 8. With a reference twice the size,
         // the sample centre 72.5 maps to 145, so the top-left corner is at 144.5.
         let px = plane(256, 16, |x, _| x as u16);
-        let pos = scale_mv((72, 0), [0, 0], (0, 0), (256, 16), (128, 8));
+        let pos = scale_mv::<false>((72, 0), [0, 0], (0, 0), (256, 16), (128, 8));
         assert_eq!((pos.start_x, pos.start_y), (148000, 544));
         let pred = predict(&px, 256, pos, (4, 2), [BILINEAR; 2], rounding(10, false));
         let mut tile = vec![0u16; 64 * 4];
@@ -794,7 +796,7 @@ mod tests {
         assert_eq!(&tile[64 + 8..64 + 12], [145, 147, 149, 151]);
         assert_eq!(&tile[128 + 8..128 + 12], [145, 147, 149, 151]);
         // The tile position would give the corner at 16.5 instead.
-        let local = scale_mv((8, 0), [0, 0], (0, 0), (256, 16), (128, 8));
+        let local = scale_mv::<false>((8, 0), [0, 0], (0, 0), (256, 16), (128, 8));
         assert_eq!(local.start_x, 16 * 1024 + 512 + 32);
     }
 
@@ -811,21 +813,21 @@ mod tests {
         let mut tmp = vec![0; INTERMEDIATE_LEN];
         let (pos, round) = (at((0, 0), (0, 0)), rounding(8, false));
         // lastY outside the plane.
-        block_inter_prediction(&r, pos, (2, 2), [EIGHTTAP; 2], round, &mut pred, &mut tmp);
+        block_inter_prediction::<false>(&r, pos, (2, 2), [EIGHTTAP; 2], round, &mut pred, &mut tmp);
         assert_eq!(pred, [5; 4]);
         // intermediateHeight * w is 18.
         let r = RefPlane { last_y: 7, ..r };
         let mut few = [0; 17];
-        block_inter_prediction(&r, pos, (2, 2), [EIGHTTAP; 2], round, &mut pred, &mut few);
+        block_inter_prediction::<false>(&r, pos, (2, 2), [EIGHTTAP; 2], round, &mut pred, &mut few);
         assert_eq!(pred, [5; 4]);
         // A step above 2048.
         let far = Position {
             step_x: 4096,
             ..pos
         };
-        block_inter_prediction(&r, far, (2, 2), [EIGHTTAP; 2], round, &mut pred, &mut tmp);
+        block_inter_prediction::<false>(&r, far, (2, 2), [EIGHTTAP; 2], round, &mut pred, &mut tmp);
         assert_eq!(pred, [5; 4]);
-        block_inter_prediction(&r, pos, (2, 2), [EIGHTTAP; 2], round, &mut pred, &mut tmp);
+        block_inter_prediction::<false>(&r, pos, (2, 2), [EIGHTTAP; 2], round, &mut pred, &mut tmp);
         assert_eq!(pred, [1; 4]);
     }
 

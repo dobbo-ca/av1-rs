@@ -9,6 +9,7 @@ use super::headers::{
     FrameParams, SeqParams, TileLayout, av1c, check_seq, frame_header, level_for_rate,
     sequence_header, tile_layout,
 };
+use super::motion::{self, Luma};
 use super::rdo::lambda;
 use super::tile::TileEncoder;
 use crate::bits::BitReader;
@@ -20,7 +21,7 @@ use crate::consts::{
 };
 use crate::decoder::check_cancel;
 use crate::error::Error;
-use crate::frame::{FrameState, RefFrame};
+use crate::frame::{Charged, FrameState, RefFrame};
 use crate::header::{FrameHeader, RefState};
 use crate::ledger::Ledger;
 use crate::lf::loop_filter_frame;
@@ -406,6 +407,9 @@ pub(crate) struct FrameCtx<'a> {
     pub store: &'a [Option<Arc<RefFrame>>; NUM_REF_FRAMES],
     /// Bytes of `max_alloc` the caller holds already (a stream's buffers).
     pub preload: usize,
+    /// The luma of `LAST_FRAME` reduced by `motion::reduce4` (rows of `width.div_ceil( 4 )`
+    /// samples), which the motion search's pre-pass reads; empty for none (no pre-pass).
+    pub last_quarter: &'a [u16],
 }
 
 /// The bytes of one tile, the ledger bytes charged for them, its RD cost and its block records.
@@ -481,8 +485,49 @@ pub(crate) fn encode_frame(
         refs: &refs,
         store: &store,
         preload: 0,
+        last_quarter: &[],
     };
     encode_frame_in(img, opts, metadata, limits, cancel, hooks, &ctx)
+}
+
+/// The pre-pass of docs/inter-encoder.md 4.5 for the luma of `img` against `last4`, LAST's luma
+/// reduced by `motion::reduce4`: the vector of each 64x64 superblock of the frame in raster
+/// order (`motion::prepass`). The result is booked on `charged`, the reduced source on the
+/// ledger until the pre-pass ends.
+///
+/// # Errors
+/// `AllocLimit` / `OutOfMemory`.
+fn prepass(
+    img: &Image<'_>,
+    last4: &[u16],
+    ledger: &Arc<Ledger>,
+    charged: &mut Charged,
+) -> Result<Vec<[i16; 2]>, Error> {
+    let (w, h) = (img.width as usize, img.height as usize);
+    let (w4, h4, n4) = motion::quarter_size(w, h).ok_or(Error::AllocLimit)?;
+    let sb_cols = w.div_ceil(64);
+    let n = sb_cols
+        .checked_mul(h.div_ceil(64))
+        .ok_or(Error::AllocLimit)?;
+    let mut out = charged.vec::<[i16; 2]>(n)?;
+    let mut scratch = Charged::new(ledger);
+    let mut src4 = scratch.vec::<u16>(n4)?;
+    let src = Luma {
+        px: img.planes[0],
+        stride: img.strides[0],
+        w,
+        h,
+    };
+    motion::reduce4(src, &mut src4);
+    let s4 = Luma {
+        px: &src4,
+        stride: w4,
+        w: w4,
+        h: h4,
+    };
+    let l4 = Luma { px: last4, ..s4 };
+    motion::prepass(s4, l4, &mut out, sb_cols);
+    Ok(out)
 }
 
 /// [`encode_frame`] for a frame of a video stream: the header fields, the reference slots and
@@ -577,6 +622,14 @@ pub(crate) fn encode_frame_in(
     let mut frame_cdf = CdfContext::new_boxed();
     frame_cdf.init_non_coeff_cdfs();
     frame_cdf.init_coeff_cdfs(fh.base_q_idx);
+    // The pre-pass of the motion search, over the whole frame before the tiles, so that its
+    // vectors depend on neither the tiles nor the thread count.
+    let mut vectors_charged = Charged::new(&ledger);
+    let vectors = if inter && !inter_skip && !ctx.last_quarter.is_empty() {
+        prepass(img, ctx.last_quarter, &ledger, &mut vectors_charged)?
+    } else {
+        Vec::new()
+    };
 
     let ti = &fh.tile_info;
     let num_tiles = ti
@@ -593,6 +646,7 @@ pub(crate) fn encode_frame_in(
         te.fixed_modes = hooks.fixed_modes;
         te.fixed_partition = hooks.fixed_partition || inter_skip;
         te.speed = opts.speed;
+        te.prepass = &vectors;
         if inter {
             te.start_inter(inter_skip)?;
         }

@@ -1325,9 +1325,12 @@ mod video {
         }
     }
 
-    /// On content shifted by whole samples, an inter frame costs less than 3/4 of the key frame.
-    /// Not less: at 64x48 the strips that enter at the edges are 9% of the samples, and the 4:2:0
-    /// chroma moves 1.5 samples, which the whole-sample search leaves to the residual.
+    /// On content shifted by whole samples, an inter frame costs less than 4/5 of the key frame.
+    /// Not less: at 64x48 the strips that enter at the edges are 9% of the samples, the 4:2:0
+    /// chroma moves 1.5 samples, whose interpolated prediction leaves a residual, and the period
+    /// 17 texture has false minima for the seeded search (measured: key 540 bytes, inter 413; a
+    /// +-16 full search gave 291). An inter frame without motion costs about as much as the key
+    /// frame.
     #[test]
     fn video_inter_smaller_than_key() {
         let fmt = (64, 48, 8, Layout::Yuv420);
@@ -1336,10 +1339,91 @@ mod video {
         let key = units[0].0.obus.len();
         for (u, _) in &units[1..] {
             assert!(
-                u.obus.len() < key * 3 / 4,
+                u.obus.len() < key * 4 / 5,
                 "{} bytes, key {key}",
                 u.obus.len()
             );
+        }
+    }
+
+    /// A still picture repeated, K P P at 128x128 at the speeds with the early exits of
+    /// docs/inter-encoder.md 4.6 (`Default`, `Quick`, `Fast`) and at `Slow`: the inter frames
+    /// round trip and cost less than 1/4 of the key frame. The RD search alone also chooses
+    /// skip here, so this checks that the exits leave a valid stream, not that they fire.
+    #[test]
+    fn video_still_inter_round_trip() {
+        let fmt = (128, 128, 8, Layout::Yuv420);
+        let still: Moving = |_, p, x, y| tex(p, x, y);
+        for speed in [Speed::Default, Speed::Quick, Speed::Fast, Speed::Slow] {
+            let what = format!("still {speed:?}");
+            let units = moving(fmt, (speed, 0), still, 3);
+            check(&units, &[true, false, false], &what);
+            let key = units[0].0.obus.len();
+            for (u, _) in &units[1..] {
+                let n = u.obus.len();
+                assert!(n < key / 4, "{what}: {n} bytes, key {key}");
+            }
+        }
+    }
+
+    /// The squared error of the planes `recon` against `src`, and the number of samples.
+    fn sse(recon: &[Vec<u16>], src: &[Vec<u16>]) -> (u64, u64) {
+        let (mut e, mut n) = (0u64, 0u64);
+        for (a, b) in recon.iter().zip(src) {
+            assert_eq!(a.len(), b.len());
+            for (&x, &y) in a.iter().zip(b) {
+                let d = u64::from(x.abs_diff(y));
+                e += d * d;
+                n += 1;
+            }
+        }
+        (e, n)
+    }
+
+    /// Inter frames do not hide error behind skip: K and 7 P at `Default`, 128x96 4:2:0 at 8 and
+    /// 10 bit, of the shift, the moving block, the pan, a slide (a textured 64x48 window moving 6
+    /// across and 2 down per frame over a still texture) and a fade (a flat luma 4 brighter per
+    /// frame, flat chroma). Each inter frame is above 30 dB PSNR, and the fade's error is at most
+    /// 1 squared step per sample (8-bit units): a skip of its DC step (MSE 10.7 over the planes)
+    /// fails, where the RD decision codes the step for a few bits a block.
+    #[test]
+    fn video_inter_quality_holds() {
+        let slide: Moving = |t, p, x, y| {
+            let (bx, by) = (8 + 6 * t, 8 + 2 * t);
+            if (bx..bx + 64).contains(&x) && (by..by + 48).contains(&y) {
+                tex(p, 2 * (x - bx), 2 * (y - by))
+            } else {
+                tex(p, x, y)
+            }
+        };
+        let fade: Moving = |t, p, _, _| {
+            let step = if p == 0 { 4 * t } else { 0 };
+            (100 + p * 30 + step) as u16
+        };
+        let contents = [
+            MOVING[0],
+            MOVING[4],
+            MOVING[5],
+            ("slide", slide),
+            ("fade", fade),
+        ];
+        for bit_depth in [8, 10] {
+            let fmt = (128, 96, bit_depth, Layout::Yuv420);
+            let unit = 1u64 << (2 * (bit_depth - 8));
+            for (name, f) in contents {
+                let inter = moving(fmt, (Speed::Default, 0), f, 8);
+                for (t, (u, recon)) in inter.iter().enumerate().skip(1) {
+                    let src = moving_frame(f, t as u64, fmt);
+                    let (e, n) = sse(recon, &src);
+                    let what = format!("{name} {bit_depth}-bit frame {t}: SSE {e}, {n} samples");
+                    assert!(!u.key, "{what}");
+                    // MSE at most 255^2 / 1000 in 8-bit units.
+                    assert!(e * 1000 <= 65_025 * n * unit, "{what}");
+                    if name == "fade" {
+                        assert!(e <= n * unit, "{what}");
+                    }
+                }
+            }
         }
     }
 }

@@ -304,7 +304,7 @@ impl TileDecoder<'_> {
         let pos_x = x + ((fs.mi_col0 * MI_SIZE) >> sub_x);
         let pos_y = y + ((fs.mi_row0 * MI_SIZE) >> sub_y);
         let frame_size = (self.fh.frame_width, self.fh.frame_height);
-        let pos = mc::scale_mv((pos_x, pos_y), mv, (sub_x, sub_y), ref_size, frame_size);
+        let pos = mc::scale_mv::<false>((pos_x, pos_y), mv, (sub_x, sub_y), ref_size, frame_size);
         let bit_depth = u32::from(fs.bit_depth);
         let round = mc::rounding(bit_depth, false);
         let (p, rest) = self
@@ -313,7 +313,7 @@ impl TileDecoder<'_> {
             .ok_or(missing)?;
         let (_, rest) = rest.split_at_mut_checked(PRED_LEN).ok_or(missing)?;
         let (mask, tmp) = rest.split_at_mut_checked(PRED_LEN).ok_or(missing)?;
-        mc::block_inter_prediction(&src, pos, (w, h), filter, round, p, tmp);
+        mc::block_inter_prediction::<false>(&src, pos, (w, h), filter, round, p, tmp);
         // The mask blend of an inter-intra block is the blend of 7.11.3.10, with Clip1, given the
         // weights as a w x h mask.
         let weights = mc::obmc_mask(if left { w } else { h });
@@ -622,8 +622,8 @@ pub(crate) fn predict_translation<const ENC: bool>(
         reference(fs, r, plane).ok_or(missing)?
     };
     let frame_size = (fh.frame_width, fh.frame_height);
-    let pos = mc::scale_mv(b.pos, mv, b.sub, ref_size, frame_size);
-    mc::block_inter_prediction(&src, pos, b.size, b.filter, b.round, pred, tmp);
+    let pos = mc::scale_mv::<ENC>(b.pos, mv, b.sub, ref_size, frame_size);
+    mc::block_inter_prediction::<ENC>(&src, pos, b.size, b.filter, b.round, pred, tmp);
     Ok(())
 }
 
