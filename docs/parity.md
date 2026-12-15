@@ -41,7 +41,7 @@ after the last symbol of each tile. av1-rs does not refuse a tile that breaks it
 feature `unstable-inter` (`av1-oracle-inter`, its own target dir), which writes `<stem>.exits`:
 `tiles failed`, the tiles of the frames it decoded and how many of them failed the check. Gate
 `exits`, for every stream and AVIF item that is compared with dav1d: the frames of its syntax
-pass (`--syntax`, below) equal those of `av1-oracle` (for profile 0, the first ones:
+pass (below) equal those of `av1-oracle` (for profile 0, the first ones:
 `av1-oracle-inter` goes on through the inter frames), at least one tile was counted, and no
 tile failed. A layered input
 (`operating_point_idc[0]` != 0) is the exception to the first check: its upper layer, an inter
@@ -53,44 +53,41 @@ there is none, so the gate has no exception list. `summary.md` has the totals.
 
 ## Syntax pass
 
-`av1-oracle-inter --syntax` (`Decoder::set_syntax_pass`, hidden) decodes every frame of profile
-0: a block with a tool of a later step is predicted mid-grey instead of stopping the decode
-(docs/inter-decode.md, section 4), the other blocks are predicted as in the pixel pass. It
-writes `<stem>.census`: per decoded frame, its tiles and the
-inter tools its blocks used. Gate `syntax`, for every profile 0 stream and AVIF item of
-`tests/parity/stream-counts.txt` that is compared with dav1d: no error, as many census lines as
-coded frames, and the same output and reports with `--threads 1` as with default threads. From the
-census and the frame types of `oracle --info`, `run.sh full` writes `inter-frames.txt` in the
-report directory (format in `tests/parity/inter-frames.txt`), and `summary.md` names the first
-stream with an inter frame of several tiles, or says that none has one.
+`av1-oracle-inter --null` decodes every frame of profile 0 (every inter tool is predicted since
+step 7a of docs/inter-decode.md, so the syntax pass is a whole decode without the `.yuv`). It
+writes `<stem>.census`: per decoded frame, its tiles and the inter tools its blocks used (global
+warp only where `useWarp` is 2, with the shear check). Gate `syntax`, for every profile 0
+stream and AVIF item of `tests/parity/stream-counts.txt` that is compared with dav1d: no error,
+as many census lines as coded frames, and the same output and reports with `--threads 1` as with
+default threads. From the census and the frame types of `oracle --info`, `run.sh full` writes
+`inter-frames.txt` in the report directory (format in `tests/parity/inter-frames.txt`), and
+`summary.md` names the first stream with an inter frame of several tiles, or says that none has
+one.
 
 ## Pixel pass
 
-Gate `pixel` checks the inter prediction of step 6 (docs/inter-decode.md): `av1-oracle-inter
---all-layers` without `--syntax`, on every stream and AVIF item of
-`tests/parity/inter-frames.txt` (17 of them have inter frames of step 6; 66 inter frames and 523
-output frames in all). There a block with a tool of a later step (OBMC, local or global warp)
-stops the decode with `Error::InterFrame` (class `inter`), so each stream must output exactly its
-`step6-output` frames with no other error, and match on them:
+Gate `pixel` checks the inter prediction: `av1-oracle-inter --all-layers` on every profile 0
+stream and AVIF item of `tests/parity/stream-counts.txt`, whole. Each must decode its coded
+frames (one census line each) and output its shown frames, with no error (class `inter`
+included), and match on every frame:
 
-- dav1d, with the same command as above (`--limit` the `step6-output` count; dav1d outputs
-  every spatial layer, hence `--all-layers`);
-- aomdec and the published md5, as above, except the layered inputs (`operating_point_idc[0]` !=
-  0, `svc-L2*`, the Xiph items: aomdec outputs only the top layer of a unit) and monochrome for the
-  md5;
+- dav1d, with the same command as above but without `--limit` (dav1d outputs every spatial
+  layer, hence `--all-layers`);
+- aomdec (without `--limit`) and the published md5 (also its line count), as above, except the
+  layered inputs (`operating_point_idc[0]` != 0, `svc-L2*`, the Xiph items: aomdec outputs only
+  the top layer of a unit) and monochrome for the md5;
 - the same output and reports with `--threads 1` as with default threads.
 
-The floors are those totals: 17 streams with inter frames, 66 inter frames, 523 frames.
-`inter-frames.txt` is copied from a CI report and never written by hand; when the syntax pass
-changes it, copy the new one from the report directory. `summary.md` also gives the inter frames
-that steps 6 and 7 would open in the other order (the `alt6` columns: OBMC and warp before the
-masks and inter-intra), for the order rule of docs/inter-decode.md, step 5.
+The floors are the profile 0 totals of `stream-counts.txt`: 381 streams and items decoded whole
+and compared against dav1d, 1962 coded frames, 1887 output frames. `tests/parity/inter-frames.txt`
+(the frames that steps 5 and 6 could compare) is no longer read by a gate; `run.sh full` still
+writes its columns into the report until the feature goes (step 7b).
 
 ## Header pass
 
-`run.sh full` compares pixels, so it ends at the first inter frame of a stream. `run.sh info`, run
-after it by the same jobs, reads the headers of every stream and AVIF item to the end
-(`oracle --info`, `HeaderReader`) and checks:
+`run.sh full` compares the pixels of the default build, which end at the first inter frame of a
+stream. `run.sh info`, run after it by the same jobs, reads the headers of every stream and AVIF
+item to the end (`oracle --info`, `HeaderReader`) and checks:
 
 - no error on any input, class `inter` included (`info-err`; the `poc_*` files are left out);
 - the first shown frame has the size in the header of dav1d's y4m, and the y4m of the whole
