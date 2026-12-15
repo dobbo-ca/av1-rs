@@ -42,17 +42,20 @@ crate denies `unsafe` outside `src/simd` (docs/safety.md).
   whole-frame noise image of the spec.
 
 - **Frames of a batch** (`decoder.rs`, `Decoder::decode_temporal_units`, used by `decode` and the
-  oracle). Every frame this crate decodes is intra with `primary_ref_frame` NONE: its CDFs are the
-  defaults for `base_q_idx`, the loop filter deltas and segmentation start from the defaults (no
-  segment map or feature data is loaded from a slot), film grain parameters are always updated
-  (never loaded), and intra block copy reads only its own frame. So the pixels of a frame are a
-  function of the sequence header, its own header and its tile bytes. Only header state crosses
-  frames (`RefState`: valid flags, order hints, frame ids, the sizes `show_existing_frame` reads).
+  oracle). An intra frame has `primary_ref_frame` NONE: its CDFs are the defaults for
+  `base_q_idx`, the loop filter deltas and segmentation start from the defaults (no segment map
+  or feature data is loaded from a slot), film grain parameters are always updated (never
+  loaded), and intra block copy reads only its own frame. So the pixels of an intra frame are a
+  function of the sequence header, its own header and its tile bytes, and only header state
+  crosses intra frames (`RefState`: valid flags, order hints, frame ids, the sizes
+  `show_existing_frame` reads). An inter frame reads the slots (planes, saved CDFs, segment
+  map, MV field), so it is a barrier (below).
   The batch parses OBUs in stream order on the calling thread, runs the header half of the
   reference update right after each frame header (`queue_frame`), and queues the frame. When
   `max_threads` frames are queued (or a barrier comes, or the batch ends) `flush` decodes them:
   `W = min(max_threads, queued, free max_alloc / estimate of one frame)` frames at a time
-  (`plan`), each with `max(1, max_threads / W)` threads, so `W x threads <= max_threads`
+  (`plan`; the estimate counts its planes and the CDFs and segment map it saves), each with
+  `max(1, max_threads / W)` threads, so `W x threads <= max_threads`
   (`run_parallel`, with every frame's result kept so the frames below a failure still commit).
   Results are then committed in stream order: slots, output frame (film grain, the `u8`
   conversion), the layer selection per unit. Barriers flush first: a `show_existing_frame` (it
@@ -63,7 +66,8 @@ crate denies `unsafe` outside `src/simd` (docs/safety.md).
   taken when it was queued (`RefSnapshot`).
   The frame that fails first in stream order wins: its error is returned, the `RefState` is the
   copy taken right after its header was parsed (what a loop of `decode_temporal_unit` calls
-  leaves), the slots it refreshes are empty, and the frames after it are dropped; the frames
+  leaves), the slots it refreshes are empty and invalid (`RefValid` 0, so a later frame that
+  names one is `Invalid`), and the frames after it are dropped; the frames
   before it, those of earlier units included, are in `take_frames`. When any frame of a flush
   hits `AllocLimit` or `OutOfMemory`, the results are dropped and the flush decodes its frames
   one at a time with all the threads, which is exactly the single decode path, so a refusal is
@@ -177,7 +181,7 @@ So a tile decode can run on private storage:
   positions do not change, and an interior tile edge is a superblock edge, so `has_rows`, `has_cols`,
   `onscreen` sizes and the `max_x`/`max_y` clamps only differ where no block reaches them. The
   loop restoration arrays are the frame's (a few bytes per unit) with every unit marked unset.
-  An inter tile (feature `unstable-inter`) is not: the motion vector clamps, the global motion
+  An inter tile is not: the motion vector clamps, the global motion
   vectors, the indices into `MotionFieldMvs` and `PrevSegmentIds` and the warp positions take the
   frame position (`mi_row0 + MiRow`, `mi_col0 + MiCol`) and the frame's `MiRows` and `MiCols`
   from the frame header (docs/inter-decode.md, section 3.11). The two maps are the frame's, shared

@@ -1,8 +1,10 @@
 # av1-rs
 
-A pure-Rust AV1 **intra-only** decoder for AVIF stills and AV1 key frames, bit-exact to the AV1
-Bitstream & Decoding Process Specification. Inter frames are refused with `Error::InterFrame`
-(a `Decoder` keeps the frames before them; `av1::decode` returns only the error). No C code, no `unsafe` outside the SIMD load/store helpers and
+A pure-Rust AV1 decoder for AVIF stills and AV1 video, bit-exact to the AV1 Bitstream & Decoding
+Process Specification. Profile 0 streams (8- and 10-bit 4:2:0 and monochrome) decode whole,
+inter frames included; in a profile 1 or 2 stream an inter frame is refused with
+`Error::InterFrame` (a `Decoder` keeps the frames before it; `av1::decode` returns only the
+error). No C code, no `unsafe` outside the SIMD load/store helpers and
 dispatch fns (docs/safety.md), every allocation bounded by `Limits`.
 
 ## Quick start
@@ -61,7 +63,8 @@ one temporal unit at a time (an ISOBMFF sample or `av1C` configOBUs) and returns
 level, tier, bit depth, subsampling, color, largest frame size, and the timing info, frame id,
 superres and film grain flags), the byte ranges of its sequence header and frame OBUs, each
 frame's type, sizes, `refresh_frame_flags`, `base_q_idx`, superres denominator and tile starts
-(`FrameFacts`), and its metadata OBUs. Both read inter and switch frames, which `decode` refuses: a
+(`FrameFacts`), and its metadata OBUs. Both read inter and switch frames, which `decode` refuses
+in a profile 1 or 2 stream: a
 caller that needs intra frames only must check `frame_type` (0 and 2 are intra). An inter frame
 whose references were not read before it is `Invalid`. Unlike `decode` and `probe`,
 `HeaderReader` refuses as `Invalid`:

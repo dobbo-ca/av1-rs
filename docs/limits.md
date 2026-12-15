@@ -129,18 +129,17 @@ stops allocating after the first frames:
   refreshes are emptied before its tiles decode, as dav1d does (a frame that fails leaves them
   empty), so the planes of a frame that no slot keeps any more are free for the new one, and its
   `RefFrame` (the allocation and the inherited buffers) is reused as a whole for the new frame.
-  In the default build a frame keeps only its planes: the memory of an intra stream, its peak
-  and the point where an inter frame is refused (after its header, before any buffer of the
-  frame) are as they were before reference state was kept. The hidden feature `unstable-inter`
-  (unstable, for the inter decode work, not for users) also keeps, per decoded frame, its
-  frame-end CDFs (`size_of::<CdfContext>()`, about 16 KB) and, when segmentation is on, its
-  segment map (one byte per 4x4 block). Both are charged before the frame's tiles decode, and
-  stay charged while a slot keeps the frame. With the feature an inter frame of a profile 0
-  stream decodes (every inter tool), and one of profile 1 or 2 is refused
-  right after its header, as in the default build. The in-place reuse of the CDFs and the
-  segment map holds when frames decode one at a time: a frame of a parallel batch books new ones
-  (not in the batch estimate) while the slots keep the old. The census of the inter tools (16
-  bytes per decoded frame, its `Vec` capacity charged) stays charged until `take_census`.
+  A frame of a profile 0 sequence that is not a still picture also keeps its frame-end CDFs
+  (`size_of::<CdfContext>()`, about 16 KB), when segmentation is on its segment map (one byte
+  per 4x4 block) and, for an inter frame, its MV field (7.19). They are charged before the
+  frame's tiles decode, and stay charged while a slot keeps the frame. A still picture (an AVIF
+  item) and a profile 1 or 2 sequence keep only the planes, because no frame of theirs loads the
+  rest: an inter frame of profile 1 or 2 is refused right after its header, before any buffer of
+  the frame. The batch estimate of a frame counts its CDFs and its segment map, so the frames of
+  a parallel batch, which book new ones while the slots keep the old, are planned with them. A
+  frame that fails after its header (a tile group error, `AllocLimit`, cancel) leaves the slots
+  it refreshes invalid (`RefValid` 0), in a loop of units and in a batch: a later frame or
+  `show_existing_frame` that names one is `Invalid`.
 - **Output frames.** `Decoder::recycle(frames)` takes back returned frames: their sample buffers
   go to the pool (charged; a buffer that does not fit is dropped instead), their plane lists and
   the `Vec` itself are reused for the next frames. It cannot fail.

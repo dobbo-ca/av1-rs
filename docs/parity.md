@@ -4,8 +4,9 @@ The AV1 spec requires a bit-exact decoder. The C reference decoders run in CI on
 tools, never as crate dependencies (.github/ci/Dockerfile, stages `oracles`, `parity`):
 
 - dav1d 1.0.0 (Debian bookworm `dav1d`) on every stream: `dav1d --threads 1 --filmgrain 1
-  --limit N -o <s>.yuv`.
-- aomdec 3.6.0 (bookworm `aom-tools`) on the libaom test vectors: `aomdec --rawvideo --limit=N`.
+  -o <s>.yuv` (with `--limit N` for profile 1 and 2).
+- aomdec 3.6.0 (bookworm `aom-tools`) on the libaom test vectors: `aomdec --rawvideo` (with
+  `--limit=N` for profile 1 and 2).
 - The per-frame md5 that libaom publishes with each test vector (`<vector>.md5`, one line per
   frame; 4:2:0 only, as the md5 always covers three planes).
 - avifdec 0.11.1 (bookworm `libavif-bin`, libavif with dav1d) on the AVIF files:
@@ -15,19 +16,43 @@ tools, never as crate dependencies (.github/ci/Dockerfile, stages `oracles`, `pa
   `libdav1d-dev` (dav1d 1.0.0) as its only codec, on the same AVIF files with the same command.
   libavif 1.1.1 and later follow the `dimg` order and refuse an item used in two `dimg` boxes.
 
-`N` is the number of frames av1-rs outputs: the leading intra frames of a stream (a stream with
-inter frames stops at the first one with `Error::InterFrame`, class `inter`). Any other error on
-a corpus stream fails the gate. The gate also compares `--threads 1` with the default threads.
+Every profile 0 stream and AVIF item decodes whole, inter frames included. A profile 1 or 2
+stream stops at its first inter frame with `Error::InterFrame` (class `inter`); for those, `N`
+is the number of frames av1-rs outputs. Any other error on a corpus stream fails the gate. The
+gate also compares `--threads 1` with the default threads.
 Job `parity` runs it on x86_64 (`ubuntu-24.04`); job `parity-arm64` runs the same gate natively
 on aarch64 (`ubuntu-24.04-arm`, the bookworm arm64 builds of the same oracles), with the NEON
 tier and with the scalar tier.
 
 `examples/oracle.rs` writes `<stem>.yuv` (frames concatenated, planes Y U V, visible size,
 8-bit as bytes and higher depths as little-endian u16; the dav1d `.yuv` layout), `<stem>.frames`
-(one line per frame: `W H bitdepth layout`) and `<stem>.err` (the error class).
+(one line per frame: `W H bitdepth layout`), `<stem>.err` (the error class) and, for a stream,
+`<stem>.exits` (below).
 
 `examples/oracle.rs` also takes `.avif` files (`av1::decode_avif`; the alpha image goes to `<stem>.alpha.yuv`).
 `examples/avifx.rs` is a CI-only extraction tool, not part of the library: `avifx <out-dir> <file.avif>...` writes every AV1 coded item reachable from the primary image (itself, its grid tiles, its alpha item and the alpha's tiles) as `<out-dir>/<stem>.item<id>.obu`, the `av1C` configOBUs followed by the item data, a Section 5 stream that dav1d and aomdec read.
+
+## Frame counts
+
+Gate `frames`: every stream and AVIF item outputs exactly the frames that
+`tests/parity/stream-counts.txt` (written by `run.sh info`, below) gives it:
+
+- profile 0, one layer: its shown frames;
+- profile 0, layered (`operating_point_idc[0]` != 0, read by `oracle --info`): one frame per
+  temporal unit with a shown frame (the highest spatial layer) by default, and its shown frames
+  with `--all-layers`;
+- profile 1 and 2: its shown frames before the first inter frame.
+
+The total, 2033 frames, is the floor of the frames compared against dav1d.
+
+## Layered streams
+
+The layered inputs (the `svc-L2*` streams and the Xiph AVIF items) are decoded again with
+`--all-layers`, with one thread and with default threads, and that output is compared with
+dav1d, which outputs every spatial layer. The default output (the highest spatial layer of each
+temporal unit) is compared with aomdec and, for the libaom vectors, the published md5. A layered
+name whose `operating_point_idc[0]` is 0 would output every shown frame by default; it is
+compared with dav1d only (risk 5 of docs/inter-decode.md).
 
 ## Tile exit report
 
@@ -37,57 +62,18 @@ after the last symbol of each tile. av1-rs does not refuse a tile that breaks it
 (`src/decode.c`). libaom v3.6.0 enforces the check (`check_trailing_bits_after_symbol_coder` in
 `av1/decoder/decodeframe.c`), and the frame fails with "Failed to decode tile data".
 
-`run.sh full` reports it. The parity stage also builds `examples/oracle.rs` with the hidden
-feature `unstable-inter` (`av1-oracle-inter`, its own target dir), which writes `<stem>.exits`:
-`tiles failed`, the tiles of the frames it decoded and how many of them failed the check. Gate
-`exits`, for every stream and AVIF item that is compared with dav1d: the frames of its syntax
-pass (below) equal those of `av1-oracle` (for profile 0, the first ones:
-`av1-oracle-inter` goes on through the inter frames), at least one tile was counted, and no
-tile failed. A layered input
-(`operating_point_idc[0]` != 0) is the exception to the first check: its upper layer, an inter
-frame that `av1-oracle-inter` decodes, is output in place of the base layer, so the gate checks
-only that it outputs one frame per unit with a shown frame. For a stream with a failed
-tile, the gate runs aomdec on the whole stream (no `--limit`) and says whether it decodes it (a
-bug of av1-rs) or rejects it too. Only a stream that aomdec rejects may become an exception;
-there is none, so the gate has no exception list. `summary.md` has the totals.
-
-## Syntax pass
-
-`av1-oracle-inter --null` decodes every frame of profile 0 (every inter tool is predicted since
-step 7a of docs/inter-decode.md, so the syntax pass is a whole decode without the `.yuv`). It
-writes `<stem>.census`: per decoded frame, its tiles and the inter tools its blocks used (global
-warp only where `useWarp` is 2, with the shear check). Gate `syntax`, for every profile 0
-stream and AVIF item of `tests/parity/stream-counts.txt` that is compared with dav1d: no error,
-as many census lines as coded frames, and the same output and reports with `--threads 1` as with
-default threads. From the census and the frame types of `oracle --info`, `run.sh full` writes
-`inter-frames.txt` in the report directory (format in `tests/parity/inter-frames.txt`), and
-`summary.md` names the first stream with an inter frame of several tiles, or says that none has
-one.
-
-## Pixel pass
-
-Gate `pixel` checks the inter prediction: `av1-oracle-inter --all-layers` on every profile 0
-stream and AVIF item of `tests/parity/stream-counts.txt`, whole. Each must decode its coded
-frames (one census line each) and output its shown frames, with no error (class `inter`
-included), and match on every frame:
-
-- dav1d, with the same command as above but without `--limit` (dav1d outputs every spatial
-  layer, hence `--all-layers`);
-- aomdec (without `--limit`) and the published md5 (also its line count), as above, except the
-  layered inputs (`operating_point_idc[0]` != 0, `svc-L2*`, the Xiph items: aomdec outputs only
-  the top layer of a unit) and monochrome for the md5;
-- the same output and reports with `--threads 1` as with default threads.
-
-The floors are the profile 0 totals of `stream-counts.txt`: 381 streams and items decoded whole
-and compared against dav1d, 1962 coded frames, 1887 output frames. `tests/parity/inter-frames.txt`
-(the frames that steps 5 and 6 could compare) is no longer read by a gate; `run.sh full` still
-writes its columns into the report until the feature goes (step 7b).
+`run.sh full` reports it. `examples/oracle.rs` writes `<stem>.exits`: `tiles failed`, the tiles
+of the frames it decoded and how many of them failed the check. Gate `exits`, for every stream
+and AVIF item that is compared with dav1d: at least one tile was counted, and no tile failed.
+For a stream with a failed tile, the gate runs aomdec on the whole stream (no `--limit`) and
+says whether it decodes it (a bug of av1-rs) or rejects it too. Only a stream that aomdec
+rejects may become an exception; there is none, so the gate has no exception list.
+`summary.md` has the totals.
 
 ## Header pass
 
-`run.sh full` compares the pixels of the default build, which end at the first inter frame of a
-stream. `run.sh info`, run after it by the same jobs, reads the headers of every stream and AVIF
-item to the end (`oracle --info`, `HeaderReader`) and checks:
+`run.sh info`, run after `run.sh full` by the same jobs, reads the headers of every stream and
+AVIF item to the end (`oracle --info`, `HeaderReader`) and checks:
 
 - no error on any input, class `inter` included (`info-err`; the `poc_*` files are left out);
 - the first shown frame has the size in the header of dav1d's y4m, and the y4m of the whole
@@ -124,7 +110,9 @@ no Matroska input; dav1d-test-data has the same streams as IVF).
 
 Last green run on `main`: ci run 45722022366 (b023b55, 2026-11-25, GitHub-hosted runners). `parity` (x86_64) and `parity-arm64` (aarch64, natively, the full gate) each: 679 inputs, 604 frames; 289 streams and 238 AVIF items bit-exact against dav1d, 518 inputs against aomdec, 236 libaom vectors against the published md5, 133 AVIF files against avifdec and 134 against avifdec-new; every gate green, `--threads 1` equal to the default threads.
 
-The `parity` job on `main` gates: 289 streams (240 libaom + 49 dav1d-test-data) against dav1d, and against aomdec and the published md5 where those apply, and 151 AVIF files against avifdec and avifdec-new (a file an avifdec cannot decode must be listed in `tests/parity/avifdec-known-failures.txt` or `tests/parity/avifdec-new-known-failures.txt`, and a listed file that decodes fails the gate as a stale entry) plus every coded item against dav1d and aomdec. The `tiers` gate decodes every input again with `AV1_SIMD=scalar` and `AV1_SIMD=avx2` (on aarch64 `AV1_SIMD=scalar` only) and compares the output with the best tier byte for byte. On x86_64 the best tier is AVX-512 only when the hosted runner has it, else AVX2, so a run on a runner without AVX-512 gates no AVX-512 kernel (the job then has a "No AVX-512" warning; docs/safety.md). `run.sh` fails the job if fewer than 289 streams or 151 AVIF files are present, or if fewer than 289 streams, 238 extracted AVIF items, 604 frames, 133 AVIF files against avifdec or 134 against avifdec-new were actually compared (items are counted apart from streams). The exact counts of compared frames, streams and files are the first lines of the job `summary.md`; the known differences are listed below. Pin the floors in `run.sh` from the latest green run.
+Since step 7b of docs/inter-decode.md (inter frames on by default) every profile 0 stream and item decodes whole: the frame floor is 2033 (the frame counts of `stream-counts.txt`), and the layered inputs are compared as "Layered streams" says. The AVIF file floors (133 against avifdec, 134 against avifdec-new) are those of the intra-only run; the Xiph files, which stopped at their first inter frame before, now decode, so raise them from the first green run.
+
+The `parity` job on `main` gates: 289 streams (240 libaom + 49 dav1d-test-data) against dav1d, and against aomdec and the published md5 where those apply, and 151 AVIF files against avifdec and avifdec-new (a file an avifdec cannot decode must be listed in `tests/parity/avifdec-known-failures.txt` or `tests/parity/avifdec-new-known-failures.txt`, and a listed file that decodes fails the gate as a stale entry) plus every coded item against dav1d and aomdec. The `tiers` gate decodes every input again with `AV1_SIMD=scalar` and `AV1_SIMD=avx2` (on aarch64 `AV1_SIMD=scalar` only) and compares the output with the best tier byte for byte. On x86_64 the best tier is AVX-512 only when the hosted runner has it, else AVX2, so a run on a runner without AVX-512 gates no AVX-512 kernel (the job then has a "No AVX-512" warning; docs/safety.md). `run.sh` fails the job if fewer than 289 streams or 151 AVIF files are present, or if fewer than 289 streams, 238 extracted AVIF items, 2033 frames, 133 AVIF files against avifdec or 134 against avifdec-new were actually compared (items are counted apart from streams). The exact counts of compared frames, streams and files are the first lines of the job `summary.md`; the known differences are listed below. Pin the floors in `run.sh` from the latest green run.
 
 ## Encoder
 
@@ -162,10 +150,10 @@ same gates, no aomenc sweep, and `-` in the bytes column.
 
 ## Known oracle differences
 
-- Layered streams (`svc-L2T1-2`, `svc-L2T2-2`, and the dav1d-test-data `svc-L2*` copies): the upper
-  spatial layer predicts from the base layer, so it is an inter frame and av1-rs stops there;
-  dav1d (all layers) and av1-rs output the base layer, libaom outputs the upper layer. These
-  streams are compared with dav1d only.
+- Layered streams (`svc-L2T1-2`, `svc-L2T2-2`, the dav1d-test-data `svc-L2*` copies, and the Xiph
+  AVIF items, `a1lx` with 2 or 3 spatial layers in one item): dav1d outputs every spatial layer,
+  libaom the highest layer of each temporal unit. The `--all-layers` output is compared with
+  dav1d, the default output with aomdec and the md5 ("Layered streams" above).
 - Superres floor: like libaom and dav1d, the coded width is never below Min(16, UpscaledWidth),
   and superres applies only when the coded and upscaled widths differ (dav1d issue 322; the spec
   text has no floor).
@@ -186,9 +174,7 @@ same gates, no aomenc sweep, and `-` in the bytes column.
   `color_grid_alpha_nogrid` has its alpha items on the grid tiles, not on the grid: libavif >= 1.0
   assembles them into an alpha plane, av1-rs (isobmff-rs `Image::alpha`) and avifdec 0.11.1 return
   none, so against avifdec-new only its color planes are compared.
-- The Xiph AVIF files are layered (`a1lx`, 2 or 3 spatial layers in one item): as with the
-  `svc-L2*` streams, av1-rs and dav1d output the base layer and aomdec the top layer, so these
-  items are compared with dav1d only. `animated_alpha_sample_without_shown_frame`: the second
+- `animated_alpha_sample_without_shown_frame`: the second
   sample of its alpha track has no shown frame; av1-rs returns no alpha plane, while both
   avifdecs decode the first frame of the track with its alpha plane, so the file is compared
   through its items only.
