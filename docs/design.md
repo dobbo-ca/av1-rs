@@ -22,6 +22,13 @@ spec's names, so a reviewer can put a function next to its spec section:
 Speed work (SIMD, threads, dav1d-style restructuring) comes after parity holds, with this scalar
 code kept as the oracle.
 
+## Speed
+
+A decoder change that keeps the output and is not made for speed (moved or shared code, or inter
+decoding switched on) follows the
+[speed rule for decoder changes](benchmarks.md#speed-rule-for-decoder-changes): instruction
+counts of the A/B mode of bench.yml decide, times are a check.
+
 ## Modules
 
 ```
