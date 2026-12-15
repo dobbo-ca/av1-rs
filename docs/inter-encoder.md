@@ -326,8 +326,9 @@ component within the spec's range; beyond that the decoder clamps the reference 
 farther vectors only waste search.
 
 Chroma takes no search: its vector follows the luma one (7.11.3.3). Blocks under 8 samples in a
-dimension (only at `Slow`, where 4x4 partitions exist) use the decoder's sub-8x8 chroma rule,
-which the shared prediction function of step 1 includes.
+dimension (only at `Slow`, where 4x4 partitions exist) use the decoder's sub-8x8 chroma rule;
+the step that first codes 4x4 partitions moves that rule (`some_use_intra` and the per-part
+`candRow`/`candCol` loop) out of `TileDecoder` into a shared function over `&FrameState`.
 
 ### 4.6 Mode decision for inter blocks
 
@@ -465,8 +466,9 @@ Total: about 50 days.
 **Step 1. Shared decoder code.**
 Scope: the translational part of `compute_prediction` / `predict_inter` (`src/intrabc.rs:177`,
 `:440`), with `reference` (`:596`), as a free function over `&FrameState`, the block position
-and size, the references and MVs, the filter and a scratch, called by `TileDecoder` and later by
-the encoder; masks, OBMC and warp stay in the decoder's path. No behaviour change. The frame CDF
+and size, one reference and its MV (warp is decided per reference, so compound calls it twice
+and then `mc::compound`), the filter and a scratch, called by `TileDecoder` and later by the
+encoder; masks, OBMC, warp and the sub-8x8 chroma rule stay in the decoder's path. No behaviour change. The frame CDF
 setup that the encoder repeats (`src/enc/api.rs:519-520`) stays as it is until step 10 needs it.
 Files: `src/intrabc.rs`, `src/mc.rs`.
 Tests: unchanged; one unit test that calls the free function on a hand-built two-frame state
