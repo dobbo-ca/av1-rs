@@ -3234,8 +3234,8 @@ mod tests {
     /// of [`inter_tiles`] decodes the same at every thread count as on one thread, where every
     /// tile decodes on the frame state: the tile states share the previous segment map, the
     /// motion field and the references, read them at the position in the frame, and predict
-    /// the same samples, from the scaled reference, with OBMC and with local and global warp
-    /// too.
+    /// the same samples, from the scaled reference, with OBMC and with global warp (local warp:
+    /// see the assert).
     #[cfg(feature = "unstable-inter")]
     #[test]
     fn inter_tiles_decode_the_same_for_every_thread_count() {
@@ -3289,10 +3289,9 @@ mod tests {
         }
         // Random tile data is mostly valid syntax; this guards against comparing nothing.
         assert!(decoded > 0 && inter > 0 && segmented > 0 && scaled > 0);
-        assert!(
-            obmc > 0 && local > 0 && global > 0,
-            "{obmc} {local} {global}"
-        );
+        // Random data does not give a LOCALWARP block with warp samples:
+        // intrabc::tests::obmc_and_warp_predict_the_same_at_a_tile_origin covers local warp.
+        assert!(obmc > 0 && global > 0, "{obmc} {local} {global}");
     }
 
     /// The motion field stage (7.9) of a frame without `use_ref_frame_mvs` does nothing: it
