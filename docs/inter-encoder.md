@@ -1,0 +1,743 @@
+# Inter frame encoding: design and plan
+
+Status: design note, before code. Scope: video in this crate's encoder, i.e. inter frames after
+the key frames and still pictures of `docs/encoder.md`. Section numbers of the form 5.9.2 or
+7.10.2 are those of the AV1 Bitstream & Decoding Process Specification
+(https://aomediacodec.github.io/av1-spec/). Paths are relative to the repository root; line
+numbers are those of `main` at `9150c61`.
+
+## 1. Why and what
+
+The intended caller is a video re-encoder that makes viewer copies of camera video: it decodes a
+source, scales it down and decimates its frame rate, encodes an AV1 copy, muxes it into fragmented
+MP4 and checks every frame of the copy against the source before the copy is used. Today it can
+only make an all-intra AV1 copy, one `encode` call per frame (`src/enc/api.rs:306`), which costs
+a key frame per picture in bytes and in time. What it needs from this crate:
+
+- A stream encoder: frames in, in presentation order, temporal units out, one per frame, written
+  as they are made (the body of the MP4 is streamed and never buffered whole).
+- Profile 0: 8- and 10-bit 4:2:0. 10-bit HDR (HLG, PQ) is kept as given: the CICP is written
+  unchanged, and the metadata OBUs the caller hands in (HDR CLL, HDR MDCV, ITU-T T.35, private
+  types) are written before the frame they belong to, as `encode_with_metadata` does today
+  (`src/enc/api.rs:330`).
+- Key frames where the caller asks (each MP4 fragment starts with one, every 2 s of output time)
+  and at a maximum interval; each key frame a clean random access point (SAP type 1).
+- Bounded output: the smallest level that fits the size and frame rate (`choose_level`,
+  `src/enc/api.rs:138`), and a byte cap over a sliding window of presentation time.
+- A quality floor checked per frame, every frame: SSIMULACRA2 of the worst frame at least 60 and
+  of the 1st percentile at least 70 at the default quality.
+- Cost: the caller's speed is judged by encoder time per minute of 1080p30 10-bit video (section
+  6), and its memory by a per-stage budget of about 160 MiB for the encoder at 1080p.
+- `&Limits`, cancel, at most 8 threads, the same bytes for every thread count, SIMD tier and CPU.
+
+Goal of this note: an inter encoder that meets those needs with the decoder's code as its
+reconstruction (`docs/inter-decode.md` section 7), and the PR-sized steps to get there.
+
+First scope (fixed): single-reference and average-compound translational prediction only. OBMC,
+local and global warp, wedge and difference-weighted masks, inter-intra, distance-weighted
+compound and dual filters are switched off in the headers. Profile 0 only.
+
+Gate (fixed): every step that writes inter frames passes the encoder oracle
+(`tests/parity/enc-oracle.sh`) on its inter streams, i.e. dav1d and aomdec decode them bit-exact
+to the encoder's reconstruction, before it merges; the video quality gate of section 6 holds from
+the step that introduces it. No inter stream is offered outside the `unstable-video` feature
+(section 3) before both gates hold.
+
+Non-goals (this note): the tools above, hidden frames and frame reordering (section 2),
+two-pass rate control, scene-cut detection, film grain synthesis, scalability layers,
+profile 1 and 2 inter, and anything the caller does to the metadata payloads.
+
+## 2. Approaches considered
+
+### 2.1 GOP shape
+
+1. **Low-delay: every frame shown, references only in the past (chosen).** A key frame, then
+   inter frames that each predict from up to four earlier reconstructions. No reordering, so no
+   hidden frame and no `show_existing_frame`; each temporal unit holds exactly one decoded frame.
+   The encoder holds no frame but the one it codes, so `encode` returns the unit of the frame it
+   was given and needs no flush.
+2. **Hierarchical with a hidden ALTREF (backward references).** In AV1, coding a future frame
+   first means a hidden frame plus a later `show_existing_frame`; a mini-GOP of 4 puts up to
+   three decoded frames into one temporal unit. Better compression (libaom's default), but:
+   - `choose_level` assumes one frame per unit (`docs/encoder.md:110`); a hidden-frame budget and
+     the Annex E decoder model would have to come first.
+   - It needs look-ahead frames (memory: 6.2 MB per 1080p 10-bit frame) and a flush.
+   - The level's MaxDecodeRate counts every decoded frame, and `choose_level` checks the decode
+     rate over the smallest gap. At 1080p30, a unit with one hidden frame needs
+     2 x 1920 x 1080 x 30 = 124,416,000 samples/s, which moves the stream from level 4.0
+     (77,856,768) to 4.1 (155,713,536); a unit with three decoded frames (the mini-GOP of 4)
+     needs 186,624,000, above 4.1. A caller capped at a level that the low-delay shape fits would
+     see `LevelLimit`.
+   It is the first follow-up once those exist (section 8), and it is kept only if it pays by
+   the keep rule of the measured tools (step 10).
+3. **All intra.** What the caller has today; it is the fallback and stays available
+   (`key_interval` 1).
+
+Option 1 loses compression against option 2 (how much is measured by the quality job against
+`aomenc` in both modes, as information). It wins on every constraint the caller has, and it is the
+smallest encoder that exercises the inter path end to end.
+
+### 2.2 Motion search
+
+1. **Seeded integer search plus sub-pixel refinement (chosen).** Seeds: the candidates of
+   `find_mv_stack` (`src/mvpred.rs:163`), the zero vector, and the vector of a quarter-resolution
+   pre-pass for the 64x64 superblock. A small diamond search around the best seed by SAD, then
+   half- and quarter-sample refinement by SATD of the prediction that the decoder's own
+   `block_inter_prediction` (`src/mc.rs:142`) makes, so the cost is that of the coded prediction.
+2. **Full search in a window.** Exact within its window, but its cost grows with the square of the
+   range and camera pans at 1080p need about 64 samples; too slow for section 6.
+3. **Pre-pass only (vectors per 16x16 from the quarter-resolution frames).** Cheap, but misses
+   small objects and gives no vector at the block sizes chosen later.
+
+The pre-pass of option 1 covers large motion at the cost of one SAD search on a frame of a
+sixteenth the size; the stack seeds cover the common case of motion like the neighbours'.
+
+### 2.3 Rate control
+
+1. **Constant quality with a byte cap (chosen).** `quality` maps to `base_q_idx` as today; key
+   frames take an offset from it (section 4.7). If the caller gives a cap, the exact bytes of each
+   unit are checked over a sliding window of presentation time; a frame that breaks it is coded
+   again at a lower quality before it becomes a reference (section 4.10).
+2. **Target bitrate (ABR/CBR with a buffer model).** What streaming encoders do. The caller wants
+   a quality floor per frame, not a bitrate; a bitrate loop trades exactly that floor away on hard
+   frames. Not needed.
+3. **Two-pass.** Needs the whole clip first; the caller streams. Not needed.
+
+## 3. Public API changes
+
+New, beside `encode` and `encode_with_metadata`, which do not change (still pictures and single
+key frames keep their bytes):
+
+```rust
+pub struct VideoFormat {
+    pub width: u32, pub height: u32,
+    pub bit_depth: u8,                 // 8 or 10
+    pub layout: Layout,                // Yuv420 or Mono (profile 0); Yuv444 is InvalidInput
+    pub color: ColorInfo,              // written as given, the rules of check_color
+}
+pub struct VideoOptions {
+    pub quality: u8,                   // 0..=100, default 85, the same table as EncodeOptions
+    pub speed: Speed,
+    pub timing: VideoTiming,           // level choice, as today; min_gap must be Some
+    pub key_interval: u32,             // max frames between key frames; 0: forced only
+    pub rate_cap: Option<RateCap>,
+}
+pub struct RateCap { pub max_bytes: u64, pub window: u64 } // window in timing.timescale ticks
+pub struct VideoFrame<'a> {
+    pub image: Image<'a>,              // must match the VideoFormat
+    pub pts: u64,                      // presentation time in timing.timescale ticks, increasing
+    pub force_key: bool,
+    pub metadata: &'a [Metadata],      // written before this frame, as encode_with_metadata
+}
+pub struct Unit { pub obus: Vec<u8>, pub key: bool, pub base_q_idx: u8 }
+pub struct VideoEncoder { /* reference store, RefState, ledger, frame counter, pts windows */ }
+impl VideoEncoder {
+    pub fn new(format: &VideoFormat, opts: &VideoOptions, limits: &Limits)
+        -> Result<VideoEncoder, Error>;
+    pub fn encode(&mut self, frame: &VideoFrame<'_>, limits: &Limits, cancel: &AtomicBool)
+        -> Result<Unit, Error>;
+    pub fn sequence_header(&self) -> &[u8];  // the whole OBU, for av1C configOBUs
+    pub fn av1c(&self) -> [u8; 4];
+}
+impl Unit { pub fn sample(&self) -> &[u8]; } // obus without the temporal delimiter
+```
+
+- **Frames in, units out.** One `encode` call per frame in presentation order; it returns that
+  frame's temporal unit: the temporal delimiter, on a key frame the sequence header, the metadata
+  OBUs, then one `OBU_FRAME`. There is no delay and no flush (section 2.1). The sequence header is
+  byte-identical on every key frame of a stream.
+- **Key frames and seeking.** A frame is a shown `KEY_FRAME` when it is the first, when
+  `force_key` is set, or when `key_interval` frames have passed since the last key frame. A key
+  frame refreshes all 8 slots, and no later frame references anything older, so each key frame
+  with its sequence header is a sync sample (SAP type 1) and the caller cuts a fragment there.
+  `Unit::key` is the sync flag; every other unit depends on earlier ones. A change of persisting
+  metadata that needs a key frame is the caller's `force_key`.
+- **Limits.** `new` checks the size against `max_width`, `max_height`, `max_pixels` and charges
+  the stream's fixed buffers (reference store and pts windows, section 4.11) to a ledger owned by
+  the encoder, so a stream that does not fit fails before its first frame (`AllocLimit`).
+  `encode` takes `&Limits` again: `max_threads` may change between calls (the bytes do not
+  depend on it), `max_alloc` bounds the stream charge plus the frame's working set,
+  `max_metadata` bounds `metadata`. Look-ahead memory is zero in this scope (no frame is held).
+- **Input checks.** `new` returns `InvalidInput` when `timing.min_gap` is `None` (a single
+  picture is `encode`'s case), or when `rate_cap` has `max_bytes` 0 or `window` 0. `encode`
+  returns `InvalidInput`, state unchanged, when `pts` is not above the previous frame's, when the
+  gap to it is below `timing.min_gap`, or when more than `timing.max_frames_per_second` frames
+  would lie in the window `(pts - timescale, pts]`; so every stream holds to the level it
+  signals. `pts` arithmetic is checked or saturating (`pts - window` at the start of a stream).
+- **Cancel and errors.** Cancel is checked per superblock row and before each frame stage, as in
+  `encode`. Any error, cancel included, leaves the encoder as it was before the call: references,
+  `RefState`, frame counter and pts windows change only when `encode` returns `Ok` (the header is
+  parsed against a clone of `RefState`, section 4.1). The caller may retry the frame, drop it, or
+  drop the encoder.
+- **Rate cap.** With `rate_cap`, the bytes of the units whose `pts` lie in the `window` ticks up
+  to and including this frame's must be at most `max_bytes`. A frame that breaks it is coded again
+  at `quality` minus 15, then minus 30 (floored at 0); if it still breaks it, `encode` returns
+  `Error::RateCap` (new variant, class `rate_cap`) and the state is unchanged. The same frame
+  fails the same way on a retry, so the caller drops it (the next frame predicts from the last
+  committed one, and the window drains as `pts` moves on); if `RateCap` keeps coming, it starts a
+  new encoder at a lower `quality`, whose first frame is a key frame. `Error` is not
+  `#[non_exhaustive]` (`src/error.rs:8`), so the variant is unconditional (not behind
+  `unstable-video`, which stays additive) and the release that adds it is a minor version bump
+  (0.1 to 0.2).
+- **Threads and bytes.** Tiles follow from the size only (section 4.9); output is the same for
+  every `max_threads`, SIMD tier and architecture.
+- **Level.** `choose_level(width, height, &timing, None, limits)` as today, Main tier: key and
+  inter frames of a video stream use the tile layout of `encode` (section 4.9), which `None`
+  names. Every unit holds one decoded frame, so its decode-rate check is exact for these streams,
+  and the input checks above hold every `pts` to `timing`. Bitrate limits are the caller's,
+  through `rate_cap`.
+- **10-bit and HDR.** Samples in, samples out; no tone mapping or conversion. `Mono` streams are
+  allowed (profile 0). `Yuv444` is `InvalidInput("inter frames need profile 0")`, because the
+  decoder refuses profile 1 inter frames (`src/decoder.rs:1289`).
+- **Feature.** The whole API is behind a new cargo feature `unstable-video` until step 11 removes
+  it (section 5), as the decoder's `unstable-inter` was. The tests and fuzz targets build with it.
+
+## 4. Encoder structure
+
+```
+VideoEncoder::encode(frame)
+  check frame against format, timing and Limits; frame type (key / inter); qindex (4.7)
+  key:   the existing key frame path (src/enc/api.rs), with order hints on (4.3)
+  inter: reference list from the store (4.1); header params (4.3)
+         pre-pass: quarter-resolution SAD search per 64x64 against LAST (4.5)
+         pass 1, per tile in parallel, per superblock: partition search; per block:
+           intra candidates (today's search) + inter candidates (4.6), RD pick,
+           reconstruction by the decoder's prediction and inverse transform
+         filters: deblocking level and CDEF strength search (src/enc/filters.rs, unchanged)
+         pass 2: replay of the block records with cdef_idx (as today)
+  header written and parsed back with a clone of the encoder's RefState
+  rate cap check (4.10): fail -> code again at lower quality
+  commit: reconstruction -> RefFrame in the refreshed slots; RefState::update; counters
+```
+
+### 4.1 Reference store
+
+The encoder keeps the decoder's two halves: `RefState` (`src/header.rs:304`, the header half of
+7.20 with `RefState::update` at `:311`) and `[Option<Arc<RefFrame>>; 8]` (`RefFrame` at
+`src/frame.rs:216`, the pixel half, as `Decoder::store` at `src/decoder.rs:298`). The frame's
+`FrameState::refs` (`src/frame.rs:388`) take the `Arc`s named by `ref_frame_idx`, in the frame
+state and in every tile state, as the decoder fills them.
+
+`frame_header_bytes` (`src/enc/api.rs:403`) parses the written header with `RefState::default()`
+today; the video path passes a clone of the encoder's `RefState` instead, so every header field
+the decoder derives from the slots (order hints, `RefFrameSignBias`, `SkipModeFrame`, frame size)
+comes from the decoder's own parse. A header the writer and the state disagree on fails at the
+parse, in the encoder, before any block is coded. The clone matters: `FrameHeader::parse`
+changes the `RefState` it is given (a shown key frame marks every slot invalid,
+`src/header.rs:550-554`), so parsing into the live one would leave the slots invalid after a key
+frame that then fails, and the next inter frame would fail too (`src/header.rs:691`). The live
+`RefState` changes only by `RefState::update` at commit.
+
+Slot plan (low delay, section 2.1). Slots 0 to 2 hold the three latest frames, slots 3 to 7 the
+golden frame; a key frame fills all 8. Each inter frame refreshes the oldest of slots 0 to 2,
+and slots 3 to 7 too when it is a golden frame (every 16th frame after a key frame), so no slot
+keeps a frame that is no longer referenced and at most 4 distinct frames are held.
+`ref_frame_idx`: LAST, LAST2, LAST3 are the latest, second and third latest; GOLDEN, BWDREF,
+ALTREF2 and ALTREF all name slot 3. The search uses LAST only until step 6, then LAST, LAST2,
+LAST3 and GOLDEN; the three aliases of GOLDEN are never chosen.
+
+### 4.2 Sequence header
+
+`sequence_header` (`src/enc/headers.rs:254`) for a video stream writes: `still_picture` 0
+(`SeqParams::still_picture` false, so the full header, not the reduced one), `enable_order_hint` 1
+with `order_hint_bits_minus_1` 6, `enable_jnt_comp` 0, `enable_ref_frame_mvs` 0 (1 from step 10
+if it pays), and as today 0 for `enable_interintra_compound`, `enable_masked_compound`,
+`enable_warped_motion`, `enable_dual_filter`, `enable_restoration`, `use_128x128_superblock`,
+`enable_filter_intra`, screen content tools, superres and film grain. No timing or decoder model
+info, one operating point. A still picture keeps its bytes (the hash test in `tests/encode.rs`).
+
+### 4.3 Frame header writer
+
+`frame_header` (`src/enc/headers.rs:461`) writes only a shown `KEY_FRAME` today. `FrameParams`
+(`src/enc/headers.rs:34`) gains the inter fields and the writer mirrors `FrameHeader::parse`
+(`src/header.rs`), which has all of them:
+
+| Element (5.9.2) | Value in this scope |
+|---|---|
+| `frame_type`, `show_frame` | `KEY_FRAME` or `INTER_FRAME`, always shown |
+| `error_resilient_mode`, `disable_cdf_update` | 0 |
+| `primary_ref_frame` | `PRIMARY_REF_NONE`; 0 (LAST_FRAME) from step 10 if CDF inheritance pays |
+| `order_hint` | frames since the last key frame, mod 128 |
+| `refresh_frame_flags` | section 4.1 |
+| `frame_refs_short_signaling` | 0; seven `ref_frame_idx` as section 4.1 |
+| `frame_size_override_flag` | 0 (the size is the sequence's) |
+| `allow_high_precision_mv` | 0 (step 10 measures 1) |
+| `is_filter_switchable`, `interpolation_filter` | 0, `EIGHTTAP` (step 10 tries switchable) |
+| `is_motion_mode_switchable` | 0 (no OBMC) |
+| `use_ref_frame_mvs` | 0 (step 10) |
+| `reference_select` | 0 until step 7, then 1 |
+| `skip_mode_present` | 0 until step 7, then 1 when `skipModeAllowed` |
+| `allow_warped_motion` | not coded (sequence flag 0) |
+| `global_motion_params` | `is_global` 0 for every reference |
+| `disable_frame_end_update_cdf` | 1 (0 with CDF inheritance, step 10) |
+| segmentation, delta q, delta lf, `loop_filter_delta_enabled` | 0, as for key frames |
+
+Tests: for each combination a step introduces, written header parsed back field for field and the
+bit position after it checked, in `src/enc/headers.rs` as the key frame header test does.
+
+### 4.4 Inter block syntax and candidate lists
+
+The writer mirrors `inter_frame_mode_info` (`src/inter.rs:67`) and the readers under it
+(`read_ref_frames` `:295`, `read_drl` `:280`, `assign_inter_mv` `:407`, `read_mv`
+`src/intrabc.rs:89`, `read_mv_component` `:113`). Each symbol is written with the context the
+decoder derives, from the same free functions:
+
+- Neighbour contexts from `src/ctx.rs` over `RefNeighbours` (`:942`): `is_inter_ctx` (`:1020`),
+  `comp_mode_ctx` (`:1036`), `comp_ref_type_ctx` (`:1068`), the reference contexts
+  (`:1134-1168`), `compound_mode_ctx` (`:1173`), `skip_mode_ctx` (`:1001`), `y_mode_ctx`
+  (`:984`) for intra blocks in inter frames.
+- The mode contexts (`NewMvContext`, `RefMvContext`, `ZeroMvContext`), the DRL contexts
+  (`MvStack::drl_ctx_stack`) and the candidates themselves from `find_mv_stack::<true>`
+  (`src/mvpred.rs:163`), which takes a `Block` over `&FrameState` and `&FrameHeader`
+  (`src/mvpred.rs:25`) and needs no `TileDecoder`.
+- MVs through a new `write_mv` (5.11.32 inverse: `mv_joint`, class, class0 or bits, `fr`, `hp`
+  when `allow_high_precision_mv`), with the MV context of a normal block; the coded vector is
+  checked by `narrow_mv` (`src/mvpred.rs:150`) before it is used.
+
+The search costs symbols from the frozen CDFs of the superblock (as `CostTab` does for
+coefficients, `docs/encoder.md:165`); the MV cost is a table per superblock by joint, class and
+fraction. Block records (`src/enc/blocks.rs`) gain the inter decisions (references, mode,
+`RefMvIdx`, MV difference, `skip_mode`), so pass 2 replays them.
+
+Intra blocks in inter frames are coded with `is_inter` 0 and `intra_block_mode_info` (5.11.22):
+the y mode CDF is chosen by block size (`y_mode_ctx`), not by the neighbours as in
+`intra_frame_mode_info`; the rest is today's intra search and writer.
+
+### 4.5 Motion search
+
+Integer arithmetic only, with a fixed order and fixed tie breaks (lower cost, then the earlier
+candidate), so every SIMD tier and CPU picks the same vector.
+
+1. **Pre-pass (per frame).** The source and LAST's reconstruction reduced to a quarter in each
+   direction (2x2 box twice, integers). Per 64x64 superblock (16x16 at that scale), SAD search
+   over +-16 samples at that scale (+-64 at full size), seeded by zero and the left and above
+   superblock results. LAST's reduced planes are made once at commit and kept for the latest
+   frame only (the pre-pass never runs against another reference).
+2. **Seeds (per block and reference).** The `find_mv_stack` candidates, zero, and the pre-pass
+   vector (for LAST; for the other references scaled by the order hint distance).
+3. **Integer search.** Small diamond by SAD plus the MV rate, from the best seed, radius by speed:
+   `Slow` 32, `Default` 16, `Quick` 8, `Fast` 4 full samples, stopping when the centre wins.
+4. **Sub-pixel.** Half then quarter sample: the 8 neighbours at each step, each predicted with
+   `block_inter_prediction` and the frame's filter, costed by SATD (`crate::simd::satd`) plus the
+   MV rate. `Fast` stops at half sample.
+
+Range: the reference block stays within the frame plus 128 luma samples on each side, and every
+component within the spec's range; beyond that the decoder clamps the reference position, so
+farther vectors only waste search.
+
+Chroma takes no search: its vector follows the luma one (7.11.3.3). Blocks under 8 samples in a
+dimension (only at `Slow`, where 4x4 partitions exist) use the decoder's sub-8x8 chroma rule,
+which the shared prediction function of step 1 includes.
+
+### 4.6 Mode decision for inter blocks
+
+Per block, in the partition search that exists today (`src/enc/partition.rs`), with RD cost
+`D + lambda * R` in integers (`src/enc/rdo.rs`, the same lambda table by qindex):
+
+- **Single reference.** For each reference: `GLOBALMV` (the zero vector, since global motion is
+  identity), `NEARESTMV`, `NEARMV` for each DRL index the stack has, and `NEWMV` with the searched
+  vector against each DRL predictor (the cheapest difference wins).
+- **Average compound (from step 7).** For the pairs (LAST, LAST2) and (LAST, GOLDEN):
+  `NEAREST_NEARESTMV`, `GLOBAL_GLOBALMV`, and `NEW_NEWMV` with the two single-reference vectors;
+  prediction by `mc::compound` (`src/mc.rs:207`) with no weights.
+- **Skip mode (from step 7).** When `skip_mode_present`, the block coded as skip mode
+  (`NEAREST_NEARESTMV` on `SkipModeFrame`, no residual) is one more candidate.
+- Compound and skip mode candidates only for blocks of at least 8x8: the decoder reads
+  `comp_mode` only when `Min(bw4, bh4) >= 2` and `skip_mode` only when both sides are at least 8,
+  so at `Slow` the 4xN and Nx4 blocks are single reference.
+- **Intra.** Today's luma and chroma search, as a candidate beside the inter modes.
+- **Residual.** For each inter candidate, `skip` (no residual; for inter blocks the deblocking
+  then skips the inner transform edges) against coding the residual. Until step 9 the transform
+  is the largest the block allows (`txfm_split` 0) with `DCT_DCT`; with `reduced_tx_set` 0 a
+  non-skip inter block up to 32x32 still codes `inter_tx_type`, so the writer codes the `DCT_DCT`
+  index with the inter set CDFs wherever `get_tx_set` gives a set above 0. Step 9 adds the split
+  search to depth 2 and the other inter transform types, which need the forward flipADST (an ADST
+  of the reversed input) and identity 32 that `src/enc/fdct.rs` lacks.
+- **Early exits (search only, never the format).** A candidate whose prediction SSE per sample is
+  below the dead-zone of the qindex is coded as skip without the residual search; at `Default`,
+  `Quick` and `Fast`, a block where `GLOBALMV` or `NEARESTMV` skip wins tries no intra mode and no
+  smaller partition. Thresholds are set by the quality job; `Slow` takes no exit that changes the
+  result.
+
+The quantizer, RDOQ, coefficient writer and reconstruction are today's: `get_tx_set`
+(`src/ctx.rs:591`) already takes `is_inter`, and `crate::recon::reconstruct` adds the residual to
+the inter prediction exactly as to an intra one.
+
+### 4.7 Frame qindex
+
+Key frames code at `base_q_idx` minus a key offset, inter frames at `base_q_idx`, golden frames at
+`base_q_idx` minus a golden offset. The offsets start at 0 and are set in step 11 by the quality
+job (lowest bytes that keep the floors and keep a key frame's score near its neighbours').
+
+### 4.8 Loop filter, CDEF and loop restoration on inter frames
+
+No new code: `lf::loop_filter_frame` (`src/lf.rs:52`) reads `ref_frames0` and the skip and
+`is_inter` arrays of `FrameState`, and the mode and reference deltas, off here; `cdef_frame`
+(`src/cdef.rs:51`) reads `skips`. The strength searches of `src/enc/filters.rs` run on the inter
+reconstruction as they do on a key frame. Loop restoration stays off.
+
+### 4.9 Tiles and threading
+
+Inter frames of a stream form a chain (each predicts from the last), so frames are coded one
+after another; parallelism is within a frame: tiles in pass 1 and pass 2, and the filter stages
+as today. Key and inter frames of a video stream both use the key frame rule, `tile_layout`
+(`src/enc/headers.rs:407`, at most 256 superblocks per tile, rows first, from the size only),
+and `choose_level` is given that layout. It already gives 4 tiles (1x4, 150 superblocks each) at
+1920x1080, enough for the 4-thread target, so there is no separate video rule. The rows split
+5/5/5/2 superblock rows; if that imbalance shows in the 4-thread bench, step 11 measures a rule
+and only then adds one. Motion search reads the whole reference frame, not only the tile, so
+tiles cost only the context and candidate breaks at their edges; the 1080p `video` bench clip
+(section 6.2) reports the bytes of the 1x4 layout against one tile.
+
+Each tile is coded on its own `FrameState` (`FrameState::new_tile`, `src/enc/api.rs:552`), so the
+frame positions of `docs/inter-decode.md` section 3.11 apply: `find_mv_stack` and the reference
+reads must see frame positions, which the decoder's tile states already provide.
+
+### 4.10 Rate cap
+
+The cap of section 3 is checked on the exact bytes after pass 2 of the frame. A frame that breaks
+it is coded again from pass 1 at the lower quality; it is never committed before it passes. Only
+the cap window (a ring of `(pts, bytes)` of the units within `window`) is new state.
+
+### 4.11 Memory
+
+Charged to the encoder's ledger before allocation, with `checked_*` sizes and
+`try_reserve_exact`, as every encoder buffer today:
+
+- At `new`, for the stream: the reference store, 4 distinct frames (section 4.1) and 8 slots,
+  `3 W H` bytes each for 4:2:0 `u16` planes (`docs/inter-decode.md:206`), plus the quarter-scale
+  LAST planes (`3 W H / 16`); the pts windows: the frame-rate ring of at most
+  `max_frames_per_second` entries and, with `rate_cap`, the cap ring of `(pts, bytes)`, at most
+  `max_frames_per_second * ceil(window / timescale)` entries (the input checks of section 3 make
+  that a bound), both sizes checked.
+- Per frame: the frame state with the inter arrays (about 1.1 bytes per pixel,
+  `docs/inter-decode.md:211`), the current and CDEF planes (`6 W H`), the source's working copy
+  where today's path has one, the quarter-scale source of the pre-pass (`3 W H / 16`), block
+  records, and per tile the prediction scratch (two 128x128 `i32` predictions and the filter
+  intermediate, `src/mc.rs:34-42`).
+
+Estimate (inference, to be measured by the ledger peak test of step 2): about `24 W H` bytes, so
+about 50 MB at 1920x1080 and about 200 MB at 3840x2160. A key frame replaces all slots by one
+`Arc`, and a golden frame refreshes slots 3 to 7 together, so the peak is the steady state of 4
+distinct frames, not 8. A test pins the ledger peak per size, and a `max_alloc` below it gives
+`AllocLimit` at `new`, not in the middle of a stream.
+
+## 5. Steps
+
+Each step is one PR, mergeable alone, on a branch `enc-<topic>-<4 hex>`, with every existing gate
+green and still-picture and key-frame bytes unchanged (the hash test). The parity, `enc-oracle`
+and quality jobs do not run on pull requests, so each step merges after a green
+`workflow_dispatch` run of `ci` on its branch, with the run id and the job summaries in the PR.
+
+Shared code. A step that changes, or adds an encoder caller to, a function the decoder uses
+carries the callgrind A/B of `bench.yml` (`base=<main SHA>`) under `docs/benchmarks.md` "Speed
+rule for decoder changes" (which covers a second caller on a hot path, `docs/benchmarks.md:207`):
+class totals at most +0.1% for the intra streams and the AVIF photo files, x86_64 and arm64;
+times below +1% (one rerun, else a per-function review); the inter stream class is reported. A
+function on the intra path that the encoder also calls gets one instance per caller through a
+const generic parameter, not forced inlining. The steps that add such callers say so in their
+Must-pass line.
+
+Inter oracle streams. `examples/encx.rs` writes each video as `v-<name>.obu` (the temporal units
+one after another) and `v-<name>.recon.yuv` (every shown frame in order, in the layout of
+`docs/parity.md` "Encoder"). `enc-oracle.sh` decodes each `.obu` whole and compares the whole
+output (dav1d `--demuxer section5 -o` and `aomdec --rawvideo -o` write every frame into the one
+file; step 2 confirms it on its first stream), so it needs only a second floor, `MIN_V` for
+the `v-` files, and the frame count that `encx` prints in its summary. Each step pins the new
+floors from its first green run.
+
+| Step | Scope | Days |
+|---|---|---|
+| 1 | Shared decoder code: translational inter prediction as a free function | 2 |
+| 2 | Video API (feature), inter headers, reference store, all-skip `GLOBALMV` inter frames | 6 |
+| 3 | Inter block syntax and MV writer, single reference, residual, intra in inter frames | 8 |
+| 4 | Video quality job and video bench | 3 |
+| 5 | Motion search (pre-pass, integer, sub-pixel), speeds, early exits | 4 |
+| 6 | Four references (LAST, LAST2, LAST3, GOLDEN), refresh pattern | 3 |
+| 7 | Average compound and skip mode | 5 |
+| 8 | Rate cap and `RateCap` | 3 |
+| 9 | Inter transform split and transform types (flipADST, identity 32 forward) | 5 |
+| 10 | Measured tools: CDF inheritance, `use_ref_frame_mvs`, switchable filter, 1/8-sample MV | 7 |
+| 11 | Tuning (qindex offsets, exits, tiles), fuzz target, feature removed, docs | 4 |
+
+Total: about 50 days.
+
+**Step 1. Shared decoder code.**
+Scope: the translational part of `compute_prediction` / `predict_inter` (`src/intrabc.rs:177`,
+`:440`), with `reference` (`:596`), as a free function over `&FrameState`, the block position
+and size, the references and MVs, the filter and a scratch, called by `TileDecoder` and later by
+the encoder; masks, OBMC and warp stay in the decoder's path. No behaviour change. The frame CDF
+setup that the encoder repeats (`src/enc/api.rs:519-520`) stays as it is until step 10 needs it.
+Files: `src/intrabc.rs`, `src/mc.rs`.
+Tests: unchanged; one unit test that calls the free function on a hand-built two-frame state
+and compares with the decoder's output on the same block.
+Must pass: parity gates unchanged (frames, streams, md5); the count A/B (intra-block copy runs
+this function in intra streams); `enc-oracle` unchanged.
+
+**Step 2. Inter headers, reference store, all-skip inter frames.**
+Scope: `VideoFormat`, `VideoOptions`, `VideoFrame`, `Unit`, `VideoEncoder` behind
+`unstable-video` (sections 3, 4.1 to 4.3), the input checks of section 3, key frames by
+`force_key` and `key_interval`, the sequence header of 4.2, the inter frame header of 4.3, a
+`RefState` clone in `frame_header_bytes`, the reference store and commit, `FrameState::refs` in
+frame and tile states, the ledger at `new`.
+Inter blocks: a `DebugHooks` mode codes every block as a single-reference `GLOBALMV` on LAST with
+`skip` 1, at 64x64 `PARTITION_NONE` plus the forced edge splits (as
+`DebugHooks::fixed_partition`), the smallest inter frame dav1d and aomdec accept; this needs the
+symbols up to the mode (`is_inter`, the LAST reference bits, `new_mv` 1, `zero_mv` 0), with the
+contexts of 4.4.
+Without the hook, inter frames are coded as key frames (`key_interval` forced to 1) until step 3.
+Files: `src/enc/{mod,api,headers,tile,blocks}.rs`, `src/enc/video.rs` (new), `Cargo.toml`,
+`examples/encx.rs`, `tests/encode.rs`, `tests/parity/enc-oracle.sh`,
+`.github/ci/Dockerfile`, `.github/workflows/ci.yml` (clippy and tests with the feature).
+Tests: header round trips (4.3); round trip through av1-rs's `Decoder` of K P P, K P K P and
+10-bit and `Mono` variants, every shown frame equal to the reconstruction; the same bytes at 1, 2,
+3, 4 and 8 threads; an error or cancel in frame 3 leaves the next call's bytes as if frame 3 was
+never tried; a cancelled forced key frame followed by an inter frame that encodes; `InvalidInput`
+for `min_gap` `None`, a `RateCap` with a 0, a `pts` that does not increase, a gap below
+`min_gap` and one frame too many in 1 s, each with the state unchanged; ledger peak under
+`max_alloc` and `AllocLimit` at `new` below it.
+Oracle streams added: all-skip K P P at 64x64, 65x33 (odd), 200x120 4:2:0 and `Mono`, 8 and 10
+bit; K P K P; a two-tile-column stream; about 12 streams.
+Must pass: `enc-oracle` with the `v-` floor; the count A/B (new encoder callers of
+`find_mv_stack`, the `src/ctx.rs` contexts and the step 1 prediction function).
+
+**Step 3. Inter block syntax, single reference.**
+Scope: section 4.4 for one reference: `NEARESTMV`, `NEARMV` with DRL, `GLOBALMV`, `NEWMV`;
+`write_mv`; intra blocks in inter frames; inter residual with the largest transform and
+`DCT_DCT`, written as the `DCT_DCT` index of `inter_tx_type` with the inter set CDFs where the
+set is above 0 (step 9 adds the other types); `skip` decided by RD; mode decision of 4.6 on LAST;
+motion search as a +-16 integer full search without sub-pixel steps (step 5 replaces it); block
+records with inter fields; MV and mode cost tables. `key_interval` no longer forced.
+Files: `src/enc/{tile,mode,partition,blocks,cost,video}.rs`, `src/enc/inter.rs` (new: inter
+candidates and writers), `examples/encx.rs`, `tests/encode.rs`.
+Tests: `write_mv` against `read_mv` on every joint and class, both precisions; the MV at the range
+limit; round trips as step 2 on moving content.
+Oracle streams added: synthetic sequences of the existing test images (`tests/encode.rs`) shifted
+by whole and fractional samples per frame, noise, a cut to another image, a block moving over a
+background, vectors that point past each frame edge; 4:2:0 and `Mono`, 8 and 10 bit, at every
+`Speed` (Slow brings 4x4 partitions and the sub-8x8 chroma rule).
+Must pass: `enc-oracle` with the raised floors; the count A/B (the further `src/ctx.rs` contexts
+and `find_mv_stack` paths that single-reference coding calls).
+
+**Step 4. Video quality job and bench.**
+Scope: the video quality job of section 6.1 and the `video` bench mode of section 6.2, run first
+on the encoder of step 3, so that step 5's search gain shows in its own PR.
+Files: `examples/encq.rs`, `examples/encbench.rs`, `tests/parity/enc-quality.sh`,
+`tests/parity/bench.sh`, `.github/ci/Dockerfile`, `.github/workflows/{ci,enc-bench}.yml`,
+`docs/parity.md`, `docs/benchmarks.md`.
+Tests: the clip builder gives the same frames on every run (hash of the first clip).
+Must pass: `enc-oracle`; the video quality gate (section 6.1) at the default; the bench numbers
+(minutes of encode per minute of 1080p30 10-bit video at 1 and 4 threads, section 6.2) and the
+job time in the PR.
+
+**Step 5. Motion search and speeds.**
+Scope: section 4.5 (pre-pass, seeds, diamond, half and quarter sample by SATD of the decoder's
+prediction) and the early exits of 4.6.
+Files: `src/enc/{inter,video,partition}.rs`, `src/enc/motion.rs` (new).
+Tests: the search finds a known global shift (whole, half and quarter sample) on synthetic
+frames; the same vector on every SIMD tier (`AV1_SIMD=scalar` against the best).
+Must pass: `enc-oracle`; the quality gate; the count A/B (`block_inter_prediction` gets an
+encoder caller); bytes and bench numbers against step 4 in the PR.
+
+**Step 6. Four references.**
+Scope: the slot plan of 4.1 (LAST, LAST2, LAST3, GOLDEN, golden every 16 frames into slots 3 to
+7), search over the four, pre-pass seeds scaled by order hint distance.
+Files: `src/enc/{video,inter,motion}.rs`, `examples/encx.rs`, `tests/encode.rs`.
+Tests: a stream whose content returns every 16 frames picks GOLDEN; refresh flags and
+`ref_frame_idx` follow 4.1 for 40 frames after a key frame; the ledger peak stays at 4 frames.
+Must pass: `enc-oracle` (streams of 40 frames added, so that the golden refresh and the slot
+ring wrap); quality gate; bytes against step 5 in the PR.
+
+**Step 7. Average compound and skip mode.**
+Scope: `reference_select` 1, `skip_mode_present` when allowed; compound candidates and skip mode
+of 4.6 (blocks of at least 8x8); the compound reference and mode writers (`comp_mode_ctx`,
+`comp_ref_type_ctx`, `uni_comp_ref_*`, `compound_mode_ctx`); `compound_idx` is not coded
+(`enable_jnt_comp` 0) and `comp_group_idx` is 0 (no masked compound).
+Files: `src/enc/{inter,video,headers,blocks}.rs`, `examples/encx.rs`, `tests/encode.rs`.
+Tests: a cross-fade sequence chooses compound; skip mode blocks on static content.
+Must pass: `enc-oracle` (compound and skip mode streams added); quality gate; the count A/B
+(`mc::compound` and the compound contexts get encoder callers); bytes in the PR.
+
+**Step 8. Rate cap.**
+Scope: section 4.10 and the `RateCap` error variant (unconditional, with its class in
+`src/error.rs` and the facts in `src/facts.rs`; the minor version bump of section 3).
+Files: `src/enc/video.rs`, `src/error.rs`, `src/facts.rs`, `Cargo.toml`, `tests/encode.rs`.
+Tests: an independent window checker in the test over the returned units; a noise stream at
+quality 100 with a small cap lowers the quality or returns `RateCap`, and after `RateCap` the
+next call codes as if the failed frame was never tried.
+Must pass: `enc-oracle`; quality gate (no cap in it, so unchanged).
+
+**First ship point.** Steps 1 to 8. The rate cap is in it because the caller needs the cap for
+level conformance before any copy is used. The API stays behind `unstable-video` until step 11,
+but from here every stream passes the `enc-oracle` and quality gates and conforms to its level
+(with `rate_cap` set to the level's bitrate), so a caller that builds with the feature may use
+the streams. Steps 9 to 11 improve bytes and speed.
+
+**Step 9. Inter transforms.**
+Scope: `txfm_split` search to depth 2 for inter blocks; the other inter transform types of
+`get_tx_set` with `is_inter`; forward flipADST 4..16 and identity 32 in `src/enc/fdct.rs` and
+their SIMD tier in `simd::ftx` where it exists.
+Files: `src/enc/{txfm,fdct,coefw}.rs`, `src/simd/ftx/*`, `tests/encode.rs`.
+Tests: forward against inverse for each new type and size; the `simd::ftx` tiers equal to the
+scalar one.
+Must pass: `enc-oracle` (streams at every speed); quality gate; bytes and time in the PR.
+
+**Step 10. Measured tools.**
+Scope, each a separate commit kept only if the quality job shows at least 1% fewer bytes at the
+same mean score for at most 5% more encode time: CDF inheritance (`primary_ref_frame` 0, i.e.
+LAST_FRAME; `disable_frame_end_update_cdf` 0 with the exit CDFs of the `context_update_tile_id`
+tile saved as the decoder saves them; one frame CDF setup that the decoder's `init_frame_cdfs`
+(`src/decoder.rs:103-118`) and the encoder (`src/enc/api.rs:519-520`) both call);
+`use_ref_frame_mvs` with `motion_field_estimation` (`src/mfmv.rs:86`) and `motion_field_storage`
+(`:46`) and the saved MV fields charged per slot; switchable `EIGHTTAP`, `EIGHTTAP_SMOOTH`,
+`EIGHTTAP_SHARP` tried at the final sub-pixel vector (`interp_filter_ctx`, `src/ctx.rs:1179`);
+`allow_high_precision_mv` below a qindex.
+Files: `src/enc/{video,headers,inter,motion,tile}.rs`; `src/decoder.rs` and `src/cdf.rs` for the
+shared CDF setup and frame-end save.
+Must pass: `enc-oracle` with streams for each tool kept; quality gate; the count A/B for each
+kept tool that shares or calls decoder code (CDF setup, `motion_field_estimation`,
+`interp_filter_ctx`); the numbers per tool in the PR.
+
+**Step 11. Tuning and release.**
+Scope: the qindex offsets of 4.7 and the early-exit thresholds by the quality job; the tile
+layout by the bench (section 4.9); a fuzz target `encode_video` (a few small frames from fuzz
+bytes, round trip through the decoder exact, no panic); the `unstable-video` feature removed;
+`README.md`, `docs/encoder.md` (its Non-goals and "Frames are never hidden" line),
+`docs/limits.md`, `docs/fuzzing.md`.
+Files: as listed, plus `tests/fuzz/fuzz_targets/encode_video.rs`, `tests/fuzz/Cargo.toml`.
+Must pass: every gate of section 6 at the default on the final head; `enc-oracle`; the weekly
+fuzz run clean for the new target.
+
+## 6. Quality and speed targets
+
+### 6.1 Quality gate (failing check, from step 4)
+
+- **Content.** Synthetic clips built by `examples/encq.rs` from the photographs the `quality` job
+  already fetches (`tests/parity/enc-corpus.txt`, CC0-1.0 and public domain, SHA-256 pinned), so
+  no new licence or download: a window of each photograph moved per frame by a pan (whole and
+  fractional samples), a slow zoom (integer bilinear resampling), a static window with seeded
+  noise (independent per frame, uniform integers with a standard deviation of 2 code values at 8
+  bit and 8 at 10 bit), a cut to another photograph, and a second photograph's crop sliding over
+  the first. 8-bit from the 8-bit PNGs, 10-bit from the 16-bit PNGs. Sizes 640x360 (8
+  photographs x 5 motions x 30 frames per bit depth) and 1280x720 (2 x 5 x 30): 1,500 frames per
+  bit depth. Openly licensed camera clips are open question 3.
+- **Measure.** Each frame as the `quality` job does a still (`docs/parity.md` "Encoder
+  quality"): BT.601 full range, encode, decode by dav1d, back to RGB, SSIMULACRA2 against the
+  source frame. Per bit depth over all frames at the default quality: the minimum at least 60,
+  the 1st percentile (nearest rank) at least 70. Reported: the mean, the largest drop of score
+  from one frame to the next, and the bytes. When a floor fails, the job also scores the failing
+  clips at `key_interval` 1; a clip whose all-intra coding fails the same floor is a content
+  error to fix in the clip, not an encoder failure.
+- **Compression goal (not a gate).** At the same mean SSIMULACRA2 (bytes interpolated over
+  `quality` 55, 70 and 85), the median clip at most 0.5x the bytes of the same clip coded with
+  `key_interval` 1 after step 6, at most 0.4x after step 11; `aomenc --good --cpu-used=6
+  --lag-in-frames=0 --end-usage=q` (low delay, the same shape) and with its default look-ahead,
+  reported beside it as information. These two numbers are first guesses, revised once after the
+  first measurement, as `docs/encoder.md` did for the intra speed target. The sweep, the
+  `key_interval` 1 coding and `aomenc` run only when the dispatch asks for them (an input of the
+  job), not on every run (risk 14).
+
+A PR that changes an encoder decision runs the job by dispatch and puts its numbers in the PR.
+
+### 6.2 Speed targets
+
+The caller's cost targets for one minute of 1080p30 10-bit (1800 frames) at `Speed::Default` on
+a GitHub-hosted `ubuntu-24.04` x86_64 runner are 60 minutes at 1 thread and 20 at 4 (interim),
+then 15 and 5 (final). The unit is minutes of encode per minute of 1080p30 10-bit video, the
+form of the hevc-rs encoder's speed targets (its `docs/encoder.md` section 11), so the two
+encoders compare on one table. Per frame, key frames included, N minutes is N x 60 / 1800 s:
+
+| Target (min per min of video) | 1 thread | 4 threads |
+|---|---|---|
+| Interim | 60 (2.0 s per frame) | 20 (0.67 s per frame) |
+| Final | 15 (0.5 s per frame) | 5 (0.17 s per frame) |
+| Stretch (not a gate) | 10 (0.33 s per frame) | 3 (0.1 s per frame) |
+
+The stretch row is the hevc-rs encoder's final target, reported against, never gated.
+
+For scale (inference): the latest key frame figure, 49.02 s for a 12 MP 8-bit frame at 1 thread
+(`docs/encoder-plan.md:833`), is about 8.5 s for a 1080p frame by area. A key frame every 2 s
+adds about 0.14 s per frame on average, so the interim target needs inter frames about 4.5 times
+cheaper per sample than key frames are today, and the final target about 23 times (the figure
+is 8-bit; 10-bit is not measured). That is why the early exits of 4.6 and the pre-pass of 4.5
+are in the first steps rather than in tuning.
+
+Measured by a `video` mode of `enc-bench.yml` (`tests/parity/bench.sh enc` with
+`examples/encbench.rs`) from step 4: a 2 s clip (1 key and 59 inter frames) of 1920x1080 10-bit
+4:2:0, a pan with noise over a cached 16-bit photograph, at 1 and 4 threads, on `ubuntu-24.04` and
+`ubuntu-24.04-arm`, the runner CPU recorded. Reported: minutes of encode per minute of 1080p30
+10-bit video (encode time over the clip's duration) at 1 and 4 threads, as in the table above,
+then seconds per key frame and per inter frame, with the bytes, and the bytes of the same clip at
+one tile (section 4.9). Not a failing check, as the intra bench; the PRs of steps 4 to 11 carry its
+numbers. If `Default` misses the interim target at step 11, the order is that of
+`docs/encoder.md` "Priorities": SIMD and search shortcuts that keep the floors first, then the
+target moves to the measured number with the gap reported.
+
+## 7. Risks and open questions
+
+Each has the default this plan takes until the evidence says otherwise.
+
+1. **Low delay costs bytes against a hierarchical GOP.** Default: low delay (section 2.1); the
+   quality job reports `aomenc` in both shapes, which sizes the gap before anyone pays for hidden
+   frames and the decoder model.
+2. **A bug shared by encoder and decoder** (MV clamping at edges, candidate lists, deblocking of
+   inter blocks) passes the round trip through av1-rs. Default: the oracle's two external decoders
+   are the check, and the stress streams of step 3 aim at the edges.
+3. **No real camera content in the gate.** Synthetic motion has no motion blur, rolling shutter,
+   occlusion of real depth or sensor noise. Default: the synthetic set gates; a set of camera clips
+   with a CC0-1.0 or public-domain licence, pinned by SHA-256 like the photographs, is added when
+   one is found, first reported, then gated.
+4. **Speed of the sub-pixel search.** It calls the decoder's scalar MC; SIMD MC is step 8 of
+   `docs/inter-decode.md`, not done. Default: few sub-pixel candidates (8 per step) and the SATD
+   kernel that exists; the decoder's SIMD MC is used when it lands, which is also an encoder gain.
+5. **Threads.** Frames form a chain, so 4 tiles at 1080p cap the scaling; 8 threads give little
+   more. Default: tiles and filter rows only; a pre-pass of the next frame on another thread (it
+   needs only sources) comes if the 4-thread bench misses.
+6. **Tiles cost bytes.** Default: the key frame `tile_layout` (1x4 at 1080p); the bench reports
+   one tile against it, and step 11 changes the rule only if the measured cost is above 1% or the
+   row imbalance shows in the 4-thread time.
+7. **Key frame flicker.** A key frame every 2 s at another qindex can pulse. Default: the key
+   offset of 4.7 is set so a key frame's score is within a few points of its neighbours'; the
+   largest frame-to-frame drop is reported, not gated (the caller gates its own temporal measure).
+8. **Variable frame rate.** After decimation the frame gaps vary; order hints count frames, not
+   time, so the scaling of seeds and (step 10) of temporal candidates is approximate. Only bytes
+   are affected, never correctness. Default: order hint is the frame count.
+9. **Re-encode cost under the cap.** A frame that breaks the cap is coded up to three times.
+   Default: accept; a pressure rule (raise the quality step of later frames when the window is
+   over half full) only if the bench shows retries matter.
+10. **Annex E.** The encoder writes no decoder model and checks only the caller's window. Default:
+    conformance to the decoder model stays the caller's check; with one frame per unit and the
+    window cap it is expected to hold, to be confirmed by the caller's checker.
+11. **`allow_high_precision_mv` and switchable filters off at first.** Default: off until step 10
+    measures them.
+12. **Memory estimate (4.11) is an inference.** Default: the ledger peak test of step 2 pins it;
+    if 1080p is above about 64 MB the slot plan keeps 3 distinct frames instead of 4.
+13. **Error state.** Keeping the state unchanged on error needs the reconstruction and the new
+    slots built beside the old ones until commit. Default: accept the one frame of extra memory
+    (it is the current frame's planes, already counted).
+14. **Quality job time.** The gate run is 1,500 frames per bit depth, 3,000 in all. Estimate
+    (inference, from the interim target scaled by area: about 0.22 s per 640x360 frame and 0.9 s
+    per 1280x720 frame at 1 thread): about 9 minutes per bit depth, 18 in all, plus decoding and
+    scoring. The same frames at `key_interval` 1 cost about 38 minutes per bit depth from the key
+    frame figure of 6.2, so a full sweep (3 qualities, both shapes, both bit depths, `aomenc`)
+    is about 5 hours, at the job's 300-minute timeout (`.github/workflows/ci.yml:215`). Default: the
+    gate run on every dispatch, the sweep only on request (section 6.1); step 4 records the
+    measured time, and if the gate run alone passes 60 minutes, the 640x360 set drops to 4
+    photographs.
+
+## 8. Left to later steps
+
+- OBMC, local and global warp, wedge and difference-weighted compound, inter-intra,
+  distance-weighted compound and dual filters: the decoder has them (`docs/inter-decode.md` steps
+  6 and 7); each would follow step 10's rule (kept only if it pays on the quality job).
+- Hierarchical GOP with a hidden ALTREF, `show_existing_frame`, look-ahead, temporal filtering
+  and scene-cut detection: after a hidden-frame budget in `choose_level` and an Annex E decoder
+  model, with look-ahead memory charged at `new` and a `flush` in the API. It is the first
+  follow-up to the low-delay shape and is kept only if it pays by step 10's keep rule.
+- Profile 1 and 2 inter (4:4:4, 4:2:2, 12-bit): after the decoder lifts `InterFrame` for them.
+- Loop restoration, segmentation and delta-q (adaptive quantization), quantizer matrices,
+  palette and intra block copy for screen content, 128x128 superblocks, superres and resize.
+- Scalability (spatial and temporal layers), several operating points, film grain synthesis.
+- Frame-parallel encoding (needs a reference structure with independent frames).
+- Rewriting or checking the content of metadata payloads (for example Dolby Vision RPUs carried
+  in T.35): the caller's; this crate writes the OBUs as given.
