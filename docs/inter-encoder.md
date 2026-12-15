@@ -619,9 +619,8 @@ As built, where it differs from the above:
   positions of the pan, the noise statistics, the cut, slide and zoom, and every motion built
   twice to the same hash), with `test = true` on the example in `Cargo.toml` so `cargo test`
   runs it. The real first clip's hash (the first 640x360 `pan` clip) is printed by every run
-  and checked against `VHASH8` and `VHASH10` in the script, empty until the first green run
-  pins them; until then the job checks it only against the same clip built again in a second
-  process (`encq vy4m`).
+  and checked against `VHASH8` and `VHASH10` in the script, pinned from the first green run
+  (ci 49596395079), and against the same clip built again in a second process (`encq vy4m`).
 - The compression sweep (qualities 55, 70 and 85, `key_interval` 1 and `aomenc`) is left for a
   later step: `ci.yml` has no dispatch inputs, and the sweep (aomenc in two shapes, bytes
   interpolated per clip at the same mean score, a median over clips) is about 100 lines of
