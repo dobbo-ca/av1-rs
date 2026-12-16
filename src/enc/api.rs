@@ -29,7 +29,7 @@ use crate::parallel::run_parallel;
 use crate::seq::SequenceHeader;
 use crate::simd::Simd;
 use crate::{ColorInfo, Limits, Metadata};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// An image to encode: samples, not RGB (colour conversion is the caller's).
@@ -226,16 +226,24 @@ pub struct DebugHooks<'a> {
     /// The motion compensation and the SATD of an inter frame on the scalar tier, not
     /// `simd::best()` (the ablation of docs/inter-encoder.md step 5c). The output is the same.
     pub scalar_inter: bool,
+    /// Counts the sub-pixel motion searches per reference (`LAST_FRAME`, `LAST2_FRAME`,
+    /// `LAST3_FRAME`, `GOLDEN_FRAME`; docs/inter-encoder.md step 6): one per block and reference
+    /// whose sub-pixel search ran (half sample, then quarter except at `Fast`). The output is
+    /// the same.
+    pub subpel_counts: Option<&'a [AtomicU64; 4]>,
 }
 
-/// The pruning rules of the inter mode decision (docs/inter-encoder.md steps 5b and 5c): a mask
-/// of rules and the bound of the measured one. No rule applies to an intra frame.
+/// The pruning rules of the inter mode decision (docs/inter-encoder.md steps 5b, 5c and 6): a
+/// mask of rules and the bounds of the measured ones. No rule applies to an intra frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Prune {
-    /// The rules on, a sum of `INTRA`, `CHROMA` and `REUSE`.
+    /// The rules on, a sum of `INTRA`, `CHROMA`, `REUSE` and `REFS`.
     pub rules: u16,
     /// `INTRA`: the margin in 1/16 by which the best intra score must lose to the inter one.
     pub intra_margin: u16,
+    /// `REFS`: the margin in 1/16 within which a reference's integer search cost must be of
+    /// the best reference's for its sub-pixel search to run.
+    pub ref_margin: u16,
 }
 
 impl Prune {
@@ -245,14 +253,18 @@ impl Prune {
     pub const CHROMA: u16 = 8;
     /// The winning inter candidate's prediction is kept, not made again (exact).
     pub const REUSE: u16 = 16;
-    /// Every rule (2 and 4 are free: `SPLIT` of step 5b, deleted in step 5c, and `KEEP`).
+    /// The sub-pixel search only for the references whose integer cost is within `ref_margin`
+    /// of the best reference's; the others keep their whole-sample vector (gated).
+    pub const REFS: u16 = 64;
+    /// Every rule (2, 4 and 32 are free: `SPLIT` of step 5b, `KEEP`, and `FLOOR` of step 5c).
     #[cfg_attr(not(feature = "fuzzing"), allow(dead_code))]
-    pub const ALL: u16 = Prune::INTRA | Prune::CHROMA | Prune::REUSE;
-    /// Every rule: no split prune passed its review (`SPLIT` in step 5b, the one of step 5c;
-    /// docs/inter-encoder.md).
+    pub const ALL: u16 = Prune::INTRA | Prune::CHROMA | Prune::REUSE | Prune::REFS;
+    /// The rules that passed their review: no split prune did (`SPLIT` in step 5b, the one of
+    /// step 5c), and `REFS` is off until its gate runs (docs/inter-encoder.md).
     pub const DEFAULT: Prune = Prune {
         rules: Prune::INTRA | Prune::CHROMA | Prune::REUSE,
         intra_margin: 8,
+        ref_margin: 8,
     };
     /// No rule: the full decision of step 5.
     pub const OFF: Prune = Prune {
@@ -695,6 +707,7 @@ pub(crate) fn encode_frame_in(
             te.simd = Simd::scalar();
         }
         te.prepass = &vectors;
+        te.subpel_counts = hooks.subpel_counts;
         if inter {
             te.start_inter(inter_skip)?;
         }

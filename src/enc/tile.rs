@@ -12,12 +12,13 @@
 //! path. Every intra block is not `skip`; the residual of each transform block is coded (an
 //! all-zero block codes `all_zero`).
 //!
-//! In an inter frame each block is also tried as an inter block on `LAST_FRAME`
-//! (`crate::enc::inter::search_inter`), with or without residual, against the intra search;
-//! the cheaper is coded ([`TileEncoder::code_inter`] for an inter block). Except at `Slow`, a
-//! block whose inter search picks a settled `GLOBALMV` or `NEARESTMV` skip tries no intra mode
-//! (docs/inter-encoder.md 4.6). With the test hook `DebugHooks::inter_skip` every block of an
-//! inter frame is `skip` with `GLOBALMV` on `LAST_FRAME`.
+//! In an inter frame each block is also tried as an inter block on `LAST_FRAME`, `LAST2_FRAME`,
+//! `LAST3_FRAME` and `GOLDEN_FRAME` (`crate::enc::inter::search_inter`), with or without
+//! residual, against the intra search; the cheaper is coded ([`TileEncoder::code_inter`] for an
+//! inter block). Except at `Slow`, a block whose inter search picks a settled `GLOBALMV` or
+//! `NEARESTMV` skip tries no intra mode (docs/inter-encoder.md 4.6). With the test hook
+//! `DebugHooks::inter_skip` every block of an inter frame is `skip` with `GLOBALMV` on
+//! `LAST_FRAME`.
 
 use super::api::Prune;
 use super::blocks::Records;
@@ -59,7 +60,7 @@ use crate::tables::{
     TX_HEIGHT, TX_HEIGHT_LOG2, TX_WIDTH, TX_WIDTH_LOG2,
 };
 use crate::tile::fill_rows;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 /// The most symbols one coded level adds: a `coeff_base` (or `coeff_base_eob`), 4 `coeff_br`,
 /// the sign and a Golomb code of at most 39 bits (`golomb_length_bit` stops at 20).
@@ -210,6 +211,9 @@ pub(crate) struct TileEncoder<'a> {
     /// samples (`crate::enc::motion::prepass`); empty where the frame has none (pass 2, key
     /// frames, `inter_skip`).
     pub prepass: &'a [[i16; 2]],
+    /// `DebugHooks::subpel_counts`: the sub-pixel searches per reference (`LAST_FRAME` to
+    /// `GOLDEN_FRAME`), added to by `crate::enc::inter`.
+    pub subpel_counts: Option<&'a [AtomicU64; 4]>,
 
     /// Ledger bytes of the symbol encoder's buffer, of the reconstruction scratch and of `cdf`.
     out_charged: usize,
@@ -334,6 +338,7 @@ impl<'a> TileEncoder<'a> {
             inter_skip: false,
             mv_cost,
             prepass: &[],
+            subpel_counts: None,
             out_charged: itx_bytes,
             _charged: charged,
         })

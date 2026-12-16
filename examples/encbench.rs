@@ -36,18 +36,20 @@
 //! without the feature `fuzzing` or with `<threads>` other than 1.
 //!
 //! `video` with prune specs (feature `fuzzing` too; the ablation of docs/inter-encoder.md step
-//! 5b): each spec is `default`, `<rules>` or `<rules>-<intra_margin>`
-//! (`av1::fuzzing::prune_spec`), the pruning rules of one variant (`DebugHooks::prune`); the
-//! prefix `scalar:` also puts the variant's inter frames on the scalar motion compensation and
-//! SATD (`DebugHooks::scalar_inter`; step 5c, the same bytes as the spec without it). Every
-//! variant has its own `VideoEncoder` with the options above; each frame is read once and coded
-//! by every variant in argument order, so all variants run in one process on one runner. The
-//! time is that of each `encode_video_debug` call (which also copies out the reconstruction).
-//! It prints `vframe <spec> <t> <key|inter> <seconds> <bytes>` per frame and variant, then per
-//! variant in argument order `variant <spec> <frames> <seconds> <key frames> <seconds per key
-//! frame> <inter frames> <seconds per inter frame> <bytes> <minutes per minute> <hash>` (the
-//! hash as above, so that variants and SIMD tiers compare across jobs); no one-tile encode. A
-//! bad spec, or a build without `fuzzing`, is an error (exit status 1).
+//! 5b): each spec is `default`, `<rules>`, `<rules>-<intra_margin>` or
+//! `<rules>-<intra_margin>-<ref_margin>` (`av1::fuzzing::prune_spec`), the pruning rules of one
+//! variant (`DebugHooks::prune`); the prefix `scalar:` also puts the variant's inter frames on
+//! the scalar motion compensation and SATD (`DebugHooks::scalar_inter`; step 5c, the same bytes
+//! as the spec without it). Every variant has its own `VideoEncoder` with the options above;
+//! each frame is read once and coded by every variant in argument order, so all variants run in
+//! one process on one runner. The time is that of each `encode_video_debug` call (which also
+//! copies out the reconstruction). It prints `vframe <spec> <t> <key|inter> <seconds> <bytes>`
+//! per frame and variant, then per variant in argument order `variant <spec> <frames>
+//! <seconds> <key frames> <seconds per key frame> <inter frames> <seconds per inter frame>
+//! <bytes> <minutes per minute> <hash> <last> <last2> <last3> <golden>` (the hash as above, so
+//! that variants and SIMD tiers compare across jobs; the last four the sub-pixel motion
+//! searches per reference, LAST, LAST2, LAST3 and GOLDEN, of `DebugHooks::subpel_counts`); no
+//! one-tile encode. A bad spec, or a build without `fuzzing`, is an error (exit status 1).
 
 use av1::{ColorInfo, EncodeOptions, Image, Layout, Limits, Speed, encode};
 use std::path::Path;
@@ -278,6 +280,8 @@ mod video {
 
     #[cfg(feature = "fuzzing")]
     use av1::fuzzing::{DebugHooks, encode_video_debug, prune_spec};
+    #[cfg(feature = "fuzzing")]
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     use super::COLOR;
 
@@ -517,9 +521,15 @@ mod video {
             max_threads: threads,
             ..Limits::default()
         };
+        // The sub-pixel searches of each variant per reference (`DebugHooks::subpel_counts`).
+        let counts: Vec<[AtomicU64; 4]> = specs.iter().map(|_| Default::default()).collect();
         let mut hooks = Vec::with_capacity(specs.len());
-        for s in specs {
-            hooks.push(prune_spec(s).ok_or_else(|| format!("prune spec '{s}'"))?);
+        for (s, c) in specs.iter().zip(&counts) {
+            let h = prune_spec(s).ok_or_else(|| format!("prune spec '{s}'"))?;
+            hooks.push(DebugHooks {
+                subpel_counts: Some(c),
+                ..h
+            });
         }
         let mut clip = Clip::open(path)?;
         let mut encs = Vec::with_capacity(specs.len());
@@ -567,10 +577,10 @@ mod video {
             return Err(format!("{path}: no frames"));
         }
         let mean = |(s, n): (f64, usize)| if n > 0 { s / n as f64 } else { 0.0 };
-        for (spec, sum) in specs.iter().zip(&tally) {
+        for ((spec, sum), c) in specs.iter().zip(&tally).zip(&counts) {
             let total = sum.key.0 + sum.inter.0;
             let per_min = total / (t as f64 / f64::from(FPS));
-            println!(
+            print!(
                 "variant {spec} {t} {total:.3} {} {:.3} {} {:.3} {} {per_min:.2} {:016x}",
                 sum.key.1,
                 mean(sum.key),
@@ -579,6 +589,8 @@ mod video {
                 sum.bytes,
                 sum.hash
             );
+            let [last, last2, last3, golden] = c.each_ref().map(|a| a.load(Ordering::Relaxed));
+            println!(" {last} {last2} {last3} {golden}");
         }
         Ok(())
     }

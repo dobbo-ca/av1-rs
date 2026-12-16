@@ -562,18 +562,20 @@ reference CPUs of docs/inter-encoder.md 6.2 only (x86_64 Intel Xeon 6975P-C, arm
 Neoverse-N2); the summary says whether the runner has one. Information only: no `base` A/B and
 no aomenc in this mode.
 
-The dispatch input `masks` (comma-separated prune specs: `default`, `<rules>` or
-`<rules>-<intra_margin>`, `av1::fuzzing::prune_spec`; rules 1
-intra, 8 chroma, 16 reuse; a `scalar:` prefix also runs the motion compensation and SATD of
-the inter frames on the scalar tier, step 5c, and must print the stream hash of the spec
-without it) turns the video jobs into the ablation of
+The dispatch input `masks` (comma-separated prune specs: `default`, `<rules>`,
+`<rules>-<intra_margin>` or `<rules>-<intra_margin>-<ref_margin>`, `av1::fuzzing::prune_spec`;
+rules 1 intra, 8 chroma, 16 reuse, 64 refs; a `scalar:` prefix also runs the motion
+compensation and SATD of the inter frames on the scalar tier, step 5c, and must print the stream
+hash of the spec without it) turns the video jobs into the ablation of
 docs/inter-encoder.md step 5b (build-arg `ENC_MASKS`). `encbench video <clip> <threads>
 <spec>...` then makes one `VideoEncoder` per spec and codes each frame with every variant, in
 the order given, before it reads the next, so all variants run in one process on one runner and
 its drift falls on all of them; the times would not compare across dispatches (the runner CPU
 moves them by up to 30%). The summary has one row per spec: minutes per minute, seconds per key
-and per inter frame, bytes, the inter frame time and bytes against the first spec, and the
-stream hash (FNV-1a 64 of all units, which both tables print, so tiers compare across jobs). No
+and per inter frame, bytes, the inter frame time and bytes against the first spec, the stream
+hash (FNV-1a 64 of all units, which both tables print, so tiers compare across jobs) and the
+sub-pixel motion searches per reference (LAST / LAST2 / LAST3 / GOLDEN,
+`DebugHooks::subpel_counts`, docs/inter-encoder.md step 6). No
 one-tile encode in this mode. The key frame is the same in every variant, so the spread of its
 time is the noise of the run. The standard list is `25,24,17,9,0,scalar:25` (all on, each rule
 off in turn, all off, all on with the scalar tier). The first five take at most about 80
