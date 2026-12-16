@@ -259,11 +259,11 @@ impl Prune {
     #[cfg_attr(not(feature = "fuzzing"), allow(dead_code))]
     pub const ALL: u16 = Prune::INTRA | Prune::CHROMA | Prune::REUSE | Prune::NEWREFS;
     /// The rules that passed their review: no split prune did (`SPLIT` in step 5b, the one of
-    /// step 5c), and `NEWREFS` is off until its gate runs (docs/inter-encoder.md step 6b).
+    /// step 5c); `NEWREFS` passed its gate at `new_refs` 3 (docs/inter-encoder.md step 6b).
     pub const DEFAULT: Prune = Prune {
-        rules: Prune::INTRA | Prune::CHROMA | Prune::REUSE,
+        rules: Prune::INTRA | Prune::CHROMA | Prune::REUSE | Prune::NEWREFS,
         intra_margin: 8,
-        new_refs: 2,
+        new_refs: 3,
     };
     /// No rule: the full decision of step 5.
     pub const OFF: Prune = Prune {

@@ -1005,9 +1005,17 @@ fn prune_spec_parses() {
     let parse = |s: &str| prune_spec(s).map(|h| (h.prune, h.scalar_inter));
     assert_eq!(parse("default"), Some((None, false)));
     assert_eq!(parse("0"), Some((Some(Prune::OFF), false)));
-    assert_eq!(parse("25"), Some((Some(Prune::DEFAULT), false)));
-    assert_eq!(parse("scalar:25"), Some((Some(Prune::DEFAULT), true)));
+    assert_eq!(parse("153"), Some((Some(Prune::DEFAULT), false)));
+    assert_eq!(parse("153-8-3"), Some((Some(Prune::DEFAULT), false)));
+    assert_eq!(parse("scalar:153"), Some((Some(Prune::DEFAULT), true)));
     assert_eq!(parse("scalar:default"), Some((None, true)));
+    // `NEWREFS` off, the default bounds otherwise (`new_refs` is ignored with the bit off).
+    let newrefs_off = Prune {
+        rules: Prune::INTRA | Prune::CHROMA | Prune::REUSE,
+        ..Prune::DEFAULT
+    };
+    assert_eq!(parse("25"), Some((Some(newrefs_off), false)));
+    assert_eq!(parse("scalar:25"), Some((Some(newrefs_off), true)));
     let p = Prune {
         rules: Prune::INTRA,
         intra_margin: 4,
@@ -1695,9 +1703,12 @@ mod video {
     /// At the partition search of `Default`, `new_refs` 4 also gives the units of the rule off.
     #[test]
     fn video_newrefs_rule() {
-        let off = Prune::DEFAULT;
+        let off = Prune {
+            rules: Prune::DEFAULT.rules & !Prune::NEWREFS,
+            ..Prune::DEFAULT
+        };
         let rule = |new_refs| Prune {
-            rules: Prune::DEFAULT.rules | Prune::NEWREFS,
+            rules: off.rules | Prune::NEWREFS,
             new_refs,
             ..Prune::DEFAULT
         };
