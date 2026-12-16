@@ -151,11 +151,21 @@ RUN --network=none cmake -S /libjxl -B /b -DCMAKE_BUILD_TYPE=Release -DBUILD_SHA
        -DJPEGXL_ENABLE_TRANSCODE_JPEG=OFF -DJPEGXL_BUNDLE_LIBPNG=OFF -DJPEGXL_ENABLE_SKCMS=ON \
     && cmake --build /b --target ssimulacra2 -j"$(nproc)" && cp /b/tools/ssimulacra2 /usr/local/bin/ssimulacra2
 
+# The photographs of tests/parity/enc-corpus.txt (with fetch.sh's .ok stamps) and the shard
+# results of the video gate: empty defaults, which ci.yml replaces with the named build contexts
+# `encdata` (the job `enc-corpus` fetches the photographs once into the Actions cache) and
+# `shards` (the artifacts of the jobs `quality-video-shard`). The builds that bind /data have no
+# network: a local build needs `--build-context encdata=<dir>`, filled first by
+# `sh tests/parity/fetch.sh tests/parity/enc-corpus.txt <dir>`.
+FROM scratch AS encdata
+FROM scratch AS shards
+
 # Quality gate (tests/parity/enc-quality.sh): examples/encq.rs, dav1d and aomenc (bookworm's
 # aom-tools 3.6.0, in `oracles`) and ssimulacra2 (above) on the photographs of
-# tests/parity/enc-corpus.txt, fetched into the data cache mount (fetch.sh checks every SHA-256;
-# a mismatch fails the build). Same layout as `parity`: the report (summary.md, results.txt,
-# status) is the build output (target quality-report), and the workflow fails on `status`.
+# tests/parity/enc-corpus.txt, bound from the `encdata` context at /data (fetch.sh checks every
+# SHA-256 again; with no network, a missing or wrong file fails the build). Same layout as
+# `parity`: the report (summary.md, results.txt, status) is the build output (target
+# quality-report), and the workflow fails on `status`.
 FROM oracles AS quality
 COPY --from=ssimulacra2 /usr/local/bin/ssimulacra2 /usr/local/bin/ssimulacra2
 COPY . .
@@ -163,7 +173,7 @@ RUN --mount=type=cache,id=av1-rs-target-quality,sharing=locked,target=/src/targe
     find src examples tests -name '*.rs' -exec touch {} + \
     && cargo build --locked --release --example encq && cp target/release/examples/encq /usr/local/bin/av1-encq
 ARG ENCQ_SPEED=default
-RUN --mount=type=cache,id=av1-rs-data,target=/data,sharing=locked \
+RUN --network=none --mount=type=bind,from=encdata,target=/data,rw \
     sh tests/parity/fetch.sh tests/parity/enc-corpus.txt /data \
     && mkdir -p /report && { sh tests/parity/enc-quality.sh /usr/local/bin/av1-encq tests/parity/enc-corpus.txt /data /report; echo $? > /report/status; } \
     && rm -rf /work-q
@@ -174,11 +184,14 @@ COPY --from=quality /report /
 # Video quality gate (tests/parity/enc-quality.sh with ENCQ_VIDEO, docs/inter-encoder.md 6.1):
 # clips built by examples/encq.rs (`--features unstable-video`) from the photographs of one bit
 # depth, coded by VideoEncoder, decoded by dav1d, every frame scored by ssimulacra2. Only that
-# bit depth's photographs are fetched: the 32 of the 8-bit set (the clips need 8 of at least
-# 800x450 and 2 of 1600x900, picked in list order) or the 10 of the 16-bit set. Same layout
-# as `quality` (target quality-video-report). encq is built with `fuzzing` too for ENCQ_PRUNE
-# (the pruning rules of docs/inter-encoder.md step 5b, a spec of `av1::fuzzing::prune_spec`);
-# ENCQ_HALF (all, even or odd) runs that half of the clips (ci.yml dispatch inputs).
+# bit depth's photographs are checked by fetch.sh (from `encdata`, as in `quality`): the 32 of
+# the 8-bit set (the clips need 8 of at least 800x450 and 2 of 1600x900, picked in list order)
+# or the 10 of the 16-bit set. Same layout as `quality` (target quality-video-report). encq is
+# built with `fuzzing` too for ENCQ_PRUNE (the pruning rules of docs/inter-encoder.md step 5b, a
+# spec of `av1::fuzzing::prune_spec`); ENCQ_HALF (all, even or odd) runs that half of the clips
+# (ci.yml dispatch inputs). ENCQ_SHARD (empty: all clips; <i>/<n>: one shard, report shard.txt;
+# merge/<n>: the shard files of the `shards` context at /shards, then the gates) splits the
+# clips over jobs (ci.yml).
 FROM oracles AS quality-video
 COPY --from=ssimulacra2 /usr/local/bin/ssimulacra2 /usr/local/bin/ssimulacra2
 COPY . .
@@ -188,10 +201,11 @@ RUN --mount=type=cache,id=av1-rs-target-quality,sharing=locked,target=/src/targe
 ARG ENCQ_VIDEO=8
 ARG ENCQ_PRUNE=default
 ARG ENCQ_HALF=all
-RUN --mount=type=cache,id=av1-rs-data,target=/data,sharing=locked \
+ARG ENCQ_SHARD=
+RUN --network=none --mount=type=bind,from=encdata,target=/data,rw --mount=type=bind,from=shards,target=/shards \
     if [ "$ENCQ_VIDEO" = 8 ]; then grep ' enc/8/' tests/parity/enc-corpus.txt; else grep ' enc/16/' tests/parity/enc-corpus.txt; fi > /encv.txt \
     && sh tests/parity/fetch.sh /encv.txt /data \
-    && mkdir -p /report && { sh tests/parity/enc-quality.sh /usr/local/bin/av1-encq /encv.txt /data /report; echo $? > /report/status; } \
+    && mkdir -p /report && { sh tests/parity/enc-quality.sh /usr/local/bin/av1-encq /encv.txt /data /report /shards; echo $? > /report/status; } \
     && rm -rf /work-q
 
 FROM scratch AS quality-video-report

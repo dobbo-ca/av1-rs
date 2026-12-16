@@ -248,7 +248,8 @@ catch it.
   `quality` values; SSIMULACRA2 from libjxl's `ssimulacra2` tool; the job summary lists min,
   5th percentile and median per bit depth, and bytes per pixel against libaom at the same score.
 - Corpus: synthetic images made by a test example, plus openly licensed photographs (public
-  domain or CC0) pinned by URL and SHA-256 and kept in a CI cache mount, never in the repository.
+  domain or CC0) pinned by URL and SHA-256 and kept in the CI caches (the Actions cache for the
+  quality gates), never in the repository.
 - Fuzz: a target that encodes arbitrary small images from fuzz bytes and decodes the result
   (no panic, round trip exact). Limits tests: the ledger peak stays under `max_alloc`, the thread
   count under `max_threads`, for several values including 1.
