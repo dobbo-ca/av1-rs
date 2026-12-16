@@ -863,6 +863,38 @@ fn threads_same_bytes() {
     }
 }
 
+/// The video tile layout (docs/inter-encoder.md step T2) is the one a frame with `video`
+/// takes: 1088x1024 (17x16 superblocks, above 256) is 1x4 with `video` and 1x2, the still
+/// picture rule, without. Fixed modes and partition and no filter search, to keep it fast.
+#[test]
+fn video_tile_layout_wired() {
+    let planes = make_planes(1088, 1024, Layout::Yuv420, |p, x, y| {
+        ((x * 3 + y * 5 + p * 40) % 256) as u16
+    });
+    let img = image(1088, 1024, 8, Layout::Yuv420, &planes);
+    let hooks = DebugHooks {
+        fixed_modes: true,
+        fixed_partition: true,
+        no_filters: true,
+        ..DebugHooks::default()
+    };
+    let cancel = AtomicBool::new(false);
+    let timing = VideoTiming {
+        timescale: 30,
+        min_gap: None,
+        max_frames_per_second: 1,
+    };
+    for (video, want) in [(None, (1, 2)), (Some(timing), (1, 4))] {
+        let opts = EncodeOptions {
+            still_picture: false,
+            video,
+            ..EncodeOptions::default()
+        };
+        let (_, _, s) = encode_debug(&img, &opts, &Limits::default(), &cancel, &hooks).unwrap();
+        assert_eq!(s.tiles, want, "video {video:?}");
+    }
+}
+
 /// Review Focus 4: a cancel flag set before the call, and one set by the encoder after the
 /// first superblock row of a 1024x1024 image (one tile of 16 superblock rows), give
 /// `Cancelled` (`cancel_hook` covers the flag set after the last row, which the check before

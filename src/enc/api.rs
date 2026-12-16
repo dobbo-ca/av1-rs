@@ -7,7 +7,7 @@ use super::blocks::Records;
 use super::filters::{self, Filters};
 use super::headers::{
     FrameParams, SeqParams, TileLayout, av1c, check_seq, frame_header, level_for_rate,
-    sequence_header, tile_layout,
+    sequence_header, tile_layout, video_tile_layout,
 };
 use super::motion::{self, Luma};
 use super::rdo::lambda;
@@ -75,10 +75,13 @@ pub struct EncodeOptions {
     /// 1), as AVIF uses. `false`: a full sequence header and a shown key frame.
     pub still_picture: bool,
     /// `None` (default): `seq_level_idx` is the lowest level whose picture size limits hold.
-    /// `Some`: the level [`choose_level`] gives for the frame size, this timing and the
-    /// encoder's tile layout (Main tier), in the sequence header and `av1C`; `LevelLimit` when
+    /// `Some`: the level [`choose_level`] gives for the frame size, this timing and the video
+    /// tile layout (Main tier), in the sequence header and `av1C`; `LevelLimit` when
     /// none fits. Needs `still_picture` `false` (`InvalidInput` otherwise). Give every frame of a stream the same value, so every sequence header of the
-    /// stream is the same.
+    /// stream is the same. With `Some` the frame also takes the video tile layout
+    /// (docs/inter-encoder.md step T2): the spec minimum while its largest tile holds at most
+    /// 256 superblocks (one tile up to 256), as with `None`; above, 4 tiles, else 8, of at most
+    /// 256 superblocks where they suffice (`video_tile_layout` has the full rule).
     pub video: Option<VideoTiming>,
 }
 
@@ -110,9 +113,10 @@ pub struct VideoTiming {
 /// The lowest AV1 level from 2.0, Main tier, as `seq_level_idx` (`(major - 2) * 4 + minor`),
 /// whose limits (spec Annex A.3) hold for a video of `width` x `height` frames with `timing`,
 /// coded with the tile layout `tiles_log2` (`(TileColsLog2, TileRowsLog2)`, uniform spacing;
-/// `None`: the layout [`encode`] uses for this size). No frame is hidden, so each temporal unit
-/// decodes one frame and carries one frame header. The checks, in exact integers, with `W*H`
-/// the picture size, `ts` the timescale, `g` the smallest gap and `s` the most frames in 1 s:
+/// `None`: the layout [`encode`] uses for this size with `video`, docs/inter-encoder.md step
+/// T2). No frame is hidden, so each temporal unit decodes one frame and carries one frame
+/// header. The checks, in exact integers, with `W*H` the picture size, `ts` the timescale,
+/// `g` the smallest gap and `s` the most frames in 1 s:
 ///
 /// - picture size: `W*H <= MaxPicSize`, `W <= MaxHSize`, `H <= MaxVSize`;
 /// - headers: `s <= MaxHeaderRate`;
@@ -134,7 +138,7 @@ pub struct VideoTiming {
 /// size outside 1..=65536, `timescale` 0, or a tile layout that spec 5.9.15 does not allow;
 /// `LevelLimit` when no level up to 6.3 fits, also when the tile layout (for `None`, the
 /// encoder's own) fails a check that holds at no level, e.g. a last tile row or column under
-/// 8 samples, which only a width or height that is not a multiple of 8 can give (4096x769).
+/// 8 samples, which only a width or height that is not a multiple of 8 can give.
 pub fn choose_level(
     width: u32,
     height: u32,
@@ -151,7 +155,7 @@ pub fn choose_level(
             cols_log2,
             rows_log2,
         },
-        None => tile_layout(width, height),
+        None => video_tile_layout(width, height),
     };
     level_for_rate(
         width,
@@ -634,6 +638,7 @@ pub(crate) fn encode_frame_in(
             cols_log2,
             rows_log2,
         },
+        None if opts.video.is_some() => video_tile_layout(img.width, img.height),
         None => tile_layout(img.width, img.height),
     };
     if let Some(v) = &opts.video {

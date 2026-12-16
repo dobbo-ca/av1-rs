@@ -559,12 +559,12 @@ default quality and `key_interval` 60 (1 key frame and 59 inter frames) with `Li
 minutes of encode per minute of 1080p30 10-bit video (the encode time over the clip's 2 s),
 seconds per frame, per key frame and per inter frame (mean), the bytes, and the bytes of the
 same clip coded again at one tile (`DebugHooks::tile_layout_log2`, untimed, in the 1-thread job
-only, as the bytes do not depend on the thread count; the default layout at 1080p is 1 column
-by 4 rows) with the cost of the tiles in percent. The targets are 60 and 20 minutes per minute
-at 1 and 4 threads (interim), 15 and 5 (final), 10 and 3 (stretch, not a gate), tracked on the
-reference CPUs of docs/inter-encoder.md 6.2 only (x86_64 Intel Xeon 6975P-C, arm64
-Neoverse-N2); the summary says whether the runner has one. Information only: no `base` A/B and
-no aomenc in this mode.
+only, as the bytes do not depend on the thread count; the default layout at 1080p is 2 columns
+by 2 rows, docs/inter-encoder.md step T2) with the cost of the tiles in percent. The targets
+are 60 and 20 minutes per minute at 1 and 4 threads (interim), 15 and 5 (final), 10 and 3
+(stretch, not a gate), tracked on the reference CPUs of docs/inter-encoder.md 6.2 only (x86_64
+Intel Xeon 6975P-C, arm64 Neoverse-N2); the summary says whether the runner has one.
+Information only: no `base` A/B and no aomenc in this mode.
 
 The dispatch input `masks` (comma-separated prune specs: `default`, `<rules>`,
 `<rules>-<intra_margin>` or `<rules>-<intra_margin>-<new_refs>`, `av1::fuzzing::prune_spec`;

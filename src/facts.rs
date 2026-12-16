@@ -187,7 +187,7 @@ pub struct FrameFacts {
 pub(crate) mod tests {
     use super::*;
     use crate::consts::*;
-    use crate::enc::headers::tile_layout;
+    use crate::enc::headers::video_tile_layout;
     use crate::seq::tests::BitWriter;
     use crate::{
         EncodeOptions, Encoded, Image, Layout, Options, VideoTiming, choose_level, decode,
@@ -435,8 +435,9 @@ pub(crate) mod tests {
         let s = u.sequence.unwrap();
         assert_eq!((s.max_frame_width, s.max_frame_height), (width, height));
         let f = &u.frames[0];
-        // Uniform spacing (spec 5.9.15) of the encoder's layout, 64x64 superblocks.
-        let t = tile_layout(width, height);
+        // Uniform spacing (spec 5.9.15) of the video layout (a frame with `video`), 64x64
+        // superblocks.
+        let t = video_tile_layout(width, height);
         assert!(t.cols_log2 + t.rows_log2 > 0);
         let starts = |sb: u32, log2: u8, mi: u32| -> Vec<u32> {
             let step = (sb + (1 << log2) - 1) >> log2;

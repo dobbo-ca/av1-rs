@@ -418,7 +418,8 @@ pub(crate) fn min_tile_layout(width: u32, height: u32) -> TileLayout {
     }
 }
 
-/// Most 64x64 superblocks in a tile of [`tile_layout`]: 1 MP of luma (`1 << 20` samples).
+/// Most 64x64 superblocks in a tile of [`tile_layout`] and [`video_tile_layout`]: 1 MP of luma
+/// (`1 << 20` samples).
 const TILE_SBS: u32 = 256;
 
 /// The tile layout of a `width` x `height` frame (both in 1..=65536): from
@@ -449,6 +450,44 @@ pub(crate) fn tile_layout(width: u32, height: u32) -> TileLayout {
         };
     }
     t
+}
+
+/// The tile layout of a video frame of `width` x `height` (both in 1..=65536), from the size
+/// only (docs/inter-encoder.md step T2): [`min_tile_layout`] while its largest tile holds at
+/// most [`TILE_SBS`] superblocks (one tile, as [`tile_layout`]); above, 4 to 8 tiles
+/// (`TileColsLog2 + TileRowsLog2` 2, else 3; the 4-thread target): of the layouts that pass
+/// [`tile_layout_valid`], whose last tile column and row are at least 8 samples (an Annex A
+/// check, so the level holds) and whose largest tile (uniform spacing) holds at most
+/// [`TILE_SBS`], the smallest largest tile, then the fewest columns. When 8 tiles are not enough,
+/// [`tile_layout`], which keeps the tile count of a large frame within the level's MaxTiles
+/// x 120 tiles per second.
+pub(crate) fn video_tile_layout(width: u32, height: u32) -> TileLayout {
+    let (sb_cols, sb_rows) = (width.div_ceil(64), height.div_ceil(64));
+    let side = |sb: u32, log2: u8| (sb + (1 << log2) - 1) >> log2;
+    // At most 2^20: a side is at most 1024 superblocks.
+    let largest = |t: TileLayout| side(sb_cols, t.cols_log2) * side(sb_rows, t.rows_log2);
+    let min = min_tile_layout(width, height);
+    if largest(min) <= TILE_SBS {
+        return min;
+    }
+    for n in min.cols_log2.saturating_add(min.rows_log2).max(2)..=3 {
+        let fits = (0..=n)
+            .map(|cols_log2| TileLayout {
+                cols_log2,
+                rows_log2: n - cols_log2,
+            })
+            .filter(|&t| {
+                largest(t) <= TILE_SBS
+                    && tile_layout_valid(width, height, t)
+                    && tile_span(width, t.cols_log2).2 >= 8
+                    && tile_span(height, t.rows_log2).2 >= 8
+            })
+            .min_by_key(|&t| largest(t));
+        if let Some(t) = fits {
+            return t;
+        }
+    }
+    tile_layout(width, height)
 }
 
 /// `increment_tile_*_log2` bits (spec 5.9.15): from `min` up to `want`, then a 0 unless `want`
@@ -1281,18 +1320,21 @@ mod tests {
         assert_eq!((h.tile_info.tile_cols, h.tile_info.tile_rows), (4, 2));
     }
 
-    /// `tile_layout`: the layout parses back, passes `tile_layout_valid` (the spec bounds and
-    /// the level's MaxTiles and MaxTileCols) for every size tried, and its largest tile is at
-    /// most 1 MP unless no row or column can be added. Pinned cases: 8192x64 (128 superblock
-    /// columns, over MAX_TILE_WIDTH) gets the 2 columns the spec requires and no row; 1024x1024
-    /// is one tile; 4000x3000 gets rows only (16 rows of at most 4000x192), 2048x1536 4 rows;
-    /// 4160x512 2 columns and 2 rows.
+    /// `tile_layout` and `video_tile_layout`: the layout parses back, passes
+    /// `tile_layout_valid` (the spec bounds and the level's MaxTiles and MaxTileCols) for every
+    /// size tried, and its largest tile is at most 1 MP unless no row or column can be added.
+    /// Pinned cases of `tile_layout`: 8192x64 (128 superblock columns, over MAX_TILE_WIDTH) gets
+    /// the 2 columns the spec requires and no row; 1024x1024 is one tile; 4000x3000 gets rows
+    /// only (16 rows of at most 4000x192), 2048x1536 4 rows; 4160x512 2 columns and 2 rows. Of
+    /// `video_tile_layout` (docs/inter-encoder.md step T2): 640x360 and 1280x720 one tile,
+    /// 1920x1080 2x2, 2560x1440 4 columns, 3840x2160 4 columns and 2 rows; 4000x3000, which 8
+    /// tiles do not get to 1 MP, as `tile_layout`.
     #[test]
     fn tile_layout_rules() {
         let (p, f) = frame_cases()[0];
         // (tile columns, tile rows, largest tile in luma samples, at the maximum)
-        let layout = |width: u32, height: u32| {
-            let t = tile_layout(width, height);
+        let layout = |rule: fn(u32, u32) -> TileLayout, width: u32, height: u32| {
+            let t = rule(width, height);
             assert!(
                 tile_layout_valid(width, height, t),
                 "{width}x{height} {t:?}"
@@ -1316,27 +1358,37 @@ mod tests {
                 && !tile_layout_valid(width, height, up(1, 0));
             (ti.tile_cols, ti.tile_rows, area, at_max)
         };
-        assert_eq!(layout(8192, 64), (2, 1, 4096 * 64, false));
-        assert_eq!(layout(1024, 1024), (1, 1, 1 << 20, false));
-        assert_eq!(layout(4000, 3000), (1, 16, 4000 * 192, false));
-        assert_eq!(layout(2048, 1536), (1, 4, 2048 * 384, false));
-        assert_eq!(layout(4160, 512), (2, 2, 33 * 64 * 256, false));
+        let still = |w, h| layout(tile_layout, w, h);
+        assert_eq!(still(8192, 64), (2, 1, 4096 * 64, false));
+        assert_eq!(still(1024, 1024), (1, 1, 1 << 20, false));
+        assert_eq!(still(4000, 3000), (1, 16, 4000 * 192, false));
+        assert_eq!(still(2048, 1536), (1, 4, 2048 * 384, false));
+        assert_eq!(still(4160, 512), (2, 2, 33 * 64 * 256, false));
+        let video = |w, h| layout(video_tile_layout, w, h);
+        assert_eq!(video(640, 360), (1, 1, 640 * 360, false));
+        assert_eq!(video(1280, 720), (1, 1, 1280 * 720, false));
+        assert_eq!(video(1920, 1080), (2, 2, 960 * 576, false));
+        assert_eq!(video(2560, 1440), (4, 1, 640 * 1440, false));
+        assert_eq!(video(3840, 2160), (4, 2, 960 * 1088, false));
+        assert_eq!(video(4000, 3000), (1, 16, 4000 * 192, false));
         let mut n = 0;
-        for w in [
-            1u32, 63, 64, 65, 640, 1088, 2047, 4096, 4097, 8192, 16384, 65536,
-        ] {
-            for h in [1u32, 64, 65, 1080, 1536, 3000, 4352, 8704, 65536] {
-                let (_, _, area, at_max) = layout(w, h);
-                assert!(area <= 1 << 20 || at_max, "{w}x{h}: {area}");
-                n += 1;
+        for rule in [tile_layout, video_tile_layout] {
+            for w in [
+                1u32, 63, 64, 65, 640, 1088, 2047, 4096, 4097, 8192, 16384, 65536,
+            ] {
+                for h in [1u32, 64, 65, 1080, 1536, 3000, 4352, 8704, 65536] {
+                    let (_, _, area, at_max) = layout(rule, w, h);
+                    assert!(area <= 1 << 20 || at_max, "{w}x{h}: {area}");
+                    n += 1;
+                }
             }
         }
-        assert_eq!(n, 108);
+        assert_eq!(n, 216);
     }
 
-    /// [`level_for_rate`] with the encoder's own tile layout.
+    /// [`level_for_rate`] with the video encoder's tile layout ([`video_tile_layout`]).
     fn rate_level(w: u32, h: u32, ts: u32, g_min: Option<u64>, s_max: u32) -> Result<u8, Error> {
-        level_for_rate(w, h, ts, g_min, s_max, tile_layout(w, h))
+        level_for_rate(w, h, ts, g_min, s_max, video_tile_layout(w, h))
     }
 
     /// Golden vectors. 640x360 at 30 fps is 2.1 (6,912,000 samples/s within 8,363,520), at 60
@@ -1469,8 +1521,16 @@ mod tests {
             level_for_rate(64, 64, 600, None, 1, t(1, 0)),
             Err(Error::InvalidInput("tile layout out of range"))
         );
-        // The encoder's layout of 4096x769 ends in a tile row of 1 sample: no level.
-        assert_eq!(rate_level(4096, 769, 600, None, 1), limit);
+        // The still picture layout of 4096x769 (1x4) ends in a tile row of 1 sample: no level.
+        // The video layout (4x1) has rows of 769 samples: 5.0, the level of the size.
+        assert_eq!(
+            level_for_rate(4096, 769, 600, None, 1, tile_layout(4096, 769)),
+            limit
+        );
+        assert_eq!(rate_level(4096, 769, 600, None, 1), Ok(12));
+        // 65x8256 (2x129 superblocks): 2x2 (tiles of 1x65 superblocks, below 1x4's 2x33)
+        // would end in a column of 1 sample, so the video layout is 1x4: 6.0, the size's level.
+        assert_eq!(rate_level(65, 8256, 600, None, 1), Ok(16));
     }
 
     /// A `level` given is written as `seq_level_idx` (tier 0) and in `av1C`, whatever the

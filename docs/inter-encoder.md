@@ -386,15 +386,16 @@ Inter frames of a stream form a chain (each predicts from the last), so frames a
 after another; parallelism is within a frame (step T): pass 1 and pass 2 by tile, each tile on
 its own tile state, and the filter search and the in-loop filters in the decoder's row bands and
 column strips, all on one team of threads per frame (`parallel::with_team`, at most
-`Limits::max_threads`). Key and inter frames of a video stream both use the key frame rule,
-`tile_layout` (`src/enc/headers.rs:429`, at most 256 superblocks per tile, rows first, from the
-size only), and `choose_level` is given that layout. It already gives 4 tiles (1x4, 150
-superblocks each) at
-1920x1080, enough for the 4-thread target, so there is no separate video rule. The rows split
-5/5/5/2 superblock rows; if that imbalance shows in the 4-thread bench, step 11 measures a rule
-and only then adds one. Motion search reads the whole reference frame, not only the tile, so
-tiles cost only the context and candidate breaks at their edges; the 1080p `video` bench clip
-(section 6.2) reports the bytes of the 1x4 layout against one tile.
+`Limits::max_threads`). Every frame of a video stream (`EncodeOptions::video`) takes
+`video_tile_layout` (`src/enc/headers.rs`, step T2), from the size only, and `choose_level` is
+given that layout; a still picture keeps `tile_layout`. The spec minimum while its largest tile
+holds at most 256 superblocks (one tile up to 256: 640x360 and 1280x720); above, 4 tiles, else
+8, in the shape whose largest tile is smallest, if it holds at most 256 superblocks and its last
+tile column and row are at least 8 samples: 2x2 at 1920x1080 (135, 135, 120, 120
+superblocks), 4x1 at 2560x1440, 4x2 at 3840x2160; when 8 tiles are not enough, `tile_layout`.
+Motion search reads the whole reference frame, not only the tile, so tiles cost only the context
+and candidate breaks at their edges; the 1080p `video` bench clip (section 6.2) reports the
+bytes of the layout against one tile.
 
 Each tile is coded on its own `FrameState` (`FrameState::new_tile`, `src/enc/api.rs:552`), so the
 frame positions of `docs/inter-decode.md` section 3.11 apply: `find_mv_stack` and the reference
@@ -1432,6 +1433,50 @@ As built (T1):
   `video_threads_same_units` and the pinned hashes unchanged.
 - No unsafe code.
 
+As built (T2):
+- `video_tile_layout(width, height)` (`src/enc/headers.rs`) for every frame of a video stream
+  (`EncodeOptions::video`, so `VideoEncoder`) and for `choose_level` with `None`; still
+  pictures keep `tile_layout`, so their bytes and layout pins do not change. Up to `TILE_SBS`
+  (256) superblocks one tile; above, from `TileColsLog2 + TileRowsLog2` 2 (at least 4 tiles,
+  the 4-thread target of 6.2) to 3, the first sum with a layout whose largest tile holds at most
+  256 superblocks and whose last tile column and row are at least 8 samples (an Annex A check:
+  2x2 at 65x8256 would end in a column of 1 sample); of those the smallest largest tile, then
+  the fewest columns. When 8 tiles are not enough (4096x2176, for one), `tile_layout`: the
+  smallest largest tile at any sum gives 64 tiles at 8192x4352 and 16384x2176 (16x4 of 136 and
+  144), above MaxTiles x 120 at 300 frames per second (64 x 300 > 128 x 120), where
+  `tile_layout` gives 46 and 48; past 8 tiles a thread takes several tiles, so the balance
+  matters less.
+- Uniform spacing only. The decoder reads explicit sizes (`uniform_tile_spacing_flag` 0), but
+  at these sizes they give no smaller largest tile: any 4 tile rows of 17 superblock rows
+  have one of 5, and 2x2 at 1080p is 15/15 by 9/8 either way. The writer is unchanged.
+- Superblocks per tile, and the makespan of a pass in superblocks at 1/2/4/8 threads (items
+  in tile order):
+
+  | Size      | Before              | Makespan          | T2                   | Makespan          |
+  |-----------|---------------------|-------------------|----------------------|-------------------|
+  | 640x360   | 1x1 (60)            | 60/60/60/60       | 1x1 (60)             | 60/60/60/60       |
+  | 1280x720  | 1x1 (240)           | 240/240/240/240   | 1x1 (240)            | 240/240/240/240   |
+  | 1920x1080 | 1x4 (150 x3, 60)    | 510/300/150/150   | 2x2 (135 x2, 120 x2) | 510/255/135/135   |
+  | 2560x1440 | 1x4 (240 x3, 200)   | 920/480/240/240   | 4x1 (230 x4)         | 920/460/230/230   |
+  | 3840x2160 | 1x12 (180 x11, 60)  | 2040/1080/540/360 | 4x2 (255 x8)         | 2040/1020/510/255 |
+
+  No largest-first item order: in each T2 layout the in-order counter reaches the bound. The
+  4-thread speed-up bound of a pass goes from 3.40 to 3.78 at 1080p, 3.83 to 4.00 at 1440p
+  and 3.78 to 4.00 at 4K.
+- Frames of 257 to about 500 superblocks get 4 tiles where `tile_layout` gives 2 (1088x1024:
+  1x4, not 1x2). No gated clip is that size.
+- Gate: the quality clips are one tile under both rules, so their bytes equal T1's (even and
+  odd). Bench clip (1920x1080 10-bit): 6,098,402 bytes against 6,154,554 (-0.91%; -0.20%
+  against one tile, where 1x4 was +0.72%). Minutes per minute, 1 / 4 threads: Xeon 6975P-C
+  300.61 / 126.22 (2.38x), T1 298.17 / 134.34 (2.22x); Neoverse-N2 372.22 / 102.54 (3.63x),
+  T1 371.57 / 113.00 (3.29x).
+- Tests: `tile_layout_rules` runs both rules over its size grid and pins the five sizes above
+  and 4000x3000 (the `tile_layout` fallback); `level_for_rate_*` take the video layout
+  (4096x769 is 4x1 there, so it has a level; its still layout, 1x4, ends in a row of 1 sample
+  and has none; 65x8256 is 1x4 and has 6.0); `encoder_tile_starts` (`src/facts.rs`, a frame
+  with `video`) checks the video layout; `video_tile_layout_wired` in `tests/encode.rs`
+  (1088x1024: 1x4 with `video`, 1x2 without); the pinned hashes are unchanged.
+
 **Step 6b. Candidate-level reference pruning.**
 Added after step 6. The entries follow the order of work: step 6, step T (T1 merged before this
 step), this step, then T2 of step T, then step 7. Reason (step 6 PR, the bench clip, 1920x1080
@@ -1671,9 +1716,8 @@ Each has the default this plan takes until the evidence says otherwise.
 5. **Threads.** Frames form a chain, so 4 tiles at 1080p cap the scaling; 8 threads give little
    more. Default: tiles and filter rows only; a pre-pass of the next frame on another thread (it
    needs only sources) comes if the 4-thread bench misses.
-6. **Tiles cost bytes.** Default: the key frame `tile_layout` (1x4 at 1080p); the bench reports
-   one tile against it, and step 11 changes the rule only if the measured cost is above 1% or the
-   row imbalance shows in the 4-thread time.
+6. **Tiles cost bytes.** Default: `video_tile_layout` (2x2 at 1080p, step T2); the bench reports
+   one tile against it, and step 11 changes the rule only if the measured cost is above 1%.
 7. **Key frame flicker.** A key frame every 2 s at another qindex can pulse. Default: the key
    offset of 4.7 is set so a key frame's score is within a few points of its neighbours'; the
    largest frame-to-frame drop is reported, not gated (the caller gates its own temporal measure).

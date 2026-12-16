@@ -93,7 +93,7 @@ pub fn encode_with_metadata(img: &Image, opts: &EncodeOptions, metadata: &[Metad
   = 1`. `false` writes a full sequence header and a KEY_FRAME for a video key frame.
 - Level (spec Annex A.3): with `video: None` (default) `seq_level_idx` is the lowest level whose
   MaxPicSize, MaxHSize and MaxVSize hold. With `video: Some(timing)` it is `choose_level` of
-  the size, the timing and the encoder's tile layout, Main tier, in the sequence header and
+  the size, the timing and the video tile layout, Main tier, in the sequence header and
   `av1C`; the same options give the same sequence header for every frame of a stream.
   `video` needs `still_picture: false` (`InvalidInput` otherwise).
   `choose_level` walks the levels from 2.0 to 6.3 (one table with the size, tile and rate
@@ -107,7 +107,7 @@ pub fn encode_with_metadata(img: &Image, opts: &EncodeOptions, metadata: &[Metad
   tiles at least 8x8, tile width and area, `MaxTileSizeInLumaSamples` x frames per second at
   most 588,251,136). No level is `LevelLimit`, also when the tile layout fails a check that
   holds at no level, e.g. a last tile row or column under 8 samples, which only a width or
-  height that is not a multiple of 8 can give (4096x769). Frames are never hidden, so each temporal unit
+  height that is not a multiple of 8 can give. Frames are never hidden, so each temporal unit
   decodes one frame. Examples: 640x360 at 30 fps is 2.1, at 60 fps 3.0; 1920x1080 at 60 fps
   is 4.1, at 120 fps 5.0; frames 1/300 s apart fit no level. The bitrate limits are not
   checked.
@@ -182,9 +182,14 @@ catch it.
 - **Tiles from size only.** The tile layout depends on the frame size, never on `max_threads`.
   Uniform spacing; start at the spec minimums `minLog2TileCols` (MAX_TILE_WIDTH 4096) and
   `minLog2Tiles` (MAX_TILE_AREA); then add rows before columns until a tile is at most about
-  1 MP; never above the level's MaxTiles and MaxTileCols (Annex A). Threads take whole tiles;
-  the filter search and the in-loop filters take the decoder's row bands and column strips
-  (docs/inter-encoder.md step T).
+  1 MP; never above the level's MaxTiles and MaxTileCols (Annex A). A frame with `video` takes
+  `video_tile_layout` instead (docs/inter-encoder.md step T2): the spec minimum while its
+  largest tile holds at most 256 superblocks (one tile up to 256); above, 4 tiles, else 8, in
+  the shape whose largest tile is smallest, if it holds at most 256 superblocks and its last
+  tile column and row are at least 8 samples (2x2 at 1920x1080), and the rule above when 8 are
+  not enough. Threads take whole
+  tiles; the filter search and the in-loop filters take the decoder's row bands and column
+  strips (docs/inter-encoder.md step T).
 - **Tools in v1:** 64x64 superblocks; all partitions down to 8x8 (4x4 at the slowest speed); DC,
   V, H, the 6 directional modes with angle deltas, SMOOTH (3), PAETH; CFL; transform sizes from
   the block size down by RD (depth up to 2; above `Fast`, except for a one-plane image, the
