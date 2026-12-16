@@ -130,8 +130,11 @@ The `enc-oracle` job (push to `main` and `workflow_dispatch`, not on pull reques
 
 The `quality` job (push to `main` and `workflow_dispatch`, not on pull requests; its own
 timeout) gates the default `quality` (docs/encoder.md, "Quality gate: what is measured").
-`tests/parity/fetch.sh` fetches the photographs of `tests/parity/enc-corpus.txt` into the
-`av1-rs-data` cache mount and checks each SHA-256 (a mismatch fails the build). Then
+The job `enc-corpus` fetches the photographs of `tests/parity/enc-corpus.txt` once with
+`tests/parity/fetch.sh`, which checks each SHA-256, into the Actions cache (only on a cache
+miss; the key is the hash of the list and the script); every quality job restores them and
+binds them at `/data` through the build context `encdata`, where `fetch.sh` finds their
+`.ok` stamps and fetches nothing (a hash mismatch fails `enc-corpus`). Then
 `tests/parity/enc-quality.sh` runs `examples/encq.rs` on each photograph cut to its central
 512x512: Y'CbCr BT.601 full range, encoded at `Speed::Default` at qualities 60 to 90 in steps of
 5 (the default is one of them), 4:2:0 and 4:4:4, decoded by dav1d, converted back to RGB and
@@ -160,12 +163,19 @@ same gates, no aomenc sweep, and `-` in the bytes column.
 
 The `quality-video` job (push to `main` and `workflow_dispatch`, not on pull requests; a PR
 that changes an encoder decision runs it by dispatch) gates the video encoder
-(`unstable-video`, docs/inter-encoder.md section 6.1) at the default quality. It is one job per
-bit depth (matrix `depth` 8 and 10, in parallel), each the Dockerfile target
-`quality-video-report` with the build-arg `ENCQ_VIDEO`, which runs
-`tests/parity/enc-quality.sh` in its video mode. Each job fetches only the photographs of its
-bit depth from `tests/parity/enc-corpus.txt` (the 32 `enc/8` files, or the 10 `enc/16`
-files) into the `av1-rs-data` cache mount; no new file and no new download.
+(`unstable-video`, docs/inter-encoder.md section 6.1) at the default quality. Per bit depth
+(matrix `depth` 8 and 10, in parallel) it is n shard jobs `quality-video-shard` (n = 5 for one
+spec) and one merge job `quality-video`, each the Dockerfile target `quality-video-report`
+with the build-arg `ENCQ_VIDEO`, which runs `tests/parity/enc-quality.sh` in its video mode.
+A shard job (`ENCQ_SHARD=<i>/<n>`) codes and scores the clips on the 0-based lines r of the
+run list (the clips after `ENCQ_HALF`) with r mod n = i, applies no gate and uploads its
+result lines as the artifact `quality-video-shard_<depth>_<spec>_<i>`. The merge job
+(`ENCQ_SHARD=merge/<n>`) reads those artifacts through the build context `shards` in place of
+coding the clips, then runs everything below (the key_interval 1 rerun, the hash checks, the
+gates, the summary); a missing shard fails the gate. Each job checks only the photographs of
+its bit depth from `tests/parity/enc-corpus.txt` (the 32 `enc/8` files, or the 10 `enc/16`
+files), restored from the Actions cache of `enc-corpus` ("Encoder quality" above); no new
+file and no new download.
 
 Clips: `examples/encq.rs vclip` builds 30 frames at 30 fps from whole photographs (no crop),
 with integer arithmetic only, so every run gives the same frames: `pan` (a window moved by 3.25
@@ -204,9 +214,10 @@ fixed in the clip), else as an encoder failure. The job fails in both cases.
 Two dispatch inputs of `ci` tune and check the pruning rules of docs/inter-encoder.md step 5b;
 a dispatch that sets either skips `parity`, `parity-arm64`, `enc-oracle`, `quality` and
 `quality-quick`. `video_prune` is a comma-separated list of prune specs (`default`, `<rules>` or
-`<rules>-<intra_margin>-<split_spread>`, `av1::fuzzing::prune_spec`): one job per
-spec and bit depth (job `video-plan` makes the list; empty = `default`), each with the build-arg
-`ENCQ_PRUNE` (encq is built with `--features fuzzing,unstable-video`), its artifact
+`<rules>-<intra_margin>-<split_spread>`, `av1::fuzzing::prune_spec`): n shard jobs (5 for one
+spec, 5 / k for k specs, at least 1) and one merge job per spec and bit depth (job `video-plan`
+makes the list and n; empty = `default`), each with the build-arg `ENCQ_PRUNE` (encq is built
+with `--features fuzzing,unstable-video`), the merge job's artifact
 `quality-video-<depth>-<spec>`. `video_half` (`even` or `odd`; empty = all) sets `ENCQ_HALF`:
 the job runs only the clips of that index parity (the clip index of docs/inter-encoder.md 6.1,
 the 0-based position in the job order: 1280x720 first, photographs in list order, motions pan,

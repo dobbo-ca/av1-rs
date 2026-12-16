@@ -593,8 +593,12 @@ As built, where it differs from the above:
   parallel), the Dockerfile target `quality-video-report` with the build-arg `ENCQ_VIDEO`,
   which selects a video mode of `tests/parity/enc-quality.sh`; the still `quality` job is
   unchanged. Like `quality`, it runs on push to `main` and on dispatch, not on pull requests.
-  The 8-bit job fetches the 32 `enc/8` photographs, the 10-bit job the 10 `enc/16`
-  ones (job time: each job fetches cold).
+  The 8-bit job uses the 32 `enc/8` photographs, the 10-bit job the 10 `enc/16` ones, both
+  restored from the Actions cache that the job `enc-corpus` fills once (docs/parity.md
+  "Encoder quality"). Later, for job time, each bit depth became n shard jobs
+  `quality-video-shard` (`ENCQ_SHARD=<i>/<n>`, n = 5 for one spec; each codes and scores a
+  fifth of the clips, no gate) and one merge job, which keeps the name `quality-video` and its
+  artifact, reads the shards' result lines (`ENCQ_SHARD=merge/<n>`) and applies the whole gate.
 - Each frame is scored by the still job's tools: dav1d decodes a clip into one `.yuv`, the new
   `encq torgbn` writes one PPM per frame, and the `ssimulacra2` binary runs once per frame.
   `encq vclip` (feature `unstable-video`) builds and codes a clip; `encq vy4m` (no feature)
@@ -978,7 +982,8 @@ fuzz run clean for the new target.
   index and those of odd index are the two halves, 25 clips each with 5 per motion and 5 at
   1280x720; a photograph appears in both halves (3 and 2 of its clips), so the halves split
   clips, not photographs. A measured bound is tuned on the even half and reported on both
-  (step 5b).
+  (step 5b). The CI shards (`ENCQ_SHARD`) split by line of the run list (the clips after
+  `ENCQ_HALF`), not by clip index, so a half run is split as evenly as a whole one.
 - **Measure.** Each frame as the `quality` job does a still (`docs/parity.md` "Encoder
   quality"): BT.601 full range, encode, decode by dav1d, back to RGB, SSIMULACRA2 against the
   source frame. Per bit depth over all frames at the default quality: the minimum at least 60,

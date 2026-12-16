@@ -1,6 +1,6 @@
 #!/bin/sh
 # Quality gate of the encoder (docs/encoder.md, "Quality gate: what is measured"):
-#   enc-quality.sh <encq-binary> <enc-corpus.txt> <data-dir> <report-dir>
+#   enc-quality.sh <encq-binary> <enc-corpus.txt> <data-dir> <report-dir> [<shard-dir>]
 # Every photograph of enc-corpus.txt (enc/8: 8-bit PNG, encoded at 8 bit; enc/16: 16-bit PNG,
 # encoded at 10 bit), cut to its central CROP x CROP, goes through examples/encq.rs: Y'CbCr
 # BT.601 full range, encoded at each quality of SWEEP and the default quality, 4:2:0 and
@@ -42,6 +42,14 @@
 # the sets `even` and `odd` beside `all` (a half run: only its half). ENCQ_PRUNE (encq reads
 # it; default `default`) sets the pruning rules of the inter mode decision
 # (docs/inter-encoder.md step 5b).
+# ENCQ_SHARD (video mode only; default empty: all clips here) splits the clip run over jobs.
+# ENCQ_SHARD=<i>/<n> runs only the clips on the 0-based lines r of the run list (the clips
+# after ENCQ_HALF) with r mod n = i, writes <report-dir>/shard.txt (`shard <i> <n> <clip
+# seconds>`, then the result lines of those clips) and a one-line summary.md, applies no gate
+# and exits 0. ENCQ_SHARD=merge/<n> runs no clip of the run list: it reads
+# <shard-dir>/shard.txt and <shard-dir>/*/shard.txt instead (a shard of 0 to n-1 missing or
+# twice is a FAIL line), then the key_interval 1 rerun, the hash checks, the gates and the
+# summary run as above.
 set -u
 CROP=512
 SWEEP="60 65 70 75 80 85 90"
@@ -57,6 +65,8 @@ W=/work-q
 export ENCQ_CROP=$CROP
 SPEED=${ENCQ_SPEED:-default}
 HALF=${ENCQ_HALF:-all}
+SHARD=${ENCQ_SHARD:-}
+SI=${SHARD%/*} SN=${SHARD#*/}
 
 # One job (run by xargs): prints one result line, or a line starting with FAIL.
 if [ "${1:-}" = job ]; then
@@ -135,7 +145,7 @@ if [ "${1:-}" = job ]; then
   exit 0
 fi
 
-ENCQ=$1 LIST=$2 DATA=$3 REP=$4
+ENCQ=$1 LIST=$2 DATA=$3 REP=$4 SHARDS=${5:-}
 rm -rf "$W"; mkdir -p "$W" "$REP"
 J=$(nproc)
 run() { xargs -P "$J" -L 1 sh "$0" job "$ENCQ" < "$1" >> "$W/results"; }
@@ -195,8 +205,24 @@ if [ -n "${ENCQ_VIDEO:-}" ]; then
   pinned=$(awk '$3 == 640 { print $3 "x" $4 "-" $5 "-" $8; exit }' "$W/jobs.video")
   first=$(awk '$3 == 640 { print $3 "x" $4 "-" $5 "-" $8; exit }' "$W/jobs.run")
   t1=$(date +%s)
-  run "$W/jobs.run"
+  case $SHARD in
+    '') run "$W/jobs.run" ;;
+    merge/*)
+      cat "$SHARDS"/shard.txt "$SHARDS"/*/shard.txt > "$W/shards.in" 2>/dev/null
+      grep '^shard ' "$W/shards.in" > "$W/shards"
+      grep -v '^shard ' "$W/shards.in" >> "$W/results"
+      awk -v n="$SN" '$3 == n { c[$2]++ } END { for (i = 0; i < n; i++) if (c[i] != 1) printf "FAIL shard %d of %d: %d results files\n", i, n, c[i] }' "$W/shards" >> "$W/results" ;;
+    *)
+      awk -v i="$SI" -v n="$SN" '(NR - 1) % n == i' "$W/jobs.run" > "$W/jobs.shard"
+      n0=$(wc -l < "$W/results"); run "$W/jobs.shard"; t2=$(date +%s)
+      { echo "shard $SI $SN $((t2 - t1))"; tail -n +$((n0 + 1)) "$W/results"; } > "$REP/shard.txt"
+      echo "Shard $SI of $SN: $(wc -l < "$W/jobs.shard") clips in $((t2 - t1)) s." > "$REP/summary.md"
+      exit 0 ;;
+  esac
   t2=$(date +%s)
+  # The clip time: of this job, or of the shards (merge).
+  ct="$((t2 - t1)) s"
+  [ -s "$W/shards" ] && ct=$(awk '{ s += $4; if ($4 + 0 > m) m = $4 + 0 } END { printf "%d s on the slowest of %d shards (%d s in all)", m, NR, s }' "$W/shards")
 
   want=$((nclips * VFRAMES))
   # The gates over all frames at key_interval 60; `floor` gets the floor the failing clips are
@@ -278,7 +304,7 @@ if [ -n "${ENCQ_VIDEO:-}" ]; then
     echo "$(wc -l < "$W/jobs.run") of $(wc -l < "$W/jobs.video") clips (ENCQ_HALF=$HALF: the clips of $HALF index, docs/inter-encoder.md 6.1) of $VFRAMES frames at 30 fps (pan, zoom, noise, cut, slide): $VN720 photographs at 1280x720 and $VN360 at 640x360, from $(awk '{ print $8 }' "$W/jobs.video" | sort -u | tr '\n' ' ')."
     echo "VideoEncoder at speed \`$SPEED\`, quality ${vq:-none} (the default), key_interval 60, one thread per clip, pruning rules ENCQ_PRUNE=${ENCQ_PRUNE:-default} (docs/inter-encoder.md step 5b); dav1d, the inverse BT.601 matrix, then ssimulacra2 per frame against the source frame."
     echo "Hash of the first clip's frames ($first): ${hash:-none} ($hnote)."
-    echo "Time on $J CPUs: selection $((t1 - t0)) s, clips $((t2 - t1)) s ($(wc -l < "$W/jobs.run") jobs), key_interval 1 rerun $((t3 - t2)) s ($(wc -l < "$W/jobs.rerun") jobs)."
+    echo "Time on $J CPUs: selection $((t1 - t0)) s, clips $ct ($(wc -l < "$W/jobs.run") jobs), key_interval 1 rerun $((t3 - t2)) s ($(wc -l < "$W/jobs.rerun") jobs)."
     echo
     echo "### Gates (default quality, all frames)"
     echo
