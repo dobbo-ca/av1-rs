@@ -1292,9 +1292,11 @@ As built (part 4), where it differs from the above or adds to it (the numbers go
   tier; with it, every NEON block of the profile's sizes runs the kernel, and no call needs
   rerouting.
 - Tests: none added. The `satd` tests already compare every tier of `simd::available()` with
-  `rdo::satd`, so on arm64 they now cover NEON: `every_size_and_depth` (every side pair of 4 to
-  64, bit depth 8, 10 and 12, residuals small, uniform, the extremes `±( 2^bd - 1 )`, their
-  checkerboard and a Walsh pattern of them), `random_blocks_match_scalar`, `flat_extremes`
+  `rdo::satd`, so on arm64 they now cover NEON: `every_size_and_depth` (every pair of the sides
+  4, 8, 16, 32 and 64, bit depth 8, 10 and 12, residuals small, uniform, the extremes
+  `±( 2^bd - 1 )`, their checkerboard and a Walsh pattern of them; other multiples of the tile,
+  such as 4x12 or 24x8, are not tested on a SIMD tier), `random_blocks_match_scalar`,
+  `flat_extremes`
   (the 6th stage's largest value, 65472) and `odd_shapes_take_the_oracle`. The fuzz target
   `simd_satd` runs the same check on the arm64 fuzz job.
 
