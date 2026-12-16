@@ -195,6 +195,8 @@ if [ -n "${ENCQ_VIDEO:-}" ]; then
   # order of the corpus list. ENCQ_HALF=even or odd runs only the clips of even or odd index.
   awk '{ print $3 "x" $4 "-" $5 "-" $8, NR - 1 }' "$W/jobs.video" > "$W/vindex"
   nclips=$(( (VN360 + VN720) * 5 ))
+  [ "$(wc -l < "$W/jobs.video")" -eq "$nclips" ] \
+    || echo "FAIL video: $(wc -l < "$W/jobs.video") clips, want $nclips" >> "$W/results"
   case $HALF in
     all) cp "$W/jobs.video" "$W/jobs.run" ;;
     even) awk 'NR % 2 == 1' "$W/jobs.video" > "$W/jobs.run"; nclips=$(( (nclips + 1) / 2 )) ;;

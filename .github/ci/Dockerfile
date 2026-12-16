@@ -162,7 +162,7 @@ FROM scratch AS shards
 # Quality gate (tests/parity/enc-quality.sh): examples/encq.rs, dav1d and aomenc (bookworm's
 # aom-tools 3.6.0, in `oracles`) and ssimulacra2 (above) on the photographs of
 # tests/parity/enc-corpus.txt, bound from the `encdata` context at /data (fetch.sh checks every
-# SHA-256; a no-op when the stamps are there; a mismatch fails the build). Same layout as
+# SHA-256 again; with no network, a missing or wrong file fails the build). Same layout as
 # `parity`: the report (summary.md, results.txt, status) is the build output (target
 # quality-report), and the workflow fails on `status`.
 FROM oracles AS quality
@@ -172,7 +172,7 @@ RUN --mount=type=cache,id=av1-rs-target-quality,sharing=locked,target=/src/targe
     find src examples tests -name '*.rs' -exec touch {} + \
     && cargo build --locked --release --example encq && cp target/release/examples/encq /usr/local/bin/av1-encq
 ARG ENCQ_SPEED=default
-RUN --mount=type=bind,from=encdata,target=/data,rw \
+RUN --network=none --mount=type=bind,from=encdata,target=/data,rw \
     sh tests/parity/fetch.sh tests/parity/enc-corpus.txt /data \
     && mkdir -p /report && { sh tests/parity/enc-quality.sh /usr/local/bin/av1-encq tests/parity/enc-corpus.txt /data /report; echo $? > /report/status; } \
     && rm -rf /work-q
@@ -201,7 +201,7 @@ ARG ENCQ_VIDEO=8
 ARG ENCQ_PRUNE=default
 ARG ENCQ_HALF=all
 ARG ENCQ_SHARD=
-RUN --mount=type=bind,from=encdata,target=/data,rw --mount=type=bind,from=shards,target=/shards \
+RUN --network=none --mount=type=bind,from=encdata,target=/data,rw --mount=type=bind,from=shards,target=/shards \
     if [ "$ENCQ_VIDEO" = 8 ]; then grep ' enc/8/' tests/parity/enc-corpus.txt; else grep ' enc/16/' tests/parity/enc-corpus.txt; fi > /encv.txt \
     && sh tests/parity/fetch.sh /encv.txt /data \
     && mkdir -p /report && { sh tests/parity/enc-quality.sh /usr/local/bin/av1-encq /encv.txt /data /report /shards; echo $? > /report/status; } \
