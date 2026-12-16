@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       video_prune:
-        description: 'quality-video only: prune specs (examples/encbench.rs), comma separated, one merge job (and 5 / k shard jobs, at least 1, for k specs) per spec and bit depth, for example 0,32-8-4,57; empty = default'
+        description: 'quality-video only: prune specs (examples/encbench.rs), comma separated, one merge job (and 5 / k shard jobs, at least 1, for k specs) per spec and bit depth, for example 0,1-4,25; empty = default'
         default: ''
       video_half:
         description: 'quality-video only: the clips of even or odd index (docs/inter-encoder.md 6.1); empty = all'
@@ -391,8 +391,8 @@ jobs:
           cache-from: type=gha,scope=av1-rs-quality
       - if: always()
         run: '[ ! -f shard-out/summary.md ] || cat shard-out/summary.md >> "$GITHUB_STEP_SUMMARY"'
-      # `_` separates the fields: a spec holds `-`, so `quality-video-shard_8_27-8_*` cannot
-      # match the shards of spec 27-8-2.
+      # `_` separates the fields: a spec holds `-`, so `quality-video-shard_8_1_*` cannot
+      # match the shards of spec 1-4.
       - if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:

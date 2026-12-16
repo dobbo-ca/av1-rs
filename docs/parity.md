@@ -215,7 +215,7 @@ fixed in the clip), else as an encoder failure. The job fails in both cases.
 Two dispatch inputs of `ci` tune and check the pruning rules of docs/inter-encoder.md step 5b;
 a dispatch that sets either skips `parity`, `parity-arm64`, `enc-oracle`, `quality` and
 `quality-quick`. `video_prune` is a comma-separated list of prune specs (`default`, `<rules>` or
-`<rules>-<intra_margin>-<split_floor>`, `av1::fuzzing::prune_spec`): n shard jobs (5 for one
+`<rules>-<intra_margin>`, `av1::fuzzing::prune_spec`): n shard jobs (5 for one
 spec, 5 / k for k specs, at least 1) and one merge job per spec and bit depth (job `video-plan`
 makes the list and n; empty = `default`), each with the build-arg `ENCQ_PRUNE` (encq is built
 with `--features fuzzing,unstable-video`), the merge job's artifact

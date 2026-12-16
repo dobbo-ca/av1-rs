@@ -931,7 +931,11 @@ Scope, in this order:
    for the scalar families only. The self time by source file goes in this entry before part 3
    is chosen: `src/mc.rs` (motion compensation), `src/enc/motion.rs` (SAD), `src/enc/rdo.rs`
    and `src/simd/satd` (SATD), `src/simd/ftx` and the forward transform, `src/simd/quant` and
-   the quantizer, and the rest (inverse transforms, entropy, intra, filters).
+   the quantizer, and the rest (inverse transforms, entropy, intra, filters). Accepted in
+   review: the self time of the intra search within inter frames is its own line (`INTRA` is
+   the largest rule, +72% when off), and when the profile puts most of the gap to 60 and 20 in
+   the algorithm rather than in exact SIMD work, the report gives one or two concrete options,
+   none started before review.
 2. `FLOOR` (32, gated, bound `split_floor` in 1/16) replaces `SPLIT`. After an inter
    `PARTITION_NONE` block, no `SPLIT`, `HORZ` or `VERT` is tried when every luma quarter of the
    block, as `CurrFrame` holds it after the trial, has
@@ -1084,36 +1088,31 @@ Order of PRs, each mergeable alone:
    print of `encbench`. No output changes, so it may be open beside the first.
 3. Parts 3 and 4, after the second PR's profiles. A profile below the 15% bar leaves part 4
    alone, and the profile numbers go here.
-Expected gain (inference, no profile yet):
-- `FLOOR` alone: suppose it fires at 32x32 and below on noise and not at 64x64. It then removes
-  the 16 and 8 levels and the 32 and 16 rectangles, about 2/3 of the 85%. That gives about 2.45
-  s per inter frame on x86_64 at 1 thread, about 75 minutes per minute. On pans it also fires
-  at 64x64. If the quantizer leaves the noise uncoded at 32x32, the error stays above the floor
-  and the bench, which has noise everywhere, gains almost nothing.
+Expected gain (inference, no profile yet). `FLOOR` gained nothing on the bench (as built,
+below), so the gain of 5c rests on parts 1, 3 and 4:
 - `simd::mc`: by reading, about 21 to 26 luma-sized predictions per block per level, at 100
   to 200 scalar instructions per sample. That puts motion compensation at 25 to 50% of an inter
   frame. With about 10 times on interior blocks, the inter frame loses 20 to 45%.
 - NEON SATD: arm64 only. By reading, SATD costs a tenth of the scalar MC, so it is worth a few
   per cent, and more once MC is SIMD.
-- Together, in minutes per minute (A: `FLOOR` fires on the bench as supposed; B: it gains
-  almost nothing there; after `simd::mc` the inter frame keeps 0.55 to 0.80 of its time on
-  x86_64, and 0.52 to 0.78 on arm64 with NEON SATD; key frames as measured in 5b):
+- Together, in minutes per minute (after `simd::mc` the inter frame keeps 0.55 to 0.80 of its
+  time on x86_64, and 0.52 to 0.78 on arm64 with NEON SATD; key frames as measured in 5b):
 
-  | Cell | A | B | Target |
-  |---|---|---|---|
-  | x86_64, 1 thread | 43 to 61 | 95 to 137 | 60: 1.91 s per inter frame |
-  | arm64, 1 thread | 60 to 88 | 130 to 193 | 60 |
-  | arm64, 4 threads | 24 to 35 | 48 to 71 | 20: 0.62 s per inter frame |
-  | x86_64, 4 threads | 21 to 29 | 46 to 66 | 20 |
+  | Cell | Expected | Target |
+  |---|---|---|
+  | x86_64, 1 thread | 95 to 137 | 60: 1.91 s per inter frame |
+  | arm64, 1 thread | 130 to 193 | 60 |
+  | arm64, 4 threads | 48 to 71 | 20: 0.62 s per inter frame |
+  | x86_64, 4 threads | 46 to 66 | 20 |
 
   The x86_64 4-thread row is not measured on the reference CPU: 5b has no cell there (the
   4-thread job of run 49703728849 ran on an EPYC 9V45), so it scales the 1-thread row by step
   5's 4-to-1-thread ratio on the reference CPU (163.57 / 341.56).
-- So 60 at 1 thread on x86_64 needs both: `FLOOR` firing on the noise bench as supposed, and
-  `simd::mc` cutting at least about 22% of the inter frame left. 20 at 4 threads is not
-  expected from 5c on either architecture. The most pruning 5b variant, which failed quality,
-  measured 21.55 there on arm64. The serial pre-pass, the row imbalance of the tiles and the
-  3.5 s key frame are outside this step.
+- So neither 60 at 1 thread nor 20 at 4 threads is expected from 5c on either architecture:
+  60 on x86_64 needs the inter frame at 1.91 s, a third of the 5.66 s of 5b, and `simd::mc`
+  is read to leave 0.55 of it at best. The most pruning 5b variant, which failed quality,
+  measured 21.55 at 4 threads on arm64. The serial pre-pass, the row imbalance of the tiles
+  and the 3.5 s key frame are outside this step.
 - As planned, what passes is merged and step 6 follows, with no step 5d. The gap is reported in
   6.2 and goes to the tuning of step 11 with the profile's list.
 Files: `src/enc/{api,partition,tile,motion}.rs`, `src/intrabc.rs`, `src/simd/mod.rs`,
@@ -1141,6 +1140,48 @@ Must pass:
   marked.
 - "Speed rule for decoder changes" for `predict_translation` (part 3): counts and times.
 - `video_same_bytes_every_cpu` and the bench hash equal across tiers (parts 3 and 4).
+As built (part 2), where it differs from the above or adds to it:
+- `FLOOR` was built as planned, tuned and measured, then dropped under the 3% rule (below), so
+  the first PR deletes `SPLIT` (the list under "Deleted with `SPLIT`") and adds no split prune.
+  `Prune` is `{ rules, intra_margin }` with `INTRA` 1, `CHROMA` 8 and `REUSE` 16; `Prune::ALL`
+  is 25, the rules of `Prune::DEFAULT`, which is unchanged. A spec is `default`, `<rules>` or
+  `<rules>-<intra_margin>`; `prune_spec` refuses bits 2, 4 and 32 and any spec of three fields
+  (`57-8-8`, `27-8-2`). `prune_spec_parses` accepts `1-4`; `video_prune_gated_rules` checks that
+  `INTRA` alone at `intra_margin` 0 round trips on the six moving contents. The standard list
+  of masks is `25,24,17,9,0` (all on, each rule off in turn, all off); `bench.sh` names the
+  rules `"intra - - chroma reuse"` with the loop to `i <= 5`. The `scalar:` prefix comes with
+  part 3, as `scalar:25`.
+- Tuning (even clips, ci.yml run 49729931216): `split_floor` 8 was the largest bound with every
+  motion set within 0.5 of variant `0` (worst: the 10-bit zoom minimum, 79.59 against 80.06)
+  and the bytes within +1% (8 bit -0.03%, 10 bit +0.19%). 12 failed: the 8-bit cut minimum
+  77.84 against 79.03, and the 10-bit bytes +2.34%.
+- Held-out check (ci.yml run 49736477631, all clips, specs `0,25,32-8-8,57-8-8`): every half
+  and every motion set within 0.5 of `0`. `FLOOR` did not change the noise clips (8 bit,
+  minimum / 1st percentile: `0` and `32-8-8` 77.95 / 78.04, `25` and `57-8-8` 77.86 / 78.04).
+- Ablation (enc-bench.yml run 49736481434, one process per job, the 1080p 10-bit clip), seconds
+  per inter frame / minutes per minute, on the reference CPUs (Xeon 6975P-C, Neoverse-N2):
+
+  | Variant | x86_64, 1 thread | arm64, 1 thread | arm64, 4 threads |
+  |---|---|---|---|
+  | `57-8-8` (all on) | 5.658 / 170.53 | 8.130 / 244.83 | 3.002 / 90.31 |
+  | `56-8-8` (`INTRA` off) | 9.718 / 290.31 | 13.483 / 402.72 | 4.471 / 133.66 |
+  | `49-8-8` (`CHROMA` off) | 5.706 / 171.97 | 8.180 / 246.31 | 3.047 / 91.65 |
+  | `41-8-8` (`REUSE` off) | 5.851 / 176.24 | 8.395 / 252.64 | 3.077 / 92.54 |
+  | `25` (`FLOOR` off) | 5.658 / 170.52 | 8.129 / 244.80 | 3.001 / 90.30 |
+  | `0` (all off) | 11.540 / 344.05 | 15.739 / 469.28 | 5.141 / 153.43 |
+
+  The x86_64 4-thread job ran on an AMD EPYC 9V45, not a reference CPU: `57-8-8` 73.97, `25`
+  73.69 and `0` 128.22 minutes per minute.
+- `FLOOR` dropped: `57-8-8` and `25` give the same bytes (9377679) and the same time in every
+  cell, so `FLOOR` never fires on the bench clip and its cell gains 0%, under the 3% of the
+  drop rule. It is deleted as `KEEP` was: bit 32 is refused and the numbers stay here. The gain
+  of 5c now rests on parts 1, 3 and 4 (the profile and exact SIMD).
+- `CHROMA` now gains little: `49-8-8` against `57-8-8` is +0.6% to +1.5% per inter frame
+  (+0.8% on x86_64 and +0.6% on arm64 at 1 thread, +1.5% at 4), where 5b measured -11.5% to
+  -14.2% for `CHROMA` alone against no rule (enc-bench.yml run 49684853409); with `INTRA` on,
+  little of the chroma search it skips is left. Recorded only: `CHROMA` is RD-safe (the output
+  does not change) and stays on. `INTRA` gains 72%, 66% and 49% in the same cells, `REUSE`
+  3.4%, 3.3% and 2.5%.
 
 **Step 6. Four references.**
 Scope: the slot plan of 4.1 (LAST, LAST2, LAST3, GOLDEN, golden every 16 frames into slots 3 to

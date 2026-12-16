@@ -35,7 +35,7 @@
 //! without the feature `fuzzing` or with `<threads>` other than 1.
 //!
 //! `video` with prune specs (feature `fuzzing` too; the ablation of docs/inter-encoder.md step
-//! 5b): each spec is `default`, `<rules>` or `<rules>-<intra_margin>-<split_floor>`
+//! 5b): each spec is `default`, `<rules>` or `<rules>-<intra_margin>`
 //! (`av1::fuzzing::prune_spec`), the pruning rules of one variant (`DebugHooks::prune`). Every
 //! variant has its own `VideoEncoder` with the options above; each frame is read once and coded
 //! by every variant in argument order, so all variants run in one process on one runner. The
