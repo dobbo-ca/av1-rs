@@ -953,30 +953,21 @@ fn same_bytes_every_cpu() {
     assert_eq!(got, WANT, "hashes: [{}]", hex.join(", "));
 }
 
-/// `prune_spec`: `default`, a mask alone, a mask with its bounds, and what it refuses (bit 4,
-/// the dropped `KEEP`, among them).
+/// `prune_spec`: `default`, a mask alone, a mask with its bound, and what it refuses (bits 2,
+/// 4 and 32, which no rule has, and any spec of three fields, among them).
 #[test]
 fn prune_spec_parses() {
     assert_eq!(prune_spec("default"), Some(None));
     assert_eq!(prune_spec("0"), Some(Some(Prune::OFF)));
     assert_eq!(prune_spec("25"), Some(Some(Prune::DEFAULT)));
     let p = Prune {
-        rules: Prune::SPLIT,
+        rules: Prune::INTRA,
         intra_margin: 4,
-        split_spread: 48,
     };
-    assert_eq!(prune_spec("2-4-48"), Some(Some(p)));
+    assert_eq!(prune_spec("1-4"), Some(Some(p)));
     for bad in [
-        "",
-        "4",
-        "31",
-        "32",
-        "2-4",
-        "2-4-48-1",
-        "x",
-        "2-4-65536",
-        "-1",
-        "4-0-16",
+        "", "2", "4", "31", "32", "57", "64", "1-4-48", "25-8-8", "1-", "x", "x:25", "1-65536",
+        "-1", "4-0",
     ] {
         assert_eq!(prune_spec(bad), None, "{bad}");
     }
@@ -1514,29 +1505,18 @@ mod video {
         assert_eq!(at(Some(Prune::OFF)), none, "no rule");
     }
 
-    /// The measured rules of step 5b (`INTRA`, `SPLIT`), each alone at its most pruning bound
-    /// (`intra_margin` 0, `split_spread` 48), round trip on every moving content (K P P at
-    /// `Default`, 128x96 4:2:0 8-bit), and `SPLIT` changes the units of at least one: a test of
-    /// the switch, not of the rule.
+    /// The measured rule (`INTRA` of step 5b) alone at its most pruning bound (`intra_margin`
+    /// 0) round trips on every moving content (K P P at `Default`, 128x96 4:2:0 8-bit).
     #[test]
     fn video_prune_gated_rules() {
         let fmt = (128, 96, 8, Layout::Yuv420);
-        let most = Prune {
-            rules: 0,
+        let p = Prune {
+            rules: Prune::INTRA,
             intra_margin: 0,
-            split_spread: 48,
         };
-        let mut split_changed = false;
         for (name, f) in MOVING {
-            let off = pruned(fmt, Speed::Default, f, 3, Some(Prune::OFF));
-            for bit in [Prune::INTRA, Prune::SPLIT] {
-                let p = Prune { rules: bit, ..most };
-                let units = pruned(fmt, Speed::Default, f, 3, Some(p));
-                let what = format!("{name} rule {bit}");
-                check(&units, &[true, false, false], &what);
-                split_changed |= bit == Prune::SPLIT && units != off;
-            }
+            let units = pruned(fmt, Speed::Default, f, 3, Some(p));
+            check(&units, &[true, false, false], &format!("{name} rule INTRA"));
         }
-        assert!(split_changed);
     }
 }
