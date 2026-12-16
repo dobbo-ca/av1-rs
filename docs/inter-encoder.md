@@ -1272,7 +1272,33 @@ As built (part 3), where it differs from the above or adds to it (the numbers go
   hold only 0 and the largest sample. The fuzz target `simd_mc` (`av1::fuzzing::mc`) runs the
   random block. `prune_spec_parses` accepts `scalar:25` and `scalar:default` and refuses
   `scalar:`, `scalar:2`, `scalar25` and `Scalar:1`.
-- Part 4 (NEON SATD) is not in this change.
+
+As built (part 4), where it differs from the above or adds to it (the numbers go in the PR):
+- `src/simd/satd/neon.rs` mirrors the AVX2 kernel in 8 `i16` lanes: one 8x8 tile at a time (a
+  row per register) or two 4x4 tiles (one per 64-bit half), the columns as butterflies, a
+  transpose by `trn1`/`trn2` on 16-, 32- and 64-bit lanes, the rows, and the last stage as
+  `2 * max( |a|, |b| )`. The dispatch takes it under the AVX2 conditions (`bd <= 10`, sides at
+  most 64 and multiples of the tile, the slice long enough); anything else runs the oracle.
+  `chunk` and `tile_at` moved from `avx2.rs` to `mod.rs`, shared by both kernels.
+- The 16-bit range argument holds on NEON unchanged, since it bounds values, not
+  instructions: `|r| <= 1023` at 8 and 10 bit, so `vmovn_s32` (a truncating narrow, where
+  AVX2 saturates) keeps every residual; 3 column stages and 2 row stages give at most
+  `1023 * 32 = 32736` (a 4x4 tile `1023 * 16`), below `2^15`, and no lane reaches `-32768`, so
+  `vabsq_s16` and `vmaxq_s16` are exact; `vpadalq_s16` widens the pair sums into `i32`, at most
+  `64 * 64 / 2 * 32736 < 2^27` per block, so `vaddvq_s32` does not wrap.
+- `rdo::hadamard::<8>` has one caller, `rdo::satd_tiles`, reached only through `rdo::satd`,
+  which only `simd::satd::satd` calls in the encoder (`motion::pred_satd`,
+  `TileEncoder::resid_satd`). It showed in the arm64 profile because that dispatch had no NEON
+  tier; with it, every NEON block of the profile's sizes runs the kernel, and no call needs
+  rerouting.
+- Tests: none added. The `satd` tests already compare every tier of `simd::available()` with
+  `rdo::satd`, so on arm64 they now cover NEON: `every_size_and_depth` (every pair of the sides
+  4, 8, 16, 32 and 64, bit depth 8, 10 and 12, residuals small, uniform, the extremes
+  `±( 2^bd - 1 )`, their checkerboard and a Walsh pattern of them; other multiples of the tile,
+  such as 4x12 or 24x8, are not tested on a SIMD tier), `random_blocks_match_scalar`,
+  `flat_extremes`
+  (the 6th stage's largest value, 65472) and `odd_shapes_take_the_oracle`. The fuzz target
+  `simd_satd` runs the same check on the arm64 fuzz job.
 
 **Step 6. Four references.**
 Scope: the slot plan of 4.1 (LAST, LAST2, LAST3, GOLDEN, golden every 16 frames into slots 3 to
