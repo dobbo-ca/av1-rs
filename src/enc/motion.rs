@@ -314,9 +314,19 @@ impl Search<'_> {
         }
         let (x, y) = (v[1] >> 3, v[0] >> 3);
         let (x1, y1) = ((v[1] + 7) >> 3, (v[0] + 7) >> 3);
-        if !inside(self.pos.0, (x, x1), self.size.0, self.reference.w, REF_MARGIN)
-            || !inside(self.pos.1, (y, y1), self.size.1, self.reference.h, REF_MARGIN)
-        {
+        if !inside(
+            self.pos.0,
+            (x, x1),
+            self.size.0,
+            self.reference.w,
+            REF_MARGIN,
+        ) || !inside(
+            self.pos.1,
+            (y, y1),
+            self.size.1,
+            self.reference.h,
+            REF_MARGIN,
+        ) {
             return None;
         }
         let diff = [
