@@ -247,6 +247,7 @@ impl Prune {
     /// The winning inter candidate's prediction is kept, not made again (exact).
     pub const REUSE: u16 = 16;
     /// Every rule (4 is free: the dropped `KEEP` of step 5b).
+    #[cfg_attr(not(feature = "fuzzing"), allow(dead_code))]
     pub const ALL: u16 = Prune::INTRA | Prune::SPLIT | Prune::CHROMA | Prune::REUSE;
     /// `INTRA`, `CHROMA` and `REUSE`: `SPLIT` failed the held-out clips of the quality job at
     /// every bound that fires (docs/inter-encoder.md step 5b), so it is off by default.

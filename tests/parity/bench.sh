@@ -77,7 +77,7 @@ if [ "${2:-}" = enc ]; then
         # variant <spec> <frames> <s> <keys> <s per key> <inters> <s per inter> <bytes>
         # <min per min>
         awk 'function rules(s,   r, i, o) {
-            if (s == "default") return "all (default)"
+            if (s == "default") return "intra, chroma, reuse (default)"
             split(s, f, "-"); r = f[1] + 0; o = ""
             split("intra split - chroma reuse", nm, " ")
             for (i = 1; i <= 5; i++) if (int(r / 2 ^ (i - 1)) % 2) o = o (o == "" ? "" : ", ") nm[i]

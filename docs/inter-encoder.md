@@ -856,6 +856,8 @@ As built, where it differs from the above or adds to it:
   rule on, not in `ResidScratch` as planned, so key frames and still pictures book nothing
   more. The copied area is the one `predict_inter_block` writes: `CurrFrame` is a whole number
   of superblocks, so no block is clipped. The write pass and pass 2 predict as before.
+  Kept although its bench cell gained 2%, under the 3% of the drop rule: the rule is exact
+  (the output does not change) and the gain grows with the trials of steps 6 to 8.
 - Tuning (even clips, ci.yml run 49696712428): `INTRA` lost no quality at any margin;
   `intra_margin` stays 8 (the best intra score must lose by half again, so only clear inter
   wins stop the search). `SPLIT` never fired at `split_spread` 0, lost up to 0.77 on the even
@@ -865,7 +867,7 @@ As built, where it differs from the above or adds to it:
   | Variant | 8 bit, all | 8 bit, odd | 10 bit, all | 10 bit, odd |
   |---|---|---|---|---|
   | `0` (step 5) | 76.77 / 78.18 | 77.28 / 78.13 | 79.48 / 80.32 | 79.48 / 80.22 |
-  | `25` (`INTRA`, `CHROMA`, `REUSE`) | 77.01 / 78.17 | 77.29 / 78.09 | 79.48 / 80.32 | 79.48 / 80.23 |
+  | `25` (default) | 77.01 / 78.17 | 77.29 / 78.09 | 79.48 / 80.32 | 79.48 / 80.23 |
   | `27-8-2` (and `SPLIT`) | 74.43 / 75.00 | 74.43 / 74.76 | 77.61 / 77.90 | 77.61 / 77.73 |
   | `27-8-4` | 73.76 / 75.07 | 73.76 / 74.40 | 77.28 / 77.70 | 77.28 / 77.50 |
 
