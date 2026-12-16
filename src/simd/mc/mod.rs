@@ -267,14 +267,14 @@ mod tests {
         let mut next = xorshift(0x0bad_cafe);
         for size in [(4, 4), (8, 8), (16, 4), (4, 32)] {
             for f in 0..16 {
-                for k in 0..256 {
+                for k in 0..512 {
                     let c = Case {
                         size,
                         at: (12, 12),
-                        phase: (k % 16, k / 16),
+                        phase: (k % 16, k / 16 % 16),
                         filter: [FILTERS[f / 4], FILTERS[f % 4]],
                         bd: 10,
-                        compound: k % 2 == 1,
+                        compound: k >= 256,
                     };
                     check(&c, &mut next);
                 }
