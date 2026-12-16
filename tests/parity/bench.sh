@@ -22,6 +22,9 @@
 # `encq vy4m pan-noise` builds 60 frames of 1920x1080 10-bit 4:2:0 from the first enc/16
 # photograph and av1-encbench-video (`--features fuzzing,unstable-video`) times them; the A/B
 # input `base` and aomenc do not apply. Exit status: encbench's (1 when the clip cannot be built).
+# With ENC_MASKS (comma separated prune specs) the ablation of docs/inter-encoder.md step 5b
+# instead: encbench codes the clip once per spec in one process and the table has a row each.
+# The summary says whether the runner has the reference CPU of docs/inter-encoder.md 6.2.
 set -u
 W=/work
 REP=$1
@@ -44,29 +47,61 @@ if [ "${2:-}" = enc ]; then
     # with noise over the first 16-bit photograph of the corpus (the only file the image fetches
     # in this mode), built by `encq vy4m` and timed by av1-encbench-video. No A/B, no aomenc.
     vp=/data/$(awk '$1 == "sha256" && $4 ~ /^enc\/16\// { print $4; exit }' tests/parity/enc-corpus.txt)
+    # ENC_MASKS (enc-bench.yml input `masks`): prune specs, comma separated, the variants of the
+    # ablation of docs/inter-encoder.md step 5b, all timed by this one encbench process.
+    M=$(echo "${ENC_MASKS:-}" | tr ',' ' ')
+    # The speed targets are tracked on one CPU per architecture (docs/inter-encoder.md 6.2).
+    case "$ARCH:$CPU" in
+      x86_64:*6975P-C* | aarch64:*Neoverse-N2*) REF=yes ;;
+      *) REF="no (the targets are tracked on the Intel Xeon 6975P-C and the Neoverse-N2 only)" ;;
+    esac
     st=1
     if av1-encq vy4m pan-noise 1920 1080 60 "$vp" "$vp" $E/clip.y4m > $E/hash 2>> "$REP/failures.txt"; then
-      { av1-encbench-video video $E/clip.y4m "$T"; echo $? > $E/status; } | tee "$REP/encbench.txt"
+      # $M unquoted: one argument per spec.
+      { av1-encbench-video video $E/clip.y4m "$T" $M; echo $? > $E/status; } | tee "$REP/encbench.txt"
       st=$(cat $E/status)
       [ "$st" = 0 ] || echo "encbench video failed (status $st)" >> "$REP/failures.txt"
     else
       echo "encq vy4m failed on $vp" >> "$REP/failures.txt"
     fi
-    {
-      echo "## av1-rs video encoder bench (information only)"
-      echo
-      echo "$ARCH, ${CPU:-unknown CPU}, $NT vCPU (nproc). \`Speed::Default\`, $T thread(s) (\`Limits::max_threads\`), default quality, \`key_interval\` 60 (examples/encbench.rs \`video\`). Clip: 1920x1080 10-bit 4:2:0, 60 frames at 30 fps (2 s), a pan with noise over $(basename "$vp") (\`encq vy4m pan-noise\`, $(cat $E/hash 2>/dev/null))."
-      echo "The time is the wall time of each \`VideoEncoder::encode\` call; minutes per minute is the encode time over the clip's duration. Targets on ubuntu-24.04 x86_64 (docs/inter-encoder.md 6.2), 1 / 4 threads: interim 60 / 20, final 15 / 5, stretch 10 / 3. The one-tile bytes come from a second, untimed encode with the tile layout forced to 1x1 (\`DebugHooks::tile_layout_log2\`), in the 1-thread job only (the bytes do not depend on the thread count)."
-      echo
-      echo "| min per min of 1080p30 | s per frame | key frames | s per key frame | inter frames | s per inter frame (mean) | bytes | bytes at one tile | tile cost |"
-      echo "|---|---|---|---|---|---|---|---|---|"
-      # video <w>x<h> <bd> <frames> <s> <keys> <s per key> <inters> <s per inter> <bytes>
-      # <min per min>
-      awk '$1 == "video" { split($0, v, " ") } $1 == "onetile" { o = $2 }
-        END { if (!(11 in v)) exit
-          c = (o + 0 > 0 ? sprintf("%.2f%%", (v[10] / o - 1) * 100) : "-")
-          printf "| %.2f | %.3f | %d | %.3f | %d | %.3f | %d | %s | %s |\n", v[11], (v[4] > 0 ? v[5] / v[4] : 0), v[6], v[7], v[8], v[9], v[10], (o == "" ? "-" : o), c }' "$REP/encbench.txt"
-    } > "$REP/summary.md"
+    clip="Clip: 1920x1080 10-bit 4:2:0, 60 frames at 30 fps (2 s), a pan with noise over $(basename "$vp") (\`encq vy4m pan-noise\`, $(cat $E/hash 2>/dev/null))."
+    if [ -n "$M" ]; then
+      {
+        echo "## av1-rs video encoder ablation (information only)"
+        echo
+        echo "$ARCH, ${CPU:-unknown CPU}, $NT vCPU (nproc). Reference CPU (docs/inter-encoder.md 6.2): $REF. \`Speed::Default\`, $T thread(s) (\`Limits::max_threads\`), default quality, \`key_interval\` 60 (examples/encbench.rs \`video\` with prune specs). $clip"
+        echo "One variant per prune spec (docs/inter-encoder.md step 5b; rules 1 intra, 2 split, 4 keep, 8 chroma, 16 reuse; \`default\` is every rule at the default bounds), each with its own encoder, all in one process: each frame is coded by every variant in the order of the table before the next frame, so the variants share the runner and its drift. The time is the wall time of each encode call. The key frame is the same in every variant: the spread of its time is the noise of the run."
+        echo
+        echo "| spec | rules on | min per min of 1080p30 | s per key frame | s per inter frame (mean) | bytes | s per inter frame vs the first | bytes vs the first |"
+        echo "|---|---|---|---|---|---|---|---|"
+        # variant <spec> <frames> <s> <keys> <s per key> <inters> <s per inter> <bytes>
+        # <min per min>
+        awk 'function rules(s,   r, i, o) {
+            if (s == "default") return "all (default)"
+            split(s, f, "-"); r = f[1] + 0; o = ""
+            split("intra split keep chroma reuse", nm, " ")
+            for (i = 1; i <= 5; i++) if (int(r / 2 ^ (i - 1)) % 2) o = o (o == "" ? "" : ", ") nm[i]
+            return (o == "" ? "none" : o) }
+          $1 == "variant" { if (!k++) { fi = $8; fb = $9 }
+            printf "| %s | %s | %.2f | %.3f | %.3f | %d | %s | %s |\n", $2, rules($2), $10, $6, $8, $9, (fi > 0 ? sprintf("%+.1f%%", ($8 / fi - 1) * 100) : "-"), (fb > 0 ? sprintf("%+.2f%%", ($9 / fb - 1) * 100) : "-") }' "$REP/encbench.txt"
+      } > "$REP/summary.md"
+    else
+      {
+        echo "## av1-rs video encoder bench (information only)"
+        echo
+        echo "$ARCH, ${CPU:-unknown CPU}, $NT vCPU (nproc). Reference CPU (docs/inter-encoder.md 6.2): $REF. \`Speed::Default\`, $T thread(s) (\`Limits::max_threads\`), default quality, \`key_interval\` 60 (examples/encbench.rs \`video\`). $clip"
+        echo "The time is the wall time of each \`VideoEncoder::encode\` call; minutes per minute is the encode time over the clip's duration. Targets (docs/inter-encoder.md 6.2, reported on the reference CPUs only), 1 / 4 threads: interim 60 / 20, final 15 / 5, stretch 10 / 3. The one-tile bytes come from a second, untimed encode with the tile layout forced to 1x1 (\`DebugHooks::tile_layout_log2\`), in the 1-thread job only (the bytes do not depend on the thread count)."
+        echo
+        echo "| min per min of 1080p30 | s per frame | key frames | s per key frame | inter frames | s per inter frame (mean) | bytes | bytes at one tile | tile cost |"
+        echo "|---|---|---|---|---|---|---|---|---|"
+        # video <w>x<h> <bd> <frames> <s> <keys> <s per key> <inters> <s per inter> <bytes>
+        # <min per min>
+        awk '$1 == "video" { split($0, v, " ") } $1 == "onetile" { o = $2 }
+          END { if (!(11 in v)) exit
+            c = (o + 0 > 0 ? sprintf("%.2f%%", (v[10] / o - 1) * 100) : "-")
+            printf "| %.2f | %.3f | %d | %.3f | %d | %.3f | %d | %s | %s |\n", v[11], (v[4] > 0 ? v[5] / v[4] : 0), v[6], v[7], v[8], v[9], v[10], (o == "" ? "-" : o), c }' "$REP/encbench.txt"
+      } > "$REP/summary.md"
+    fi
     [ -s "$REP/failures.txt" ] && { echo; echo "WARNING: a command failed:"; sed 's/^/    /' "$REP/failures.txt"; } >> "$REP/summary.md"
     cat "$REP/summary.md"
     rm -rf $E

@@ -4,6 +4,7 @@
 //! ```text
 //! encbench <y4m-dir> <slow|default|quick|fast> <threads> [<obu-dir>]
 //! encbench video <clip.y4m> <threads>
+//! encbench video <clip.y4m> <threads> <prune spec>...
 //! ```
 //!
 //! Encodes every `.y4m` file of `<y4m-dir>` (one frame, 8-bit 4:2:0, as `encq toyuv` writes
@@ -32,6 +33,17 @@
 //! is the encode time over the clip's duration), then `onetile <bytes>`: the same clip coded
 //! again at one tile (`DebugHooks::tile_layout_log2`, untimed), or `onetile -` in a build
 //! without the feature `fuzzing` or with `<threads>` other than 1.
+//!
+//! `video` with prune specs (feature `fuzzing` too; the ablation of docs/inter-encoder.md step
+//! 5b): each spec is `default`, `<rules>` or `<rules>-<intra_margin>-<split_spread>-<inter_keep>`
+//! (`av1::fuzzing::prune_spec`), the pruning rules of one variant (`DebugHooks::prune`). Every
+//! variant has its own `VideoEncoder` with the options above; each frame is read once and coded
+//! by every variant in argument order, so all variants run in one process on one runner. The
+//! time is that of each `encode_video_debug` call (which also copies out the reconstruction).
+//! It prints `vframe <spec> <t> <key|inter> <seconds> <bytes>` per frame and variant, then per
+//! variant in argument order `variant <spec> <frames> <seconds> <key frames> <seconds per key
+//! frame> <inter frames> <seconds per inter frame> <bytes> <minutes per minute>`; no one-tile
+//! encode. A bad spec, or a build without `fuzzing`, is an error (exit status 1).
 
 use av1::{ColorInfo, EncodeOptions, Image, Layout, Limits, Speed, encode};
 use std::path::Path;
@@ -261,7 +273,7 @@ mod video {
     use std::time::Instant;
 
     #[cfg(feature = "fuzzing")]
-    use av1::fuzzing::{DebugHooks, encode_video_debug};
+    use av1::fuzzing::{DebugHooks, encode_video_debug, prune_spec};
 
     use super::COLOR;
 
@@ -344,16 +356,10 @@ mod video {
         }
     }
 
-    /// Opens the clip, starts a `VideoEncoder` (`Speed::Default`, the default quality,
-    /// `key_interval` 60: 2 s at 30 fps) with `limits` and calls `code` on each frame in order,
-    /// with its index; returns the number of frames and the format.
-    fn each_frame(
-        path: &str,
-        limits: &Limits,
-        mut code: impl FnMut(usize, &mut VideoEncoder, &VideoFrame<'_>) -> Result<(), String>,
-    ) -> Result<(usize, VideoFormat), String> {
-        let mut clip = Clip::open(path)?;
-        let opts = VideoOptions {
+    /// The options of the bench: `Speed::Default`, the default quality, `key_interval` 60 (2 s
+    /// at 30 fps).
+    fn options() -> VideoOptions {
+        VideoOptions {
             quality: EncodeOptions::default().quality,
             speed: Speed::Default,
             timing: VideoTiming {
@@ -363,8 +369,18 @@ mod video {
             },
             key_interval: 60,
             rate_cap: None,
-        };
-        let mut e = VideoEncoder::new(&clip.fmt, &opts, limits)
+        }
+    }
+
+    /// Opens the clip, starts a `VideoEncoder` (`options`) with `limits` and calls `code` on
+    /// each frame in order, with its index; returns the number of frames and the format.
+    fn each_frame(
+        path: &str,
+        limits: &Limits,
+        mut code: impl FnMut(usize, &mut VideoEncoder, &VideoFrame<'_>) -> Result<(), String>,
+    ) -> Result<(usize, VideoFormat), String> {
+        let mut clip = Clip::open(path)?;
+        let mut e = VideoEncoder::new(&clip.fmt, &options(), limits)
             .map_err(|err| format!("VideoEncoder::new: {err:?}"))?;
         let mut t = 0;
         while let Some(planes) = clip.frame()? {
@@ -461,6 +477,95 @@ mod video {
     fn one_tile(_: &str, _: &Limits) -> Result<String, String> {
         Ok("-".to_string())
     }
+
+    /// The seconds and count of the key frames and of the inter frames, and the bytes, of one
+    /// variant of `ablation`.
+    #[cfg(feature = "fuzzing")]
+    #[derive(Default)]
+    struct Tally {
+        key: (f64, usize),
+        inter: (f64, usize),
+        bytes: usize,
+    }
+
+    /// The ablation (`encbench video <clip> <threads> <spec>...`, feature `fuzzing`): one
+    /// `VideoEncoder` (`options`) per prune spec (`av1::fuzzing::prune_spec`), fed in lockstep:
+    /// each frame is read once and coded by every variant in argument order, so the runner's
+    /// drift falls on all of them alike. Prints the lines of the doc comment at the top.
+    #[cfg(feature = "fuzzing")]
+    pub fn ablation(path: &str, threads: &str, specs: &[&str]) -> Result<(), String> {
+        let threads: usize = threads.parse().map_err(|_| format!("threads {threads}"))?;
+        let limits = Limits {
+            max_threads: threads,
+            ..Limits::default()
+        };
+        let mut hooks = Vec::with_capacity(specs.len());
+        for s in specs {
+            let prune = prune_spec(s).ok_or_else(|| format!("prune spec '{s}'"))?;
+            hooks.push(DebugHooks {
+                prune,
+                ..DebugHooks::default()
+            });
+        }
+        let mut clip = Clip::open(path)?;
+        let mut encs = Vec::with_capacity(specs.len());
+        for _ in specs {
+            let e = VideoEncoder::new(&clip.fmt, &options(), &limits)
+                .map_err(|err| format!("VideoEncoder::new: {err:?}"))?;
+            encs.push(e);
+        }
+        let mut tally: Vec<Tally> = specs.iter().map(|_| Tally::default()).collect();
+        let cancel = AtomicBool::new(false);
+        let mut t = 0_usize;
+        while let Some(planes) = clip.frame()? {
+            let frame = VideoFrame {
+                image: clip.image(&planes),
+                pts: t as u64,
+                force_key: false,
+                metadata: &[],
+            };
+            let variants = specs.iter().zip(&hooks).zip(&mut encs).zip(&mut tally);
+            for (((spec, h), e), sum) in variants {
+                let t0 = Instant::now();
+                let (unit, _) = encode_video_debug(e, &frame, &limits, &cancel, h)
+                    .map_err(|err| format!("{path} frame {t} {spec}: {err:?}"))?;
+                let s = t0.elapsed().as_secs_f64();
+                let n = unit.obus.len();
+                let (kind, k) = if unit.key {
+                    ("key", &mut sum.key)
+                } else {
+                    ("inter", &mut sum.inter)
+                };
+                *k = (k.0 + s, k.1 + 1);
+                sum.bytes += n;
+                println!("vframe {spec} {t} {kind} {s:.3} {n}");
+            }
+            t += 1;
+        }
+        if t == 0 {
+            return Err(format!("{path}: no frames"));
+        }
+        let mean = |(s, n): (f64, usize)| if n > 0 { s / n as f64 } else { 0.0 };
+        for (spec, sum) in specs.iter().zip(&tally) {
+            let total = sum.key.0 + sum.inter.0;
+            let per_min = total / (t as f64 / f64::from(FPS));
+            println!(
+                "variant {spec} {t} {total:.3} {} {:.3} {} {:.3} {} {per_min:.2}",
+                sum.key.1,
+                mean(sum.key),
+                sum.inter.1,
+                mean(sum.inter),
+                sum.bytes
+            );
+        }
+        Ok(())
+    }
+
+    /// An error: only the `fuzzing` build can set the prune rules.
+    #[cfg(not(feature = "fuzzing"))]
+    pub fn ablation(_: &str, _: &str, _: &[&str]) -> Result<(), String> {
+        Err("prune specs need the feature fuzzing".to_string())
+    }
 }
 
 fn main() {
@@ -469,11 +574,14 @@ fn main() {
     let r = match a.as_slice() {
         #[cfg(feature = "unstable-video")]
         ["video", clip, threads] => video::run(clip, threads),
+        #[cfg(feature = "unstable-video")]
+        ["video", clip, threads, specs @ ..] => video::ablation(clip, threads, specs),
         [dir, speed, threads] => run(dir, speed, threads, None),
         [dir, speed, threads, out] => run(dir, speed, threads, Some(out)),
         _ => {
             eprintln!("usage: encbench <y4m-dir> <slow|default|quick|fast> <threads> [<obu-dir>]");
             eprintln!("       encbench video <clip.y4m> <threads> (feature unstable-video)");
+            eprintln!("       encbench video <clip.y4m> <threads> <prune spec>... (and fuzzing)");
             std::process::exit(2);
         }
     };

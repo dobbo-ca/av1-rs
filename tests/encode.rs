@@ -2,7 +2,7 @@
 //! reconstruction, sample for sample; and the input and limit checks. Images are synthetic.
 //! `examples/encx.rs` repeats these images for the oracle job; keep the two sets the same.
 
-use av1::fuzzing::{DebugHooks, EncodeStats, encode_debug};
+use av1::fuzzing::{DebugHooks, EncodeStats, Prune, encode_debug, prune_spec};
 use av1::{
     ColorInfo, EncodeOptions, Encoded, Error, Format, Image, Layout, Limits, Options, PlaneData,
     Speed, VideoTiming, choose_level, encode,
@@ -953,6 +953,34 @@ fn same_bytes_every_cpu() {
     assert_eq!(got, WANT, "hashes: [{}]", hex.join(", "));
 }
 
+/// `prune_spec`: `default`, a mask alone, a mask with its bounds, and what it refuses.
+#[test]
+fn prune_spec_parses() {
+    assert_eq!(prune_spec("default"), Some(None));
+    assert_eq!(prune_spec("0"), Some(Some(Prune::OFF)));
+    assert_eq!(prune_spec("31"), Some(Some(Prune::DEFAULT)));
+    let p = Prune {
+        rules: Prune::SPLIT,
+        intra_margin: 4,
+        split_spread: 48,
+        inter_keep: 1,
+    };
+    assert_eq!(prune_spec("2-4-48-1"), Some(Some(p)));
+    for bad in [
+        "",
+        "32",
+        "2-4",
+        "2-4-48",
+        "2-4-48-1-0",
+        "x",
+        "2-4-48-256",
+        "-1",
+        "4-0-16-0",
+    ] {
+        assert_eq!(prune_spec(bad), None, "{bad}");
+    }
+}
+
 /// With `video`, every frame of a stream gets the same sequence header OBU and `av1C`, at the
 /// level of the rate: 640x360 at 30 fps (`timescale` 600, gaps of 20 ticks) is 2.1, at 60 fps
 /// 3.0. One frame with no gap is the level of the size, so the bytes equal those without
@@ -1425,5 +1453,86 @@ mod video {
                 }
             }
         }
+    }
+
+    /// The units of `n` frames of `f` at `speed` with the pruning rules `prune`
+    /// (`DebugHooks::prune`).
+    fn pruned(
+        fmt: (u32, u32, u8, Layout),
+        speed: Speed,
+        f: Moving,
+        n: u64,
+        prune: Option<Prune>,
+    ) -> Vec<(Unit, Vec<Vec<u16>>)> {
+        let limits = [Limits::default()];
+        let hooks = DebugHooks {
+            prune,
+            ..DebugHooks::default()
+        };
+        encode_frames(fmt, (speed, 0), &hooks, &limits, n, |t| {
+            moving_frame(f, t, fmt)
+        })
+    }
+
+    /// docs/inter-encoder.md step 5b: `Prune::CHROMA` (RD-safe) and `Prune::REUSE` (exact)
+    /// change no unit and no reconstruction, with every other rule on and alone: K P P at
+    /// `Default`, 128x96 4:2:0, of the shift and the noise at 8 bit and the cut and the pan at
+    /// 10 bit.
+    #[test]
+    fn video_prune_exact_rules() {
+        let all = Prune::DEFAULT;
+        for (i, (name, f)) in [MOVING[0], MOVING[2], MOVING[3], MOVING[5]]
+            .into_iter()
+            .enumerate()
+        {
+            let bit_depth = if i < 2 { 8 } else { 10 };
+            let fmt = (128, 96, bit_depth, Layout::Yuv420);
+            let at = |rules| pruned(fmt, Speed::Default, f, 3, Some(Prune { rules, ..all }));
+            let (on, off) = (at(Prune::ALL), at(0));
+            check(&on, &[true, false, false], name);
+            for bit in [Prune::CHROMA, Prune::REUSE] {
+                let what = format!("{name} {bit_depth}-bit rule {bit}");
+                assert_eq!(at(Prune::ALL & !bit), on, "{what}, the others on");
+                assert_eq!(at(bit), off, "{what} alone");
+            }
+        }
+    }
+
+    /// At `Slow` no rule of step 5b applies, whatever the hooks set: the same units with
+    /// `None`, every rule and none (K P P of the pan at 64x48).
+    #[test]
+    fn video_prune_off_at_slow() {
+        let fmt = (64, 48, 8, Layout::Yuv420);
+        let at = |prune| pruned(fmt, Speed::Slow, MOVING[5].1, 3, prune);
+        let none = at(None);
+        assert_eq!(at(Some(Prune::DEFAULT)), none, "every rule");
+        assert_eq!(at(Some(Prune::OFF)), none, "no rule");
+    }
+
+    /// The measured rules of step 5b (`INTRA`, `SPLIT`, `KEEP`), each alone at its most
+    /// pruning bound (`intra_margin` 0, `split_spread` 48, `inter_keep` 1), round trip on every
+    /// moving content (K P P at `Default`, 128x96 4:2:0 8-bit), and `SPLIT` changes the units
+    /// of at least one: a test of the switch, not of the rule.
+    #[test]
+    fn video_prune_gated_rules() {
+        let fmt = (128, 96, 8, Layout::Yuv420);
+        let most = Prune {
+            rules: 0,
+            intra_margin: 0,
+            split_spread: 48,
+            inter_keep: 1,
+        };
+        let mut split_changed = false;
+        for (name, f) in MOVING {
+            let off = pruned(fmt, Speed::Default, f, 3, Some(Prune::OFF));
+            for bit in [Prune::INTRA, Prune::SPLIT, Prune::KEEP] {
+                let p = Prune { rules: bit, ..most };
+                let units = pruned(fmt, Speed::Default, f, 3, Some(p));
+                let what = format!("{name} rule {bit}");
+                check(&units, &[true, false, false], &what);
+                split_changed |= bit == Prune::SPLIT && units != off;
+            }
+        }
+        assert!(split_changed);
     }
 }

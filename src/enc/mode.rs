@@ -120,13 +120,18 @@ fn kept(speed: Speed) -> Option<usize> {
 /// `keep` they are scored instead (`DC_PRED` is not, it counts as 0), and then the `keep` of
 /// least score, ties to the earlier, get a full trial in that order, `DC_PRED` first. Every
 /// score comes before every full trial. The caller keeps the least full cost.
+///
+/// With `keep` and `stop` (`Prune::INTRA`, docs/inter-encoder.md step 5b) `DC_PRED` is scored
+/// too (it still ranks as 0), and when every score is at least `stop` no full trial runs.
+/// Returns false then, else true.
 fn staged_search(
     mi_size: usize,
     fixed: bool,
     speed: Speed,
     keep: Option<usize>,
+    stop: Option<u64>,
     mut eval: impl FnMut(PlaneMode, bool) -> Result<u64, Error>,
-) -> Result<(), Error> {
+) -> Result<bool, Error> {
     // The number of directional modes whose non-zero angle deltas are tried; None: every
     // candidate in full, in the order of `candidates`.
     let refine = match speed {
@@ -138,18 +143,22 @@ fn staged_search(
         for m in candidates(mi_size, fixed) {
             eval(m, true)?;
         }
-        return Ok(());
+        return Ok(true);
     };
     let full = keep.is_none();
     // The candidates and their costs (scores with `keep`), in the order they were evaluated.
     let mut pool = [(0u64, DC); INTRA_MODES + 2 * 2 * MAX_ANGLE_DELTA];
     let mut np = 0;
+    let mut least = u64::MAX;
     let mut run = |m: PlaneMode| -> Result<u64, Error> {
-        let cost = if !full && m.mode == DC_PRED {
+        let dc = !full && m.mode == DC_PRED;
+        let cost = if dc && stop.is_none() {
             0
         } else {
             eval(m, full)?
         };
+        least = least.min(cost);
+        let cost = if dc { 0 } else { cost };
         if let Some(p) = pool.get_mut(np) {
             *p = (cost, m);
             np += 1;
@@ -180,6 +189,9 @@ fn staged_search(
         }
     }
     if let Some(keep) = keep {
+        if stop.is_some_and(|s| least >= s) {
+            return Ok(false);
+        }
         // Least score first, ties to the earlier (a stable sort).
         let pool = pool.get_mut(..np).unwrap_or_default();
         pool.sort_by_key(|&(cost, _)| cost);
@@ -187,18 +199,23 @@ fn staged_search(
             eval(m, true)?;
         }
     }
-    Ok(())
+    Ok(true)
 }
 
 /// Searches `YMode` and `AngleDeltaY` of the current block of `te` and leaves the winner's
 /// luma reconstruction in `CurrFrame` (only with `fixed_modes` or in tests: otherwise
 /// `search_tx` rewrites it next). The candidates and the full trials at each speed are
 /// those of `staged_search` (61 full trials at `Slow` from 8x8 up; 6 and 3 of 25 and 19 ranked
-/// at `Default` and `Fast`); the least full cost wins.
+/// at `Default` and `Fast`); the least full cost wins. `None` when `stop` (`Prune::INTRA`)
+/// ends the search after the scores ([`staged_search`]); the luma of `CurrFrame` is then the
+/// prediction of the last mode scored.
 ///
 /// # Errors
 /// `AllocLimit` / `OutOfMemory`, `Invalid` from the transform block path.
-pub(crate) fn search_luma(te: &mut TileEncoder<'_>) -> Result<PlaneMode, Error> {
+pub(crate) fn search_luma(
+    te: &mut TileEncoder<'_>,
+    stop: Option<u64>,
+) -> Result<Option<PlaneMode>, Error> {
     // `intra_frame_y_mode` by the neighbours' modes, or in an inter frame `y_mode` by the
     // block size (spec 5.11.22).
     let y_cdf: &[u16] = if te.fh.frame_is_intra {
@@ -215,7 +232,7 @@ pub(crate) fn search_luma(te: &mut TileEncoder<'_>) -> Result<PlaneMode, Error> 
     let mut last = None;
     // One full RD trial of `m`, or its score; returns its cost. Luma is one transform block
     // here (the search runs at the largest transform size).
-    staged_search(mi_size, fixed, speed, kept(speed), |m, full| {
+    let ran = staged_search(mi_size, fixed, speed, kept(speed), stop, |m, full| {
         let rate = y_cost[m.mode].saturating_add(mode_angle_cost(&angle_cost, mi_size, m));
         if !full {
             let score = satd_cost(te.pred_satd(0, m)?, rate, te.lambda);
@@ -233,6 +250,9 @@ pub(crate) fn search_luma(te: &mut TileEncoder<'_>) -> Result<PlaneMode, Error> 
         tests::record_trial(m, cost);
         Ok(cost)
     })?;
+    if !ran {
+        return Ok(None);
+    }
     #[cfg(test)]
     tests::record_luma(te, best.1);
     // Without `fixed_modes` `search_tx` follows at once: its first trial predicts and
@@ -241,7 +261,7 @@ pub(crate) fn search_luma(te: &mut TileEncoder<'_>) -> Result<PlaneMode, Error> 
     if cfg!(test) || (te.fixed_modes && last != Some(best.1)) {
         te.plane_pass(0, best.1, false, true)?;
     }
-    Ok(best.1)
+    Ok(Some(best.1))
 }
 
 /// Searches `UVMode`, `AngleDeltaUV` and the CFL alphas of the current block of `te`, whose
@@ -283,7 +303,7 @@ pub(crate) fn search_chroma(
         .is_some_and(|(&w, &h)| w.max(h) <= 32);
     let keep = if one_tx { kept(speed) } else { None };
     let mut best: ChromaBest = (u64::MAX, [DC; 2], None);
-    staged_search(mi_size, fixed, speed, keep, |m, full| {
+    staged_search(mi_size, fixed, speed, keep, None, |m, full| {
         let rate = uv_cost[m.mode].saturating_add(mode_angle_cost(&angle_cost, mi_size, m));
         if full {
             try_chroma(te, [m; 2], rate, &mut best)

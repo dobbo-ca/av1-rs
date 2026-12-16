@@ -327,7 +327,12 @@ impl Search<'_> {
 /// The SATD of the source block of `s` against its prediction with the vector `v` (7.11.3.3
 /// and 7.11.3.4 as the decoder runs them on LAST, then `Clip1`); samples outside the source
 /// image count 0. `pred` is `w * h` long, `tmp` the scratch of `mc::block_inter_prediction`.
-fn pred_satd(s: &Search<'_>, v: [i32; 2], pred: &mut [i32], tmp: &mut [i32]) -> Option<u64> {
+pub(crate) fn pred_satd(
+    s: &Search<'_>,
+    v: [i32; 2],
+    pred: &mut [i32],
+    tmp: &mut [i32],
+) -> Option<u64> {
     let (w, h) = s.size;
     let mv = narrow_mv(v).ok()?;
     let rw = u32::try_from(s.last.w).ok()?;

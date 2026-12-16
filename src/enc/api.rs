@@ -219,6 +219,52 @@ pub struct DebugHooks<'a> {
     /// Every block of an inter frame is `skip` with one reference, `GLOBALMV` on `LAST_FRAME`,
     /// at the partition of `fixed_partition`, with no search (`av1::fuzzing::encode_video_debug`).
     pub inter_skip: bool,
+    /// The pruning rules of the inter mode decision (docs/inter-encoder.md step 5b); `None` is
+    /// the speed's default, `Prune::DEFAULT`. `Speed::Slow` takes no rule, whatever is set.
+    pub prune: Option<Prune>,
+}
+
+/// The pruning rules of the inter mode decision (docs/inter-encoder.md step 5b): a mask of
+/// rules and the bounds of the measured ones. No rule applies to an intra frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Prune {
+    /// The rules on, a sum of `INTRA`, `SPLIT`, `KEEP`, `CHROMA` and `REUSE`.
+    pub rules: u16,
+    /// `INTRA`: the margin in 1/16 by which the best intra score must lose to the inter one.
+    pub intra_margin: u16,
+    /// `SPLIT`: how unevenly, in 1/16, the error of an inter `PARTITION_NONE` block may be
+    /// spread over its quadrants.
+    pub split_spread: u16,
+    /// `KEEP`: the inter candidates that get a residual trial.
+    pub inter_keep: u8,
+}
+
+impl Prune {
+    /// No intra search past its scoring stage when the inter score wins by `intra_margin`.
+    pub const INTRA: u16 = 1;
+    /// No split of an inter `PARTITION_NONE` block whose error is even (`split_spread`).
+    pub const SPLIT: u16 = 2;
+    /// A residual trial for the `inter_keep` best inter candidates by SATD only.
+    pub const KEEP: u16 = 4;
+    /// No chroma intra search when the luma intra cost already loses to inter (RD-safe).
+    pub const CHROMA: u16 = 8;
+    /// The winning inter candidate's prediction is kept, not made again (exact).
+    pub const REUSE: u16 = 16;
+    /// Every rule.
+    pub const ALL: u16 = Prune::INTRA | Prune::SPLIT | Prune::KEEP | Prune::CHROMA | Prune::REUSE;
+    /// Every rule, with first bounds by reasoning, not measured yet: they are to be tuned on the
+    /// even clips of the quality job (docs/inter-encoder.md step 5b).
+    pub const DEFAULT: Prune = Prune {
+        rules: Prune::ALL,
+        intra_margin: 8,
+        split_spread: 16,
+        inter_keep: 2,
+    };
+    /// No rule: the full decision of step 5.
+    pub const OFF: Prune = Prune {
+        rules: 0,
+        ..Prune::DEFAULT
+    };
 }
 
 /// `EncodeOptions::default().quality`: the lowest quality (in steps of 5) whose SSIMULACRA2 on
@@ -646,6 +692,11 @@ pub(crate) fn encode_frame_in(
         te.fixed_modes = hooks.fixed_modes;
         te.fixed_partition = hooks.fixed_partition || inter_skip;
         te.speed = opts.speed;
+        te.prune = if opts.speed == Speed::Slow {
+            Prune::OFF
+        } else {
+            hooks.prune.unwrap_or(Prune::DEFAULT)
+        };
         te.prepass = &vectors;
         if inter {
             te.start_inter(inter_skip)?;

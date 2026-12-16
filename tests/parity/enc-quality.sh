@@ -35,6 +35,13 @@
 # the 1st percentile (the ceil(n / 100)-th lowest) below 70. When a floor fails, the clips with
 # a frame below it are coded again at key_interval 1 (all intra) and scored: a clip whose
 # all-intra coding also fails is a content error of the clip, else an encoder failure.
+# The clip index is the 0-based position in that job order (the 1280x720 clips first, then the
+# 640x360 ones; photographs in list order, motions in the order above). ENCQ_HALF=even or odd
+# (default all) runs only the clips of even or odd index: the frame count wanted is that half's
+# (25 clips each), and the pin is checked only when its clip is in the run. The summary gives
+# the sets `even` and `odd` beside `all` (a half run: only its half). ENCQ_PRUNE (encq reads
+# it; default `default`) sets the pruning rules of the inter mode decision
+# (docs/inter-encoder.md step 5b).
 set -u
 CROP=512
 SWEEP="60 65 70 75 80 85 90"
@@ -49,6 +56,7 @@ VHASH10=4fcf84faec5203fe
 W=/work-q
 export ENCQ_CROP=$CROP
 SPEED=${ENCQ_SPEED:-default}
+HALF=${ENCQ_HALF:-all}
 
 # One job (run by xargs): prints one result line, or a line starting with FAIL.
 if [ "${1:-}" = job ]; then
@@ -173,12 +181,24 @@ if [ -n "${ENCQ_VIDEO:-}" ]; then
   : > "$W/jobs.video"
   vsel 1280 720 $VN720 >> "$W/results"
   vsel 640 360 $VN360 >> "$W/results"
-  first=$(awk '$3 == 640 { print $3 "x" $4 "-" $5 "-" $8; exit }' "$W/jobs.video")
+  # The clip index (docs/inter-encoder.md 6.1): the 0-based line of jobs.video, so fixed by the
+  # order of the corpus list. ENCQ_HALF=even or odd runs only the clips of even or odd index.
+  awk '{ print $3 "x" $4 "-" $5 "-" $8, NR - 1 }' "$W/jobs.video" > "$W/vindex"
+  nclips=$(( (VN360 + VN720) * 5 ))
+  case $HALF in
+    all) cp "$W/jobs.video" "$W/jobs.run" ;;
+    even) awk 'NR % 2 == 1' "$W/jobs.video" > "$W/jobs.run"; nclips=$(( (nclips + 1) / 2 )) ;;
+    odd) awk 'NR % 2 == 0' "$W/jobs.video" > "$W/jobs.run"; nclips=$((nclips / 2)) ;;
+    *) echo "FAIL ENCQ_HALF '$HALF': all, even or odd" >> "$W/results"; : > "$W/jobs.run" ;;
+  esac
+  # The pinned clip, and the first 640x360 clip of this run (the same one unless ENCQ_HALF=odd).
+  pinned=$(awk '$3 == 640 { print $3 "x" $4 "-" $5 "-" $8; exit }' "$W/jobs.video")
+  first=$(awk '$3 == 640 { print $3 "x" $4 "-" $5 "-" $8; exit }' "$W/jobs.run")
   t1=$(date +%s)
-  run "$W/jobs.video"
+  run "$W/jobs.run"
   t2=$(date +%s)
 
-  want=$(( (VN360 + VN720) * 5 * VFRAMES ))
+  want=$((nclips * VFRAMES))
   # The gates over all frames at key_interval 60; `floor` gets the floor the failing clips are
   # tried against (70 when the 1st percentile fails, else 60 when the minimum fails, else 0)
   # and 1 when the minimum fails.
@@ -206,9 +226,10 @@ if [ -n "${ENCQ_VIDEO:-}" ]; then
       n++; s += $11; b += $9; if ($11 + 0 < mn) mn = $11 + 0; prev = $11 + 0 }
     END { flush() }' > "$W/vclips"
 
-  # Per set (all frames, each size, each motion): set, frames, min, p1, mean, key frame mean
-  # bytes, inter frame mean bytes, bits per pixel, bytes.
-  awk '$1 == "video" && $6 == 60 { print "all", $11, $8, $9, $10; print $3, $11, $8, $9, $10; print $4, $11, $8, $9, $10 }' "$W/results" \
+  # Per set (all frames, each size, each motion, each half of the clip index): set, frames, min,
+  # p1, mean, key frame mean bytes, inter frame mean bytes, bits per pixel, bytes.
+  awk 'FILENAME == ARGV[1] { hf[$1] = ($2 % 2 ? "odd" : "even"); next }
+    $1 == "video" && $6 == 60 { print "all", $11, $8, $9, $10; print $3, $11, $8, $9, $10; print $4, $11, $8, $9, $10; print hf[$3 "-" $4 "-" $5], $11, $8, $9, $10 }' "$W/vindex" "$W/results" \
     | sort -k1,1 -k2,2g | awk '
     function flush() {
       if (n) printf "%s %d %.2f %.2f %.2f %s %s %.4f %.0f\n", key, n, v[1], v[int((n + 99) / 100)], s / n, (nk ? sprintf("%.0f", kb / nk) : "-"), (ni ? sprintf("%.0f", ib / ni) : "-"), b * 8 / px, b
@@ -230,7 +251,9 @@ if [ -n "${ENCQ_VIDEO:-}" ]; then
   hash=$(awk -v c="$first" '$1 == "vclip" && $3 == c && $4 == 60 { print $6 }' "$W/results")
   pin=$VHASH8
   [ "$bd" = 10 ] && pin=$VHASH10
-  if [ -z "$pin" ]; then
+  if [ "$first" != "$pinned" ]; then
+    hnote="not pinned: the pinned clip $pinned is not in this half"
+  elif [ -z "$pin" ]; then
     hnote="not pinned"
   elif [ "$hash" = "$pin" ]; then
     hnote="equal to its pin"
@@ -252,10 +275,10 @@ if [ -n "${ENCQ_VIDEO:-}" ]; then
   {
     echo "## Encoder video quality, $bd-bit (tests/parity/enc-quality.sh, ENCQ_VIDEO=$bd)"
     echo
-    echo "$(wc -l < "$W/jobs.video") clips of $VFRAMES frames at 30 fps (pan, zoom, noise, cut, slide): $VN720 photographs at 1280x720 and $VN360 at 640x360, from $(awk '{ print $8 }' "$W/jobs.video" | sort -u | tr '\n' ' ')."
-    echo "VideoEncoder at speed \`$SPEED\`, quality ${vq:-none} (the default), key_interval 60, one thread per clip; dav1d, the inverse BT.601 matrix, then ssimulacra2 per frame against the source frame."
+    echo "$(wc -l < "$W/jobs.run") of $(wc -l < "$W/jobs.video") clips (ENCQ_HALF=$HALF: the clips of $HALF index, docs/inter-encoder.md 6.1) of $VFRAMES frames at 30 fps (pan, zoom, noise, cut, slide): $VN720 photographs at 1280x720 and $VN360 at 640x360, from $(awk '{ print $8 }' "$W/jobs.video" | sort -u | tr '\n' ' ')."
+    echo "VideoEncoder at speed \`$SPEED\`, quality ${vq:-none} (the default), key_interval 60, one thread per clip, pruning rules ENCQ_PRUNE=${ENCQ_PRUNE:-default} (docs/inter-encoder.md step 5b); dav1d, the inverse BT.601 matrix, then ssimulacra2 per frame against the source frame."
     echo "Hash of the first clip's frames ($first): ${hash:-none} ($hnote)."
-    echo "Time on $J CPUs: selection $((t1 - t0)) s, clips $((t2 - t1)) s ($(wc -l < "$W/jobs.video") jobs), key_interval 1 rerun $((t3 - t2)) s ($(wc -l < "$W/jobs.rerun") jobs)."
+    echo "Time on $J CPUs: selection $((t1 - t0)) s, clips $((t2 - t1)) s ($(wc -l < "$W/jobs.run") jobs), key_interval 1 rerun $((t3 - t2)) s ($(wc -l < "$W/jobs.rerun") jobs)."
     echo
     echo "### Gates (default quality, all frames)"
     echo
@@ -264,7 +287,7 @@ if [ -n "${ENCQ_VIDEO:-}" ]; then
     echo
     echo "### Frames (key_interval 60)"
     echo
-    echo "The largest drop is the largest fall of the score from one frame to the next in a clip (a cut can carry it)."
+    echo "The largest drop is the largest fall of the score from one frame to the next in a clip (a cut can carry it). The sets \`even\` and \`odd\` are the clips of even and odd index (the bounds of the pruning rules are tuned on \`even\`)."
     echo
     echo "| set | frames | min | p1 | mean | largest drop (clip, frame) | key frame mean bytes | inter frame mean bytes | bits/px | bytes |"
     echo "|---|---|---|---|---|---|---|---|---|---|"

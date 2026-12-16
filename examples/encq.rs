@@ -22,7 +22,11 @@
 //! 30 frames per second with one thread, writes `<prefix>.obu` (the temporal units one after
 //! another) and `<prefix>.<t>.ref.ppm` (the source of frame `t`), and prints `quality <n>`, then
 //! `frame <t> <key 0|1> <bytes> <base_q_idx>` per frame, then `hash <h>`, the FNV-1a of the RGB
-//! samples of every frame. `vy4m` writes the same frames as 4:2:0 Y4M and prints the hash.
+//! samples of every frame. With `ENCQ_PRUNE=<spec>` in the environment `vclip` codes with those
+//! pruning rules of the inter mode decision (`av1::fuzzing::prune_spec`, `DebugHooks::prune`;
+//! docs/inter-encoder.md step 5b); unset or `default` is the speed's default, and any other spec
+//! needs the feature `fuzzing` (else `vclip` panics). `vy4m` writes the same frames as 4:2:0 Y4M
+//! and prints the hash.
 //! `torgbn` is `torgb` (4:2:0) on each of the `<frames>` frames of a decode, to
 //! `<prefix>.<t>.ppm`.
 //!
@@ -553,6 +557,40 @@ impl Clip {
     }
 }
 
+/// `e.encode` of one frame of `vclip` with the pruning rules of `ENCQ_PRUNE`, a spec of
+/// `av1::fuzzing::prune_spec` (`default` when unset).
+#[cfg(all(feature = "unstable-video", feature = "fuzzing"))]
+fn encode_frame(
+    e: &mut VideoEncoder,
+    frame: &VideoFrame<'_>,
+    limits: &Limits,
+    cancel: &AtomicBool,
+) -> av1::Unit {
+    use av1::fuzzing::{DebugHooks, encode_video_debug, prune_spec};
+    let spec = std::env::var("ENCQ_PRUNE").unwrap_or_else(|_| "default".to_string());
+    let hooks = DebugHooks {
+        prune: prune_spec(&spec).expect("ENCQ_PRUNE: a prune spec"),
+        ..DebugHooks::default()
+    };
+    let (unit, _) = encode_video_debug(e, frame, limits, cancel, &hooks).expect("encode");
+    unit
+}
+
+/// `e.encode` of one frame of `vclip`; an `ENCQ_PRUNE` other than `default` needs the feature
+/// `fuzzing`.
+#[cfg(all(feature = "unstable-video", not(feature = "fuzzing")))]
+fn encode_frame(
+    e: &mut VideoEncoder,
+    frame: &VideoFrame<'_>,
+    limits: &Limits,
+    cancel: &AtomicBool,
+) -> av1::Unit {
+    match std::env::var("ENCQ_PRUNE").as_deref() {
+        Err(_) | Ok("default") => e.encode(frame, limits, cancel).expect("encode"),
+        Ok(s) => panic!("ENCQ_PRUNE {s}: needs the feature fuzzing"),
+    }
+}
+
 /// `vclip` (see the doc comment at the top).
 #[cfg(feature = "unstable-video")]
 fn vclip(clip: &Clip, quality: u8, key_interval: u32, prefix: &str) {
@@ -595,7 +633,7 @@ fn vclip(clip: &Clip, quality: u8, key_interval: u32, prefix: &str) {
             force_key: false,
             metadata: &[],
         };
-        let unit = e.encode(&frame, &limits, &cancel).expect("encode");
+        let unit = encode_frame(&mut e, &frame, &limits, &cancel);
         obus.extend_from_slice(&unit.obus);
         let (key, bytes) = (u8::from(unit.key), unit.obus.len());
         println!("frame {t} {key} {bytes} {}", unit.base_q_idx);

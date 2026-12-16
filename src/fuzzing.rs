@@ -406,7 +406,33 @@ pub fn alloc(data: &[u8]) {
     }
 }
 
-pub use crate::enc::DebugHooks;
+pub use crate::enc::{DebugHooks, Prune};
+
+/// The pruning rules of a spec (`examples/encbench.rs` `video`, `ENCQ_PRUNE` of
+/// `examples/encq.rs`): `default` is `None`, the speed's default; `<rules>` is that mask with
+/// the bounds of `Prune::DEFAULT`; `<rules>-<intra_margin>-<split_spread>-<inter_keep>` sets the
+/// bounds too; all decimal. Any other string, a rule not in `Prune::ALL` or an `inter_keep` of 0
+/// with the `KEEP` rule on (no inter trial at all) gives `None`.
+pub fn prune_spec(s: &str) -> Option<Option<Prune>> {
+    if s == "default" {
+        return Some(None);
+    }
+    let mut f = s.split('-');
+    let mut p = Prune {
+        rules: f.next()?.parse().ok()?,
+        ..Prune::DEFAULT
+    };
+    if p.rules & !Prune::ALL != 0 {
+        return None;
+    }
+    if let Some(m) = f.next() {
+        p.intra_margin = m.parse().ok()?;
+        p.split_spread = f.next()?.parse().ok()?;
+        p.inter_keep = f.next()?.parse().ok()?;
+    }
+    let keep_ok = p.inter_keep > 0 || p.rules & Prune::KEEP == 0;
+    (f.next().is_none() && keep_ok).then_some(Some(p))
+}
 
 /// What one [`encode_debug`] call measured.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

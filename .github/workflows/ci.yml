@@ -1,5 +1,17 @@
 name: ci
-on: { pull_request: {}, push: { branches: [main] }, workflow_dispatch: {} }
+on:
+  pull_request: {}
+  push: { branches: [main] }
+  # The two inputs tune and check the pruning rules of docs/inter-encoder.md step 5b; a dispatch
+  # that sets either skips parity, parity-arm64, enc-oracle, quality and quality-quick.
+  workflow_dispatch:
+    inputs:
+      video_prune:
+        description: 'quality-video only: prune specs (examples/encbench.rs), comma separated, one job per spec and bit depth, for example 0,2-0-8-0,31; empty = default'
+        default: ''
+      video_half:
+        description: 'quality-video only: the clips of even or odd index (docs/inter-encoder.md 6.1); empty = all'
+        default: ''
 permissions:
   contents: read
 concurrency:
@@ -114,7 +126,7 @@ jobs:
   # stage never fails on a diff: the report is the build output, and the last step fails on its
   # status file.
   parity:
-    if: github.event_name != 'pull_request'
+    if: github.event_name != 'pull_request' && !inputs.video_prune && !inputs.video_half
     runs-on: ubuntu-24.04
     timeout-minutes: 150
     steps:
@@ -174,7 +186,7 @@ jobs:
   # The encoder oracle (tests/parity/enc-oracle.sh): examples/encx.rs encodes synthetic images,
   # dav1d and aomdec decode them, and every output must equal the encoder's reconstruction.
   enc-oracle:
-    if: github.event_name != 'pull_request'
+    if: github.event_name != 'pull_request' && !inputs.video_prune && !inputs.video_half
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -210,7 +222,7 @@ jobs:
   # the 5th percentile of the default quality. A PR that changes an encoder decision runs it by
   # dispatch on its branch before merge.
   quality:
-    if: github.event_name != 'pull_request'
+    if: github.event_name != 'pull_request' && !inputs.video_prune && !inputs.video_half
     runs-on: ubuntu-24.04
     timeout-minutes: 300
     steps:
@@ -243,7 +255,7 @@ jobs:
   # The same gate at `Speed::Quick` (ENCQ_SPEED=quick): the same floors, no aomenc sweep and no
   # bytes comparison. Not a required check; it fails on a floor miss.
   quality-quick:
-    if: github.event_name != 'pull_request'
+    if: github.event_name != 'pull_request' && !inputs.video_prune && !inputs.video_half
     runs-on: ubuntu-24.04
     timeout-minutes: 300
     steps:
@@ -279,12 +291,26 @@ jobs:
   # encoder (unstable-video), decoded by dav1d and scored by ssimulacra2 frame by frame; it fails
   # below SSIMULACRA2 60 on any frame or 70 at the 1st percentile, at the default quality. The
   # two bit depths run in parallel. A PR that changes an encoder decision runs it by dispatch.
+  # The dispatch inputs `video_prune` (one job per spec and bit depth, from video-plan) and
+  # `video_half` set ENCQ_PRUNE and ENCQ_HALF (docs/inter-encoder.md step 5b).
+  video-plan:
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    outputs:
+      variants: ${{ steps.v.outputs.variants }}
+    steps:
+      - id: v
+        env:
+          PRUNE: ${{ inputs.video_prune || 'default' }}
+        run: echo "variants=[\"$(echo "$PRUNE" | tr -d ' ' | sed 's/,/","/g')\"]" >> "$GITHUB_OUTPUT"
   quality-video:
     if: github.event_name != 'pull_request'
+    needs: video-plan
     strategy:
       fail-fast: false
       matrix:
         depth: [8, 10]
+        variant: ${{ fromJSON(needs.video-plan.outputs.variants) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 300
     steps:
@@ -301,7 +327,10 @@ jobs:
           context: .
           file: .github/ci/Dockerfile
           target: quality-video-report
-          build-args: ENCQ_VIDEO=${{ matrix.depth }}
+          build-args: |
+            ENCQ_VIDEO=${{ matrix.depth }}
+            ENCQ_PRUNE=${{ matrix.variant }}
+            ENCQ_HALF=${{ inputs.video_half || 'all' }}
           push: false
           outputs: type=local,dest=quality-out
           # Reads the `quality` job's layers (oracles, ssimulacra2); no export of its own.
@@ -311,7 +340,7 @@ jobs:
       - if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: quality-video-${{ matrix.depth }}
+          name: quality-video-${{ matrix.depth }}-${{ matrix.variant }}
           path: quality-out
           if-no-files-found: ignore
       - if: always()
@@ -320,7 +349,7 @@ jobs:
   # The same parity gates (run.sh full and info) natively on aarch64: the NEON tier and the
   # scalar tier against dav1d and aomdec built for arm64.
   parity-arm64:
-    if: github.event_name != 'pull_request'
+    if: github.event_name != 'pull_request' && !inputs.video_prune && !inputs.video_half
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 150
     steps:
