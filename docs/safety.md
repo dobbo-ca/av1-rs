@@ -68,7 +68,7 @@ Production code passes `simd::best()`; tests loop over `simd::available()`.
 | `ipred` | `src/predict.rs` | Paeth; Smooth, Smooth_V, Smooth_H; directional zone 1 without upsampling; directional zones 2, 3 and upsampled zone 1 (AVX2 only: contiguous loads and the bounds-clamped gather `gather256_i32_clamp`); intra edge filter; palette (rows of 8); CFL alpha step | AVX2 (8 x i32), NEON (4 x i32); AVX-512 runs the AVX2 kernels |
 | `itx` | `transform::inverse_transform_add` | 2D inverse transform + add/clip into the samples: DCT 4..64, ADST 4/8/16, identity 4..32, flips, rect scaling, row/column shifts and clamps | AVX2 (8 x i32), NEON (4 x i32); AVX-512 runs the AVX2 kernel (the 16-lane kernel was dropped, see below) |
 | `ftx` | `enc::fdct::forward` | 2D forward transform of the encoder: DCT 4..64, ADST 4/8/16, identity 4/8/16, every intra size (square, 2:1, 4:1), 8/10/12-bit residuals; column pass on 8 (AVX-512: 16) columns, row pass on 8 (16) coded rows, the scale shared with the oracle (`fdct::finish`) | AVX2 (8 x i32), AVX-512 (16 x i32, blocks with both sides >= 16; narrower blocks run the AVX2 kernel); scalar `i32` on aarch64 (no NEON kernel) |
-| `satd` | `enc::rdo::satd` | SATD of the encoder's mode ranking: the 2D Hadamard of each 8x8 tile (4x4 when a side is 4) of an `i32` residual, summed in absolute value; 16-bit lanes, 2 tiles (8x8) or 4 tiles (4x4) per vector, in-register transpose | AVX2 (16 x i16, bit depth <= 10, blocks of at most 64 x 64 whose sides are multiples of the tile; anything else runs the oracle); scalar on aarch64 (no NEON kernel); AVX-512 runs the AVX2 kernel (tiles too small) |
+| `satd` | `enc::rdo::satd` | SATD of the encoder's mode ranking: the 2D Hadamard of each 8x8 tile (4x4 when a side is 4) of an `i32` residual, summed in absolute value; 16-bit lanes, in-register transpose; AVX2 2 tiles (8x8) or 4 tiles (4x4) per vector, NEON 1 tile (8x8) or 2 tiles (4x4) | AVX2 (16 x i16), NEON (8 x i16), both for bit depth <= 10 and blocks of at most 64 x 64 whose sides are multiples of the tile (anything else runs the oracle); AVX-512 runs the AVX2 kernel (tiles too small) |
 | `mc` | `mc::block_inter_prediction::<true>` | `prep`: the encoder's translational prediction (7.11.3.4) without scaling, the horizontal 8-tap pass into a 16-bit intermediate and the vertical pass to `i32`, every filter and phase (the 4-tap rows too), 8 and 10 bit, non-compound and compound rounding; strips of 8 columns, the last 8 intermediate rows in registers. The decoder's instance (`<false>`) does not use it | AVX2 (8 x i32 from pairs of i16 by `vpmaddwd`), NEON (2 x 4 x i32 by `vmlal_n_s16`); widths 4 and 8 to 64 by 8, heights 4 to 64, blocks whose 8-tap window is inside the plane (anything else runs the oracle); AVX-512 runs the AVX2 kernel |
 | `quant` | `enc::quantize::quantize`, `recon::Dequant::coef` | `quantize`: the dead-zone quantizer of one transform block (levels in raster order, `eob` from the dead-zone mask); `dequant`: `Dequant::coef` over the coded region of a block (flat quantizer matrix) into the transposed `dq` layout. The dispatch takes the oracle for what the arithmetic below does not cover | AVX2 (8 x i32); AVX-512 runs the AVX2 kernels; aarch64 scalar |
 | `entropy` | `symbol::search`, `symbol::adapt_cdf` | `adapt_cdf`: the CDF update of `read_symbol` for 5 to 16 symbols (`read_cdf` adapts rows of up to 4 symbols inline), after the scalar `symbol::search` (`decode_symbol`) | AVX2, NEON; AVX-512 runs the AVX2 kernel (at most 16 lanes of `u16`, nothing for wider vectors to do) |
@@ -118,14 +118,15 @@ and the (type, size) pair in safe code (`fdct::plan`) before a kernel runs. The 
 kernel (`ftx/avx512.rs`, 16 lanes) takes blocks with both sides >= 16 and is the same code at
 twice the width, so the argument above holds unchanged; narrower blocks run the AVX2 kernel.
 
-`satd` notes: the kernel packs the `i32` residual to `i16` with a saturating pack, which is exact
-only for `|r| <= 1023`. The caller guarantees `|r| < 2^bd` (`load_residual`: source and clipped
-prediction are both in `[0, 2^bd)`) and the dispatch takes the oracle for `bd > 10` (the encoder
-accepts 8 and 10 bit only); it does not look at the values, so a residual outside the contract
-gives an unspecified sum, never an out-of-bounds access. After 5 of the 6 butterfly stages of an
-8x8 tile `|v| <= 1023 * 32 = 32736`; the last stage is `2 * max( |a|, |b| )`, so no lane
-overflows, and the integer sums (`i32` lanes, below 2^28 for 64 x 64) equal the oracle's in any
-order. `satd::satd` checks the shape and the slice length in safe code before the kernel runs.
+`satd` notes: the kernels narrow the `i32` residual to `i16` (AVX2 a saturating pack, NEON
+`vmovn_s32`, which truncates), which is exact only for `|r| <= 1023`. The caller guarantees
+`|r| < 2^bd` (`load_residual`: source and clipped prediction are both in `[0, 2^bd)`) and the
+dispatch takes the oracle for `bd > 10` (the encoder accepts 8 and 10 bit only); it does not look
+at the values, so a residual outside the contract gives an unspecified sum, never an
+out-of-bounds access. After 5 of the 6 butterfly stages of an 8x8 tile
+`|v| <= 1023 * 32 = 32736`; the last stage is `2 * max( |a|, |b| )`, so no lane overflows, and
+the integer sums (`i32` lanes, below 2^28 for 64 x 64) equal the oracle's in any order.
+`satd::satd` checks the shape and the slice length in safe code before a kernel runs.
 
 `mc` notes: a sample of at most 10 bits times the largest sum of positive taps (184, the sharp
 filter at phase 8) is 188232, and of negative ones 57288, so the horizontal `Round2( , 3 )` is

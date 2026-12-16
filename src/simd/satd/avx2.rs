@@ -4,31 +4,11 @@
 //! transpose in registers, then the rows; the last butterfly stage is not computed, since
 //! `|a + b| + |a - b| = 2 * max( |a|, |b| )`.
 
+use super::{chunk, tile_at};
 use crate::simd::x86::{load128_i32, load256_i32};
 use std::arch::x86_64::*;
 
 type V = __m256i;
-
-/// The `N` samples at `r[ at.. ]`, zeros past the end of `r` (`at = usize::MAX` is an empty
-/// tile).
-#[inline]
-fn chunk<const N: usize>(r: &[i32], at: usize) -> [i32; N] {
-    r.get(at..)
-        .and_then(|s| s.first_chunk::<N>())
-        .copied()
-        .unwrap_or([0; N])
-}
-
-/// The offset of tile `k` of `nt` (`tw` per row of tiles, `n` x `n`) in a block of width `w`,
-/// `usize::MAX` for a tile past the last one.
-#[inline]
-fn tile_at(k: usize, nt: usize, tw: usize, n: usize, w: usize) -> usize {
-    if k < nt {
-        (k / tw) * n * w + (k % tw) * n
-    } else {
-        usize::MAX
-    }
-}
 
 /// `x[ i ] + x[ i + len ]` and `x[ i ] - x[ i + len ]` for every `i` with bit `len` clear.
 #[inline]

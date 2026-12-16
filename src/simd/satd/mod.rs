@@ -1,33 +1,61 @@
-//! Kernel family `satd`: the SATD of the encoder's mode ranking (`enc::rdo::satd`), which
-//! `aarch64` also runs as scalar.
+//! Kernel family `satd`: the SATD of the encoder's mode ranking (`enc::rdo::satd`, the only
+//! path to `rdo::hadamard`).
 //!
-//! The AVX2 kernel works in 16-bit lanes, which is exact for residuals of at most 10 bits:
+//! The AVX2 and NEON kernels work in 16-bit lanes, which is exact for residuals of at most 10
+//! bits:
 //! - The caller guarantees `|r| < 2^bd` (`load_residual`: the source and the clipped
 //!   prediction are both in `[0, 2^bd)`), so with `bd <= 10`, `|r| <= 1023` and `vpackssdw`
-//!   narrows `i32` to `i16` without saturating. The dispatch sends `bd > 10` to the oracle; it
-//!   does not look at the values, so a residual outside that range gives an unspecified (but
-//!   memory safe) sum on the AVX2 tier.
+//!   (AVX2, saturating) or `vmovn_s32` (NEON, truncating) narrows `i32` to `i16` unchanged.
+//!   The dispatch sends `bd > 10` to the oracle; it does not look at the values, so a residual
+//!   outside that range gives an unspecified (but memory safe) sum on a SIMD tier.
 //! - Each of the 6 stages of the 8x8 2D Hadamard at most doubles the magnitude, so after 5
 //!   stages `|v| <= 1023 * 32 = 32736` fits `i16`. The 6th would reach 65472, so it is not
 //!   computed: `|a + b| + |a - b| = 2 * max( |a|, |b| )`. A 4x4 tile peaks at `1023 * 16`.
-//! - The sums run in `i32` lanes (`vpmaddwd` against ones): a block of at most 64 x 64 sums to
-//!   less than `2^28`. Integer sums do not depend on the order, so the result equals the
-//!   oracle's.
+//!   No lane reaches `-32768`, so `vpabsw` and `vabsq_s16` are exact too.
+//! - The sums run in `i32` lanes (`vpmaddwd` against ones, `vpadalq_s16`): a block of at most
+//!   64 x 64 sums to less than `2^28`. Integer sums do not depend on the order, so the result
+//!   equals the oracle's.
 //!
 //! The dispatch checks the block shape and `r.len() >= w * h` in safe code; anything else
 //! (including a block the oracle zero-pads) takes the oracle.
 
 use crate::enc::rdo;
 use crate::simd::Simd;
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 use crate::simd::Tier;
 
 #[cfg(target_arch = "x86_64")]
 mod avx2;
+#[cfg(target_arch = "aarch64")]
+mod neon;
 
-/// Whether the AVX2 kernel takes the `w` x `h` block `r`: sides at most 64, tiles that fit
-/// (multiples of 8 when both sides are at least 8, else multiples of 4) and `r` long enough.
-#[cfg(target_arch = "x86_64")]
+/// The `N` samples at `r[ at.. ]`, zeros past the end of `r` (`at = usize::MAX` is an empty
+/// tile).
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[inline]
+fn chunk<const N: usize>(r: &[i32], at: usize) -> [i32; N] {
+    r.get(at..)
+        .and_then(|s| s.first_chunk::<N>())
+        .copied()
+        .unwrap_or([0; N])
+}
+
+/// The offset of tile `k` of `nt` (`tw` per row of tiles, `n` x `n`) in a block of width `w`,
+/// `usize::MAX` for a tile past the last one.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[inline]
+fn tile_at(k: usize, nt: usize, tw: usize, n: usize, w: usize) -> usize {
+    if k < nt {
+        (k / tw) * n * w + (k % tw) * n
+    } else {
+        usize::MAX
+    }
+}
+
+/// Whether the AVX2 and NEON kernels take the `w` x `h` block `r`: sides at most 64, tiles
+/// that fit (multiples of 8 when both sides are at least 8, else multiples of 4) and `r` long
+/// enough.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn fits(r: &[i32], w: usize, h: usize) -> bool {
     let tile = if w.min(h) >= 8 { 8 } else { 4 };
     w.min(h) >= 4
@@ -48,7 +76,13 @@ pub(crate) fn satd(simd: Simd, r: &[i32], w: usize, h: usize, bd: u8) -> u64 {
         // guarantees AVX2 (the kernel's feature); AVX-512 implies AVX2.
         return unsafe { avx2::satd(r, w, h) };
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(target_arch = "aarch64")]
+    if matches!(simd.tier(), Tier::Neon) && bd <= 10 && fits(r, w, h) {
+        // SAFETY: `simd` is a `Simd` of tier NEON, which only `simd::available()` and
+        // `simd::best()` make after detecting NEON (the kernel's feature).
+        return unsafe { neon::satd(r, w, h) };
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     let _ = (simd, bd);
     rdo::satd(r, w, h)
 }
