@@ -24,9 +24,9 @@ mod txfm;
 mod video;
 
 #[cfg(feature = "fuzzing")]
-pub use api::{DebugHooks, Prune};
-#[cfg(feature = "fuzzing")]
 pub(crate) use api::encode_frame;
+#[cfg(feature = "fuzzing")]
+pub use api::{DebugHooks, Prune};
 pub use api::{
     EncodeOptions, Encoded, Image, Speed, VideoTiming, choose_level, encode, encode_with_metadata,
 };
