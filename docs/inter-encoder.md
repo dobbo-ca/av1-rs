@@ -1173,7 +1173,7 @@ As built (part 2), where it differs from the above or adds to it:
   The x86_64 4-thread job ran on an AMD EPYC 9V45, not a reference CPU: `57-8-8` 73.97, `25`
   73.69 and `0` 128.22 minutes per minute.
 - `FLOOR` dropped: `57-8-8` and `25` give the same bytes (9377679) and the same time in every
-  cell, so `FLOOR` never fires on the bench clip and its cell gains 0%, under the 3% of the
+  cell, so `FLOOR` has no effect on the bench clip and its cell gains 0%, under the 3% of the
   drop rule. It is deleted as `KEEP` was: bit 32 is refused and the numbers stay here. The gain
   of 5c now rests on parts 1, 3 and 4 (the profile and exact SIMD).
 - `CHROMA` now gains little: `49-8-8` against `57-8-8` is +0.6% to +1.5% per inter frame
