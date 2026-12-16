@@ -70,7 +70,7 @@ if [ "${2:-}" = enc ]; then
         echo "## av1-rs video encoder ablation (information only)"
         echo
         echo "$ARCH, ${CPU:-unknown CPU}, $NT vCPU (nproc). Reference CPU (docs/inter-encoder.md 6.2): $REF. \`Speed::Default\`, $T thread(s) (\`Limits::max_threads\`), default quality, \`key_interval\` 60 (examples/encbench.rs \`video\` with prune specs). $clip"
-        echo "One variant per prune spec (docs/inter-encoder.md step 5b; rules 1 intra, 2 split, 8 chroma, 16 reuse; \`default\` is every rule at the default bounds), each with its own encoder, all in one process: each frame is coded by every variant in the order of the table before the next frame, so the variants share the runner and its drift. The time is the wall time of each encode call. The key frame is the same in every variant: the spread of its time is the noise of the run."
+        echo "One variant per prune spec (docs/inter-encoder.md step 5b; rules 1 intra, 2 split, 8 chroma, 16 reuse; \`default\` is \`Prune::DEFAULT\`, rules 25), each with its own encoder, all in one process: each frame is coded by every variant in the order of the table before the next frame, so the variants share the runner and its drift. The time is the wall time of each encode call. The key frame is the same in every variant: the spread of its time is the noise of the run."
         echo
         echo "| spec | rules on | min per min of 1080p30 | s per key frame | s per inter frame (mean) | bytes | s per inter frame vs the first | bytes vs the first |"
         echo "|---|---|---|---|---|---|---|---|"
