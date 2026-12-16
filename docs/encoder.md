@@ -183,9 +183,11 @@ catch it.
   Uniform spacing; start at the spec minimums `minLog2TileCols` (MAX_TILE_WIDTH 4096) and
   `minLog2Tiles` (MAX_TILE_AREA); then add rows before columns until a tile is at most about
   1 MP; never above the level's MaxTiles and MaxTileCols (Annex A). A frame with `video` takes
-  `video_tile_layout` instead (docs/inter-encoder.md step T2): one tile up to 256 superblocks;
-  above, 4 tiles, else 8, in the shape whose largest tile is smallest, if it holds at most 256
-  superblocks (2x2 at 1920x1080), and the rule above when 8 are not enough. Threads take whole
+  `video_tile_layout` instead (docs/inter-encoder.md step T2): the spec minimum while its
+  largest tile holds at most 256 superblocks (one tile up to 256); above, 4 tiles, else 8, in
+  the shape whose largest tile is smallest, if it holds at most 256 superblocks and its last
+  tile column and row are at least 8 samples (2x2 at 1920x1080), and the rule above when 8 are
+  not enough. Threads take whole
   tiles; the filter search and the in-loop filters take the decoder's row bands and column
   strips (docs/inter-encoder.md step T).
 - **Tools in v1:** 64x64 superblocks; all partitions down to 8x8 (4x4 at the slowest speed); DC,

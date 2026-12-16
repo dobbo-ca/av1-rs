@@ -79,8 +79,9 @@ pub struct EncodeOptions {
     /// tile layout (Main tier), in the sequence header and `av1C`; `LevelLimit` when
     /// none fits. Needs `still_picture` `false` (`InvalidInput` otherwise). Give every frame of a stream the same value, so every sequence header of the
     /// stream is the same. With `Some` the frame also takes the video tile layout
-    /// (docs/inter-encoder.md step T2): one tile up to 256 superblocks, as with `None`; above, 4
-    /// to 8 tiles of at most 256 superblocks where they suffice.
+    /// (docs/inter-encoder.md step T2): the spec minimum while its largest tile holds at most
+    /// 256 superblocks (one tile up to 256), as with `None`; above, 4 tiles, else 8, of at most
+    /// 256 superblocks where they suffice (`video_tile_layout` has the full rule).
     pub video: Option<VideoTiming>,
 }
 

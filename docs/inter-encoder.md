@@ -388,9 +388,10 @@ its own tile state, and the filter search and the in-loop filters in the decoder
 column strips, all on one team of threads per frame (`parallel::with_team`, at most
 `Limits::max_threads`). Every frame of a video stream (`EncodeOptions::video`) takes
 `video_tile_layout` (`src/enc/headers.rs`, step T2), from the size only, and `choose_level` is
-given that layout; a still picture keeps `tile_layout`. Up to 256 superblocks a frame is one
-tile (640x360 and 1280x720 are); above, 4 tiles, else 8, in the shape whose largest tile is
-smallest, if it holds at most 256 superblocks: 2x2 at 1920x1080 (135, 135, 120, 120
+given that layout; a still picture keeps `tile_layout`. The spec minimum while its largest tile
+holds at most 256 superblocks (one tile up to 256: 640x360 and 1280x720); above, 4 tiles, else
+8, in the shape whose largest tile is smallest, if it holds at most 256 superblocks and its last
+tile column and row are at least 8 samples: 2x2 at 1920x1080 (135, 135, 120, 120
 superblocks), 4x1 at 2560x1440, 4x2 at 3840x2160; when 8 tiles are not enough, `tile_layout`.
 Motion search reads the whole reference frame, not only the tile, so tiles cost only the context
 and candidate breaks at their edges; the 1080p `video` bench clip (section 6.2) reports the
@@ -1465,8 +1466,10 @@ As built (T2):
 - Frames of 257 to about 500 superblocks get 4 tiles where `tile_layout` gives 2 (1088x1024:
   1x4, not 1x2). No gated clip is that size.
 - Gate: the quality clips are one tile under both rules, so their bytes equal T1's (even and
-  odd). Bench clip (1920x1080 10-bit): <bytes> against <T1 bytes> (<+x.xx%>); 4 threads
-  <t4> against 1 thread <t1> (<speed-up>x), T1 <T1 speed-up>x.
+  odd). Bench clip (1920x1080 10-bit): 6,098,402 bytes against 6,154,554 (-0.91%; -0.20%
+  against one tile, where 1x4 was +0.72%). Minutes per minute, 1 / 4 threads: Xeon 6975P-C
+  300.61 / 126.22 (2.38x), T1 298.17 / 134.34 (2.22x); Neoverse-N2 372.22 / 102.54 (3.63x),
+  T1 371.57 / 113.00 (3.29x).
 - Tests: `tile_layout_rules` runs both rules over its size grid and pins the five sizes above
   and 4000x3000 (the `tile_layout` fallback); `level_for_rate_*` take the video layout
   (4096x769 is 4x1 there, so it has a level; its still layout, 1x4, ends in a row of 1 sample
