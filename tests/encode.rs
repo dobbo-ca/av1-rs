@@ -959,7 +959,7 @@ fn same_bytes_every_cpu() {
 fn prune_spec_parses() {
     assert_eq!(prune_spec("default"), Some(None));
     assert_eq!(prune_spec("0"), Some(Some(Prune::OFF)));
-    assert_eq!(prune_spec("27"), Some(Some(Prune::DEFAULT)));
+    assert_eq!(prune_spec("25"), Some(Some(Prune::DEFAULT)));
     let p = Prune {
         rules: Prune::SPLIT,
         intra_margin: 4,
@@ -1506,7 +1506,11 @@ mod video {
         let fmt = (64, 48, 8, Layout::Yuv420);
         let at = |prune| pruned(fmt, Speed::Slow, MOVING[5].1, 3, prune);
         let none = at(None);
-        assert_eq!(at(Some(Prune::DEFAULT)), none, "every rule");
+        let all = Prune {
+            rules: Prune::ALL,
+            ..Prune::DEFAULT
+        };
+        assert_eq!(at(Some(all)), none, "every rule");
         assert_eq!(at(Some(Prune::OFF)), none, "no rule");
     }
 

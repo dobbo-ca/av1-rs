@@ -776,8 +776,8 @@ Dropped: an RD-safe lower bound on the intra cost (none found, above), skipping 
 the `GLOBALMV`/`NEARESTMV` exits (it fires only on near-exact content), and new rectangular
 pruning (`rect_gate` already does it).
 Switches: `DebugHooks::prune: Option<Prune>` (feature `fuzzing`; `None` is the speed's
-default). The public encoder takes `Prune::DEFAULT` (every rule; its bounds are first values by
-reasoning until the even-clip tuning below lands) at `Default`,
+default). The public encoder takes `Prune::DEFAULT` (`INTRA`, `CHROMA` and `REUSE`; `SPLIT`
+failed the held-out half, see "As built") at `Default`,
 `Quick` and `Fast`; `Slow` takes no rule, whatever is set, so it keeps the full decision. A spec
 string (`av1::fuzzing::prune_spec`: `default`, `<rules>` or
 `<rules>-<intra_margin>-<split_spread>`) selects a variant in the bench and the quality job.
@@ -856,21 +856,35 @@ As built, where it differs from the above or adds to it:
   rule on, not in `ResidScratch` as planned, so key frames and still pictures book nothing
   more. The copied area is the one `predict_inter_block` writes: `CurrFrame` is a whole number
   of superblocks, so no block is clipped. The write pass and pass 2 predict as before.
-- Bounds of `Prune::DEFAULT`, first values by reasoning, to be tuned on the even clips with
-  the ci.yml dispatch above: `intra_margin` 8 (the best intra score must lose by half again,
-  so only clear inter wins stop the search), `split_spread` 16 (the worst quarter holds at
-  most half of the error: noise, pans and fades spread it near a quarter each, while an error
-  confined to one quarter, as the moving block's, keeps the split).
+- Tuning (even clips, ci.yml run 49696712428): `INTRA` lost no quality at any margin;
+  `intra_margin` stays 8 (the best intra score must lose by half again, so only clear inter
+  wins stop the search). `SPLIT` never fired at `split_spread` 0, lost up to 0.77 on the even
+  half at 2, and more at 4 and 8.
+- Held-out check (all clips, ci.yml run 49703732301), minimum / 1st percentile:
+
+  | Variant | 8 bit, all | 8 bit, odd | 10 bit, all | 10 bit, odd |
+  |---|---|---|---|---|
+  | `0` (step 5) | 76.77 / 78.18 | 77.28 / 78.13 | 79.48 / 80.32 | 79.48 / 80.22 |
+  | `25` (`INTRA`, `CHROMA`, `REUSE`) | 77.01 / 78.17 | 77.29 / 78.09 | 79.48 / 80.32 | 79.48 / 80.23 |
+  | `27-8-2` (and `SPLIT`) | 74.43 / 75.00 | 74.43 / 74.76 | 77.61 / 77.90 | 77.61 / 77.73 |
+  | `27-8-4` | 73.76 / 75.07 | 73.76 / 74.40 | 77.28 / 77.70 | 77.28 / 77.50 |
+
+  `SPLIT` fails condition 1 on the odd half at every bound that fires (the even-half tuning
+  overfit), so `Prune::DEFAULT` is rules 25 with `intra_margin` 8 (`split_spread` 16 is kept
+  only as the bound of a `DebugHooks` variant). `SPLIT` stays as a `DebugHooks` option, off by
+  default, as the base of comparison for the RD-based split prune of step 5c, which deletes
+  it.
+- Speed (ablation, enc-bench.yml run 49703728849, one job per cell, minutes per minute):
+  variant `0` 342.70, `25` 170.41 on the x86_64 reference CPU at 1 thread (11.50 and 5.66 s
+  per inter frame); 469.51 and 245.36 on arm64 at 1 thread, 153.15 and 90.17 at 4. Bytes of
+  `25` against `0`: +0.007%. About 2 times faster, short of 60 and 20 (step 5c).
 - Tests (`tests/encode.rs`, `mod video`): `video_prune_exact_rules` (`CHROMA` and `REUSE`
   each off with the others on, and alone against no rule: the same units and reconstruction,
   shift and noise at 8 bit, cut and pan at 10 bit, 128x96), `video_prune_off_at_slow`,
   `video_prune_gated_rules` (each measured rule alone at its most pruning bound round trips on
   the six moving contents, and `SPLIT` changes the units of at least one: a test of its
   switch; `INTRA` need not change these small clips, so it is checked for a valid stream
-  only). Every rule on: the existing video tests run at the default hooks, which
-  is `Prune::DEFAULT`.
-- Not measured when written: the share of each rule, the tuned bounds, both halves and the
-  ablation table; their numbers are in the PR.
+  only). The existing video tests run at the default hooks, which is `Prune::DEFAULT`.
 
 **Step 6. Four references.**
 Scope: the slot plan of 4.1 (LAST, LAST2, LAST3, GOLDEN, golden every 16 frames into slots 3 to

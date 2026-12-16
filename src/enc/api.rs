@@ -248,10 +248,10 @@ impl Prune {
     pub const REUSE: u16 = 16;
     /// Every rule (4 is free: the dropped `KEEP` of step 5b).
     pub const ALL: u16 = Prune::INTRA | Prune::SPLIT | Prune::CHROMA | Prune::REUSE;
-    /// Every rule, with first bounds by reasoning, not measured yet: they are to be tuned on the
-    /// even clips of the quality job (docs/inter-encoder.md step 5b).
+    /// `INTRA`, `CHROMA` and `REUSE`: `SPLIT` failed the held-out clips of the quality job at
+    /// every bound that fires (docs/inter-encoder.md step 5b), so it is off by default.
     pub const DEFAULT: Prune = Prune {
-        rules: Prune::ALL,
+        rules: Prune::INTRA | Prune::CHROMA | Prune::REUSE,
         intra_margin: 8,
         split_spread: 16,
     };
