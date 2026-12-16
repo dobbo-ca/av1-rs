@@ -1005,7 +1005,10 @@ pub(crate) fn search_inter(te: &mut TileEncoder<'_>) -> Result<Option<InterBest>
             .filter(|_| reuse && done.get(j) == Some(&true));
         // Skip mode has no residual.
         let tries = if d.skip_mode { 1 } else { 2 };
-        for (cost, skip) in [(skip_cost, true), (res_cost, false)].into_iter().take(tries) {
+        for (cost, skip) in [(skip_cost, true), (res_cost, false)]
+            .into_iter()
+            .take(tries)
+        {
             if best.is_none_or(|b| cost < b.cost) {
                 let mut e = InterDec { skip, ..d };
                 e.settled = skip && settled;
@@ -1406,8 +1409,7 @@ mod tests {
                             let skip = usize::from(d.skip);
                             put(&mut e, true, skip, &mut cdf.skip_cdf[skip_ctx]);
                             put(&mut e, true, 1, &mut cdf.is_inter_cdf[inter_ctx]);
-                            write_inter_block_mode_info(&mut e, true, &mut cdf, &h, b, &d)
-                                .unwrap();
+                            write_inter_block_mode_info(&mut e, true, &mut cdf, &h, b, &d).unwrap();
                             blocks.push((r, c, size, d));
                             if mode == NEWMV {
                                 deepest[0] = deepest[0].max(idx);

@@ -960,7 +960,13 @@ impl<'a> TileEncoder<'a> {
             return None;
         }
         let (r, c) = (self.mi_row, self.mi_col);
-        Some(ctx::skip_mode_ctx(&*self.fs, r, c, self.avail_u, self.avail_l))
+        Some(ctx::skip_mode_ctx(
+            &*self.fs,
+            r,
+            c,
+            self.avail_u,
+            self.avail_l,
+        ))
     }
 
     /// The stack of `find_mv_stack( isCompound )` (spec 7.10.2) of the current block with
