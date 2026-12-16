@@ -568,8 +568,9 @@ Information only: no `base` A/B and no aomenc in this mode.
 
 The dispatch input `masks` (comma-separated prune specs: `default`, `<rules>`,
 `<rules>-<intra_margin>` or `<rules>-<intra_margin>-<new_refs>`, `av1::fuzzing::prune_spec`;
-rules 1 intra, 8 chroma, 16 reuse, 128 newrefs; `default` is `Prune::DEFAULT`, `153-8-3`,
-whose bounds a spec of rules alone takes, so `25` is newrefs off; a `scalar:` prefix also runs
+rules 1 intra, 8 chroma, 16 reuse, 128 newrefs, 256 comprefs; `default` is `Prune::DEFAULT`,
+`409-8-3`, whose bounds a spec of rules alone takes, so `25` is newrefs and comprefs off and
+`153` comprefs off; a `scalar:` prefix also runs
 the motion compensation and SATD of the inter frames on the scalar tier, step 5c, and must
 print the stream hash of the spec without it) turns the video jobs into the ablation of
 docs/inter-encoder.md step 5b (build-arg `ENC_MASKS`). `encbench video <clip> <threads>
@@ -578,15 +579,18 @@ the order given, before it reads the next, so all variants run in one process on
 its drift falls on all of them; the times would not compare across dispatches (the runner CPU
 moves them by up to 30%). The summary has one row per spec: minutes per minute, seconds per key
 and per inter frame, bytes, the inter frame time and bytes against the first spec, the stream
-hash (FNV-1a 64 of all units, which both tables print, so tiers compare across jobs) and the
+hash (FNV-1a 64 of all units, which both tables print, so tiers compare across jobs), the
 sub-pixel motion searches per reference (LAST / LAST2 / LAST3 / GOLDEN,
-`DebugHooks::subpel_counts`, docs/inter-encoder.md steps 6 and 6b). No
+`DebugHooks::subpel_counts`, docs/inter-encoder.md steps 6 and 6b) and the candidates of the
+inter search per block searched (single reference / compound / skip mode,
+`DebugHooks::cand_counts`, step 7). No
 one-tile encode in this mode. The key frame is the same in every variant, so the spread of its
-time is the noise of the run. The standard list is `153,152,145,137,25,0,scalar:153` (all on,
-each rule off in turn, all off, all on with the scalar tier). Before step 6b the five specs
+time is the noise of the run. The standard list is `409,408,401,393,281,153,0,scalar:409` (all
+on, each rule off in turn, all off, all on with the scalar tier). Before step 6b the five specs
 `25,24,17,9,0` took at most about 80 minutes at 1 thread on the Xeon 6975P-C and 110 on the
 Neoverse-N2; the sixth adds about a fifth, still inside the 355-minute limit; `scalar:153` adds
-one slower variant, not timed yet.
+one slower variant, not timed yet. The eight specs of step 7, with compound and skip mode in
+every variant, are not timed yet either.
 
 ### First run
 

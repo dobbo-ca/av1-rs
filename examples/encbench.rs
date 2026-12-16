@@ -38,9 +38,9 @@
 //! `video` with prune specs (feature `fuzzing` too; the ablation of docs/inter-encoder.md step
 //! 5b): each spec is `default`, `<rules>`, `<rules>-<intra_margin>` or
 //! `<rules>-<intra_margin>-<new_refs>` (`av1::fuzzing::prune_spec`; `default` is
-//! `Prune::DEFAULT`, `153-8-3`, whose bounds a spec of rules alone takes, so `25` is `NEWREFS`
-//! off), the pruning rules of one variant (`DebugHooks::prune`); the prefix `scalar:` also puts
-//! the variant's inter frames on the scalar motion compensation and SATD
+//! `Prune::DEFAULT`, `409-8-3`, whose bounds a spec of rules alone takes, so `25` is `NEWREFS`
+//! and `COMPREFS` off), the pruning rules of one variant (`DebugHooks::prune`); the prefix
+//! `scalar:` also puts the variant's inter frames on the scalar motion compensation and SATD
 //! (`DebugHooks::scalar_inter`; step 5c, the same bytes as the spec without it). Every variant
 //! has its own `VideoEncoder` with the options above; each frame is read once and coded by
 //! every variant in argument order, so all variants run in one process on one runner. The time
@@ -48,10 +48,12 @@
 //! `vframe <spec> <t> <key|inter> <seconds> <bytes>` per frame and variant, then per variant
 //! in argument order `variant <spec> <frames> <seconds> <key frames> <seconds per key frame>
 //! <inter frames> <seconds per inter frame> <bytes> <minutes per minute> <hash> <last> <last2>
-//! <last3> <golden>` (the hash as above, so that variants and SIMD tiers compare across jobs;
-//! the last four the sub-pixel motion searches per reference, LAST, LAST2, LAST3 and GOLDEN, of
-//! `DebugHooks::subpel_counts`); no one-tile encode. A bad spec, or a build without `fuzzing`,
-//! is an error (exit status 1).
+//! <last3> <golden> <single> <compound> <skip_mode> <blocks>` (the hash as above, so that
+//! variants and SIMD tiers compare across jobs; then the sub-pixel motion searches per
+//! reference, LAST, LAST2, LAST3 and GOLDEN, of `DebugHooks::subpel_counts`; then the
+//! candidates of the inter search, single reference, compound and skip mode, and the blocks
+//! searched, of `DebugHooks::cand_counts`, step 7); no one-tile encode. A bad spec, or a
+//! build without `fuzzing`, is an error (exit status 1).
 
 use av1::{ColorInfo, EncodeOptions, Image, Layout, Limits, Speed, encode};
 use std::path::Path;
@@ -525,11 +527,14 @@ mod video {
         };
         // The sub-pixel searches of each variant per reference (`DebugHooks::subpel_counts`).
         let counts: Vec<[AtomicU64; 4]> = specs.iter().map(|_| Default::default()).collect();
+        // The candidates of each variant's inter search (`DebugHooks::cand_counts`).
+        let cands: Vec<[AtomicU64; 4]> = specs.iter().map(|_| Default::default()).collect();
         let mut hooks = Vec::with_capacity(specs.len());
-        for (s, c) in specs.iter().zip(&counts) {
+        for ((s, c), k) in specs.iter().zip(&counts).zip(&cands) {
             let h = prune_spec(s).ok_or_else(|| format!("prune spec '{s}'"))?;
             hooks.push(DebugHooks {
                 subpel_counts: Some(c),
+                cand_counts: Some(k),
                 ..h
             });
         }
@@ -579,7 +584,7 @@ mod video {
             return Err(format!("{path}: no frames"));
         }
         let mean = |(s, n): (f64, usize)| if n > 0 { s / n as f64 } else { 0.0 };
-        for ((spec, sum), c) in specs.iter().zip(&tally).zip(&counts) {
+        for (((spec, sum), c), k) in specs.iter().zip(&tally).zip(&counts).zip(&cands) {
             let total = sum.key.0 + sum.inter.0;
             let per_min = total / (t as f64 / f64::from(FPS));
             print!(
@@ -592,7 +597,9 @@ mod video {
                 sum.hash
             );
             let [last, last2, last3, golden] = c.each_ref().map(|a| a.load(Ordering::Relaxed));
-            println!(" {last} {last2} {last3} {golden}");
+            print!(" {last} {last2} {last3} {golden}");
+            let [one, comp, skip, n] = k.each_ref().map(|a| a.load(Ordering::Relaxed));
+            println!(" {one} {comp} {skip} {n}");
         }
         Ok(())
     }

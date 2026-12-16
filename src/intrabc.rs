@@ -524,7 +524,7 @@ impl TileDecoder<'_> {
             }
             mc::mask_blend(p0, p1, &m, w, round.post_round);
         } else if is_compound {
-            mc::compound(p0, p1, weights, round.post_round);
+            mc::compound::<false>(p0, p1, weights, round.post_round);
         }
         mc::put_pred::<false>(&mut dst.px, dst.stride, (x, y), (w, h), p0, bit_depth);
         Ok(())

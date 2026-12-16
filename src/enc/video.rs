@@ -138,6 +138,12 @@ pub struct VideoEncoder {
     /// `ALTREF_FRAME`; entry 0 unused).
     #[cfg(test)]
     ref_units: [usize; NUM_REF_FRAMES],
+    /// The 4x4 units of the last frame coded inter with two references (skip mode among them).
+    #[cfg(test)]
+    comp_units: usize,
+    /// The 4x4 units of the last frame coded as skip mode.
+    #[cfg(test)]
+    skip_mode_units: usize,
 }
 
 impl VideoEncoder {
@@ -220,6 +226,10 @@ impl VideoEncoder {
             peak: 0,
             #[cfg(test)]
             ref_units: [0; NUM_REF_FRAMES],
+            #[cfg(test)]
+            comp_units: 0,
+            #[cfg(test)]
+            skip_mode_units: 0,
         })
     }
 
@@ -350,6 +360,10 @@ impl VideoEncoder {
                     *count += 1;
                 }
             }
+            // `RefFrame[ 1 ]` above 0 (`INTRA_FRAME`): a second reference.
+            let units = fs.ref_frames1.iter().zip(&fs.is_inters);
+            self.comp_units = units.filter(|&(&r, &inter)| inter && r > 0).count();
+            self.skip_mode_units = fs.skip_modes.iter().filter(|&&s| s).count();
         }
         // The frame's ledger lives on in the planes; what it pooled goes now.
         let ledger = Arc::clone(&fs.ledger);
@@ -930,6 +944,64 @@ mod tests {
                 let golden = e.ref_units[GOLDEN_FRAME];
                 // 16 x 16 units of 4x4 at 64x64.
                 assert!(golden * 2 > 256, "frame {t}: {:?}", e.ref_units);
+            }
+        }
+    }
+
+    /// `base` at 3/4 with fresh noise below 32 of the seed `seed` added: a still texture under
+    /// grain.
+    fn grain(f: &VideoFormat, base: &[Vec<u16>], seed: u64) -> Vec<Vec<u16>> {
+        let mix = |(b, g): (&Vec<u16>, Vec<u16>)| -> Vec<u16> {
+            b.iter().zip(g).map(|(&b, g)| b * 3 / 4 + g % 32).collect()
+        };
+        base.iter().zip(noise(f, seed)).map(mix).collect()
+    }
+
+    /// Codes the planes `pl` as frame `t` of `e` (`pts` `t * 20`) at the default hooks.
+    fn put_planes(e: &mut VideoEncoder, pl: &[Vec<u16>], t: u64) {
+        let f = e.format;
+        let frame = VideoFrame {
+            image: image(&f, pl),
+            pts: t * 20,
+            force_key: false,
+            metadata: &[],
+        };
+        let hooks = DebugHooks::default();
+        let cancel = AtomicBool::new(false);
+        e.encode_with(&frame, &Limits::default(), &cancel, &hooks)
+            .unwrap();
+    }
+
+    /// A still texture under fresh grain each frame is coded in good part from the average of
+    /// two references, which halves the variance of their grain: compound blocks from frame 3
+    /// on (frame 2 is the first with two distinct references).
+    #[test]
+    fn grain_picks_compound() {
+        let f = format(64, 64, 8, Layout::Yuv420);
+        let mut e = VideoEncoder::new(&f, &options(0), &Limits::default()).unwrap();
+        let base = planes(&f, 0);
+        for t in 0..6u64 {
+            put_planes(&mut e, &grain(&f, &base, t + 1), t);
+            if t >= 3 {
+                let units = (e.comp_units, e.skip_mode_units);
+                // 16 x 16 units of 4x4 at 64x64.
+                assert!(e.comp_units * 8 > 256, "frame {t}: {units:?}");
+            }
+        }
+    }
+
+    /// A still sequence is coded mostly as skip mode from frame 2 on, the first frame with
+    /// `skip_mode_present` (two distinct forward references).
+    #[test]
+    fn still_picks_skip_mode() {
+        let f = format(64, 64, 8, Layout::Yuv420);
+        let mut e = VideoEncoder::new(&f, &options(0), &Limits::default()).unwrap();
+        let pl = planes(&f, 0);
+        for t in 0..5u64 {
+            put_planes(&mut e, &pl, t);
+            if t >= 2 {
+                let units = (e.comp_units, e.skip_mode_units);
+                assert!(e.skip_mode_units * 2 > 256, "frame {t}: {units:?}");
             }
         }
     }

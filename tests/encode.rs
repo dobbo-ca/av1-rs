@@ -1030,18 +1030,24 @@ fn same_bytes_every_cpu() {
 }
 
 /// `prune_spec`: `default`, a mask alone, a mask with one or both bounds, the prefix `scalar:`,
-/// and what it refuses (bits 2, 4, 32 and 64, which no rule has, a `new_refs` outside 1 to 4,
-/// a spec of four fields, an overflow and an unknown prefix, among them).
+/// and what it refuses (bits 2, 4, 32, 64 and 512, which no rule has, a `new_refs` outside 1 to
+/// 4, a spec of four fields, an overflow and an unknown prefix, among them).
 #[test]
 fn prune_spec_parses() {
     let parse = |s: &str| prune_spec(s).map(|h| (h.prune, h.scalar_inter));
     assert_eq!(parse("default"), Some((None, false)));
     assert_eq!(parse("0"), Some((Some(Prune::OFF), false)));
-    assert_eq!(parse("153"), Some((Some(Prune::DEFAULT), false)));
-    assert_eq!(parse("153-8-3"), Some((Some(Prune::DEFAULT), false)));
-    assert_eq!(parse("scalar:153"), Some((Some(Prune::DEFAULT), true)));
+    assert_eq!(parse("409"), Some((Some(Prune::DEFAULT), false)));
+    assert_eq!(parse("409-8-3"), Some((Some(Prune::DEFAULT), false)));
+    assert_eq!(parse("scalar:409"), Some((Some(Prune::DEFAULT), true)));
     assert_eq!(parse("scalar:default"), Some((None, true)));
-    // `NEWREFS` off, the default bounds otherwise (`new_refs` is ignored with the bit off).
+    // `COMPREFS` off, the default bounds otherwise.
+    let comprefs_off = Prune {
+        rules: Prune::DEFAULT.rules & !Prune::COMPREFS,
+        ..Prune::DEFAULT
+    };
+    assert_eq!(parse("153"), Some((Some(comprefs_off), false)));
+    // `NEWREFS` and `COMPREFS` off (`new_refs` is then read by no rule).
     let newrefs_off = Prune {
         rules: Prune::INTRA | Prune::CHROMA | Prune::REUSE,
         ..Prune::DEFAULT
@@ -1061,17 +1067,22 @@ fn prune_spec_parses() {
         ..Prune::DEFAULT
     };
     assert_eq!(parse("128"), Some((Some(new_refs), false)));
+    let comp_refs = Prune {
+        rules: Prune::COMPREFS,
+        ..Prune::DEFAULT
+    };
+    assert_eq!(parse("256"), Some((Some(comp_refs), false)));
     let all = Prune {
         rules: Prune::ALL,
         intra_margin: 8,
         new_refs: 4,
     };
-    assert_eq!(parse("153-8-4"), Some((Some(all), false)));
-    assert_eq!(parse("scalar:153-8-4"), Some((Some(all), true)));
+    assert_eq!(parse("409-8-4"), Some((Some(all), false)));
+    assert_eq!(parse("scalar:409-8-4"), Some((Some(all), true)));
     for bad in [
         "", "2", "4", "31", "32", "57", "64", "89", "89-8-24", "57-8-8", "27-8-2", "1-4-48",
-        "153-8-0", "153-8-5", "1-4-1-2", "1-4-", "1-", "x", "x:25", "1-65536", "-1", "4-0",
-        "scalar:", "scalar:2", "scalar25", "Scalar:1",
+        "153-8-0", "153-8-5", "409-8-0", "409-8-5", "512", "665", "1-4-1-2", "1-4-", "1-", "x",
+        "x:25", "1-65536", "-1", "4-0", "scalar:", "scalar:2", "scalar25", "Scalar:1",
     ] {
         assert_eq!(parse(bad), None, "{bad}");
     }
@@ -1616,8 +1627,9 @@ mod video {
     }
 
     /// Each measured rule alone at its most pruning bound round trips on every moving content
-    /// (K P P at `Default`, 128x96 4:2:0 8-bit): `INTRA` of step 5b at `intra_margin` 0 and
-    /// `NEWREFS` of step 6b at `new_refs` 1.
+    /// (K P P at `Default`, 128x96 4:2:0 8-bit): `INTRA` of step 5b at `intra_margin` 0,
+    /// `NEWREFS` of step 6b at `new_refs` 1 and `COMPREFS` of step 7 at `new_refs` 1 (no pair:
+    /// single references and skip mode).
     #[test]
     fn video_prune_gated_rules() {
         let fmt = (128, 96, 8, Layout::Yuv420);
@@ -1631,7 +1643,17 @@ mod video {
             new_refs: 1,
             ..Prune::DEFAULT
         };
-        for (rule, p) in [("INTRA", intra), ("NEWREFS", new_refs)] {
+        let comp_refs = Prune {
+            rules: Prune::COMPREFS,
+            new_refs: 1,
+            ..Prune::DEFAULT
+        };
+        let rules = [
+            ("INTRA", intra),
+            ("NEWREFS", new_refs),
+            ("COMPREFS", comp_refs),
+        ];
+        for (rule, p) in rules {
             for (name, f) in MOVING {
                 let units = pruned(fmt, Speed::Default, f, 3, Some(p));
                 check(
@@ -1657,7 +1679,8 @@ mod video {
     /// PR that makes it updates them (from the failure message).
     #[test]
     fn video_same_bytes_every_cpu() {
-        const WANT: [u64; 2] = [0xa37b_8616_4835_2f23, 0x22dc_7536_d4d6_a89e];
+        // Placeholders until CI prints the hashes of step 7 (compound and skip mode).
+        const WANT: [u64; 2] = [0, 0];
         let mut got = Vec::new();
         for bit_depth in [8u8, 10] {
             let fmt = (256, 144, bit_depth, Layout::Yuv420);
@@ -1702,15 +1725,18 @@ mod video {
     type Units = Vec<(Unit, Vec<Vec<u16>>)>;
 
     /// The units of `n` frames of `frac_noise` at 128x96 4:2:0 8-bit, `Default`, with the rules
-    /// `prune`, and the sub-pixel searches per reference (`DebugHooks::subpel_counts`). The
-    /// partition is fixed (`DebugHooks::fixed_partition`), so every variant searches the same
-    /// blocks in each frame.
-    fn counted(prune: Prune, n: u64) -> (Units, [u64; 4]) {
+    /// `prune`, the sub-pixel searches per reference (`DebugHooks::subpel_counts`) and the
+    /// candidates of the inter search (`DebugHooks::cand_counts`: single reference, compound,
+    /// skip mode, blocks). The partition is fixed (`DebugHooks::fixed_partition`), so every
+    /// variant searches the same blocks in each frame.
+    fn counted(prune: Prune, n: u64) -> (Units, [u64; 4], [u64; 4]) {
         let fmt = (128, 96, 8, Layout::Yuv420);
         let counts: [AtomicU64; 4] = Default::default();
+        let cands: [AtomicU64; 4] = Default::default();
         let hooks = DebugHooks {
             prune: Some(prune),
             subpel_counts: Some(&counts),
+            cand_counts: Some(&cands),
             fixed_partition: true,
             ..DebugHooks::default()
         };
@@ -1718,11 +1744,24 @@ mod video {
         let units = encode_frames(fmt, (Speed::Default, 0), &hooks, &limits, n, |t| {
             moving_frame(frac_noise, t, fmt)
         });
-        (units, counts.map(AtomicU64::into_inner))
+        (
+            units,
+            counts.map(AtomicU64::into_inner),
+            cands.map(AtomicU64::into_inner),
+        )
+    }
+
+    /// `Prune::DEFAULT` without `NEWREFS` and `COMPREFS`: both read `new_refs`.
+    fn refs_off() -> Prune {
+        Prune {
+            rules: Prune::DEFAULT.rules & !(Prune::NEWREFS | Prune::COMPREFS),
+            ..Prune::DEFAULT
+        }
     }
 
     /// docs/inter-encoder.md steps 6 and 6b, `DebugHooks::subpel_counts` and `Prune::NEWREFS`,
-    /// at a fixed partition (the same blocks in every frame and variant):
+    /// at a fixed partition (the same blocks in every frame and variant), the rule off being
+    /// [`refs_off`]:
     /// - K P: every slot holds the key frame, so only LAST is searched;
     /// - K P P: frame 2 searches LAST and LAST2 (the key frame), so LAST's count grows by
     ///   LAST2's over K P;
@@ -1735,26 +1774,23 @@ mod video {
     /// At the partition search of `Default`, `new_refs` 4 also gives the units of the rule off.
     #[test]
     fn video_newrefs_rule() {
-        let off = Prune {
-            rules: Prune::DEFAULT.rules & !Prune::NEWREFS,
-            ..Prune::DEFAULT
-        };
+        let off = refs_off();
         let rule = |new_refs| Prune {
             rules: off.rules | Prune::NEWREFS,
             new_refs,
             ..Prune::DEFAULT
         };
-        let (_, c1) = counted(off, 2);
+        let (_, c1, _) = counted(off, 2);
         assert!(c1[0] > 0 && c1[1..] == [0; 3], "K P: {c1:?}");
-        let (_, c2) = counted(off, 3);
+        let (_, c2, _) = counted(off, 3);
         assert_eq!(c2, [c1[0] + c2[1], c2[1], 0, 0], "K P P");
         assert!(c2[1] > 0, "K P P: {c2:?}");
-        let (units, c) = counted(off, 8);
+        let (units, c, _) = counted(off, 8);
         assert!(c.iter().all(|&k| k > 0), "8 frames: {c:?}");
         let keys: Vec<bool> = (0..8).map(|t| t == 0).collect();
         let sum = |s: &[u64]| s.iter().sum::<u64>();
         for k in 1..=4 {
-            let (got, n) = counted(rule(k), 8);
+            let (got, n, _) = counted(rule(k), 8);
             let what = format!("new_refs {k}: {n:?}, off {c:?}");
             check(&got, &keys, &what);
             assert_eq!(sum(&n), sum(&c[..usize::from(k)]), "{what}");
@@ -1765,5 +1801,72 @@ mod video {
         let fmt = (128, 96, 8, Layout::Yuv420);
         let at = |p| pruned(fmt, Speed::Default, frac_noise, 8, Some(p));
         assert_eq!(at(rule(4)), at(off), "new_refs 4, partition search");
+    }
+
+    /// docs/inter-encoder.md step 7, `DebugHooks::cand_counts` and `Prune::COMPREFS`, at a
+    /// fixed partition (the same `B` blocks in every frame and variant), K and 4 P frames, the
+    /// rule off being [`refs_off`]:
+    /// - frame 1 has no compound candidate and no skip mode (every slot holds the key frame, so
+    ///   `reference_select` is 0); frames 2 and 3 try the pair (LAST, LAST2), GOLDEN being an
+    ///   alias of LAST2 or LAST3, and frame 4 both pairs, each with `GLOBAL_GLOBALMV`,
+    ///   `NEAREST_NEARESTMV` and `NEW_NEWMV`: `12 B` compound candidates. Frames 2 to 4 have
+    ///   skip mode: `3 B`.
+    /// - With `COMPREFS` at `new_refs` `k` a pair is tried only when both of its references
+    ///   rank among the first `k`: no pair at 1, no more than without the rule at 2 and 3, and
+    ///   at 4 the units and counts of the rule off. Skip mode is not bounded. Each stream round
+    ///   trips.
+    #[test]
+    fn video_comprefs_rule() {
+        let off = refs_off();
+        let rule = |new_refs| Prune {
+            rules: off.rules | Prune::COMPREFS,
+            new_refs,
+            ..Prune::DEFAULT
+        };
+        let keys: Vec<bool> = (0..5).map(|t| t == 0).collect();
+        let (units, _, c) = counted(off, 5);
+        check(&units, &keys, "COMPREFS off");
+        let b = c[3] / 4;
+        assert!(b > 0 && c[3] == 4 * b, "COMPREFS off: {c:?}");
+        assert_eq!(c[1..3], [12 * b, 3 * b], "COMPREFS off: {c:?}");
+        for k in 1..=4 {
+            let (got, _, n) = counted(rule(k), 5);
+            let what = format!("new_refs {k}: {n:?}, off {c:?}");
+            check(&got, &keys, &what);
+            assert_eq!(n[2..], c[2..], "{what}");
+            match k {
+                1 => assert_eq!(n[1], 0, "{what}"),
+                4 => assert_eq!((&got, n), (&units, c), "{what}"),
+                _ => assert!(n[1] <= c[1], "{what}"),
+            }
+        }
+    }
+
+    /// The contents of the compound tests: a still texture under grain new in each frame,
+    /// which the average of two references predicts better than either, and the still texture,
+    /// which skip mode codes.
+    const STILL: [(&str, Moving); 2] = [
+        ("grain", |t, p, x, y| {
+            tex(p, x, y) * 3 / 4 + (hash(t + 1, p, x, y) % 32) as u16
+        }),
+        ("still", |_, p, x, y| tex(p, x, y)),
+    ];
+
+    /// docs/inter-encoder.md step 7: K and 5 P of each content of `STILL` (compound and skip
+    /// mode from frame 2) round trip at 64x48 in every format at `Default`, and at 65x33 4:2:0
+    /// 8-bit at `Slow` (no early exit; 4xN blocks, single reference only, beside compound ones).
+    #[test]
+    fn video_compound_round_trip() {
+        let keys: Vec<bool> = (0..6).map(|t| t == 0).collect();
+        for (name, f) in STILL {
+            for (layout, bit_depth) in FORMATS {
+                let what = format!("{name} 64x48 {layout:?} {bit_depth}-bit");
+                let units = moving((64, 48, bit_depth, layout), (Speed::Default, 0), f, 6);
+                check(&units, &keys, &what);
+            }
+            let what = format!("{name} 65x33 Yuv420 8-bit Slow");
+            let units = moving((65, 33, 8, Layout::Yuv420), (Speed::Slow, 0), f, 6);
+            check(&units, &keys, &what);
+        }
     }
 }

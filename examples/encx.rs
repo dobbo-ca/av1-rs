@@ -254,8 +254,10 @@ fn main() {
 /// at 65x33 4:2:0 8-bit of the fractional shift and the pan at `Slow`; K P K P of the moving
 /// block at 128x96; 40 frames at 128x96 `Default` (suffix `_40f`; every reference slot of
 /// docs/inter-encoder.md 4.1 in use) of noise that comes back every 16 frames in 4:2:0 8-bit,
-/// the fractional shift in 4:2:0 10-bit and the pan in monochrome 8-bit. Each is
-/// `v-<name>.obu`, its temporal units one after another, and
+/// the fractional shift in 4:2:0 10-bit and the pan in monochrome 8-bit; for the compound and
+/// skip mode of docs/inter-encoder.md step 7, at 128x96 `Default`, a still texture under grain
+/// new in each frame (6 frames, 4:2:0 8-bit and monochrome 10-bit) and the still texture (5
+/// frames, 4:2:0 10-bit). Each is `v-<name>.obu`, its temporal units one after another, and
 /// `v-<name>.recon.yuv`, the reconstruction of every frame in order. Returns the number of
 /// streams and of frames written.
 #[cfg(feature = "unstable-video")]
@@ -375,6 +377,19 @@ fn videos(dir: &std::path::Path) -> (usize, usize) {
         let name = format!("{c}_128x96_{l}_{bit_depth}b_40f");
         let fmt = (128, 96, bit_depth, layout);
         streams.push((name, fmt, 0, None, 40, Speed::Default, Some(f)));
+    }
+    // docs/inter-encoder.md step 7: a still texture under grain new in each frame (compound
+    // blocks) and the still texture (skip mode).
+    let grain: Moving = |t, p, x, y| tex(p, x, y) * 3 / 4 + (hash(t + 1, p, x, y) % 32) as u16;
+    let still: Moving = |_, p, x, y| tex(p, x, y);
+    for ((c, f), (layout, l, bit_depth), n) in [
+        (("grain", grain), formats[0], 6),
+        (("grain", grain), formats[3], 6),
+        (("still", still), formats[1], 5),
+    ] {
+        let name = format!("{c}_128x96_{l}_{bit_depth}b");
+        let fmt = (128, 96, bit_depth, layout);
+        streams.push((name, fmt, 0, None, n, Speed::Default, Some(f)));
     }
     let (count, mut frames) = (streams.len(), 0);
     let cancel = AtomicBool::new(false);

@@ -16,8 +16,9 @@
 //! the 4-sample sides (down to 4x4) and `PARTITION_HORZ_A` / `_B`, `PARTITION_VERT_A` / `_B`,
 //! `PARTITION_HORZ_4` and `PARTITION_VERT_4`. At the frame edge the syntax allows only the
 //! split, or the split and the one partition whose first half is inside (spec 5.11.4). Except
-//! at `Slow`, a block whose `PARTITION_NONE` is an inter block coded as a settled `GLOBALMV`
-//! or `NEARESTMV` skip tries no other partition (docs/inter-encoder.md 4.6).
+//! at `Slow`, a block whose `PARTITION_NONE` is an inter block coded as a settled `GLOBALMV`,
+//! `NEARESTMV`, `GLOBAL_GLOBALMV` or `NEAREST_NEARESTMV` skip tries no other partition
+//! (docs/inter-encoder.md 4.6).
 
 use super::Speed;
 use super::inter::InterDec;
@@ -112,8 +113,8 @@ fn search(te: &mut TileEncoder<'_>, r: usize, c: usize, b_size: usize) -> Result
         if gated && i == 2 && !rect_gate(none_cost, split_cost, leaf) {
             break;
         }
-        // docs/inter-encoder.md 4.6: a NONE block coded as a settled `GLOBALMV` or `NEARESTMV`
-        // skip tries no smaller partition.
+        // docs/inter-encoder.md 4.6: a NONE block coded as a settled skip of a global or nearest
+        // mode (one reference or two) tries no smaller partition.
         if i == 1 && ends {
             break;
         }
@@ -450,9 +451,9 @@ const BREAKOUT_MBPP: u64 = 64;
 /// info arrays of the frame state the context derivations, `find_mv_stack` and the inter
 /// prediction read, the above and left coefficient contexts, `BlockDecoded` and the samples of
 /// `CurrFrame`. The arrays an inter frame leaves at one value in this encoder are not saved:
-/// `SkipModes` (0), `InterpFilters` (`EIGHTTAP`), `TxTypes` (`DCT_DCT`), and `CompGroupIdxs`
-/// and `CompoundIdxs`, which only compound blocks read. Arrays the frame does not have (the
-/// inter ones in an intra frame) are skipped by `copy_rect`.
+/// `InterpFilters` (`EIGHTTAP`), `TxTypes` (`DCT_DCT`), `CompGroupIdxs` (0) and `CompoundIdxs`
+/// (1). Arrays the frame does not have (the inter ones in an intra frame) are skipped by
+/// `copy_rect`.
 struct Snapshot {
     r: usize,
     c: usize,
@@ -465,6 +466,7 @@ struct Snapshot {
     is_inters: [bool; 256],
     mvs: [[[i16; 2]; 2]; 256],
     skips: [bool; 256],
+    skip_modes: [bool; 256],
     /// Per plane: `AboveLevelContext`, `AboveDcContext`, `LeftLevelContext`, `LeftDcContext`.
     ctx: [[[u8; 16]; 4]; 3],
     bd: ctx::BlockDecoded,
@@ -485,6 +487,7 @@ impl Snapshot {
             is_inters: [false; 256],
             mvs: [[[0; 2]; 2]; 256],
             skips: [false; 256],
+            skip_modes: [false; 256],
             ctx: [[[0; 16]; 4]; 3],
             bd: te.block_decoded,
             px: [[0; 4096]; 3],
@@ -508,6 +511,7 @@ impl Snapshot {
         copy_rect(&mut s.is_inters, (0, n4), &fs.is_inters, at, dims);
         copy_rect(&mut s.mvs, (0, n4), &fs.mvs, at, dims);
         copy_rect(&mut s.skips, (0, n4), &fs.skips, at, dims);
+        copy_rect(&mut s.skip_modes, (0, n4), &fs.skip_modes, at, dims);
         for plane in 0..fs.num_planes.min(3) {
             let ((x4, w4), (y4, h4)) = s.ctx_spans(te, plane);
             let arrays = [
@@ -553,6 +557,7 @@ impl Snapshot {
         copy_rect(&mut fs.is_inters, at, &self.is_inters, (0, n4), dims);
         copy_rect(&mut fs.mvs, at, &self.mvs, (0, n4), dims);
         copy_rect(&mut fs.skips, at, &self.skips, (0, n4), dims);
+        copy_rect(&mut fs.skip_modes, at, &self.skip_modes, (0, n4), dims);
         for plane in 0..fs.num_planes.min(3) {
             let ((x4, w4), (y4, h4)) = spans[plane];
             let arrays = [

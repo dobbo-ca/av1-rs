@@ -265,8 +265,8 @@ info, one operating point. A still picture keeps its bytes (the hash test in `te
 | `is_filter_switchable`, `interpolation_filter` | 0, `EIGHTTAP` (step 10 tries switchable) |
 | `is_motion_mode_switchable` | 0 (no OBMC) |
 | `use_ref_frame_mvs` | 0 (step 10) |
-| `reference_select` | 0 until step 7, then 1 |
-| `skip_mode_present` | 0 until step 7, then 1 when `skipModeAllowed` |
+| `reference_select` | 0 until step 7; then 1 when the slot of LAST holds another frame than that of LAST2 or GOLDEN (0 in the first frame after a key frame, whose slots all hold it) |
+| `skip_mode_present` | 0 until step 7; then 1 wherever it is coded (`skipModeAllowed`, which needs `reference_select`: from the second inter frame after a key frame, with `SkipModeFrame` LAST and LAST2) |
 | `allow_warped_motion` | not coded (sequence flag 0) |
 | `global_motion_params` | `is_global` 0 for every reference |
 | `disable_frame_end_update_cdf` | 1 (0 with CDF inheritance, step 10) |
@@ -358,7 +358,8 @@ Per block, in the partition search that exists today (`src/enc/partition.rs`), w
 - **Early exits (search only, never the format).** A candidate whose skip RD cost is at most the
   least the residual could cost (no error, no coefficient bits) is coded as skip without the
   residual search: the decision the search would make. At `Default`, `Quick` and `Fast`, a block
-  where such a `GLOBALMV` or `NEARESTMV` skip wins tries no intra mode and no smaller partition;
+  where such a `GLOBALMV` or `NEARESTMV` skip wins (from step 7 also `GLOBAL_GLOBALMV`,
+  `NEAREST_NEARESTMV` and skip mode) tries no intra mode and no smaller partition;
   its error is then at most `lambda` times a few bits over the block. No fixed threshold: a test
   on the mean error per sample lets an error confined to part of the block, or to its DC, skip
   where coding it is cheap. `Slow` takes no exit that changes the result.
@@ -1561,6 +1562,59 @@ Files: `src/enc/{inter,video,headers,blocks}.rs`, `examples/encx.rs`, `tests/enc
 Tests: a cross-fade sequence chooses compound; skip mode blocks on static content.
 Must pass: `enc-oracle` (compound and skip mode streams added); quality gate; the count A/B
 (`mc::compound` and the compound contexts get encoder callers); bytes in the PR.
+
+As built (step 7), where it differs from the above or adds to it (the numbers go in the PR):
+- Headers: `reference_select` is 1 when the slot of LAST holds another frame than that of
+  LAST2 or of GOLDEN, so the first frame after a key frame (every slot the key frame) keeps the
+  bytes of step 6. `skip_mode_present` is 1 wherever it is coded; `skipModeAllowed` is now
+  `header::skip_mode_frames`, which the parser and the encoder share. The header writer
+  refuses `reference_select` in a key frame and `skip_mode_present` without `reference_select`
+  and order hints, and the parsed header must give both flags back.
+- Candidates (`search_inter`), after the single reference ones: for (LAST, LAST2) and (LAST,
+  GOLDEN), where both are distinct references (GOLDEN is an alias of LAST3 in the third frame
+  after a key frame and of LAST after a golden refresh), on the pair's own stack,
+  `GLOBAL_GLOBALMV`, `NEAREST_NEARESTMV`, and `NEW_NEWMV` with the two `NEWMV` vectors at the
+  `RefMvIdx` of least mode rate; then skip mode. `MAX_CANDS` is 31. Candidates with the same
+  references and vectors share one trial (skip mode shares that of `NEAREST_NEARESTMV` on
+  `SkipModeFrame`), with the residual only when a candidate other than skip mode needs it.
+  Skip mode costs only `skip_mode` 1; every other candidate adds `skip_mode` 0 where the block
+  codes it. A settled skip of `GLOBAL_GLOBALMV` or `NEAREST_NEARESTMV`, skip mode among them,
+  ends the search as one of `GLOBALMV` or `NEARESTMV` does (`InterDec::ends_search`).
+- The rule `COMPREFS` (256, gated; in `Prune::ALL`, 409, and in `Prune::DEFAULT`, `409-8-3`):
+  a pair is tried only when both of its references rank among the first `new_refs` of the
+  integer cost ranking of step 6b, which `new_vectors` now makes whether `NEWREFS` is on or
+  not. A reference without an integer result ranks after every one with one. With `new_refs` 4
+  every reference ranks in, so the rule at 4 gives the bytes of the rule off. Skip mode is not
+  bounded.
+- Writers: `write_inter_block_mode_info` codes `comp_mode` where the block reads it
+  (`codes_comp_mode`), `comp_ref_type` `UNIDIR_COMP_REFERENCE`, the `uni_comp_ref` bits and
+  `compound_mode`, with the decoder's contexts and the compound stack; it refuses skip mode,
+  bidirectional pairs and a compound block below 8x8. `code_inter` codes `skip_mode` and, for
+  skip mode, nothing after it, once it has checked the decision against what the decoder
+  infers. No `comp_group_idx` or `compound_idx` is coded (both sequence flags 0). `InterDec`
+  now has two references, two vectors and `skip_mode`; pass 2 replays it from the records.
+- Prediction: `predict_inter_block` predicts each reference of a compound block with the
+  compound rounding into its own part of `inter_pred` (now `2 * PRED_LEN + INTERMEDIATE_LEN`),
+  then `mc::compound::<true>` (generic over `ENC` as `put_pred` is) averages them. The
+  partition `Snapshot` saves `SkipModes` too; `SB_SYMBOLS_INTER` is 70 symbols per block.
+- `DebugHooks::cand_counts` counts the single reference, compound and skip mode candidates and
+  the blocks searched; `encbench` prints them after the sub-pixel counts and the ablation table
+  of `bench.sh` has them per block.
+- The cross-fade test of the plan is a grain test (a still texture under new noise in each
+  frame, where the average of two references halves the variance of a reference's noise): with
+  forward references only, the average of two earlier frames of a fade is never nearer the
+  current frame than the latest one.
+- Tests: `inter_mode_info_round_trips_through_the_decoder` over every unidirectional pair,
+  compound mode and `RefMvIdx`, skip mode, compound and skip mode neighbours, a 4x8 block and
+  the refusals; `compound_header_parses`; `grain_picks_compound` and `still_picks_skip_mode`
+  (`src/enc/video.rs`); in `tests/encode.rs` `video_comprefs_rule` (the counts over K and 4 P
+  at a fixed partition: `12 B` compound and `3 B` skip mode candidates for `B` blocks per
+  frame), `video_compound_round_trip`, `prune_spec_parses` (409, 153, 256; refuses 512), and
+  `COMPREFS` in `video_prune_gated_rules`; `video_newrefs_rule` takes `COMPREFS` off with
+  `NEWREFS`, as both read `new_refs`.
+- Pins: `video_same_bytes_every_cpu` codes at `Prune::OFF`, which now has compound and skip
+  mode, so its `WANT` is `[0, 0]` until CI prints the new hashes. enc-oracle has 3 more
+  streams (`grain_128x96_420_8b`, `grain_128x96_400_10b`, `still_128x96_420_10b`), `MIN_V` 65.
 
 **Step 8. Rate cap.**
 Scope: section 4.10 and the `RateCap` error variant (unconditional, with its class in

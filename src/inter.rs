@@ -30,7 +30,7 @@ thread_local! {
 }
 
 /// `get_mode( refList )` (spec 5.11.30) of a block with `YMode` equal to `y_mode`.
-fn get_mode(y_mode: usize, ref_list: usize) -> usize {
+pub(crate) fn get_mode(y_mode: usize, ref_list: usize) -> usize {
     if ref_list == 0 {
         match y_mode {
             m if m < NEAREST_NEARESTMV => m,
@@ -50,7 +50,7 @@ fn get_mode(y_mode: usize, ref_list: usize) -> usize {
 }
 
 /// `has_nearmv( )` (spec 5.11.23).
-fn has_nearmv(y_mode: usize) -> bool {
+pub(crate) fn has_nearmv(y_mode: usize) -> bool {
     matches!(y_mode, NEARMV | NEAR_NEARMV | NEAR_NEWMV | NEW_NEARMV)
 }
 

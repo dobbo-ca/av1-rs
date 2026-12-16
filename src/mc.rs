@@ -205,8 +205,15 @@ pub(crate) fn block_inter_prediction<const ENC: bool>(
 /// The compound steps of 7.11.3.1 before the final `Clip1`: `p0` becomes
 /// `Round2( p0 + p1, 1 + InterPostRound )` for `COMPOUND_AVERAGE` (`weights` `None`), or
 /// `Round2( FwdWeight * p0 + BckWeight * p1, 4 + InterPostRound )` for `COMPOUND_DISTANCE`
-/// (`weights` `[ FwdWeight, BckWeight ]`). [`put_pred`] then writes it.
-pub(crate) fn compound(p0: &mut [i32], p1: &[i32], weights: Option<[i32; 2]>, post_round: u32) {
+/// (`weights` `[ FwdWeight, BckWeight ]`). [`put_pred`] then writes it. `ENC` is true for the
+/// encoder's calls, so the decoder's instance is compiled as before (docs/benchmarks.md, "Speed
+/// rule for decoder changes").
+pub(crate) fn compound<const ENC: bool>(
+    p0: &mut [i32],
+    p1: &[i32],
+    weights: Option<[i32; 2]>,
+    post_round: u32,
+) {
     let ([w0, w1], shift) = match weights {
         Some(w) => (w, 4 + post_round),
         None => ([1, 1], 1 + post_round),
@@ -755,15 +762,15 @@ mod tests {
         let post = rounding(8, true).post_round;
         // Round2( 16 * 101 + 16 * 50, 5 ) = 76 (75.5 rounds up).
         let mut p0 = [16 * 101];
-        compound(&mut p0, &[16 * 50], None, post);
+        compound::<false>(&mut p0, &[16 * 50], None, post);
         assert_eq!(p0, [76]);
         // Round2( 9 * 1600 + 7 * 800, 8 ) = Round2( 20000, 8 ) = 78.
         let mut p0 = [1600];
-        compound(&mut p0, &[800], Some([9, 7]), post);
+        compound::<false>(&mut p0, &[800], Some([9, 7]), post);
         assert_eq!(p0, [78]);
         // 12 bits: post round 2; Round2( 4 * 4095 + 4 * 4094, 3 ) = 4095.
         let mut p0 = [4 * 4095];
-        compound(&mut p0, &[4 * 4094], None, rounding(12, true).post_round);
+        compound::<false>(&mut p0, &[4 * 4094], None, rounding(12, true).post_round);
         assert_eq!(p0, [4095]);
     }
 
