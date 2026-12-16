@@ -892,6 +892,254 @@ As built, where it differs from the above or adds to it:
   switch; `INTRA` need not change these small clips, so it is checked for a valid stream
   only). The existing video tests run at the default hooks, which is `Prune::DEFAULT`.
 
+**Step 5c. RD-based split prune and SIMD for the motion search (accepted change).**
+Added after step 5b and accepted in review. Reason: step 5b measured 170.41 minutes per minute
+on the x86_64 reference CPU at 1 thread (5.655 s per inter frame), and 245.36 and 90.17 on arm64
+at 1 and 4 threads, against the interim 60 and 20 of 6.2. Its `SPLIT` rule had the largest gain
+and failed quality, on the even half already and then on the held-out clips. The 5b ablation
+(enc-bench.yml run 49703728849) bounds where the
+time goes. Variant `27` (`SPLIT` on at `split_spread` 16) against `25` cuts the inter frame from
+5.655 to 0.839 s on x86_64 at 1 thread (85%), 8.148 to 1.281 s on arm64 at 1 (84%) and 2.997
+to 0.671 s at 4 (78%). So at least that share is spent in the partitions tried after an inter
+`PARTITION_NONE`. Within each block, by reading, the motion search's sub-pixel stage
+(`motion::pred_satd`: 17 calls of `mc::block_inter_prediction::<true>` and `simd::satd`) and
+the trials' predictions (`predict_translation::<true>`) are scalar, except the AVX2 SATD. No
+profile covers the video encoder. The last `profile.yml` run (48496329191, 2026-12-10) predates
+it, and `profile.sh` profiles only the photo bench, from a build without `unstable-video`.
+Why `SPLIT` failed (inference, ci.yml run 49703732301): the loss is on the noise clips. Their
+8-bit minimum went from 77.95 to 74.43 and their inter bytes per frame from 18699 to 7043; the
+other motions stayed within 1. Until step 9 an inter block takes its largest transform, and a
+64-sample transform codes only its 32x32 corner. On noise drawn fresh per frame, the split is
+then the only way to reach smaller transforms. Noise also spreads its error evenly over the
+quarters, which is where `even_error` fired.
+Correction of the 5b record ("the even-half tuning overfit"; the record itself stays as it is):
+the even half already showed the failure. In the tuning run (ci.yml run 49696712428) bound 2
+lost 0.75 (min) and 0.77 (p1) at 10 bit, outside the 0.5 of the tuning rule. Its noise clips
+lost 2.15 at 8 bit (80.45 to 78.30) and 3.13 at 10 bit (83.07 to 79.94); at 8 bit the half's
+minimum is the slide clip's (76.77), so a test of the half alone could not see the noise loss.
+The tuning rule below therefore tests each motion set.
+Scope, in this order:
+1. Profile of the video encoder (no output change). `profile.sh` also builds the bench clip as
+   `bench.sh` does (`encq vy4m pan-noise 1920 1080 60` over the first `enc/16` photograph) and
+   runs `perf record` of `encbench video` at 1 thread. That needs a profile build with
+   `--features fuzzing,unstable-video`, as `av1-encbench-video` is built. The reports are
+   `video.*`, with the same sorts as `enc.*`. `profile.yml` gets an input `arch` (`x86_64` or
+   `arm64`; the runner `ubuntu-24.04` or `ubuntu-24.04-arm`, as `enc-bench.yml` picks it). Two
+   dispatches, both at the best tier: x86_64 and arm64. arm64 has NEON for every family but
+   `ftx`, `quant` and `satd`, so a scalar x86_64 run would not stand in for it. If perf cannot
+   record on the arm64 runner, a `simd=scalar` x86_64 run replaces it, read as an upper bound
+   for the scalar families only. The self time by source file goes in this entry before part 3
+   is chosen: `src/mc.rs` (motion compensation), `src/enc/motion.rs` (SAD), `src/enc/rdo.rs`
+   and `src/simd/satd` (SATD), `src/simd/ftx` and the forward transform, `src/simd/quant` and
+   the quantizer, and the rest (inverse transforms, entropy, intra, filters).
+2. `FLOOR` (32, gated, bound `split_floor` in 1/16) replaces `SPLIT`. After an inter
+   `PARTITION_NONE` block, no `SPLIT`, `HORZ` or `VERT` is tried when every luma quarter of the
+   block, as `CurrFrame` holds it after the trial, has
+   `4096 * sse_q <= lambda * split_floor * n_q`. Here `sse_q` is `TileEncoder::sse` of the
+   quarter, `n_q` its samples inside the image (`sse` clips to the image, so a quarter at the
+   bottom or right edge counts only those; a quarter with none passes), and `lambda` is
+   `rdo::lambda` (1/256 of SSE per bit). That is, the error per sample is at most
+   `split_floor / 16` bits' worth of lambda.
+   - Why this test: at the RD optimum of a high-rate quantizer, `-dD/dR = 2 ln 2 * D` per
+     sample. So a quarter coded to the slope lambda keeps an error of about `lambda / 1.39` per
+     sample, which is `split_floor` about 12, near the `q^2 / 12` of a uniform quantizer of
+     step `q`. A quarter at or below that floor leaves little for its own partition to code. A
+     quarter above it holds error that a smaller transform, another vector or a coded residual
+     can reach (the zero-out of a 64 transform on noise, a skip, the dead zone).
+   - What it does not see: the test reads error only. A `NONE` that reaches the floor through
+     a costly residual passes, while a split with a vector per quarter might reach the same
+     error at fewer bits. The quality score cannot see that loss, so the bytes are a condition
+     of the tuning and of the held-out check (below).
+   - Testing each quarter, not the block's mean, keeps an error confined to one quarter from
+     passing, which is the lesson of the dead-zone exit of step 5.
+   - It is the converse of `SPLIT`: `SPLIT` pruned by the shape of the error whatever its size,
+     `FLOOR` prunes by its size in every quarter. On noise it should fire at 32x32 and below,
+     where 32 transforms code the noise, and not at 64x64 (inference).
+   - Speeds as `SPLIT`: every speed but `Slow`, `Fast` too. In code, `partition::even_error`
+     becomes `partition::at_floor`, with the same four `te.sse` calls, the new comparison, and
+     the same place in `search`, called only when the block has another partition to try
+     (`n > 1`; at `Default` an 8x8 block has none).
+3. `simd::mc` (exact), only if the x86_64 profile of part 1 gives `src/mc.rs` at least 15% of
+   the video encoder's self time (the best tier, whose other families are the most vectorised,
+   so the share is the lowest of the profiles).
+   - It is the first kernel of the family `src/simd/mc/{mod,avx2,neon}.rs` that
+     docs/inter-decode.md step 8 plans; that step later adds the decoder's kernels to it.
+   - One kernel, `simd::mc::prep`: the unscaled 2-D sub-pixel prediction to `i32`, equal to
+     `mc::block_inter_prediction`. The filter row is an argument, so the 4-tap rows of
+     `filter_index` 4 use the same kernel.
+   - It takes steps of 1024 only (the encoder never scales a reference), `round0` 3 (8 and 10
+     bit), sides 4 to 64, and an 8-tap window inside the plane. Anything else goes to
+     `mc::block_inter_prediction::<true>`.
+   - Tiers: AVX2 (also on the AVX-512 tier, as `simd::satd` does) and NEON.
+   - It is exact in 16-bit lanes. The regular filter's largest sum of positive taps is 156
+     (`src/consts.rs`), so a 10-bit horizontal intermediate is at most 1023 * 156 / 8 < 2^15.
+     Both passes multiply into `i32` (`vpmaddwd`, `vmlal_s16`), and `Round2` is an add and an
+     arithmetic shift.
+   - Edge blocks fall back to the scalar code, a known ceiling. If the profile shows their
+     share matters, copy the clamped window into scratch as docs/inter-decode.md 3.6 plans.
+4. NEON tier of `simd::satd` (exact). arm64 runs SATD as scalar today
+   (`src/simd/satd/mod.rs`), and the 16-bit range argument of the AVX2 kernel holds on NEON.
+   The forward transform and the quantizer, which every residual trial runs, are scalar on
+   arm64 too (`src/simd/ftx` and `src/simd/quant` have no `neon.rs`). They are outside the
+   accepted scope (the motion search's MC and SATD); the arm64 profile of part 1 gives their
+   shares, and if either is above SATD's, the choice goes back to review before part 4.
+Not done: SAD (LLVM may already vectorise its in-frame loop; the profile says if it matters),
+`put_pred`, the residual loop of `pred_satd`, AVX-512 kernels, and NEON `ftx` and `quant`
+(part 4).
+Const generic plan (part 3): `src/mc.rs` is unchanged. `block_inter_prediction::<false>` stays
+the decoder's code; `block_inter_prediction::<true>`, the encoder's scalar instance, is the
+fallback and the oracle. `motion::pred_satd` calls
+`simd::mc::prep(s.simd, ...)`. `intrabc::predict_translation::<ENC>` takes the tier as a sixth
+argument: it calls `simd::mc::prep` when `ENC` is true, else `mc::block_inter_prediction::<false>`
+as now. `ENC` is a constant, so the decoder's instance compiles only its own branch, and its one
+call (`intrabc.rs:486`) passes a tier it does not read. No `#[inline(always)]`. The encoder
+takes its tier from a new `TileEncoder` field, `simd::best()`, or the scalar tier under
+`DebugHooks::scalar_inter` in inter frames only. The field goes to `Search::simd`, `resid_satd`
+and `predict_translation`, so MC and SATD switch together; on x86_64 that also turns off the
+existing AVX2 SATD, and the ablation table says so. `resid_satd` also scores the intra modes of
+key frames (`mode.rs:238`), so the key frame keeps `simd::best()` and stays the same in every
+variant, as the bench summary says. The decoder changes in a signature only, so "Speed rule for
+decoder changes" applies in full on x86_64 and arm64: the count A/B (class totals at most
++0.1%) decides and the times (below +1% in every cell, arm64 AVIF at 1 and 4 threads) are the
+check. Expected near 0, not 0: the sixth argument of a non-inlined
+`predict_translation::<false>` can add a few instructions per call.
+Equal output (parts 3 and 4; no quality run):
+- Kernels: `simd::mc::check` compares every tier against `block_inter_prediction::<true>`
+  over all 16 x 16 fractional pairs, filter index 0 and 4, sides 2 to 64, bit depth 8 and 10,
+  and positions at and past the plane edges. A fuzz target `simd_mc` is added, since
+  docs/safety.md asks for one cross-tier target per family. NEON SATD joins `simd_satd`.
+- Streams: `video_same_bytes_every_cpu` (`tests/encode.rs`, as `same_bytes_every_cpu`) pins the
+  FNV-1a of a 6-frame 256x144 4:2:0 clip with fractional motion and noise, at 8 and 10 bit. It
+  encodes at `Prune::OFF`, so part 2 does not move it. It is pinned on step 5b in part 1's PR,
+  and part 3's PR must keep it. The Dockerfile runs the video tests also with `AV1_SIMD=scalar`
+  and `avx2` on x86_64 and `scalar` on arm64; today only the best tier runs them.
+- Bench: `encbench video` prints the FNV-1a of each variant's stream. The ablation's
+  `scalar:57` row must print the hash of `57`: a byte compare of 1080p 10 bit on both reference
+  CPUs.
+- Already covered: the "same vector on every tier" test of `src/enc/motion.rs` then covers MC,
+  and `enc-oracle` checks the reconstruction against dav1d and aomdec.
+Dropped:
+- An RD-safe split bound. It would have to cover `HORZ` and `VERT` too, since `FLOOR` prunes
+  all three: no other partition when `NONE <= min(LB_split, LB_horz, LB_vert)` (`<=`, since
+  `NONE` wins ties). Distortion has no lower bound above 0 on an untried block, so each bound is
+  a rate only: the partition symbol plus, per sub-block, the least rate of its first symbols.
+  With the CDFs frozen, the least rate of a symbol is a fraction of a bit, so each bound is a
+  few bits and fires only when `NONE` costs a few bits in all, distortion included: near-exact
+  content, which the settled-skip exit of 4.6 mostly ends already. `BREAKOUT_MBPP` (0.064 bit
+  per luma sample) is no reason by itself: it ends the search below about 262 bits at 64x64
+  but 65.5 at 32x32 and 16.4 at 16x16, and only on the gated search (`Default` and `Quick`
+  inside the frame, colour images), not at `Fast`, at frame edges or on `Mono`.
+- A cost budget passed into the quarters. The `SPLIT` limit of 1.5 times `NONE` feeds
+  `rect_gate`, so a lower limit changes which rectangles are tried.
+- A split estimate from pre-pass SATD. The pre-pass has one vector per superblock, so the four
+  quarters' SATDs add up to the block's, and SATD does not see the transform size, which is
+  what the split buys on noise.
+- An extrapolated early stop of the `SPLIT` trial after its first quarters. It acts only
+  between its cut and the existing cut at 1.5 times `NONE`, and detail in the first quarters in
+  raster order wrongly cuts a split that would win.
+- A lower `RECT_MARGIN`. It is shared with key frames and stills, whose bytes would move.
+Deleted with `SPLIT`:
+- `Prune::SPLIT` and `split_spread`, with their docs.
+- `partition::even_error`.
+- The spec field and its parse.
+- The `SPLIT` parts of `prune_spec_parses` and `video_prune_gated_rules`.
+- The examples `2-0-8`, `27,26,...` and "2 split" in ci.yml, enc-bench.yml, `bench.sh`,
+  `encbench.rs`, docs/benchmarks.md and docs/parity.md.
+- In the ablation summary of `bench.sh`: the rule names become `"intra - - chroma reuse
+  floor"` with the loop to `i <= 6`; a `scalar:` prefix is stripped before the mask is read
+  (`"scalar:57" + 0` is 0 in awk, which would print "none") and the row says scalar MC and
+  SATD; the header's rule list and its `default` text ("rules 25") follow `Prune::DEFAULT` in
+  the PR that sets it.
+Bits 2 and 4 are free and `prune_spec` refuses both, so an old spec such as `27-8-2` gives
+`None`, not a new meaning. The 5b record above stays as it is.
+Switches: `DebugHooks::prune` as in step 5b. The spec is `<rules>-<intra_margin>-<split_floor>`,
+and a spec prefixed `scalar:` also sets `DebugHooks::scalar_inter`. `Prune::DEFAULT` becomes
+rules 57 (`INTRA`, `CHROMA`, `REUSE`, `FLOOR`) with the tuned `split_floor` if `FLOOR` passes.
+Otherwise it stays 25 and `FLOOR` is deleted as `KEEP` was (bit refused, numbers kept here).
+Only one split prune exists at any time.
+Conditions of the review, all required: those of step 5b, applied to `FLOOR`:
+- Gated: the quality job at both bit depths and on both halves within 1.0 of step 5 (8 bit min
+  76.77, p1 78.18; 10 bit min 79.48, p1 80.32).
+- Tuned on the even half only.
+- A per-rule ablation in one `encbench` process on the reference CPUs.
+- This entry.
+Parts 3 and 4 are exact: the equal output above replaces the quality run.
+Tuning: one ci.yml dispatch with `video_half` `even` and `video_prune`
+`0,32-8-4,32-8-8,32-8-12,32-8-16,32-8-24`. The bound kept is the most pruning one that, at 8
+and 10 bit, keeps within 0.5 of variant `0` the minimum and the 1st percentile of every motion
+set of the summary (`pan`, `zoom`, `noise`, `cut`, `slide`), not only the half's, and keeps the
+half's bytes within +1% of `0`'s. Then one dispatch with `video_half` empty and `video_prune`
+`0,25,32-8-F,57-8-F` checks the conditions on each half and on all clips, and also that every
+motion set's minimum and 1st percentile are within 1.0 of `0`'s and each half's bytes within
++1%, at 8 and 10 bit. The PR gives the per-set table of both runs. Ablation: an enc-bench.yml
+dispatch with `speeds` `video` and `masks`
+`57,56,49,41,25,0` (all on, then `INTRA`, `CHROMA`, `REUSE` and `FLOOR` each off, then all off),
+with `scalar:57` added once part 3 lands. `FLOOR` is dropped if its own bench cell gains under
+3%.
+Order of PRs, each mergeable alone:
+1. Part 2 (`FLOOR`, `SPLIT` deleted). It needs no profile and has the largest expected gain.
+2. Part 1, together with `video_same_bytes_every_cpu`, the Dockerfile tier lines and the hash
+   print of `encbench`. No output changes, so it may be open beside the first.
+3. Parts 3 and 4, after the second PR's profiles. A profile below the 15% bar leaves part 4
+   alone, and the profile numbers go here.
+Expected gain (inference, no profile yet):
+- `FLOOR` alone: suppose it fires at 32x32 and below on noise and not at 64x64. It then removes
+  the 16 and 8 levels and the 32 and 16 rectangles, about 2/3 of the 85%. That gives about 2.45
+  s per inter frame on x86_64 at 1 thread, about 75 minutes per minute. On pans it also fires
+  at 64x64. If the quantizer leaves the noise uncoded at 32x32, the error stays above the floor
+  and the bench, which has noise everywhere, gains almost nothing.
+- `simd::mc`: by reading, about 21 to 26 luma-sized predictions per block per level, at 100
+  to 200 scalar instructions per sample. That puts motion compensation at 25 to 50% of an inter
+  frame. With about 10 times on interior blocks, the inter frame loses 20 to 45%.
+- NEON SATD: arm64 only. By reading, SATD costs a tenth of the scalar MC, so it is worth a few
+  per cent, and more once MC is SIMD.
+- Together, in minutes per minute (A: `FLOOR` fires on the bench as supposed; B: it gains
+  almost nothing there; after `simd::mc` the inter frame keeps 0.55 to 0.80 of its time on
+  x86_64, and 0.52 to 0.78 on arm64 with NEON SATD; key frames as measured in 5b):
+
+  | Cell | A | B | Target |
+  |---|---|---|---|
+  | x86_64, 1 thread | 43 to 61 | 95 to 137 | 60: 1.91 s per inter frame |
+  | arm64, 1 thread | 60 to 88 | 130 to 193 | 60 |
+  | arm64, 4 threads | 24 to 35 | 48 to 71 | 20: 0.62 s per inter frame |
+  | x86_64, 4 threads | 21 to 29 | 46 to 66 | 20 |
+
+  The x86_64 4-thread row is not measured on the reference CPU: 5b has no cell there (the
+  4-thread job of run 49703728849 ran on an EPYC 9V45), so it scales the 1-thread row by step
+  5's 4-to-1-thread ratio on the reference CPU (163.57 / 341.56).
+- So 60 at 1 thread on x86_64 needs both: `FLOOR` firing on the noise bench as supposed, and
+  `simd::mc` cutting at least about 22% of the inter frame left. 20 at 4 threads is not
+  expected from 5c on either architecture. The most pruning 5b variant, which failed quality,
+  measured 21.55 there on arm64. The serial pre-pass, the row imbalance of the tiles and the
+  3.5 s key frame are outside this step.
+- As planned, what passes is merged and step 6 follows, with no step 5d. The gap is reported in
+  6.2 and goes to the tuning of step 11 with the profile's list.
+Files: `src/enc/{api,partition,tile,motion}.rs`, `src/intrabc.rs`, `src/simd/mod.rs`,
+`src/simd/mc/{mod,avx2,neon}.rs` (new), `src/simd/satd/{mod,neon}.rs`, `src/fuzzing.rs`,
+`examples/encbench.rs`, `tests/encode.rs`, `tests/fuzz/fuzz_targets/simd_mc.rs`,
+`tests/fuzz/Cargo.toml`, `tests/parity/{bench,profile}.sh`, `.github/ci/Dockerfile`,
+`.github/workflows/{ci,enc-bench}.yml` (input examples only), `.github/workflows/profile.yml`
+(input `arch`), `docs/{benchmarks,parity,fuzzing,safety}.md`.
+Tests:
+- `FLOOR` changes the units on at least one content at its most pruning bound and round trips
+  on the six moving contents (`video_prune_gated_rules`).
+- `video_prune_exact_rules` and `video_prune_off_at_slow` are unchanged.
+- `prune_spec_parses`: its accepted bounded case becomes `32-4-<b>` (was `2-4-48`); it refuses
+  2, 4, `2-4-48`, an unknown prefix and the overflow `32-4-65536` (was `2-4-65536`, which bit 2
+  now refuses before the bound is read); `32` leaves the refused list, since `FLOOR` is in
+  `Prune::ALL`; `scalar:57` parses.
+- `simd::mc::check` and the NEON SATD against the oracle.
+- `video_same_bytes_every_cpu` on every tier.
+- The still and key-frame hashes are unchanged.
+Must pass:
+- `enc-oracle`.
+- The quality gate on both halves with `FLOOR` at its bound, with the per-set and bytes
+  conditions of the tuning paragraph.
+- The ablation table and the bench cells at 1 and 4 threads in the PRs, the reference CPU
+  marked.
+- "Speed rule for decoder changes" for `predict_translation` (part 3): counts and times.
+- `video_same_bytes_every_cpu` and the bench hash equal across tiers (parts 3 and 4).
+
 **Step 6. Four references.**
 Scope: the slot plan of 4.1 (LAST, LAST2, LAST3, GOLDEN, golden every 16 frames into slots 3 to
 7), search over the four, pre-pass seeds scaled by order hint distance.
