@@ -1207,6 +1207,22 @@ As built (part 1), where it differs from the above or adds to it (the numbers go
   `--features fuzzing,unstable-video`.
 - `encbench video` prints the hash as the last field of its `video` and `variant` lines, and
   `bench.sh` adds a "stream hash" column to both tables.
+- Measured (profile.yml runs 49753854023, x86_64 Xeon 6975P-C, and 49753859284, arm64
+  Neoverse-V3, not the reference N2; both at the best tier, 1 thread, the default rules), self
+  time by group, x86_64 / arm64: motion compensation (`src/mc.rs`) 41.1% / 38.7%, SAD 7.8% /
+  6.5%, SATD 6.2% / 11.2%, forward transform 3.1% / 8.4%, quantizer 1.7% / 1.3%, the rest
+  39.7% / 33.5%. The intra search in inter frames: at least 10.9% / 14.9%. The motion
+  compensation is `mc::block_inter_prediction::<false>` (44.0% / 39.5% self), and most of it
+  (20.2 of 25.5 points in the x86_64 caller report) is called from the sub-pixel search of
+  `motion::search_block`. Next in self time: `coefw::coeff_cost` 7.7% / 4.8%,
+  `TileEncoder::code_residual` 4.0% / 5.8%, and on arm64 the scalar `rdo::hadamard::<8>`
+  6.7% and `fdct::fwd_1d` 5.9%.
+- So part 3 (SIMD motion compensation) goes ahead: 41% is far above the 15% bar. Part 4 is the
+  NEON SATD; the forward transform (8.4%) ranks below SATD (11.2%) on arm64, so NEON `ftx` does
+  not join it. Exact SIMD alone is not expected to reach 60 and 20: with the motion
+  compensation 4 to 6 times faster (inference), x86_64 at 1 thread goes from 170 to about 112
+  to 118 minutes per minute. Most of the gap is in the algorithm: the sub-pixel search alone
+  is about 35% of the time.
 
 **Step 6. Four references.**
 Scope: the slot plan of 4.1 (LAST, LAST2, LAST3, GOLDEN, golden every 16 frames into slots 3 to
