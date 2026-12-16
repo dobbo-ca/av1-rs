@@ -3,11 +3,12 @@
 //! items (the AVIF grid, `avif.rs`, and the film grain bands, `grain.rs`), [`run_parallel`] the
 //! same with a result per item (the frames of a batch, `decoder.rs`); [`with_team`] keeps a team of threads for a sequence of
 //! stages, each a set of independent items (the tiles and the in-loop filters of a frame,
-//! `decoder.rs`).
+//! `decoder.rs`; the tiles of both passes, the filter search and the in-loop filters of an
+//! encoded frame, `enc/api.rs`).
 
 use crate::error::Error;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Condvar, Mutex, MutexGuard};
+use std::sync::{Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 /// Runs `f( 0 )` .. `f( n - 1 )` on `min( max_threads, n )` threads (0 counts as 1). With one
 /// thread (`max_threads == 1` or `n <= 1`) nothing is spawned and the items run in order on the
@@ -273,8 +274,19 @@ impl<J> Drop for Stop<'_, '_, J> {
     }
 }
 
-fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+/// The guard of `m`, also when a thread panicked while holding it.
+pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A read guard of `l`, also when a thread panicked while holding it.
+pub(crate) fn read_lock<T>(l: &RwLock<T>) -> RwLockReadGuard<'_, T> {
+    l.read().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The write guard of `l`, also when a thread panicked while holding it.
+pub(crate) fn write_lock<T>(l: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
+    l.write().unwrap_or_else(|e| e.into_inner())
 }
 
 #[cfg(test)]

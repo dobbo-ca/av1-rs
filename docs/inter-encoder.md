@@ -383,10 +383,13 @@ reconstruction as they do on a key frame. Loop restoration stays off.
 ### 4.9 Tiles and threading
 
 Inter frames of a stream form a chain (each predicts from the last), so frames are coded one
-after another; parallelism is within a frame: tiles in pass 1 and pass 2, and the filter stages
-as today. Key and inter frames of a video stream both use the key frame rule, `tile_layout`
-(`src/enc/headers.rs:407`, at most 256 superblocks per tile, rows first, from the size only),
-and `choose_level` is given that layout. It already gives 4 tiles (1x4, 150 superblocks each) at
+after another; parallelism is within a frame (step T): pass 1 and pass 2 by tile, each tile on
+its own tile state, and the filter search and the in-loop filters in the decoder's row bands and
+column strips, all on one team of threads per frame (`parallel::with_team`, at most
+`Limits::max_threads`). Key and inter frames of a video stream both use the key frame rule,
+`tile_layout` (`src/enc/headers.rs:429`, at most 256 superblocks per tile, rows first, from the
+size only), and `choose_level` is given that layout. It already gives 4 tiles (1x4, 150
+superblocks each) at
 1920x1080, enough for the 4-thread target, so there is no separate video rule. The rows split
 5/5/5/2 superblock rows; if that imbalance shows in the 4-thread bench, step 11 measures a rule
 and only then adds one. Motion search reads the whole reference frame, not only the tile, so
@@ -1366,6 +1369,66 @@ As built (step 6), where it differs from the above or adds to it (the numbers go
 - `encx` writes 3 streams of 40 frames (docs/parity.md), so `MIN_V` is 62.
 - `encbench video` with prune specs appends the four counts to each `variant` line, and the
   ablation table of `bench.sh` has a column for them and names rule 64 `refs`.
+
+**Step T. Threading.**
+Scope: the 4-thread target of 6.2 from the threads of a frame (section 4.9); frames stay in
+order. Two parts, each its own PR:
+- T1, exact (the same stream at every thread count, SIMD tier and CPU, and the same as before):
+  pass 2 by tile on tile states (`new_tile`, `merge_tile`), the tile data in tile order; the
+  filter search (deblock trials, CDEF candidates) and the final loop filter and CDEF in the
+  decoder's split (vertical edges and CDEF in row bands of 16 MI rows, horizontal edges in
+  column strips); one team of threads per frame for all stages; `Limits::max_threads` exact
+  (1 runs inline, no spawn), the cancel flag as before. The ledger charges what it did, plus
+  the copy each running filter item takes of its band (16 MI rows of a plane, or of each plane
+  for CDEF; a column strip of the horizontal edges at more than one thread, one thread
+  filtering the plane in place) and, with more than one tile, the mode info of a tile state
+  per running tile in pass 2.
+- T2, a balanced tile layout from the size only (for example 8 tile rows at 1080p instead of
+  1x4, whose rows split 5/5/5/2 superblock rows). Gate: the even/odd clip check of step 5c and
+  bytes within +0.5% of T1. The PR reports the superblocks per tile (the makespan of the
+  largest) and the 4-thread speed-up.
+
+Option not taken (recorded): a wavefront over superblock rows, each row starting from the CDFs
+of the row above at a fixed position (as WPP does). It cannot give the same bytes: the CDFs
+adapt per symbol in the in-order write, and every superblock's decisions read them
+(`rd.tab.build` and `MvCost::new` per superblock, and RDOQ in the write pass). With a
+deterministic change of the bytes accepted, the minimum lag is 2 superblocks, and every row
+needs its own CDF snapshot and scratch memory. Revisit only if T1 and T2 leave 4 threads far
+from the target.
+
+As built (T1):
+- `parallel::with_team` runs every stage of a frame on one team: the threads are spawned once
+  in a scope per frame and take the items of each stage (`Job` of `src/enc/api.rs`: a tile of
+  pass 1, a tile of pass 2, or a filter item, `filters::Job`). A spawn per stage would cost
+  tens of spawns per frame (every deblock trial is a stage); a team kept across `encode` calls
+  would need threads that outlive the call. The items are an enum rather than a closure per
+  stage, so no stage needs `unsafe` to lend its borrows to the threads (docs/safety.md). The
+  team has `min(max_threads, max(tiles, row bands))` threads; with 1 every item runs on the
+  caller's thread in order, and a failing stage returns the error of its lowest item.
+- Shared state: the frame state in an `RwLock`; an item holds the read lock while it runs and
+  takes the write lock only to copy its result in. The leading thread holds no lock while it
+  runs a stage.
+- Pass 2 of a tile starts from a new tile state with the frame's `cdef_idx` of the tile
+  (`FrameState::cdef_idx_from`, read only at superblock origins) and is merged after it. It is
+  exact because a tile reads only its own positions: a position not coded yet reads
+  `IsInters` 0 on a new tile state as on the frame state after the fill of the serial pass,
+  and the positions it does not write are those pass 1 did not write. A frame of one tile runs
+  both passes on the frame state, as before.
+- `src/enc/filters.rs` (`Filters`): each band or strip item copies its rows or columns
+  (`Plane::copy_of`, charged), filters them with the decoder's `loop_filter_rows` and
+  `cdef_rows`, and either writes its squared error to its own slot or copies the samples back.
+  Vertical edges change only their own rows and horizontal edges only their own columns, and
+  CDEF reads the deblocked frame, which no item writes, so the edges of the bands change no
+  sample. The squared errors are `u64` sums of disjoint regions added in item order with
+  saturating adds, so they equal the whole-frame sums. A chroma trial filters the vertical
+  edges into a second plane set and the horizontal edges from it, as the decoder does.
+- Tests: `search_bands_match_the_whole_frame` and `final_bands_match_the_whole_frame` in
+  `src/enc/filters.rs` (every trial, the CDEF table and the final filters equal the
+  whole-frame code at 1 to 4 threads, on 4:2:0 8-bit, 4:4:4 10-bit and monochrome);
+  `tiles_pass2_same_bytes` in `tests/encode.rs` (2x2 tiles, the same bytes and reconstruction
+  at 1 to 4 threads, pass 2 run at least once); `threads_same_bytes`,
+  `video_threads_same_units` and the pinned hashes unchanged.
+- No unsafe code.
 
 **Step 7. Average compound and skip mode.**
 Scope: `reference_select` 1, `skip_mode_present` when allowed; compound candidates and skip mode

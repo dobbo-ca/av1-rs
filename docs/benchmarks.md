@@ -502,11 +502,11 @@ dependency chain, so unchecked indexing can give at most about 1%; the stop rule
 ## Encoder
 
 Job `enc` of `enc-bench.yml` runs `tests/parity/bench.sh enc` in the `enc-bench` image, one job
-per architecture (`ubuntu-24.04`, `ubuntu-24.04-arm`), `Speed` and thread count (1 and 4): a
-12 MP encode takes minutes. It is its own workflow with its own concurrency group, so the
-decoder bench (`bench.yml`) on a push to `main` does not wait for it. A push to `main` runs
-`Speed::Default` and the video bench ("Video" below; 8 jobs); a dispatch without `speeds` runs
-three speeds and the video bench (16 jobs).
+per architecture (`ubuntu-24.04`, `ubuntu-24.04-arm`), `Speed` and thread count (1 and 4, or
+the dispatch input `threads`, below): a 12 MP encode takes minutes. It is its own workflow
+with its own concurrency group, so the decoder bench (`bench.yml`) on a push to `main` does not
+wait for it. A push to `main` runs `Speed::Default` and the video bench ("Video" below; 8
+jobs); a dispatch without `speeds` runs three speeds and the video bench (16 jobs).
 
 `examples/encbench.rs` encodes 5 of the 8-bit photographs of `tests/parity/enc-corpus.txt` with
 11 to 13 million pixels (the first 5 by name; the job fails when fewer than 5 exist), full size,
@@ -534,6 +534,10 @@ each job also builds `encbench` of that ref (with this commit's `examples/encben
 base has `Speed::Quick`, else the base's own) and encodes each photograph with the base build and then with this one
 (`ENCBENCH_ONE`: one photograph, no synthetic image), so the runner's CPU type and drift cancel;
 the summary gives both times per photograph, their medians and base / this. No aomenc then.
+`threads` (comma separated, for example `1,2,4,8`; empty = `1,4`) sets the thread counts, one
+job per count for every architecture and speed, the video bench included, so a dispatch can
+measure the thread scaling (docs/inter-encoder.md step T). The runners have 4 vCPU: above 4 the
+threads share cores, so such a count shows the scheduling cost, not a speed-up.
 
 `profile.yml` adds an encoder profile: `encbench` built with line tables and frame pointers, at
 `Speed::Default` with one thread on the same photographs, under `perf record -F 499` (no call
@@ -550,8 +554,8 @@ and 1.25 samples per frame plus new uniform noise every frame (standard deviatio
 at 10 bit), integer arithmetic only, so every run codes the same frames (the summary prints
 their hash). `encbench video`, built as `av1-encbench-video` with
 `--features fuzzing,unstable-video`, codes it with `VideoEncoder` at `Speed::Default`, the
-default quality and `key_interval` 60 (1 key frame and 59 inter frames) with
-`Limits::max_threads` = 1 or 4, timing each `encode` call. The summary gives the runner CPU,
+default quality and `key_interval` 60 (1 key frame and 59 inter frames) with `Limits::max_threads`
+= the job's thread count, timing each `encode` call. The summary gives the runner CPU,
 minutes of encode per minute of 1080p30 10-bit video (the encode time over the clip's 2 s),
 seconds per frame, per key frame and per inter frame (mean), the bytes, and the bytes of the
 same clip coded again at one tile (`DebugHooks::tile_layout_log2`, untimed, in the 1-thread job

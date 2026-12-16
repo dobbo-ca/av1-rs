@@ -2354,7 +2354,7 @@ fn stripes(fs: &FrameState) -> usize {
 }
 
 /// `(subsampling_x, subsampling_y)` of plane `plane`.
-fn subsampling(fs: &FrameState, plane: usize) -> (usize, usize) {
+pub(crate) fn subsampling(fs: &FrameState, plane: usize) -> (usize, usize) {
     if plane == 0 {
         (0, 0)
     } else {
@@ -2364,7 +2364,7 @@ fn subsampling(fs: &FrameState, plane: usize) -> (usize, usize) {
 
 /// The plane rows `y0..y1` of row band `b` of `bands` (16 mode info rows, 64 luma rows, each):
 /// the last band runs to the plane end, `height` rows.
-fn band_rows(b: usize, bands: usize, sy: usize, height: usize) -> (usize, usize) {
+pub(crate) fn band_rows(b: usize, bands: usize, sy: usize, height: usize) -> (usize, usize) {
     let y0 = ((64 * b) >> sy).min(height);
     let y1 = if b + 1 >= bands {
         height

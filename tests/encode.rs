@@ -636,6 +636,49 @@ fn round_trip_filters() {
     assert!(seen.iter().any(|s| s.4 > 0), "{seen:?}");
 }
 
+/// Pass 2 in parallel (docs/inter-encoder.md step T1): the 4:2:0 images of
+/// `round_trip_filters` in 2x2 tiles give the same bytes and reconstruction at 1, 2, 3 and 4
+/// threads, which round trip, and pass 2 runs (`cdef_bits > 0`) for at least one of them.
+#[test]
+fn tiles_pass2_same_bytes() {
+    let hooks = DebugHooks {
+        tile_layout_log2: Some((1, 1)),
+        ..DebugHooks::default()
+    };
+    let cancel = AtomicBool::new(false);
+    let mut bits = Vec::new();
+    for (name, f) in MIXED {
+        let planes = make_planes(256, 256, Layout::Yuv420, f);
+        let img = image(256, 256, 8, Layout::Yuv420, &planes);
+        for quality in [10, 40, 70] {
+            let opts = EncodeOptions {
+                quality,
+                speed: Speed::Fast,
+                ..EncodeOptions::default()
+            };
+            let (recon, s) = round_trip_with(&img, &opts, &hooks);
+            assert_eq!(s.tiles, (2, 2));
+            bits.push(s.cdef_bits);
+            let what = format!("{name} quality {quality}");
+            let one = Limits {
+                max_threads: 1,
+                ..Limits::default()
+            };
+            let (want, want_recon, _) = encode_debug(&img, &opts, &one, &cancel, &hooks).unwrap();
+            assert!(want_recon == recon, "{what}");
+            for threads in [2, 3, 4] {
+                let lim = Limits {
+                    max_threads: threads,
+                    ..Limits::default()
+                };
+                let (got, rec, _) = encode_debug(&img, &opts, &lim, &cancel, &hooks).unwrap();
+                assert!(got == want && rec == recon, "{what}: {threads} threads");
+            }
+        }
+    }
+    assert!(bits.iter().any(|&b| b > 0), "{bits:?}");
+}
+
 /// The squared error against the source after the filters is at most that with the filters
 /// off (`DebugHooks::no_filters`) on every image (level 0 and strength 0 are candidates, and
 /// pass 1 is the same), and 5% below it on the sum, so the filters run and the search keeps what
@@ -852,8 +895,9 @@ fn cancel_returns_cancelled() {
 
 /// The ledger holds for every `max_alloc` and `max_threads`: each encode of a 2048x1536 image
 /// either succeeds with `ledger_peak <= max_alloc` or fails with `AllocLimit`; 8 MiB fails
-/// (one frame of samples is 9 MiB), 128 MiB succeeds, and no more threads run than allowed.
-/// `Speed::Fast`, to keep the test time down.
+/// (one frame of samples is 9 MiB), 128 MiB succeeds, and no more tile encodes run at once than
+/// threads are allowed (the filter stages and pass 2 run on the same team, which
+/// `parallel::with_team` holds to `max_threads`). `Speed::Fast`, to keep the test time down.
 #[test]
 fn encode_alloc_peak() {
     let (w, h) = (2048, 1536);

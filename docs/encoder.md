@@ -182,7 +182,9 @@ catch it.
 - **Tiles from size only.** The tile layout depends on the frame size, never on `max_threads`.
   Uniform spacing; start at the spec minimums `minLog2TileCols` (MAX_TILE_WIDTH 4096) and
   `minLog2Tiles` (MAX_TILE_AREA); then add rows before columns until a tile is at most about
-  1 MP; never above the level's MaxTiles and MaxTileCols (Annex A). Threads take whole tiles.
+  1 MP; never above the level's MaxTiles and MaxTileCols (Annex A). Threads take whole tiles;
+  the filter search and the in-loop filters take the decoder's row bands and column strips
+  (docs/inter-encoder.md step T).
 - **Tools in v1:** 64x64 superblocks; all partitions down to 8x8 (4x4 at the slowest speed); DC,
   V, H, the 6 directional modes with angle deltas, SMOOTH (3), PAETH; CFL; transform sizes from
   the block size down by RD (depth up to 2; above `Fast`, except for a one-plane image, the
