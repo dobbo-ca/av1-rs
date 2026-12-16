@@ -1027,7 +1027,10 @@ mod tests {
             };
             let what = format!("{w}x{h} {layout:?}");
             let (mut fs, fh, seq) = setup();
-            assert!(cdef_on(&fs, &fs.curr_frame, &seq, &fh, &fs.curr_frame), "{what}");
+            assert!(
+                cdef_on(&fs, &fs.curr_frame, &seq, &fh, &fs.curr_frame),
+                "{what}"
+            );
             let before = samples(&fs.curr_frame);
             loop_filter_frame(&mut fs, &seq, &fh, &cancel).unwrap();
             let want = samples(&cdef_alloc(&fs, &seq, &fh, &cancel).unwrap());

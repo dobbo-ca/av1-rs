@@ -767,7 +767,7 @@ pub(crate) fn encode_frame_in(
         let fh = fh2
             .get()
             .ok_or(Error::Invalid("pass 2 without its header"))?;
-        let src =sub_image(img, tfs.mi_col0 * MI_SIZE, tfs.mi_row0 * MI_SIZE)?;
+        let src = sub_image(img, tfs.mi_col0 * MI_SIZE, tfs.mi_row0 * MI_SIZE)?;
         let steps = lock(&outs)
             .get_mut(t)
             .and_then(Option::as_mut)
