@@ -1331,6 +1331,8 @@ they cost about 50 MB per reference (about 200 MB at four), for about 1.1 times.
 recorded option.
 
 As built (step 6), where it differs from the above or adds to it (the numbers go in the PR):
+- `REFS` and `ref_margin` were removed in step 6b, whose `NEWREFS` bounds the sub-pixel search
+  too; `video_refs_rule` became `video_newrefs_rule`. The items below record step 6 as built.
 - The slot plan of 4.1 was in place before this step (`slot_plan`, `GOLDEN_INTERVAL`
   16, `HELD_FRAMES` 4); this step adds its tests and the search over the four references.
 - `inter::distinct_refs`: of LAST, LAST2, LAST3 and GOLDEN, a reference whose slot holds the
@@ -1429,6 +1431,81 @@ As built (T1):
   at 1 to 4 threads, pass 2 run at least once); `threads_same_bytes`,
   `video_threads_same_units` and the pinned hashes unchanged.
 - No unsafe code.
+
+**Step 6b. Candidate-level reference pruning.**
+Added after step 6. The entries follow the order of work: step 6, step T (T1 merged before this
+step), this step, then T2 of step T, then step 7. Reason (step 6 PR, the bench clip, 1920x1080
+10-bit): four references made the encoder about 2.9 times slower than one. `REFS` halved the
+sub-pixel searches but saved only about 10% of the time, so the cost is in the residual trials
+of the candidates (`MAX_CANDS` grew from 6 to 24) and in the integer search, run four times.
+Scope:
+- The rule `NEWREFS` (128, gated). Per block the integer search runs for every distinct
+  reference, as in step 6. The references are ranked by their best integer cost (SAD plus MV
+  rate), ties to the earlier reference (LAST, LAST2, LAST3, GOLDEN), and only the first
+  `new_refs` keep their `NEWMV` candidate and its sub-pixel search. `GLOBALMV`, `NEARESTMV`
+  and `NEARMV` at each `RefMvIdx` stay for every reference. A reference that loses the ranking
+  gets no sub-pixel search, no `NEWMV` candidate and so no trial of its searched vector.
+- `new_refs` is a new field of `Prune`, in place of `ref_margin`. The rule passed its gate
+  at `new_refs` 3, so `Prune::DEFAULT` is rules 153 (`INTRA`, `CHROMA`, `REUSE` and
+  `NEWREFS`) with `intra_margin` 8 and `new_refs` 3, the spec `153-8-3`. `Prune::ALL` is 153.
+  A spec is `default`, `<rules>`, `<rules>-<intra_margin>` or
+  `<rules>-<intra_margin>-<new_refs>`; `prune_spec` takes `new_refs` 1 to 4 only. A spec of
+  rules alone takes the bounds of `Prune::DEFAULT`; with bit 128 clear `new_refs` is not read,
+  so `25` (and `25-8`) is still `NEWREFS` off.
+- `REFS` is deleted: `NEWREFS` bounds the sub-pixel search too (at most `new_refs` per block),
+  so a second rule on it is not needed. Bit 64 is free and `prune_spec` refuses it, as bits 2,
+  4 and 32. `DebugHooks::subpel_counts` stays and now shows the effect of `NEWREFS`; the
+  ablation table of `bench.sh` names rule 128 `newrefs`.
+Gate, as for `REFS` in step 6: `new_refs` is tuned on the clips of even index, each motion
+set (pan, zoom, noise, cut, slide) within 0.5 of `NEWREFS` off at the minimum and the 1st
+percentile, then checked once on the clips of odd index within 1.0, bytes within +1%. From
+this step on, the bytes of the video bench clip (6.2, 1920x1080 10-bit, the enc-bench
+ablation) are part of the gate of every gated rule too: within +1% of the rule off. The
+quality clips are 640x360 and 1280x720, and the default copy is 1080p, so a rule that passes
+them can still cost more at 1080p (`new_refs` 2: +0.18% to +0.25% on the even clips, +2.60%
+on the bench clip). The
+PR shows the ablation (`NEWREFS` off and on at each value tried, with the counts) on the four
+reference cells (the reference CPUs of 6.2 at 1 and 4 threads). The quality is also reported
+against step 5c (main 903a071, one reference): a total drop past 1.0 at the minimum or the 1st
+percentile stops the merge.
+Files: `src/enc/{api,inter}.rs`, `src/fuzzing.rs`, `examples/encbench.rs`,
+`tests/parity/bench.sh`, `tests/encode.rs`, `docs/{benchmarks,parity}.md`.
+Gate result (spec `153-8-3` against `25`, `NEWREFS` off): every motion set of the even clips
+within 0.5 (the worst, 10-bit zoom, -0.28 at the minimum), the odd clips within 1.0 (the
+worst, 8-bit zoom, -0.17 at the 1st percentile), bytes +0.06% to +0.14% on the quality clips
+and +0.26% on the bench clip; time -7.6% to -8.1% on the four reference cells.
+Tests:
+- `prune_spec_parses`: accepts `128`, `1-4-1` and `153-8-4`; refuses 64, `89`, `89-8-24`,
+  `1-4-48`, `153-8-0`, `153-8-5` and the overflow `128-8-65536`.
+- `video_newrefs_rule` (was `video_refs_rule`), at a fixed partition so that every variant
+  searches the same blocks: the counts of step 6 over 2 and 3 frames; over 8 frames, where
+  frame `t` searches the first `min( t, 4 )` references, `NEWREFS` at `new_refs` `k` gives a
+  total count equal to the counts of the first `k` references with the rule off (one search
+  per block at 1), each stream round trips, and at 4 the units and counts are those of the
+  rule off. At the partition search of `Default`, `new_refs` 4 gives the units of the rule off.
+- `video_prune_gated_rules` over `INTRA` and `NEWREFS` (at `new_refs` 1).
+- `video_prune_exact_rules` at `new_refs` 1, so that `CHROMA` and `REUSE` stay exact while
+  `NEWREFS` drops `NEWMV` candidates.
+Must pass: the gate above; `video_same_bytes_every_cpu` and every pinned hash unchanged; the
+ablation table in the PR.
+Exactness: with `NEWREFS` off, `new_vectors` takes `keep` = 4 and at most 3 references rank
+before any reference, so every reference keeps its sub-pixel search and `NEWMV` in the order of
+step 6, and the bytes do not change. With `new_refs` 4 or more the same holds with the rule on.
+
+As built (6b), where it differs from the above or adds to it (the numbers go in the PR):
+- `Prune::DEFAULT` is `153-8-3`, so the public encoder (`Default`, `Quick` and `Fast`; `Slow`
+  takes no rule) and the video tests at the default hooks run `NEWREFS` at `new_refs` 3.
+  `Prune::OFF` is rules 0 with the bounds of `Prune::DEFAULT`, which no rule reads.
+- At `new_refs` 3 a block with at most 3 distinct references keeps every `NEWMV` (at most 2
+  rank before any one), so frames 1 to 3 after a key frame (1 to 3 references, step 6) code
+  the bytes of the rule off; from frame 4 (four references) on the bytes can change, also in a
+  frame of three after a golden frame (GOLDEN is then LAST), whose references differ.
+- No pinned hash changes: `same_bytes_every_cpu` codes still images (no inter frame) and
+  `video_same_bytes_every_cpu` codes at `Prune::OFF`; the pins of `enc-quality.sh`
+  (`VHASH8`, `VHASH10`) hash the source frames, not the stream.
+- Tests: `prune_spec_parses` checks `153` and `153-8-3` against `Prune::DEFAULT` and `25`
+  against rules 25 with the default bounds; `video_newrefs_rule` builds its rule off as
+  `Prune::DEFAULT` without bit 128.
 
 **Step 7. Average compound and skip mode.**
 Scope: `reference_select` 1, `skip_mode_present` when allowed; compound candidates and skip mode

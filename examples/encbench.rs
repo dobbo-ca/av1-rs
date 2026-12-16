@@ -37,19 +37,21 @@
 //!
 //! `video` with prune specs (feature `fuzzing` too; the ablation of docs/inter-encoder.md step
 //! 5b): each spec is `default`, `<rules>`, `<rules>-<intra_margin>` or
-//! `<rules>-<intra_margin>-<ref_margin>` (`av1::fuzzing::prune_spec`), the pruning rules of one
-//! variant (`DebugHooks::prune`); the prefix `scalar:` also puts the variant's inter frames on
-//! the scalar motion compensation and SATD (`DebugHooks::scalar_inter`; step 5c, the same bytes
-//! as the spec without it). Every variant has its own `VideoEncoder` with the options above;
-//! each frame is read once and coded by every variant in argument order, so all variants run in
-//! one process on one runner. The time is that of each `encode_video_debug` call (which also
-//! copies out the reconstruction). It prints `vframe <spec> <t> <key|inter> <seconds> <bytes>`
-//! per frame and variant, then per variant in argument order `variant <spec> <frames>
-//! <seconds> <key frames> <seconds per key frame> <inter frames> <seconds per inter frame>
-//! <bytes> <minutes per minute> <hash> <last> <last2> <last3> <golden>` (the hash as above, so
-//! that variants and SIMD tiers compare across jobs; the last four the sub-pixel motion
-//! searches per reference, LAST, LAST2, LAST3 and GOLDEN, of `DebugHooks::subpel_counts`); no
-//! one-tile encode. A bad spec, or a build without `fuzzing`, is an error (exit status 1).
+//! `<rules>-<intra_margin>-<new_refs>` (`av1::fuzzing::prune_spec`; `default` is
+//! `Prune::DEFAULT`, `153-8-3`, whose bounds a spec of rules alone takes, so `25` is `NEWREFS`
+//! off), the pruning rules of one variant (`DebugHooks::prune`); the prefix `scalar:` also puts
+//! the variant's inter frames on the scalar motion compensation and SATD
+//! (`DebugHooks::scalar_inter`; step 5c, the same bytes as the spec without it). Every variant
+//! has its own `VideoEncoder` with the options above; each frame is read once and coded by
+//! every variant in argument order, so all variants run in one process on one runner. The time
+//! is that of each `encode_video_debug` call (which also copies out the reconstruction). It prints
+//! `vframe <spec> <t> <key|inter> <seconds> <bytes>` per frame and variant, then per variant
+//! in argument order `variant <spec> <frames> <seconds> <key frames> <seconds per key frame>
+//! <inter frames> <seconds per inter frame> <bytes> <minutes per minute> <hash> <last> <last2>
+//! <last3> <golden>` (the hash as above, so that variants and SIMD tiers compare across jobs;
+//! the last four the sub-pixel motion searches per reference, LAST, LAST2, LAST3 and GOLDEN, of
+//! `DebugHooks::subpel_counts`); no one-tile encode. A bad spec, or a build without `fuzzing`,
+//! is an error (exit status 1).
 
 use av1::{ColorInfo, EncodeOptions, Image, Layout, Limits, Speed, encode};
 use std::path::Path;

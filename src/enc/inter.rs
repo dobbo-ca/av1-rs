@@ -11,9 +11,9 @@
 //! per candidate): `GLOBALMV`, `NEARESTMV`, `NEARMV` and `NEWMV` on each of `LAST_FRAME`,
 //! `LAST2_FRAME`, `LAST3_FRAME` and `GOLDEN_FRAME` ([`SEARCHED`]), each with and without
 //! residual, the `NEWMV` vectors from the motion search of `crate::enc::motion`
-//! ([`new_vectors`]), and the skip exit of 4.6 ([`skip_settled`]). The CDFs are frozen while a
-//! superblock is searched, so the writers without `write` and [`MvCost`] are its mode and
-//! vector cost tables.
+//! ([`new_vectors`], fewer with `Prune::NEWREFS`), and the skip exit of 4.6 ([`skip_settled`]).
+//! The CDFs are frozen while a superblock is searched, so the writers without `write` and
+//! [`MvCost`] are its mode and vector cost tables.
 
 use super::Speed;
 use super::api::Prune;
@@ -552,10 +552,10 @@ fn distinct_refs(te: &TileEncoder<'_>) -> ([usize; SEARCHED.len()], usize) {
 /// `stacks`), docs/inter-encoder.md 4.5: first the integer search of every reference
 /// ([`motion::search_int`], from [`seeds`], the MV rate to the predictor of `RefMvIdx` 0), then
 /// the sub-pixel search ([`motion::search_sub`]) of each, counted in
-/// `TileEncoder::subpel_counts`. With `Prune::REFS` the sub-pixel search runs only for a
-/// reference whose integer cost `c` has `16 * c <= (16 + ref_margin) * best`, `best` the least
-/// integer cost of the block; the others keep their whole-sample vector. `None` for a reference
-/// where no seed is in range (or without its luma or the scratch).
+/// `TileEncoder::subpel_counts`. With `Prune::NEWREFS` (docs/inter-encoder.md step 6b) only the
+/// `new_refs` references of least integer cost (SAD plus MV rate; ties to the earlier one in
+/// `refs`) get the sub-pixel search and a vector; the others get `None`, so no `NEWMV`. `None`
+/// for a reference where no seed is in range (or without its luma or the scratch).
 fn new_vectors(
     te: &mut TileEncoder<'_>,
     refs: &[usize],
@@ -568,20 +568,25 @@ fn new_vectors(
         let from = list.get(..n).unwrap_or_default();
         *int = with_search(te, r, pred, |s, _, _| motion::search_int(s, from));
     }
-    let best = ints.iter().flatten().map(|&(_, c)| c).min();
-    let margin = 16 + u128::from(te.prune.ref_margin);
-    let prune = te.rule(Prune::REFS);
-    let near = |c: u64| {
-        let bound = best.map_or(u128::MAX, |b| u128::from(b) * margin);
-        u128::from(c) * 16 <= bound
+    // Without the rule every reference ranks below `keep` (at most 3 others rank before it).
+    let keep = if te.rule(Prune::NEWREFS) {
+        usize::from(te.prune.new_refs)
+    } else {
+        SEARCHED.len()
     };
     let mut out = [None; SEARCHED.len()];
-    for (((new, int), &r), st) in out.iter_mut().zip(&ints).zip(refs).zip(stacks) {
-        let Some((v, c)) = *int else {
+    for (k, ((new, &r), st)) in out.iter_mut().zip(refs).zip(stacks).enumerate() {
+        let Some((v, c)) = ints.get(k).copied().flatten() else {
             continue;
         };
-        if prune && !near(c) {
-            *new = narrow_mv(v).ok();
+        // The references that rank before this one: a lower cost, or the same and earlier.
+        let mut before = 0;
+        for (j, o) in ints.iter().enumerate() {
+            if o.is_some_and(|(_, d)| d < c || (d == c && j < k)) {
+                before += 1;
+            }
+        }
+        if before >= keep {
             continue;
         }
         let pred = pred_mv(st, NEWMV, 0);
@@ -635,21 +640,21 @@ pub(crate) struct InterBest {
 /// candidate: for each reference of [`distinct_refs`] in the order of [`SEARCHED`], the
 /// candidates in the fixed order `GLOBALMV`, `NEARESTMV`, `NEARMV` at each `RefMvIdx` of
 /// [`ref_mv_idxs`], then `NEWMV` with the reference's vector of [`new_vectors`] (none when its
-/// search finds none) at the `RefMvIdx` whose mode info costs least, ties to the lower; each
-/// with `skip` (the squared error of the prediction) and with the residual (the largest
-/// transform, `DCT_DCT`, `txfm_split` 0), the residual not tried for a candidate whose skip is
-/// settled ([`skip_settled`]). The rates are those of the writers from the CDFs of the
-/// superblock (`skip`, `is_inter` 1, the mode info with the reference bits, `txfm_split`, the
-/// coefficients). Candidates with the same reference and vector share one prediction and one
-/// residual trial. The least `D + lambda * R` wins, ties to the earlier candidate and to
-/// `skip`. Each trial stores the block's `YModes`, `RefFrames`, `Mvs` and `InterpFilters` and
-/// its prediction, and runs its passes as trials, which put the contexts and `BlockDecoded`
-/// back; those arrays, `LoopfilterTxSizes` and the samples of the block are left changed.
-/// Returns the winner; `None` without `LAST_FRAME` or a candidate the syntax codes.
+/// search finds none or `Prune::NEWREFS` drops it) at the `RefMvIdx` whose mode info costs
+/// least, ties to the lower; each with `skip` (the squared error of the prediction) and with
+/// the residual (the largest transform, `DCT_DCT`, `txfm_split` 0), the residual not tried for
+/// a candidate whose skip is settled ([`skip_settled`]). The rates are those of the writers
+/// from the CDFs of the superblock (`skip`, `is_inter` 1, the mode info with the reference bits,
+/// `txfm_split`, the coefficients). Candidates with the same reference and vector share one
+/// prediction and one residual trial. The least `D + lambda * R` wins, ties to the earlier
+/// candidate and to `skip`. Each trial stores the block's `YModes`, `RefFrames`, `Mvs` and
+/// `InterpFilters` and its prediction, and runs its passes as trials, which put the contexts and
+/// `BlockDecoded` back; those arrays, `LoopfilterTxSizes` and the samples of the block are left
+/// changed. Returns the winner; `None` without `LAST_FRAME` or a candidate the syntax codes.
 ///
-/// The rules of docs/inter-encoder.md steps 5b and 6 that are on in `te.prune`: `INTRA` scores
+/// The rules of docs/inter-encoder.md steps 5b and 6b that are on in `te.prune`: `INTRA` scores
 /// the winner ([`InterBest::score`]); `REUSE` keeps the prediction of each trial in a slot
-/// ([`InterBest::slot`]); `REFS` limits the sub-pixel searches ([`new_vectors`]).
+/// ([`InterBest::slot`]); `NEWREFS` limits `NEWMV` and the sub-pixel searches ([`new_vectors`]).
 ///
 /// # Errors
 /// `AllocLimit` / `OutOfMemory`, `Invalid` from the prediction or the transform block path.
