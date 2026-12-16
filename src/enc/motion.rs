@@ -1,9 +1,9 @@
-//! The motion search of docs/inter-encoder.md 4.5, on luma against `LAST_FRAME`: the per-frame
-//! pre-pass on planes reduced to a quarter each way ([`reduce4`], [`prepass`]) and the per-block
-//! search ([`search_block`]): the best seed, a window and a small diamond of whole samples by
-//! SAD plus the MV rate, then half and quarter samples by the SATD of the decoder's prediction
-//! (`mc::block_inter_prediction`, on the tier of `Search::simd` through `simd::mc::prep`) plus
-//! the MV rate.
+//! The motion search of docs/inter-encoder.md 4.5, on luma: the per-frame pre-pass against
+//! `LAST_FRAME` on planes reduced to a quarter each way ([`reduce4`], [`prepass`]) and the
+//! per-block search against one reference: the best seed, a window and a small diamond of whole
+//! samples by SAD plus the MV rate ([`search_int`]), then half and quarter samples by the SATD
+//! of the decoder's prediction (`mc::block_inter_prediction`, on the tier of `Search::simd`
+//! through `simd::mc::prep`) plus the MV rate ([`search_sub`]).
 //!
 //! Integer arithmetic in a fixed order with fixed tie breaks (the lower score, then the earlier
 //! candidate). The SAD is scalar, and the prediction and the SATD of every SIMD tier equal the
@@ -277,18 +277,19 @@ pub(crate) fn prepass(src4: Luma<'_>, last4: Luma<'_>, out: &mut [[i16; 2]], sb_
     }
 }
 
-/// The per-block search of docs/inter-encoder.md 4.5 steps 2 to 4 for one block against LAST's
-/// luma ([`search_block`]).
+/// The per-block search of docs/inter-encoder.md 4.5 steps 2 to 4 for one block against one
+/// reference's luma ([`search_int`], [`search_sub`]).
 pub(crate) struct Search<'a> {
     /// The source luma (a tile's image is fine) and the block's top-left in it.
     pub src: Luma<'a>,
     pub at: (usize, usize),
-    /// The block's top-left in the frame (LAST's coordinates) and its size in luma samples.
+    /// The block's top-left in the frame (the reference's coordinates) and its size in luma
+    /// samples.
     pub pos: (usize, usize),
     pub size: (usize, usize),
-    /// LAST's luma: its `w` x `h` is the frame size (the encoder never scales a reference), so
-    /// it is both `ref_size` and `frame_size` of `mc::scale_mv`.
-    pub last: Luma<'a>,
+    /// The reference's luma: its `w` x `h` is the frame size (the encoder never scales a
+    /// reference), so it is both `ref_size` and `frame_size` of `mc::scale_mv`.
+    pub reference: Luma<'a>,
     /// `interpolation_filter` of the frame header (both directions).
     pub filter: u8,
     pub bit_depth: u8,
@@ -306,16 +307,26 @@ impl Search<'_> {
     /// The MV rate of `v` (1/8 samples) against `pred` in `cost`; `None` when `v` is out of
     /// range: a component beyond the spec's range, a difference [`MvCost::cost`] refuses (an odd
     /// one without `allow_high_precision_mv`, a fraction with `force_integer_mv`), or the
-    /// reference block reaching more than [`REF_MARGIN`] outside LAST.
+    /// reference block reaching more than [`REF_MARGIN`] outside the reference.
     fn rate(&self, v: [i32; 2]) -> Option<u32> {
         if narrow_mv(v).is_err() {
             return None;
         }
         let (x, y) = (v[1] >> 3, v[0] >> 3);
         let (x1, y1) = ((v[1] + 7) >> 3, (v[0] + 7) >> 3);
-        if !inside(self.pos.0, (x, x1), self.size.0, self.last.w, REF_MARGIN)
-            || !inside(self.pos.1, (y, y1), self.size.1, self.last.h, REF_MARGIN)
-        {
+        if !inside(
+            self.pos.0,
+            (x, x1),
+            self.size.0,
+            self.reference.w,
+            REF_MARGIN,
+        ) || !inside(
+            self.pos.1,
+            (y, y1),
+            self.size.1,
+            self.reference.h,
+            REF_MARGIN,
+        ) {
             return None;
         }
         let diff = [
@@ -327,18 +338,19 @@ impl Search<'_> {
 }
 
 /// The SATD of the source block of `s` against its prediction with the vector `v` (7.11.3.3
-/// and 7.11.3.4 as the decoder runs them on LAST, then `Clip1`); samples outside the source
-/// image count 0. `pred` is `w * h` long, `tmp` the scratch of `mc::block_inter_prediction`.
+/// and 7.11.3.4 as the decoder runs them on the reference, then `Clip1`); samples outside the
+/// source image count 0. `pred` is `w * h` long, `tmp` the scratch of
+/// `mc::block_inter_prediction`.
 fn pred_satd(s: &Search<'_>, v: [i32; 2], pred: &mut [i32], tmp: &mut [i32]) -> Option<u64> {
     let (w, h) = s.size;
     let mv = narrow_mv(v).ok()?;
-    let rw = u32::try_from(s.last.w).ok()?;
-    let size = (rw, u32::try_from(s.last.h).ok()?);
+    let rw = u32::try_from(s.reference.w).ok()?;
+    let size = (rw, u32::try_from(s.reference.h).ok()?);
     let r = RefPlane {
-        px: s.last.px,
-        stride: s.last.stride,
-        last_x: s.last.w.checked_sub(1)?,
-        last_y: s.last.h.checked_sub(1)?,
+        px: s.reference.px,
+        stride: s.reference.stride,
+        last_x: s.reference.w.checked_sub(1)?,
+        last_y: s.reference.h.checked_sub(1)?,
     };
     let pos = mc::scale_mv::<true>(s.pos, mv, (0, 0), size, size);
     let round = mc::rounding(u32::from(s.bit_depth), false);
@@ -355,27 +367,18 @@ fn pred_satd(s: &Search<'_>, v: [i32; 2], pred: &mut [i32], tmp: &mut [i32]) -> 
     Some(satd(s.simd, pred, w, h, s.bit_depth))
 }
 
-/// The `NEWMV` vector of docs/inter-encoder.md 4.5 steps 2 to 4 for the block of `s`, in 1/8
-/// samples, from `seeds` (1/8 samples, in the order stack, zero, pre-pass):
+/// Steps 2 and 3 of docs/inter-encoder.md 4.5 for the block of `s`: the best whole-sample
+/// vector, in 1/8 samples, and its score, from `seeds` (1/8 samples, in the order stack, zero,
+/// pre-pass):
 /// - the seeds rounded to whole samples (ties up), each scored by `satd_cost( 8 * SAD, rate,
 ///   lambda )` with the rate of [`Search::rate`]; the cheapest, ties to the earlier;
 /// - every whole sample within [`WINDOW`] of it ([`window`]), then from the best of those the
 ///   small diamond of whole samples within a radius by speed (`Slow` 32, `Default` 16, `Quick`
-///   8, `Fast` 4 samples of the best seed), until the centre wins;
-/// - without `integer`, the 8 neighbours at half a sample, then (not at `Fast`) at a quarter,
-///   in raster order around the best, each scored by `satd_cost( SATD, rate, lambda )` of the
-///   decoder's prediction ([`pred_satd`]); a neighbour replaces the best only when strictly
-///   cheaper.
+///   8, `Fast` 4 samples of the best seed), until the centre wins.
 ///
-/// `pred` and `tmp` are the scratch of `mc::block_inter_prediction` (at least `w * h` and
-/// `( h + 7 ) * w` long; shorter ones end the search at whole samples). `None` when no seed is
-/// in range or the block is empty.
-pub(crate) fn search_block(
-    s: &Search<'_>,
-    seeds: &[[i32; 2]],
-    pred: &mut [i32],
-    tmp: &mut [i32],
-) -> Option<[i16; 2]> {
+/// The score is exact (a SAD is cut short only once it cannot win). `None` when no seed is in
+/// range or the block is empty.
+pub(crate) fn search_int(s: &Search<'_>, seeds: &[[i32; 2]]) -> Option<([i32; 2], u64)> {
     let (w, h) = s.size;
     if w == 0 || h == 0 {
         return None;
@@ -390,7 +393,7 @@ pub(crate) fn search_block(
         // The largest SAD whose score is below `best`.
         let limit = (best - base - 1) >> SAD_SHIFT;
         let p = (x + (v[1] >> 3) as isize, y + (v[0] >> 3) as isize);
-        let sum = sad(s.src, s.at, s.last, p, s.size, limit);
+        let sum = sad(s.src, s.at, s.reference, p, s.size, limit);
         Some(satd_cost(sum.saturating_mul(8), rate, s.lambda))
     };
     let round: fn([i32; 2]) -> [i32; 2] = |v| v.map(|c| c.saturating_add(4) & !7);
@@ -402,20 +405,43 @@ pub(crate) fn search_block(
         Speed::Fast => 4,
     };
     let from = window(start, WINDOW.min(radius), &mut sad_score);
-    let int = diamond(from, 8, (start.0, radius * 8), &mut sad_score).0;
-    let n = w.checked_mul(h)?;
-    let need = h.checked_add(7)?.checked_mul(w)?;
-    let sub = !s.integer && w <= MAX_SB_SIZE && h <= MAX_SB_SIZE && tmp.len() >= need;
+    Some(diamond(from, 8, (start.0, radius * 8), &mut sad_score))
+}
+
+/// Step 4 of docs/inter-encoder.md 4.5 for the block of `s` from the whole-sample vector `int`
+/// of [`search_int`]: without `integer`, the 8 neighbours at half a sample, then (not at
+/// `Fast`) at a quarter, in raster order around the best, each scored by `satd_cost( SATD,
+/// rate, lambda )` of the decoder's prediction ([`pred_satd`]); a neighbour replaces the best
+/// only when strictly cheaper. Returns the vector and whether this sub-pixel search ran (not
+/// with `integer`, a block over 64 samples, short scratch or `int` out of range, which keep
+/// `int`).
+///
+/// `pred` and `tmp` are the scratch of `mc::block_inter_prediction` (at least `w * h` and
+/// `( h + 7 ) * w` long). `None` for an `int` the decoder refuses.
+pub(crate) fn search_sub(
+    s: &Search<'_>,
+    int: [i32; 2],
+    pred: &mut [i32],
+    tmp: &mut [i32],
+) -> Option<([i16; 2], bool)> {
+    let whole = narrow_mv(int).ok().map(|v| (v, false));
+    let (w, h) = s.size;
+    let Some(n) = w.checked_mul(h) else {
+        return whole;
+    };
+    let need = h.checked_add(7).and_then(|r| r.checked_mul(w));
+    let room = need.is_some_and(|k| tmp.len() >= k);
+    let sub = !s.integer && w <= MAX_SB_SIZE && h <= MAX_SB_SIZE && room;
     let pred = match pred.get_mut(..n) {
         Some(p) if sub => p,
-        _ => return narrow_mv(int).ok(),
+        _ => return whole,
     };
     let mut satd_score = |v: [i32; 2]| -> Option<u64> {
         let rate = s.rate(v)?;
         Some(satd_cost(pred_satd(s, v, pred, tmp)?, rate, s.lambda))
     };
     let Some(c) = satd_score(int) else {
-        return narrow_mv(int).ok();
+        return whole;
     };
     let mut best = (int, c);
     let halves = if s.speed == Speed::Fast { 1 } else { 2 };
@@ -434,7 +460,20 @@ pub(crate) fn search_block(
             }
         }
     }
-    narrow_mv(best.0).ok()
+    narrow_mv(best.0).ok().map(|v| (v, true))
+}
+
+/// The `NEWMV` vector of docs/inter-encoder.md 4.5 steps 2 to 4 for the block of `s`:
+/// [`search_int`] from `seeds`, then [`search_sub`].
+#[cfg(test)]
+pub(crate) fn search_block(
+    s: &Search<'_>,
+    seeds: &[[i32; 2]],
+    pred: &mut [i32],
+    tmp: &mut [i32],
+) -> Option<[i16; 2]> {
+    let (int, _) = search_int(s, seeds)?;
+    search_sub(s, int, pred, tmp).map(|(v, _)| v)
 }
 
 #[cfg(test)]
@@ -617,22 +656,21 @@ mod tests {
             }
         }
 
-        /// `search_block` of the `size` block at `at` from `seeds`, with the predictor 0 and
-        /// the lambda of qindex 1.
-        fn find(
+        /// The search state of the `size` block at `at`, with the predictor 0 and the lambda
+        /// of qindex 1.
+        fn search(
             &self,
             at: (usize, usize),
             size: (usize, usize),
             speed: Speed,
             simd: Simd,
-            seeds: &[[i32; 2]],
-        ) -> Option<[i16; 2]> {
-            let s = Search {
+        ) -> Search<'_> {
+            Search {
                 src: luma(&self.src, self.w, self.h),
                 at,
                 pos: at,
                 size,
-                last: luma(&self.last, self.w, self.h),
+                reference: luma(&self.last, self.w, self.h),
                 filter: EIGHTTAP,
                 bit_depth: self.bd,
                 cost: &self.cost,
@@ -641,7 +679,19 @@ mod tests {
                 speed,
                 integer: false,
                 simd,
-            };
+            }
+        }
+
+        /// `search_block` of the `size` block at `at` from `seeds` (`Case::search`).
+        fn find(
+            &self,
+            at: (usize, usize),
+            size: (usize, usize),
+            speed: Speed,
+            simd: Simd,
+            seeds: &[[i32; 2]],
+        ) -> Option<[i16; 2]> {
+            let s = self.search(at, size, speed, simd);
             let (mut pred, mut tmp) = (vec![0; PRED_LEN], vec![0; INTERMEDIATE_LEN]);
             search_block(&s, seeds, &mut pred, &mut tmp)
         }
@@ -756,5 +806,27 @@ mod tests {
                 assert!(((col + 7) >> 3) + 16 <= 128 + 128, "{v:?}");
             }
         }
+    }
+
+    /// `search_sub` says that it ran (what `DebugHooks::subpel_counts` counts, once per call)
+    /// only when it searched half and quarter samples: not with `integer` or with a scratch too
+    /// short, which keep the whole-sample vector of `search_int`.
+    #[test]
+    fn search_sub_says_when_it_ran() {
+        let (w, h) = (64, 64);
+        let last = plane(w, h, |x, y| value_noise(x, y, 8));
+        let src = predicted(&last, (w, h), [4, -6], 8);
+        let case = Case::new(src, last, (w, h), 8);
+        let s = case.search((16, 16), (16, 16), Speed::Default, Simd::scalar());
+        let (int, _) = search_int(&s, &[[0; 2]]).unwrap();
+        let whole = narrow_mv(int).unwrap();
+        let (mut pred, mut tmp) = (vec![0; PRED_LEN], vec![0; INTERMEDIATE_LEN]);
+        let (_, ran) = search_sub(&s, int, &mut pred, &mut tmp).unwrap();
+        assert!(ran);
+        let short = search_sub(&s, int, &mut pred, &mut tmp[..10]);
+        assert_eq!(short, Some((whole, false)));
+        let integer = Search { integer: true, ..s };
+        let got = search_sub(&integer, int, &mut pred, &mut tmp);
+        assert_eq!(got, Some((whole, false)));
     }
 }

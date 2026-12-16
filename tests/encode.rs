@@ -953,9 +953,9 @@ fn same_bytes_every_cpu() {
     assert_eq!(got, WANT, "hashes: [{}]", hex.join(", "));
 }
 
-/// `prune_spec`: `default`, a mask alone, a mask with its bound, the prefix `scalar:`, and what
-/// it refuses (bits 2, 4 and 32, which no rule has, any spec of three fields and an unknown
-/// prefix, among them).
+/// `prune_spec`: `default`, a mask alone, a mask with one or both bounds, the prefix `scalar:`,
+/// and what it refuses (bits 2, 4 and 32, which no rule has, a spec of four fields, an
+/// overflow and an unknown prefix, among them).
 #[test]
 fn prune_spec_parses() {
     let parse = |s: &str| prune_spec(s).map(|h| (h.prune, h.scalar_inter));
@@ -967,14 +967,33 @@ fn prune_spec_parses() {
     let p = Prune {
         rules: Prune::INTRA,
         intra_margin: 4,
+        ..Prune::DEFAULT
     };
     assert_eq!(parse("1-4"), Some((Some(p), false)));
+    let p = Prune {
+        ref_margin: 48,
+        ..p
+    };
+    assert_eq!(parse("1-4-48"), Some((Some(p), false)));
+    let refs = Prune {
+        rules: Prune::REFS,
+        ..Prune::DEFAULT
+    };
+    assert_eq!(parse("64"), Some((Some(refs), false)));
+    let all = Prune {
+        rules: Prune::ALL,
+        intra_margin: 8,
+        ref_margin: 24,
+    };
+    assert_eq!(parse("89-8-24"), Some((Some(all), false)));
+    assert_eq!(parse("scalar:89-8-24"), Some((Some(all), true)));
     for bad in [
-        "", "2", "4", "31", "32", "57", "64", "1-4-48", "25-8-8", "1-", "x", "x:25", "1-65536",
-        "-1", "4-0", "scalar:", "scalar:2", "scalar25", "Scalar:1",
+        "", "2", "4", "31", "32", "57", "128", "57-8-8", "27-8-2", "1-4-48-2", "1-4-", "1-", "x",
+        "x:25", "1-65536", "-1", "4-0", "scalar:", "scalar:2", "scalar25", "Scalar:1",
     ] {
         assert_eq!(parse(bad), None, "{bad}");
     }
+    assert_eq!(parse("64-8-65536"), None);
 }
 
 /// With `video`, every frame of a stream gets the same sequence header OBU and `av1C`, at the
@@ -1058,6 +1077,7 @@ mod video {
     use super::*;
     use av1::fuzzing::encode_video_debug;
     use av1::{Unit, VideoEncoder, VideoFormat, VideoFrame, VideoOptions};
+    use std::sync::atomic::AtomicU64;
 
     /// The units of the frames `planes_at(t)`, `t` in `0..n`, of `w` x `h` at `speed` with
     /// `key_interval` and `hooks`, frame `t` under `limits[t % limits.len()]`, each with the
@@ -1509,18 +1529,31 @@ mod video {
         assert_eq!(at(Some(Prune::OFF)), none, "no rule");
     }
 
-    /// The measured rule (`INTRA` of step 5b) alone at its most pruning bound (`intra_margin`
-    /// 0) round trips on every moving content (K P P at `Default`, 128x96 4:2:0 8-bit).
+    /// Each measured rule alone at its most pruning bound round trips on every moving content
+    /// (K P P at `Default`, 128x96 4:2:0 8-bit): `INTRA` of step 5b at `intra_margin` 0 and
+    /// `REFS` of step 6 at `ref_margin` 0.
     #[test]
     fn video_prune_gated_rules() {
         let fmt = (128, 96, 8, Layout::Yuv420);
-        let p = Prune {
+        let intra = Prune {
             rules: Prune::INTRA,
             intra_margin: 0,
+            ..Prune::DEFAULT
         };
-        for (name, f) in MOVING {
-            let units = pruned(fmt, Speed::Default, f, 3, Some(p));
-            check(&units, &[true, false, false], &format!("{name} rule INTRA"));
+        let refs = Prune {
+            rules: Prune::REFS,
+            ref_margin: 0,
+            ..Prune::DEFAULT
+        };
+        for (rule, p) in [("INTRA", intra), ("REFS", refs)] {
+            for (name, f) in MOVING {
+                let units = pruned(fmt, Speed::Default, f, 3, Some(p));
+                check(
+                    &units,
+                    &[true, false, false],
+                    &format!("{name} rule {rule}"),
+                );
+            }
         }
     }
 
@@ -1538,7 +1571,7 @@ mod video {
     /// PR that makes it updates them (from the failure message).
     #[test]
     fn video_same_bytes_every_cpu() {
-        const WANT: [u64; 2] = [0xee30_abdd_b514_d727, 0x22dc_7536_d4d6_a89e];
+        const WANT: [u64; 2] = [0xa37b_8616_4835_2f23, 0x22dc_7536_d4d6_a89e];
         let mut got = Vec::new();
         for bit_depth in [8u8, 10] {
             let fmt = (256, 144, bit_depth, Layout::Yuv420);
@@ -1548,5 +1581,86 @@ mod video {
         }
         let hex: Vec<String> = got.iter().map(|h| format!("{h:#018x}")).collect();
         assert_eq!(got, WANT, "hashes: [{}]", hex.join(", "));
+    }
+
+    /// Noise that comes back every 16 frames (the golden interval of docs/inter-encoder.md
+    /// 4.1), a moving texture between.
+    fn returning(t: usize, p: usize, x: usize, y: usize) -> u16 {
+        if t.is_multiple_of(16) {
+            (24 + hash(0, p, x, y) % 192) as u16
+        } else {
+            tex(p, x + 2 * t, y + t)
+        }
+    }
+
+    /// docs/inter-encoder.md step 6: 40 frames from a key frame (two golden refreshes, the
+    /// ring of LAST, LAST2 and LAST3 wrapped many times) round trip, at 64x48 4:2:0 8 and 10
+    /// bit; the noise that comes back at frames 16 and 32 is coded from GOLDEN (the key frame,
+    /// then frame 16), for less than a quarter of the key frame's bytes.
+    #[test]
+    fn video_golden_40_frames() {
+        for bit_depth in [8, 10] {
+            let fmt = (64, 48, bit_depth, Layout::Yuv420);
+            let units = moving(fmt, (Speed::Default, 0), returning, 40);
+            let keys: Vec<bool> = (0..40).map(|t| t == 0).collect();
+            let what = format!("returning {bit_depth}-bit");
+            check(&units, &keys, &what);
+            let key = units[0].0.obus.len();
+            for t in [16, 32] {
+                let n = units[t].0.obus.len();
+                assert!(n < key / 4, "{what} frame {t}: {n} bytes, key {key}");
+            }
+        }
+    }
+
+    type Units = Vec<(Unit, Vec<Vec<u16>>)>;
+
+    /// The units of `n` frames of `frac_noise` at 128x96 4:2:0 8-bit, `Default`, with the rules
+    /// `prune`, and the sub-pixel searches per reference (`DebugHooks::subpel_counts`).
+    fn counted(prune: Prune, n: u64) -> (Units, [u64; 4]) {
+        let fmt = (128, 96, 8, Layout::Yuv420);
+        let counts: [AtomicU64; 4] = Default::default();
+        let hooks = DebugHooks {
+            prune: Some(prune),
+            subpel_counts: Some(&counts),
+            ..DebugHooks::default()
+        };
+        let limits = [Limits::default()];
+        let units = encode_frames(fmt, (Speed::Default, 0), &hooks, &limits, n, |t| {
+            moving_frame(frac_noise, t, fmt)
+        });
+        (units, counts.map(AtomicU64::into_inner))
+    }
+
+    /// docs/inter-encoder.md step 6, `DebugHooks::subpel_counts` and `Prune::REFS`:
+    /// - K P: every slot holds the key frame, so only LAST is searched, and `REFS` at
+    ///   `ref_margin` 0 changes nothing (the one reference is the best);
+    /// - K P P: frame 2 searches LAST and LAST2 (the key frame), so LAST's count grows by
+    ///   LAST2's over K P;
+    /// - 8 frames (all four references distinct from frame 4 on): GOLDEN is searched; `REFS`
+    ///   with the largest `ref_margin` gives the units and counts of `REFS` off; at `ref_margin`
+    ///   0 it runs fewer sub-pixel searches and the stream round trips.
+    #[test]
+    fn video_refs_rule() {
+        let off = Prune::DEFAULT;
+        let refs = |ref_margin| Prune {
+            rules: Prune::DEFAULT.rules | Prune::REFS,
+            ref_margin,
+            ..Prune::DEFAULT
+        };
+        let (one, c1) = counted(off, 2);
+        assert!(c1[0] > 0 && c1[1..] == [0; 3], "K P: {c1:?}");
+        assert_eq!(counted(refs(0), 2), (one, c1), "K P, REFS 0");
+        let (_, c2) = counted(off, 3);
+        assert_eq!(c2, [c1[0] + c2[1], c2[1], 0, 0], "K P P");
+        assert!(c2[1] > 0, "K P P: {c2:?}");
+        let (units, c) = counted(off, 8);
+        assert!(c.iter().all(|&k| k > 0), "8 frames: {c:?}");
+        assert_eq!(counted(refs(u16::MAX), 8), (units, c), "REFS {}", u16::MAX);
+        let (zero, z) = counted(refs(0), 8);
+        let keys: Vec<bool> = (0..8).map(|t| t == 0).collect();
+        check(&zero, &keys, "REFS 0");
+        let sum = |c: [u64; 4]| c.iter().sum::<u64>();
+        assert!(sum(z) < sum(c), "REFS 0 {z:?}, off {c:?}");
     }
 }

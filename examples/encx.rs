@@ -252,7 +252,10 @@ fn main() {
 /// monochrome, 8 and 10 bit at `Default`, and of each in one of the four formats at `Slow`,
 /// `Quick` and `Fast` (suffix `_slow`, `_quick`, `_fast`; each speed sees every format); K P P P
 /// at 65x33 4:2:0 8-bit of the fractional shift and the pan at `Slow`; K P K P of the moving
-/// block at 128x96. Each is `v-<name>.obu`, its temporal units one after another, and
+/// block at 128x96; 40 frames at 128x96 `Default` (suffix `_40f`; every reference slot of
+/// docs/inter-encoder.md 4.1 in use) of noise that comes back every 16 frames in 4:2:0 8-bit,
+/// the fractional shift in 4:2:0 10-bit and the pan in monochrome 8-bit. Each is
+/// `v-<name>.obu`, its temporal units one after another, and
 /// `v-<name>.recon.yuv`, the reconstruction of every frame in order. Returns the number of
 /// streams and of frames written.
 #[cfg(feature = "unstable-video")]
@@ -356,6 +359,23 @@ fn videos(dir: &std::path::Path) -> (usize, usize) {
     let kpkp = "kpkp_block_128x96_420_8b".to_string();
     let fmt = (128, 96, 8, Layout::Yuv420);
     streams.push((kpkp, fmt, 2, None, 4, Speed::Default, Some(moving[4].1)));
+    // Noise that comes back every 16 frames (the golden interval), a moving texture between.
+    let returning: Moving = |t, p, x, y| {
+        if t.is_multiple_of(16) {
+            (24 + hash(0, p, x, y) % 192) as u16
+        } else {
+            tex(p, x + 2 * t, y + t)
+        }
+    };
+    for ((c, f), (layout, l, bit_depth)) in [
+        (("returning", returning), formats[0]),
+        (moving[1], formats[1]),
+        (moving[5], formats[2]),
+    ] {
+        let name = format!("{c}_128x96_{l}_{bit_depth}b_40f");
+        let fmt = (128, 96, bit_depth, layout);
+        streams.push((name, fmt, 0, None, 40, Speed::Default, Some(f)));
+    }
     let (count, mut frames) = (streams.len(), 0);
     let cancel = AtomicBool::new(false);
     for (name, (w, h, bit_depth, layout), key_interval, tiles, n, speed, content) in streams {

@@ -426,9 +426,10 @@ pub use crate::enc::{DebugHooks, Prune};
 
 /// The test hooks of a spec (`examples/encbench.rs` `video`, `ENCQ_PRUNE` of
 /// `examples/encq.rs`), `DebugHooks::prune`: `default` is `None`, the speed's default;
-/// `<rules>` is that mask with the bound of `Prune::DEFAULT`; `<rules>-<intra_margin>` sets the
-/// bound too; all decimal. The prefix `scalar:` also sets `DebugHooks::scalar_inter`. Any other
-/// string or a rule not in `Prune::ALL` gives `None`.
+/// `<rules>` is that mask with the bounds of `Prune::DEFAULT`; `<rules>-<intra_margin>` sets
+/// `intra_margin` too and `<rules>-<intra_margin>-<ref_margin>` both bounds; all decimal. The
+/// prefix `scalar:` also sets `DebugHooks::scalar_inter`. Any other string or a rule not in
+/// `Prune::ALL` gives `None`.
 pub fn prune_spec(s: &str) -> Option<DebugHooks<'static>> {
     let (scalar_inter, s) = match s.strip_prefix("scalar:") {
         Some(rest) => (true, rest),
@@ -452,6 +453,9 @@ pub fn prune_spec(s: &str) -> Option<DebugHooks<'static>> {
     }
     if let Some(m) = f.next() {
         p.intra_margin = m.parse().ok()?;
+    }
+    if let Some(m) = f.next() {
+        p.ref_margin = m.parse().ok()?;
     }
     f.next().is_none().then(|| hooks(Some(p)))
 }

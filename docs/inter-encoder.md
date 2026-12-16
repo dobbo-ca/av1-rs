@@ -1308,6 +1308,64 @@ Tests: a stream whose content returns every 16 frames picks GOLDEN; refresh flag
 `ref_frame_idx` follow 4.1 for 40 frames after a key frame; the ledger peak stays at 4 frames.
 Must pass: `enc-oracle` (streams of 40 frames added, so that the golden refresh and the slot
 ring wrap); quality gate; bytes against step 5 in the PR.
+Search cost: with four references every inter block runs the integer and sub-pixel search once
+per reference, so the sub-pixel share of step 5c's profile (about 35%, all against LAST)
+grows about four times. Two items come with this step:
+- A count of sub-pixel searches per reference: `DebugHooks::subpel_counts`, four counters
+  (LAST, LAST2, LAST3, GOLDEN) that the search adds to; `encbench video` prints them per spec.
+  The counters do not change the bytes.
+- The rule `REFS` (64, gated): the sub-pixel search runs only for the references whose best
+  integer cost (SAD plus MV rate) is at most the best reference's times `1 + ref_margin / 16`;
+  the others keep their integer vector for `NEWMV` and are still ranked by the mode decision.
+  `ref_margin` is a new field of `Prune`, and `prune_spec` takes `<rules>-<intra_margin>-
+  <ref_margin>`. As with the rules of step 5b, it is on by default only if it passes the gate
+  of step 5c: the margin is tuned on the clips of even index, each motion set (pan, zoom,
+  noise, cut, slide) within 0.5 of `REFS` off at the minimum and the 1st percentile, then
+  checked once on the clips of odd index within 1.0, bytes within +1%. The PR shows the
+  ablation (`REFS` on and off, and the counts) on the reference CPUs.
+The half-sample planes per reference (option A of step 5c) are not built: at 3840x2160
+they cost about 50 MB per reference (about 200 MB at four), for about 1.1 times. They stay a
+recorded option.
+
+As built (step 6), where it differs from the above or adds to it (the numbers go in the PR):
+- The slot plan of 4.1 was in place before this step (`slot_plan`, `GOLDEN_INTERVAL`
+  16, `HELD_FRAMES` 4); this step adds its tests and the search over the four references.
+- `inter::distinct_refs`: of LAST, LAST2, LAST3 and GOLDEN, a reference whose slot holds the
+  same frame (`Arc::ptr_eq`) as an earlier one is left out, so frame 1 after a key frame
+  searches LAST only and codes the bytes of step 5; frame 2 searches LAST and LAST2, frame 3
+  LAST, LAST2 and LAST3, and all four are distinct from frame 4 on. Later frames change bytes.
+- The candidates are grouped per reference in the order LAST, LAST2, LAST3, GOLDEN, each group
+  `GLOBALMV`, `NEARESTMV`, `NEARMV` per `RefMvIdx`, then `NEWMV` at its cheapest `RefMvIdx`
+  (`MAX_CANDS` = 24), so ties go to LAST and to the earlier mode. Each reference has its own
+  `find_mv_stack`. Trials are shared by candidates with the same reference and vector. The
+  reference bits use the writer of step 3 (`read_single_ref( )` with the decoder's contexts).
+- `motion::search_block` is split into `search_int` (seeds, window, diamond; returns the vector
+  and its integer cost, SAD plus MV rate) and `search_sub` (half and quarter sample; says
+  whether it ran). `inter::new_vectors` runs the integer search of every reference first, then
+  the sub-pixel search per reference, so `REFS` can compare the integer costs. The test is
+  exact: `16 * c <= (16 + ref_margin) * best` in `u128`.
+- The pre-pass seed is the pre-pass vector (against LAST) times the reference's order hint
+  distance over LAST's (`get_relative_dist`), truncated toward zero; none when LAST's distance
+  is not positive.
+- `DebugHooks::subpel_counts` counts a sub-pixel search when it ran (not in integer mode, not
+  for a reference `REFS` skipped), with `Relaxed` adds; the bytes do not depend on it.
+- `Prune::DEFAULT` keeps rules 25 (`REFS` off) with `ref_margin` 8; `Prune::ALL` is 89.
+  `prune_spec` reads `<rules>-<intra_margin>-<ref_margin>` and refuses a fourth field.
+- `REUSE` keeps one prediction slot per candidate, so its scratch grows from 6 to 24 slots of
+  3 planes of 64x64 `u16` (about 590 KB per tile, charged to the ledger).
+- Tests: `slot_plan_40_frames` (refresh flags and the order hints `ref_frame_idx` names, as the
+  decoder parses each header, for 40 inter frames; slots with one frame share one `Arc`; 3 or 4
+  distinct frames held) and `returning_content_picks_golden` (more than half of the 4x4 units
+  of frames 16 and 32 coded from GOLDEN) in `src/enc/video.rs`; `ledger_peak` unchanged (4
+  frames); `search_sub_says_when_it_ran` in `src/enc/motion.rs`; in `tests/encode.rs`
+  `video_golden_40_frames` (40 frames round trip at 8 and 10 bit, the returning frames below a
+  quarter of the key frame), `video_refs_rule` (the counts per reference over 2, 3 and 8
+  frames; `REFS` at `ref_margin` 65535 gives the bytes and counts of `REFS` off, at 0 fewer
+  searches), `video_prune_gated_rules` over `INTRA` and `REFS`, and the new spec forms in
+  `prune_spec_parses`. `video_same_bytes_every_cpu` pins new hashes from the first CI run.
+- `encx` writes 3 streams of 40 frames (docs/parity.md), so `MIN_V` is 62.
+- `encbench video` with prune specs appends the four counts to each `variant` line, and the
+  ablation table of `bench.sh` has a column for them and names rule 64 `refs`.
 
 **Step 7. Average compound and skip mode.**
 Scope: `reference_select` 1, `skip_mode_present` when allowed; compound candidates and skip mode

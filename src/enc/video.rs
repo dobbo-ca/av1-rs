@@ -134,6 +134,10 @@ pub struct VideoEncoder {
     /// The ledger peak of the last frame.
     #[cfg(test)]
     peak: u64,
+    /// The 4x4 units of the last frame coded inter with each `RefFrame[ 0 ]` (`LAST_FRAME` to
+    /// `ALTREF_FRAME`; entry 0 unused).
+    #[cfg(test)]
+    ref_units: [usize; NUM_REF_FRAMES],
 }
 
 impl VideoEncoder {
@@ -214,6 +218,8 @@ impl VideoEncoder {
             recent,
             #[cfg(test)]
             peak: 0,
+            #[cfg(test)]
+            ref_units: [0; NUM_REF_FRAMES],
         })
     }
 
@@ -337,6 +343,13 @@ impl VideoEncoder {
         #[cfg(test)]
         {
             self.peak = fs.ledger.peak();
+            self.ref_units = [0; NUM_REF_FRAMES];
+            for (&r, &inter) in fs.ref_frames0.iter().zip(&fs.is_inters) {
+                let r = usize::try_from(r).ok().filter(|_| inter);
+                if let Some(count) = r.and_then(|r| self.ref_units.get_mut(r)) {
+                    *count += 1;
+                }
+            }
         }
         // The frame's ledger lives on in the planes; what it pooled goes now.
         let ledger = Arc::clone(&fs.ledger);
@@ -430,6 +443,7 @@ fn stream_charge(format: &VideoFormat, opts: &VideoOptions) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::consts::{GOLDEN_FRAME, LAST_FRAME};
     use crate::ledger::SMALL;
 
     fn format(width: u32, height: u32, bit_depth: u8, layout: Layout) -> VideoFormat {
@@ -808,5 +822,115 @@ mod tests {
         let r = VideoEncoder::new(&f, &o, &at(held - 1));
         assert_eq!(r.map(|_| ()), Err(Error::AllocLimit));
         assert!(VideoEncoder::new(&f, &o, &at(held)).is_ok());
+    }
+
+    /// The order hint of the golden frame that inter frame `n` refers to: the last frame at a
+    /// multiple of `GOLDEN_INTERVAL` before it, the key frame (0) first.
+    fn golden_before(n: u64) -> u64 {
+        (n - 1) / GOLDEN_INTERVAL * GOLDEN_INTERVAL
+    }
+
+    /// docs/inter-encoder.md 4.1 for the 40 inter frames after a key frame, as the decoder's
+    /// parse of each header gives it (`RefState::update` of the parsed header): frame `n` goes to
+    /// slot `(n - 1) % 3`, and at every 16th frame to slots 3 to 7 too; the order hints its
+    /// `ref_frame_idx` named are `n - 1`, `n - 2` and `n - 3` (the key frame below 0) for LAST,
+    /// LAST2 and LAST3 and the golden frame's for GOLDEN and its aliases. The slots that hold one
+    /// frame share one `Arc`, and the slots hold 3 or 4 distinct frames (`HELD_FRAMES`, the
+    /// frames `stream_charge` books).
+    #[test]
+    fn slot_plan_40_frames() {
+        let f = format(64, 64, 8, Layout::Yuv420);
+        let limits = Limits::default();
+        let mut e = VideoEncoder::new(&f, &options(0), &limits).unwrap();
+        for n in 0..=40u64 {
+            let u = put_inter(&mut e, n as usize, n * 20, false, &[], &limits, false).unwrap();
+            assert_eq!(u.key, n == 0);
+            let hint = |s: usize| u64::from(e.refs.slots[s].ref_order_hint);
+            let golden = n / GOLDEN_INTERVAL * GOLDEN_INTERVAL;
+            for s in 3..NUM_REF_FRAMES {
+                assert_eq!(hint(s), golden, "frame {n} slot {s}");
+            }
+            for m in n.saturating_sub(2).max(1)..=n {
+                assert_eq!(hint(((m - 1) % 3) as usize), m, "frame {n}");
+            }
+            if n > 0 {
+                let (refresh, _) = slot_plan(n);
+                let this = ((n - 1) % 3) as usize;
+                let golden_bits = if n.is_multiple_of(GOLDEN_INTERVAL) {
+                    0xf8
+                } else {
+                    0
+                };
+                assert_eq!(refresh, (1 << this) | golden_bits, "frame {n}");
+                let used = e.refs.slots[this].saved_order_hints;
+                let back = |k: u64| u32::try_from(n.saturating_sub(k)).unwrap();
+                let g = u32::try_from(golden_before(n)).unwrap();
+                let want = [back(1), back(2), back(3), g, g, g, g];
+                assert_eq!(used[LAST_FRAME..], want, "frame {n}");
+            }
+            let ptr = |s: usize| e.store[s].as_ref().map(Arc::as_ptr);
+            let mut held: Vec<u64> = (0..NUM_REF_FRAMES).map(hint).collect();
+            for a in 0..NUM_REF_FRAMES {
+                for b in 0..NUM_REF_FRAMES {
+                    assert_eq!(
+                        hint(a) == hint(b),
+                        ptr(a) == ptr(b),
+                        "frame {n} slots {a} {b}"
+                    );
+                }
+            }
+            held.sort_unstable();
+            held.dedup();
+            assert!(held.len() <= HELD_FRAMES, "frame {n}: {held:?}");
+            assert!(n < 3 || held.len() >= 3, "frame {n}: {held:?}");
+        }
+    }
+
+    /// Noise of the format `f` from `seed`: each sample a hash of its place, so no motion of
+    /// another seed's planes predicts it.
+    fn noise(f: &VideoFormat, seed: u64) -> Vec<Vec<u16>> {
+        let max = (1u64 << f.bit_depth) - 1;
+        let np = if f.layout == Layout::Mono { 1 } else { 3 };
+        let plane = |p: usize| {
+            let s = usize::from(p > 0);
+            let n = ((f.width as usize + s) >> s) * ((f.height as usize + s) >> s);
+            let v = (0..n as u64).map(|i| {
+                let z = (i + ((seed * 3 + p as u64) << 32)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                ((z >> 40) % (max + 1)) as u16
+            });
+            v.collect()
+        };
+        (0..np).map(plane).collect()
+    }
+
+    /// Content that comes back every 16 frames (A at frames 0, 16 and 32, B between) is coded
+    /// from GOLDEN when it comes back: the key frame, then frame 16, is the golden frame then.
+    #[test]
+    fn returning_content_picks_golden() {
+        let f = format(64, 64, 8, Layout::Yuv420);
+        let mut e = VideoEncoder::new(&f, &options(0), &Limits::default()).unwrap();
+        let (a, b) = (noise(&f, 1), noise(&f, 2));
+        for t in 0..=32u64 {
+            let pl = if t.is_multiple_of(GOLDEN_INTERVAL) {
+                &a
+            } else {
+                &b
+            };
+            let frame = VideoFrame {
+                image: image(&f, pl),
+                pts: t * 20,
+                force_key: false,
+                metadata: &[],
+            };
+            let hooks = DebugHooks::default();
+            let cancel = AtomicBool::new(false);
+            e.encode_with(&frame, &Limits::default(), &cancel, &hooks)
+                .unwrap();
+            if t > 0 && t.is_multiple_of(GOLDEN_INTERVAL) {
+                let golden = e.ref_units[GOLDEN_FRAME];
+                // 16 x 16 units of 4x4 at 64x64.
+                assert!(golden * 2 > 256, "frame {t}: {:?}", e.ref_units);
+            }
+        }
     }
 }
