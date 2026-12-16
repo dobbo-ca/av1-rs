@@ -566,12 +566,9 @@ fn encode_frame(
     limits: &Limits,
     cancel: &AtomicBool,
 ) -> av1::Unit {
-    use av1::fuzzing::{DebugHooks, encode_video_debug, prune_spec};
+    use av1::fuzzing::{encode_video_debug, prune_spec};
     let spec = std::env::var("ENCQ_PRUNE").unwrap_or_else(|_| "default".to_string());
-    let hooks = DebugHooks {
-        prune: prune_spec(&spec).expect("ENCQ_PRUNE: a prune spec"),
-        ..DebugHooks::default()
-    };
+    let hooks = prune_spec(&spec).expect("ENCQ_PRUNE: a prune spec");
     let (unit, _) = encode_video_debug(e, frame, limits, cancel, &hooks).expect("encode");
     unit
 }

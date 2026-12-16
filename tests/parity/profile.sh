@@ -198,7 +198,7 @@ if [ -n "$PERF" ]; then
     $PERF report -i $W/video.data --stdio --no-children --sort srcfile --percent-limit 1 -g graph,0.5,callee,function > "$REP/video.srcfile.callers.txt" 2>/dev/null
     $PERF report -i $W/video.data --stdio --no-children --sort srcfile,sym --full-source-path --percent-limit 0 -g none > "$REP/video.srcfile.sym.txt" 2> "$REP/video.srcfile.sym.err"
     awk 'function grp(x) {
-        if (x ~ /(^|\/)src\/mc\.rs$|av1::mc::/) return 1
+        if (x ~ /(^|\/)src\/mc\.rs$|src\/simd\/mc\/|av1::mc::|av1::simd::mc::/) return 1
         if (x ~ /src\/enc\/motion\.rs$|av1::enc::motion::/) return 2
         if (x ~ /src\/enc\/rdo\.rs$|src\/simd\/satd\/|av1::enc::rdo::|av1::simd::satd::/) return 3
         if (x ~ /src\/simd\/ftx\/|src\/enc\/fdct\.rs$|av1::simd::ftx::|av1::enc::fdct::/) return 4
@@ -209,7 +209,7 @@ if [ -n "$PERF" ]; then
         f = ($2 == "[.]" ? "" : $2)
         g = grp((f ~ /^(\/src\/)?src\//) ? f : s); t[g] += p; all += p }
       END {
-        split("src/mc.rs (motion compensation)|src/enc/motion.rs (SAD)|src/enc/rdo.rs and src/simd/satd (SATD)|src/simd/ftx and src/enc/fdct.rs (forward transform)|src/simd/quant and src/enc/quantize.rs (quantizer)|the rest (inverse transforms, entropy, intra, filters, ...)", nm, "|")
+        split("src/mc.rs and src/simd/mc (motion compensation)|src/enc/motion.rs (SAD)|src/enc/rdo.rs and src/simd/satd (SATD)|src/simd/ftx and src/enc/fdct.rs (forward transform)|src/simd/quant and src/enc/quantize.rs (quantizer)|the rest (inverse transforms, entropy, intra, filters, ...)", nm, "|")
         for (g = 1; g <= 6; g++) printf "%7.2f%%  %s\n", t[g], nm[g]
         printf "%7.2f%%  total of the samples read\n", all }' "$REP/video.srcfile.sym.txt" > "$REP/video.groups.txt"
     $PERF record -q --all-user -F 99 --call-graph dwarf,16384 -o $W/videocg.data -- timeout 300 av1-encbench-video-prof video $W/clip.y4m 1 default >/dev/null 2>&1

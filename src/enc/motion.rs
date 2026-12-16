@@ -2,11 +2,12 @@
 //! pre-pass on planes reduced to a quarter each way ([`reduce4`], [`prepass`]) and the per-block
 //! search ([`search_block`]): the best seed, a window and a small diamond of whole samples by
 //! SAD plus the MV rate, then half and quarter samples by the SATD of the decoder's prediction
-//! (`mc::block_inter_prediction`) plus the MV rate.
+//! (`mc::block_inter_prediction`, on the tier of `Search::simd` through `simd::mc::prep`) plus
+//! the MV rate.
 //!
 //! Integer arithmetic in a fixed order with fixed tie breaks (the lower score, then the earlier
-//! candidate). The SAD is scalar and the SATD of every SIMD tier equals the scalar one, so the
-//! vectors are the same at every tier and thread count.
+//! candidate). The SAD is scalar, and the prediction and the SATD of every SIMD tier equal the
+//! scalar ones, so the vectors are the same at every tier and thread count.
 
 use super::Speed;
 use super::inter::MvCost;
@@ -15,6 +16,7 @@ use crate::consts::MAX_SB_SIZE;
 use crate::mc::{self, RefPlane};
 use crate::mvpred::narrow_mv;
 use crate::simd::Simd;
+use crate::simd::mc::prep;
 use crate::simd::satd::satd;
 
 /// How far the reference block of a searched vector may reach outside the frame, in luma
@@ -340,7 +342,7 @@ fn pred_satd(s: &Search<'_>, v: [i32; 2], pred: &mut [i32], tmp: &mut [i32]) -> 
     };
     let pos = mc::scale_mv::<true>(s.pos, mv, (0, 0), size, size);
     let round = mc::rounding(u32::from(s.bit_depth), false);
-    mc::block_inter_prediction::<true>(&r, pos, s.size, [s.filter; 2], round, pred, tmp);
+    prep(s.simd, &r, pos, s.size, [s.filter; 2], round, pred, tmp);
     // Both terms in [ 0, 2^bd ), so |r| < 2^bd as `satd` requires.
     let max = (1i32 << s.bit_depth.min(16)) - 1;
     for (i, row) in pred.chunks_exact_mut(w.max(1)).enumerate() {

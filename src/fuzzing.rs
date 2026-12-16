@@ -275,6 +275,22 @@ pub fn satd(data: &[u8]) {
     crate::simd::satd::check_random(&mut next);
 }
 
+/// Kernel family `mc`: one block of the encoder's motion compensation (size, position inside,
+/// across or past the edges of the plane, phases, filters, bit depth, rounding, samples within
+/// the bit depth) built from the bytes, every tier against scalar. Bytes past the end read as
+/// zero.
+pub fn mc(data: &[u8]) {
+    let mut bytes = data.iter().copied();
+    let mut next = move || {
+        let mut v = 0u32;
+        for _ in 0..4 {
+            v = (v << 8) | u32::from(bytes.next().unwrap_or(0));
+        }
+        v
+    };
+    crate::simd::mc::check_random(&mut next);
+}
+
 /// Kernel family `quant`: one quantize block and one dequantization region (transform size,
 /// quantizers, coefficients of any magnitude) built from the bytes, every tier against scalar.
 /// Bytes past the end read as zero.
@@ -408,13 +424,23 @@ pub fn alloc(data: &[u8]) {
 
 pub use crate::enc::{DebugHooks, Prune};
 
-/// The pruning rules of a spec (`examples/encbench.rs` `video`, `ENCQ_PRUNE` of
-/// `examples/encq.rs`): `default` is `None`, the speed's default; `<rules>` is that mask with
-/// the bound of `Prune::DEFAULT`; `<rules>-<intra_margin>` sets the bound too; all decimal. Any
-/// other string or a rule not in `Prune::ALL` gives `None`.
-pub fn prune_spec(s: &str) -> Option<Option<Prune>> {
+/// The test hooks of a spec (`examples/encbench.rs` `video`, `ENCQ_PRUNE` of
+/// `examples/encq.rs`), `DebugHooks::prune`: `default` is `None`, the speed's default;
+/// `<rules>` is that mask with the bound of `Prune::DEFAULT`; `<rules>-<intra_margin>` sets the
+/// bound too; all decimal. The prefix `scalar:` also sets `DebugHooks::scalar_inter`. Any other
+/// string or a rule not in `Prune::ALL` gives `None`.
+pub fn prune_spec(s: &str) -> Option<DebugHooks<'static>> {
+    let (scalar_inter, s) = match s.strip_prefix("scalar:") {
+        Some(rest) => (true, rest),
+        None => (false, s),
+    };
+    let hooks = |prune| DebugHooks {
+        prune,
+        scalar_inter,
+        ..DebugHooks::default()
+    };
     if s == "default" {
-        return Some(None);
+        return Some(hooks(None));
     }
     let mut f = s.split('-');
     let mut p = Prune {
@@ -427,7 +453,7 @@ pub fn prune_spec(s: &str) -> Option<Option<Prune>> {
     if let Some(m) = f.next() {
         p.intra_margin = m.parse().ok()?;
     }
-    f.next().is_none().then_some(Some(p))
+    f.next().is_none().then(|| hooks(Some(p)))
 }
 
 /// What one [`encode_debug`] call measured.

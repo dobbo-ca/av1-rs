@@ -27,6 +27,7 @@ use crate::ledger::Ledger;
 use crate::lf::loop_filter_frame;
 use crate::parallel::run_parallel;
 use crate::seq::SequenceHeader;
+use crate::simd::Simd;
 use crate::{ColorInfo, Limits, Metadata};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -222,6 +223,9 @@ pub struct DebugHooks<'a> {
     /// The pruning rules of the inter mode decision (docs/inter-encoder.md step 5b); `None` is
     /// the speed's default, `Prune::DEFAULT`. `Speed::Slow` takes no rule, whatever is set.
     pub prune: Option<Prune>,
+    /// The motion compensation and the SATD of an inter frame on the scalar tier, not
+    /// `simd::best()` (the ablation of docs/inter-encoder.md step 5c). The output is the same.
+    pub scalar_inter: bool,
 }
 
 /// The pruning rules of the inter mode decision (docs/inter-encoder.md steps 5b and 5c): a mask
@@ -687,6 +691,9 @@ pub(crate) fn encode_frame_in(
         } else {
             hooks.prune.unwrap_or(Prune::DEFAULT)
         };
+        if hooks.scalar_inter && inter {
+            te.simd = Simd::scalar();
+        }
         te.prepass = &vectors;
         if inter {
             te.start_inter(inter_skip)?;
@@ -739,6 +746,9 @@ pub(crate) fn encode_frame_in(
             te.replay = Some(0);
             // As in pass 1, so whatever the write path reads of the speed matches.
             te.speed = opts.speed;
+            if hooks.scalar_inter && inter {
+                te.simd = Simd::scalar();
+            }
             if inter {
                 te.start_inter(inter_skip)?;
             }

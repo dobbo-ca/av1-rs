@@ -19,6 +19,7 @@ use crate::header::{FrameHeader, get_relative_dist};
 use crate::mc::{self, PRED_LEN, RefPlane};
 use crate::mvpred::{Block, MvStack, find_mv_stack, narrow_mv};
 use crate::predict::{IntraEdges, IntraParams, predict_intra_simd};
+use crate::simd::Simd;
 use crate::tables::{
     BLOCK_HEIGHT, BLOCK_WIDTH, MI_HEIGHT_LOG2, MI_WIDTH_LOG2, NUM_4X4_BLOCKS_HIGH,
     NUM_4X4_BLOCKS_WIDE, SUBSAMPLED_SIZE,
@@ -483,7 +484,7 @@ impl TileDecoder<'_> {
                 let (src, _) = reference(fs, r, plane).ok_or(missing)?;
                 block_warp(&src, &params, (pos_x, pos_y), sub, (w, h), round, pred);
             } else {
-                predict_translation::<false>(&block, r, mv, pred, tmp)?;
+                predict_translation::<false>(&block, r, mv, pred, tmp, Simd::scalar())?;
             }
         }
         let n = w * h;
@@ -592,7 +593,8 @@ pub(crate) struct PlaneBlock<'a> {
 /// is the `intermediate` scratch of [`mc::block_inter_prediction`]. The warp, the masks and OBMC
 /// are the decoder's (`TileDecoder::predict_inter`); an encoder calls this without them. `ENC`
 /// is true for the encoder's calls, so the decoder's instance is compiled as before
-/// (docs/benchmarks.md, "Speed rule for decoder changes").
+/// (docs/benchmarks.md, "Speed rule for decoder changes"). The encoder's instance predicts on
+/// the tier `simd` (`simd::mc::prep`); the decoder's does not read it.
 ///
 /// # Errors
 /// `Invalid` for a reference without the plane.
@@ -602,6 +604,7 @@ pub(crate) fn predict_translation<const ENC: bool>(
     mv: [i16; 2],
     pred: &mut [i32],
     tmp: &mut [i32],
+    simd: Simd,
 ) -> Result<(), Error> {
     let missing = Error::Invalid("inter prediction without its reference or scratch");
     let (fs, fh, plane) = (b.fs, b.fh, b.plane);
@@ -623,7 +626,11 @@ pub(crate) fn predict_translation<const ENC: bool>(
     };
     let frame_size = (fh.frame_width, fh.frame_height);
     let pos = mc::scale_mv::<ENC>(b.pos, mv, b.sub, ref_size, frame_size);
-    mc::block_inter_prediction::<ENC>(&src, pos, b.size, b.filter, b.round, pred, tmp);
+    if ENC {
+        crate::simd::mc::prep(simd, &src, pos, b.size, b.filter, b.round, pred, tmp);
+    } else {
+        mc::block_inter_prediction::<false>(&src, pos, b.size, b.filter, b.round, pred, tmp);
+    }
     Ok(())
 }
 
@@ -909,8 +916,15 @@ mod tests {
                     round: mc::rounding(bit_depth, false),
                     intrabc: false,
                 };
-                predict_translation::<false>(&block, LAST_FRAME as i8, MV, &mut pred, &mut tmp)
-                    .unwrap();
+                predict_translation::<false>(
+                    &block,
+                    LAST_FRAME as i8,
+                    MV,
+                    &mut pred,
+                    &mut tmp,
+                    Simd::scalar(),
+                )
+                .unwrap();
                 samples.extend(pred[..n * n].iter().map(|&v| v.clamp(0, max) as u16));
             }
             assert_eq!(samples, predict_at(tile, SIMPLE, NEWMV).0, "tile {tile}");
