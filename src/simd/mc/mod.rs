@@ -290,7 +290,19 @@ mod tests {
         let edges = |n: usize| {
             let (n, p) = (n as i64, n as i64 + 24);
             [
-                -n - 8, -4, -3, -2, 0, 3, 4, p - n - 5, p - n - 4, p - n - 3, p - n, p, p + 8,
+                -n - 8,
+                -4,
+                -3,
+                -2,
+                0,
+                3,
+                4,
+                p - n - 5,
+                p - n - 4,
+                p - n - 3,
+                p - n,
+                p,
+                p + 8,
             ]
         };
         for w in SIDES {
