@@ -1613,9 +1613,11 @@ mod video {
         }
     }
 
+    type Units = Vec<(Unit, Vec<Vec<u16>>)>;
+
     /// The units of `n` frames of `frac_noise` at 128x96 4:2:0 8-bit, `Default`, with the rules
     /// `prune`, and the sub-pixel searches per reference (`DebugHooks::subpel_counts`).
-    fn counted(prune: Prune, n: u64) -> (Vec<(Unit, Vec<Vec<u16>>)>, [u64; 4]) {
+    fn counted(prune: Prune, n: u64) -> (Units, [u64; 4]) {
         let fmt = (128, 96, 8, Layout::Yuv420);
         let counts: [AtomicU64; 4] = Default::default();
         let hooks = DebugHooks {
