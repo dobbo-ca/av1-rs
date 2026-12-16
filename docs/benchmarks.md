@@ -582,10 +582,11 @@ hash (FNV-1a 64 of all units, which both tables print, so tiers compare across j
 sub-pixel motion searches per reference (LAST / LAST2 / LAST3 / GOLDEN,
 `DebugHooks::subpel_counts`, docs/inter-encoder.md steps 6 and 6b). No
 one-tile encode in this mode. The key frame is the same in every variant, so the spread of its
-time is the noise of the run. The standard list is `25,24,17,9,0,scalar:25` (all on, each rule
-off in turn, all off, all on with the scalar tier). The first five take at most about 80
-minutes at 1 thread on the Xeon 6975P-C and 110 on the Neoverse-N2, inside the 355-minute
-limit; `scalar:25` adds one slower variant, not timed yet.
+time is the noise of the run. The standard list is `153,152,145,137,25,0,scalar:153` (all on,
+each rule off in turn, all off, all on with the scalar tier). Before step 6b the five specs
+`25,24,17,9,0` took at most about 80 minutes at 1 thread on the Xeon 6975P-C and 110 on the
+Neoverse-N2; the sixth adds about a fifth, still inside the 355-minute limit; `scalar:153` adds
+one slower variant, not timed yet.
 
 ### First run
 
