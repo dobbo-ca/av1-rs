@@ -1212,17 +1212,26 @@ As built (part 1), where it differs from the above or adds to it (the numbers go
   time by group, x86_64 / arm64: motion compensation (`src/mc.rs`) 41.1% / 38.7%, SAD 7.8% /
   6.5%, SATD 6.2% / 11.2%, forward transform 3.1% / 8.4%, quantizer 1.7% / 1.3%, the rest
   39.7% / 33.5%. The intra search in inter frames: at least 10.9% / 14.9%. The motion
-  compensation is `mc::block_inter_prediction::<false>` (44.0% / 39.5% self), and most of it
-  (20.2 of 25.5 points in the x86_64 caller report) is called from the sub-pixel search of
-  `motion::search_block`. Next in self time: `coefw::coeff_cost` 7.7% / 4.8%,
-  `TileEncoder::code_residual` 4.0% / 5.8%, and on arm64 the scalar `rdo::hadamard::<8>`
-  6.7% and `fdct::fwd_1d` 5.9%.
+  compensation is the symbol `mc::block_inter_prediction::<false>` (44.0% / 39.5% self, with
+  the inlined `predict::round2`, which the `src/mc.rs` group counts in "the rest"); `ENC` is
+  not used inside it, so both instances compile to the same code and perf shows one symbol,
+  though the encoder calls `<true>`. Most of it (20.2 of 25.5 points in the x86_64 caller
+  report) is called from the sub-pixel search of `motion::search_block`. Next in self time:
+  `coefw::coeff_cost` 7.7% / 4.8%, `TileEncoder::code_residual` 4.0% / 5.8%, and on arm64 the
+  scalar `rdo::hadamard::<8>` 6.7% and `fdct::fwd_1d` 5.9%.
 - So part 3 (SIMD motion compensation) goes ahead: 41% is far above the 15% bar. Part 4 is the
   NEON SATD; the forward transform (8.4%) ranks below SATD (11.2%) on arm64, so NEON `ftx` does
   not join it. Exact SIMD alone is not expected to reach 60 and 20: with the motion
-  compensation 4 to 6 times faster (inference), x86_64 at 1 thread goes from 170 to about 112
-  to 118 minutes per minute. Most of the gap is in the algorithm: the sub-pixel search alone
-  is about 35% of the time.
+  compensation (44%, the symbol's share) 4 to 6 times faster (inference), x86_64 at 1 thread
+  goes from 170 to about 108 to 114 minutes per minute. Most of the gap is in the algorithm:
+  the sub-pixel search alone is about 35% of the time.
+- Options for that gap, not started (review decides after 5c merges, with part 3's numbers):
+  (A, exact) half-sample planes made once per reference frame (the horizontal, vertical and
+  diagonal half phases), so the 8 half-sample neighbours read a plane instead of filtering;
+  about 12 MB per reference at 1080p 10-bit, charged to `Limits`, and exact only with the
+  block prediction's 2-D rounding and edge clamp, shown by the tier-equality test with blocks
+  at the frame edges. (B, gated) the 16 neighbours scored with a bilinear prediction, the
+  exact 8-tap only for the winner against the current best, measured like any gated rule.
 
 **Step 6. Four references.**
 Scope: the slot plan of 4.1 (LAST, LAST2, LAST3, GOLDEN, golden every 16 frames into slots 3 to
