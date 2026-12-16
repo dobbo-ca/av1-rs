@@ -154,8 +154,9 @@ RUN --network=none cmake -S /libjxl -B /b -DCMAKE_BUILD_TYPE=Release -DBUILD_SHA
 # The photographs of tests/parity/enc-corpus.txt (with fetch.sh's .ok stamps) and the shard
 # results of the video gate: empty defaults, which ci.yml replaces with the named build contexts
 # `encdata` (the job `enc-corpus` fetches the photographs once into the Actions cache) and
-# `shards` (the artifacts of the jobs `quality-video-shard`). A local build fetches the
-# photographs in each RUN that binds /data (a writable bind: nothing is kept).
+# `shards` (the artifacts of the jobs `quality-video-shard`). The builds that bind /data have no
+# network: a local build needs `--build-context encdata=<dir>`, filled first by
+# `sh tests/parity/fetch.sh tests/parity/enc-corpus.txt <dir>`.
 FROM scratch AS encdata
 FROM scratch AS shards
 
