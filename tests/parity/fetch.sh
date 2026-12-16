@@ -32,7 +32,7 @@ grep -v '^#' "$list" | while read -r kind sum url name licence; do
   # A host can answer 200 with another body for a while (a rate limit or bot check page), so a
   # wrong hash is tried again, 3 times in all, before it fails.
   for try in 1 2 3; do
-    curl -fsSL --retry 3 --limit-rate 20M -A 'av1-rs-ci/1.0 (test corpus fetch)' -o "$f.part" "$url"
+    curl -fsSL --retry 3 --limit-rate 20M -A 'av1-rs-ci/1.0 (+https://github.com/dobbo-ca/av1-rs; test corpus fetch)' -o "$f.part" "$url"
     have=$(hash "$kind" "$f.part")
     [ "$have" = "$sum" ] && break
     echo "$name: hash $have, want $sum (try $try of 3)" >&2

@@ -132,9 +132,10 @@ The `quality` job (push to `main` and `workflow_dispatch`, not on pull requests;
 timeout) gates the default `quality` (docs/encoder.md, "Quality gate: what is measured").
 The job `enc-corpus` fetches the photographs of `tests/parity/enc-corpus.txt` once with
 `tests/parity/fetch.sh`, which checks each SHA-256, into the Actions cache (only on a cache
-miss; the key is the hash of the list and the script); every quality job restores them and
-binds them at `/data` through the build context `encdata`, where `fetch.sh` finds their
-`.ok` stamps and fetches nothing (a hash mismatch fails `enc-corpus`). Then
+miss; the key is the hash of the list, its URLs and hashes); every quality job restores them
+and binds them at `/data` through the build context `encdata`, in a build with no network,
+where `fetch.sh` hashes each file again: a stale or partial cache fails the build (it cannot
+fetch), and the video gate also fails on a clip count other than 50. Then
 `tests/parity/enc-quality.sh` runs `examples/encq.rs` on each photograph cut to its central
 512x512: Y'CbCr BT.601 full range, encoded at `Speed::Default` at qualities 60 to 90 in steps of
 5 (the default is one of them), 4:2:0 and 4:4:4, decoded by dav1d, converted back to RGB and

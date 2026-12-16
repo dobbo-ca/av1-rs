@@ -217,10 +217,11 @@ jobs:
         run: exit "$(cat enc-out/status)"
 
   # The photographs of tests/parity/enc-corpus.txt, fetched once (tests/parity/fetch.sh, every
-  # SHA-256 checked) into the Actions cache, keyed on the list and the script. The quality jobs
-  # restore them and pass them to the build as the named context `encdata`
-  # (.github/ci/Dockerfile), so no job of a run downloads from the hosts but this one, and it
-  # only on a cache miss. Kept outside the checkout: `COPY . .` would take them into the source.
+  # SHA-256 checked) into the Actions cache, keyed on the list (its URLs and hashes). The quality
+  # jobs restore them and pass them to the build as the named context `encdata`
+  # (.github/ci/Dockerfile), whose build has no network and hashes every file again, so no job
+  # of a run downloads from the hosts but this one, and it only on a cache miss; a stale or
+  # partial cache fails the build. Kept outside the checkout: `COPY . .` would take them into the source.
   enc-corpus:
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-24.04
@@ -232,7 +233,7 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/enc-data
-          key: enc-corpus-${{ hashFiles('tests/parity/enc-corpus.txt', 'tests/parity/fetch.sh') }}
+          key: enc-corpus-${{ hashFiles('tests/parity/enc-corpus.txt') }}
           lookup-only: true
       - if: steps.c.outputs.cache-hit != 'true'
         run: sh tests/parity/fetch.sh tests/parity/enc-corpus.txt "$RUNNER_TEMP/enc-data"
@@ -240,7 +241,7 @@ jobs:
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/enc-data
-          key: enc-corpus-${{ hashFiles('tests/parity/enc-corpus.txt', 'tests/parity/fetch.sh') }}
+          key: enc-corpus-${{ hashFiles('tests/parity/enc-corpus.txt') }}
 
   # The quality gate (tests/parity/enc-quality.sh): the public-domain and CC0 photographs of
   # tests/parity/enc-corpus.txt encoded by examples/encq.rs, decoded by dav1d and scored by
@@ -258,7 +259,7 @@ jobs:
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/enc-data
-          key: enc-corpus-${{ hashFiles('tests/parity/enc-corpus.txt', 'tests/parity/fetch.sh') }}
+          key: enc-corpus-${{ hashFiles('tests/parity/enc-corpus.txt') }}
           fail-on-cache-miss: true
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
         with: { driver-opts: "image=mirror.gcr.io/moby/buildkit:buildx-stable-1@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c" }
@@ -296,7 +297,7 @@ jobs:
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/enc-data
-          key: enc-corpus-${{ hashFiles('tests/parity/enc-corpus.txt', 'tests/parity/fetch.sh') }}
+          key: enc-corpus-${{ hashFiles('tests/parity/enc-corpus.txt') }}
           fail-on-cache-miss: true
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
         with: { driver-opts: "image=mirror.gcr.io/moby/buildkit:buildx-stable-1@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c" }
@@ -367,7 +368,7 @@ jobs:
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/enc-data
-          key: enc-corpus-${{ hashFiles('tests/parity/enc-corpus.txt', 'tests/parity/fetch.sh') }}
+          key: enc-corpus-${{ hashFiles('tests/parity/enc-corpus.txt') }}
           fail-on-cache-miss: true
       - name: CPU
         run: lscpu | grep -E '^(Model name|CPU\(s\))' || true
@@ -416,7 +417,7 @@ jobs:
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/enc-data
-          key: enc-corpus-${{ hashFiles('tests/parity/enc-corpus.txt', 'tests/parity/fetch.sh') }}
+          key: enc-corpus-${{ hashFiles('tests/parity/enc-corpus.txt') }}
           fail-on-cache-miss: true
       # A shard that left no artifact is a FAIL line of the gate, not a failed download.
       # One matching artifact lands flat in shards/, more land in shards/<name>/; the script reads both.
