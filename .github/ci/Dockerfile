@@ -28,7 +28,7 @@ RUN --mount=type=cache,id=av1-rs-target-ci,sharing=locked,target=/src/target \
     find src examples tests -name '*.rs' -exec touch {} + && cargo clippy --locked --all-targets -- -D warnings \
     && cargo clippy --locked --lib --test encode --example encx --features fuzzing -- -D warnings \
     && cargo clippy --locked --all-targets --features unstable-video -- -D warnings \
-    && cargo clippy --locked --lib --test encode --example encx --example encbench --features fuzzing,unstable-video -- -D warnings
+    && cargo clippy --locked --lib --test encode --example encx --example encbench --example encq --features fuzzing,unstable-video -- -D warnings
 # The fuzz targets (their own workspace, built for fuzzing only by fuzz.yml) must still compile.
 RUN --mount=type=cache,id=av1-rs-target-ci,sharing=locked,target=/src/target \
     find src examples tests -name '*.rs' -exec touch {} + \
@@ -176,14 +176,18 @@ COPY --from=quality /report /
 # depth, coded by VideoEncoder, decoded by dav1d, every frame scored by ssimulacra2. Only that
 # bit depth's photographs are fetched: the 32 of the 8-bit set (the clips need 8 of at least
 # 800x450 and 2 of 1600x900, picked in list order) or the 10 of the 16-bit set. Same layout
-# as `quality` (target quality-video-report).
+# as `quality` (target quality-video-report). encq is built with `fuzzing` too for ENCQ_PRUNE
+# (the pruning rules of docs/inter-encoder.md step 5b, a spec of `av1::fuzzing::prune_spec`);
+# ENCQ_HALF (all, even or odd) runs that half of the clips (ci.yml dispatch inputs).
 FROM oracles AS quality-video
 COPY --from=ssimulacra2 /usr/local/bin/ssimulacra2 /usr/local/bin/ssimulacra2
 COPY . .
 RUN --mount=type=cache,id=av1-rs-target-quality,sharing=locked,target=/src/target \
     find src examples tests -name '*.rs' -exec touch {} + \
-    && cargo build --locked --release --features unstable-video --example encq && cp target/release/examples/encq /usr/local/bin/av1-encq
+    && cargo build --locked --release --features fuzzing,unstable-video --example encq && cp target/release/examples/encq /usr/local/bin/av1-encq
 ARG ENCQ_VIDEO=8
+ARG ENCQ_PRUNE=default
+ARG ENCQ_HALF=all
 RUN --mount=type=cache,id=av1-rs-data,target=/data,sharing=locked \
     if [ "$ENCQ_VIDEO" = 8 ]; then grep ' enc/8/' tests/parity/enc-corpus.txt; else grep ' enc/16/' tests/parity/enc-corpus.txt; fi > /encv.txt \
     && sh tests/parity/fetch.sh /encv.txt /data \
@@ -326,7 +330,8 @@ COPY --from=bench /report /
 # ENC_SPEED=video: the video clip of docs/inter-encoder.md 6.2 instead (1920x1080 10-bit, 60
 # frames, `encq vy4m pan-noise` over the first enc/16 photograph, the only file fetched), timed
 # by av1-encbench-video (`--features fuzzing,unstable-video`, for the one-tile bytes; built in
-# this mode only).
+# this mode only). ENC_MASKS (comma separated prune specs, enc-bench.yml input `masks`): the
+# ablation of docs/inter-encoder.md step 5b instead, every spec timed in the same process.
 # BENCH_RUN changes per run, so a cache hit does not reuse an old timing.
 FROM oracles AS enc-bench
 COPY --from=ssimulacra2 /usr/local/bin/ssimulacra2 /usr/local/bin/ssimulacra2
@@ -348,6 +353,7 @@ RUN --mount=type=cache,id=av1-rs-target-bench,sharing=locked,target=/src/target 
 ARG BENCH_RUN=0
 ARG ENC_THREADS=1
 ARG ENC_BASE_SPEED=
+ARG ENC_MASKS=
 RUN --mount=type=cache,id=av1-rs-data,target=/data,sharing=locked \
     echo "run $BENCH_RUN" \
     && if [ "$ENC_SPEED" = video ]; then grep -m 1 ' enc/16/' tests/parity/enc-corpus.txt; else grep -v ' enc/16/' tests/parity/enc-corpus.txt; fi > /enc-list.txt \

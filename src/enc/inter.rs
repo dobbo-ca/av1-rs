@@ -14,10 +14,11 @@
 //! searched, so the writers without `write` and [`MvCost`] are its mode and vector cost tables.
 
 use super::Speed;
+use super::api::Prune;
 use super::cost::symbol_cost;
 use super::mode;
 use super::motion::{self, Luma, Search};
-use super::rdo::rd_cost;
+use super::rdo::{rd_cost, satd_cost};
 use super::symbol::SymbolEncoder;
 use super::tile::{TileEncoder, put};
 use super::txfm::MAX_TX_BLOCKS;
@@ -460,6 +461,20 @@ fn new_vector(te: &mut TileEncoder<'_>, st: &MvStack, pred: [i32; 2]) -> Option<
             n += 1;
         }
     }
+    with_search(te, pred, |s, p, tmp| {
+        motion::search_block(s, seeds.get(..n)?, p, tmp)
+    })
+}
+
+/// Runs `f` on the motion search state of the current block of `te` on `LAST_FRAME` (the MV
+/// rate against `pred`) and the two halves of the prediction scratch (`PRED_LEN` long, then
+/// the rest). `None` without LAST's luma or the scratch.
+fn with_search<T>(
+    te: &mut TileEncoder<'_>,
+    pred: [i32; 2],
+    f: impl FnOnce(&Search<'_>, &mut [i32], &mut [i32]) -> Option<T>,
+) -> Option<T> {
+    let (fr, fc) = (te.fs.mi_row0 + te.mi_row, te.fs.mi_col0 + te.mi_col);
     let plane = te.fs.refs.first()?.as_ref()?.planes.first()?;
     let img = te.img;
     let s = Search {
@@ -488,7 +503,7 @@ fn new_vector(te: &mut TileEncoder<'_>, st: &MvStack, pred: [i32; 2]) -> Option<
         simd: crate::simd::best(),
     };
     let (p, tmp) = te.inter_pred.as_mut()?.split_at_mut_checked(PRED_LEN)?;
-    motion::search_block(&s, seeds.get(..n)?, p, tmp)
+    f(&s, p, tmp)
 }
 
 /// The early exit of docs/inter-encoder.md 4.6, not at `Slow`: whether a candidate of the
@@ -510,7 +525,21 @@ type Cand = (InterDec, u32);
 
 /// The most candidates of [`search_inter`]: `GLOBALMV`, `NEARESTMV`, `NEARMV` at 3 `RefMvIdx`
 /// and `NEWMV`.
-const MAX_CANDS: usize = 6;
+pub(crate) const MAX_CANDS: usize = 6;
+
+/// The winner of [`search_inter`].
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct InterBest {
+    /// The RD cost of `dec`.
+    pub cost: u64,
+    pub dec: InterDec,
+    /// `Prune::INTRA`: `satd_cost` of the SATD of the luma prediction of `dec` and the rate of
+    /// `is_inter` 1 and its mode info; `u64::MAX` without the rule.
+    pub score: u64,
+    /// `Prune::REUSE`: the slot of `TileEncoder::inter_saved` that holds the prediction of
+    /// `dec` (the index of the candidate whose trial made it).
+    pub slot: Option<usize>,
+}
 
 /// The decision of docs/inter-encoder.md 4.6 for the current block of `te` on `LAST_FRAME`,
 /// one reference: the candidates in the fixed order `GLOBALMV`, `NEARESTMV`, `NEARMV` at each
@@ -525,12 +554,16 @@ const MAX_CANDS: usize = 6;
 /// ties to the earlier candidate and to `skip`. Each trial stores the block's `YModes`,
 /// `RefFrames`, `Mvs` and `InterpFilters` and its prediction, and runs its passes as trials,
 /// which put the contexts and `BlockDecoded` back; those arrays, `LoopfilterTxSizes` and the
-/// samples of the block are left changed. Returns the cost and the decision; `None` without
-/// `LAST_FRAME` or a candidate the syntax codes.
+/// samples of the block are left changed. Returns the winner; `None` without `LAST_FRAME` or a
+/// candidate the syntax codes.
+///
+/// The rules of docs/inter-encoder.md step 5b that are on in `te.prune`: `INTRA` scores the
+/// winner ([`InterBest::score`]); `REUSE` keeps the prediction of each trial in a slot
+/// ([`InterBest::slot`]).
 ///
 /// # Errors
 /// `AllocLimit` / `OutOfMemory`, `Invalid` from the prediction or the transform block path.
-pub(crate) fn search_inter(te: &mut TileEncoder<'_>) -> Result<Option<(u64, InterDec)>, Error> {
+pub(crate) fn search_inter(te: &mut TileEncoder<'_>) -> Result<Option<InterBest>, Error> {
     if te.fs.refs.first().is_none_or(Option::is_none) {
         return Ok(None);
     }
@@ -591,16 +624,24 @@ pub(crate) fn search_inter(te: &mut TileEncoder<'_>) -> Result<Option<(u64, Inte
     }
     let cands = cands.get(..k).unwrap_or_default();
 
-    // (skip, residual) cost of each candidate and whether its skip is settled, from one trial
-    // per vector.
+    // The first candidate with the vector of each candidate: the one whose trial it shares.
+    let first: [usize; MAX_CANDS] = std::array::from_fn(|i| {
+        let mv = cands.get(i).map(|c| c.0.mv);
+        cands.iter().position(|c| Some(c.0.mv) == mv).unwrap_or(i)
+    });
     let lambda = te.lambda;
-    let mut costs = [(u64::MAX, u64::MAX, false); MAX_CANDS];
+
+    // (skip, residual) cost of each candidate, whether its skip is settled and its score
+    // (`INTRA`), from one trial per vector; `REUSE` keeps each trial's prediction in the slot
+    // of its candidate.
+    let reuse = te.rule(Prune::REUSE);
+    let mut costs = [(u64::MAX, u64::MAX, false, u64::MAX); MAX_CANDS];
     let mut done = [false; MAX_CANDS];
     for (i, &(d, _)) in cands.iter().enumerate() {
         if done.get(i).is_none_or(|&f| f) {
             continue;
         }
-        let (skip_sse, coded) = trial(te, &d, skip_rate, split_rate)?;
+        let (skip_sse, coded, satd) = trial(te, &d, skip_rate, split_rate, reuse.then_some(i))?;
         for (j, &(e, rate)) in cands.iter().enumerate().skip(i) {
             if e.mv != d.mv {
                 continue;
@@ -617,17 +658,29 @@ pub(crate) fn search_inter(te: &mut TileEncoder<'_>) -> Result<Option<(u64, Inte
                     rd_cost(sse, res, lambda)
                 });
                 let skip = rd_cost(skip_sse, base.saturating_add(skip_rate[1]), lambda);
-                *cost = (skip, res, coded.is_none());
+                *cost = (skip, res, coded.is_none(), satd_cost(satd, base, lambda));
             }
         }
     }
-    let mut best: Option<(u64, InterDec)> = None;
-    for (&(d, _), &(skip_cost, res_cost, settled)) in cands.iter().zip(&costs) {
+    let mut best: Option<InterBest> = None;
+    for (j, (&(d, _), &(skip_cost, res_cost, settled, score))) in
+        cands.iter().zip(&costs).enumerate()
+    {
+        // The trial of the candidate's vector ran, so its prediction is in that slot.
+        let slot = first
+            .get(j)
+            .copied()
+            .filter(|_| reuse && done.get(j) == Some(&true));
         for (cost, skip) in [(skip_cost, true), (res_cost, false)] {
-            if best.is_none_or(|(b, _)| cost < b) {
+            if best.is_none_or(|b| cost < b.cost) {
                 let mut e = InterDec { skip, ..d };
                 e.settled = skip && settled;
-                best = Some((cost, e));
+                best = Some(InterBest {
+                    cost,
+                    dec: e,
+                    score,
+                    slot,
+                });
             }
         }
     }
@@ -647,10 +700,15 @@ fn mode_rate(
     write_inter_block_mode_info(&mut te.enc, false, &mut te.cdf, fh, n, st, d).ok()
 }
 
+/// What [`trial`] gives: the skip squared error, the coded squared error and rate, the SATD.
+type Trial = (u64, Option<(u64, u32)>, u64);
+
 /// One trial of [`search_inter`]: the current block of `te` predicted for `d`, then the
 /// squared error of the prediction (`skip`) and, unless skip is settled by the rates
 /// `skip_rate` and `split_rate` ([`skip_settled`]), the squared error and the coefficient rate
 /// of the residual coded over it (the largest transform, `DCT_DCT`), each plane as a trial pass.
+/// Last, the SATD of the luma prediction with `Prune::INTRA` (else `u64::MAX`). With `save`
+/// the prediction is kept in that slot (`Prune::REUSE`, `TileEncoder::pred_slot`).
 ///
 /// # Errors
 /// As [`search_inter`].
@@ -659,9 +717,18 @@ fn trial(
     d: &InterDec,
     skip_rate: [u32; 2],
     split_rate: u32,
-) -> Result<(u64, Option<(u64, u32)>), Error> {
+    save: Option<usize>,
+) -> Result<Trial, Error> {
     te.set_inter_arrays(d);
     te.predict_inter_block()?;
+    if let Some(k) = save {
+        te.pred_slot(k, false);
+    }
+    let satd = if te.rule(Prune::INTRA) {
+        te.luma_satd()?
+    } else {
+        u64::MAX
+    };
     te.is_inter = true;
     te.tx_size = crate::tables::MAX_TX_SIZE_RECT
         .get(te.mi_size)
@@ -677,7 +744,7 @@ fn trial(
     }
     te.skip = false;
     if skip_settled(te, skip_sse, skip_rate, split_rate) {
-        return Ok((skip_sse, None));
+        return Ok((skip_sse, None, satd));
     }
     let (mut sse, mut rate) = (0u64, 0u32);
     for plane in 0..planes {
@@ -685,7 +752,7 @@ fn trial(
         sse = sse.saturating_add(s);
         rate = rate.saturating_add(bits);
     }
-    Ok((skip_sse, Some((sse, rate))))
+    Ok((skip_sse, Some((sse, rate)), satd))
 }
 
 #[cfg(test)]

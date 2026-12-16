@@ -538,10 +538,25 @@ minutes of encode per minute of 1080p30 10-bit video (the encode time over the c
 seconds per frame, per key frame and per inter frame (mean), the bytes, and the bytes of the
 same clip coded again at one tile (`DebugHooks::tile_layout_log2`, untimed, in the 1-thread job
 only, as the bytes do not depend on the thread count; the default layout at 1080p is 1 column
-by 4 rows) with the cost of the tiles in percent. The targets, on
-`ubuntu-24.04` x86_64, are 60 and 20 minutes per minute at 1 and 4 threads (interim), 15 and 5
-(final), 10 and 3 (stretch, not a gate). Information only: no `base` A/B and no aomenc in this
-mode.
+by 4 rows) with the cost of the tiles in percent. The targets are 60 and 20 minutes per minute
+at 1 and 4 threads (interim), 15 and 5 (final), 10 and 3 (stretch, not a gate), tracked on the
+reference CPUs of docs/inter-encoder.md 6.2 only (x86_64 Intel Xeon 6975P-C, arm64
+Neoverse-N2); the summary says whether the runner has one. Information only: no `base` A/B and
+no aomenc in this mode.
+
+The dispatch input `masks` (comma-separated prune specs: `default`, `<rules>` or
+`<rules>-<intra_margin>-<split_spread>`, `av1::fuzzing::prune_spec`; rules 1
+intra, 2 split, 8 chroma, 16 reuse) turns the video jobs into the ablation of
+docs/inter-encoder.md step 5b (build-arg `ENC_MASKS`). `encbench video <clip> <threads>
+<spec>...` then makes one `VideoEncoder` per spec and codes each frame with every variant, in
+the order given, before it reads the next, so all variants run in one process on one runner and
+its drift falls on all of them; the times would not compare across dispatches (the runner CPU
+moves them by up to 30%). The summary has one row per spec: minutes per minute, seconds per key
+and per inter frame, bytes, and the inter frame time and bytes against the first spec. No
+one-tile encode in this mode. The key frame is the same in every variant, so the spread of its
+time is the noise of the run. The standard list is `27,26,25,19,11,0` (all on, each rule
+off in turn, all off): at most about 80 minutes at 1 thread on the Xeon 6975P-C and 110 on the
+Neoverse-N2, inside the 355-minute limit.
 
 ### First run
 

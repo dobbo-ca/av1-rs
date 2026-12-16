@@ -201,6 +201,21 @@ clips with a frame below it are coded again at `key_interval` 1 (all intra) and 
 whose all-intra coding also fails its floor is listed as a content error of the clip (to be
 fixed in the clip), else as an encoder failure. The job fails in both cases.
 
+Two dispatch inputs of `ci` tune and check the pruning rules of docs/inter-encoder.md step 5b;
+a dispatch that sets either skips `parity`, `parity-arm64`, `enc-oracle`, `quality` and
+`quality-quick`. `video_prune` is a comma-separated list of prune specs (`default`, `<rules>` or
+`<rules>-<intra_margin>-<split_spread>`, `av1::fuzzing::prune_spec`): one job per
+spec and bit depth (job `video-plan` makes the list; empty = `default`), each with the build-arg
+`ENCQ_PRUNE` (encq is built with `--features fuzzing,unstable-video`), its artifact
+`quality-video-<depth>-<spec>`. `video_half` (`even` or `odd`; empty = all) sets `ENCQ_HALF`:
+the job runs only the clips of that index parity (the clip index of docs/inter-encoder.md 6.1,
+the 0-based position in the job order: 1280x720 first, photographs in list order, motions pan,
+zoom, noise, cut, slide), wants 750 frames, and checks the hash pin only when the pinned clip
+(index 10) is in the run; the rebuilt-hash check runs on the first 640x360 clip of the run. The
+summary gives the spec and the half; a run of all clips has the sets `even` and `odd` beside
+`all` in its table, a half run only its own half. `ci` cancels a running dispatch on the same
+branch, so all variants go in one dispatch.
+
 The compression sweep of section 6.1 (qualities 55, 70 and 85, the same clips at
 `key_interval` 1, and `aomenc`) is not implemented yet: the job has no dispatch input for it
 (docs/inter-encoder.md, step 4 "As built").

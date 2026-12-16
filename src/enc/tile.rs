@@ -19,6 +19,7 @@
 //! (docs/inter-encoder.md 4.6). With the test hook `DebugHooks::inter_skip` every block of an
 //! inter frame is `skip` with `GLOBALMV` on `LAST_FRAME`.
 
+use super::api::Prune;
 use super::blocks::Records;
 use super::coefw::{
     CoefCtx, CostTab, RDOQ_FINAL, RDOQ_LAMBDA_SIXTEENTHS, RDOQ_SEARCH, coeff_cost, quantize_rd,
@@ -27,11 +28,12 @@ use super::coefw::{
 use super::cost::symbol_cost;
 use super::fdct;
 use super::inter::{
-    self, InterDec, MvCost, codes_txfm_split, txfm_split_ctx, write_inter_block_mode_info,
+    self, InterBest, InterDec, MvCost, codes_txfm_split, txfm_split_ctx,
+    write_inter_block_mode_info,
 };
 use super::mode::{self, PlaneMode};
 use super::partition::{self, BlockDec, MAX_STEPS, Step};
-use super::rdo::{lambda, rd_cost};
+use super::rdo::{lambda, rd_cost, satd_cost};
 use super::symbol::SymbolEncoder;
 use super::txfm::{self, MAX_TX_BLOCKS};
 use super::{Image, Speed};
@@ -169,6 +171,9 @@ pub(crate) struct TileEncoder<'a> {
     pub fixed_partition: bool,
     /// How hard the searches try (`crate::enc::partition`, `crate::enc::txfm`).
     pub speed: Speed,
+    /// The pruning rules of the inter mode decision, resolved for the speed (`Prune::OFF` at
+    /// `Speed::Slow`; docs/inter-encoder.md step 5b).
+    pub prune: Prune,
     /// The sum of the RD cost of the coded blocks and partition symbols
     /// (`EncodeStats::rd_cost`).
     pub rd_cost: u64,
@@ -188,6 +193,9 @@ pub(crate) struct TileEncoder<'a> {
     /// ([`TileEncoder::start_inter`]), also the scratch of the motion search
     /// (`crate::enc::inter`).
     pub inter_pred: Option<Vec<i32>>,
+    /// `Prune::REUSE` in an inter frame: the prediction of each trial of the inter search
+    /// ([`TileEncoder::pred_slot`]), `inter::MAX_CANDS` slots of 3 planes of 64x64 samples.
+    inter_saved: Option<Vec<u16>>,
     /// `DebugHooks::inter_skip`: every block of the inter frame is `skip` with `GLOBALMV` on
     /// `LAST_FRAME`, with no search.
     inter_skip: bool,
@@ -309,6 +317,7 @@ impl<'a> TileEncoder<'a> {
             fixed_modes: false,
             fixed_partition: false,
             speed: Speed::Default,
+            prune: Prune::OFF,
             rd_cost: 0,
             steps,
             n_steps: 0,
@@ -316,6 +325,7 @@ impl<'a> TileEncoder<'a> {
             replay: None,
             cdef_pending: None,
             inter_pred: None,
+            inter_saved: None,
             inter_skip: false,
             mv_cost,
             prepass: &[],
@@ -325,15 +335,24 @@ impl<'a> TileEncoder<'a> {
     }
 
     /// Sets up this tile of an inter frame: books and makes the scratch of the inter prediction
-    /// ([`TileEncoder::predict_inter_block`]). With `inter_skip` (`DebugHooks::inter_skip`)
-    /// every block is `skip` with `GLOBALMV` on `LAST_FRAME`, with no search.
+    /// ([`TileEncoder::predict_inter_block`]), and with `Prune::REUSE` (set before) the slots
+    /// of [`TileEncoder::pred_slot`]. With `inter_skip` (`DebugHooks::inter_skip`) every block
+    /// is `skip` with `GLOBALMV` on `LAST_FRAME`, with no search.
     ///
     /// # Errors
     /// `AllocLimit` / `OutOfMemory` from the scratch.
     pub(crate) fn start_inter(&mut self, inter_skip: bool) -> Result<(), Error> {
         self.inter_pred = Some(self._charged.vec(PRED_LEN + INTERMEDIATE_LEN)?);
+        if self.rule(Prune::REUSE) {
+            self.inter_saved = Some(self._charged.vec(inter::MAX_CANDS * 3 * 4096)?);
+        }
         self.inter_skip = inter_skip;
         Ok(())
+    }
+
+    /// Whether the pruning rule `bit` (`Prune::INTRA` ...) is on in this tile.
+    pub(crate) fn rule(&self, bit: u16) -> bool {
+        self.prune.rules & bit != 0
     }
 
     /// Spec 5.11.2 `decode_tile( )` written: the superblocks in raster order, then the symbol
@@ -482,7 +501,7 @@ impl<'a> TileEncoder<'a> {
             self.avail_l_chroma = false;
         }
         if self.fh.frame_is_intra {
-            return self.code_intra(dec, write);
+            return self.code_intra(dec, write, None);
         }
         // An inter frame (spec 5.11.18 `inter_frame_mode_info( )`): an inter decision is coded
         // as it is; without a decision the inter search runs first, then the intra search,
@@ -491,31 +510,37 @@ impl<'a> TileEncoder<'a> {
         // search, so its residual is coded on the contexts the write pass sees. Except at
         // `Slow`, an inter winner that ends the search (`InterDec::ends_search`) is coded
         // without the intra search; the trials of the inter search left the contexts as they
-        // were.
+        // were. The winner of the search is coded from its kept prediction with
+        // `Prune::REUSE` (its slot).
         let searched = match dec {
             Some(d) => match d.inter {
-                Some(i) => return Ok((self.code_inter(i, write)?, d)),
+                Some(i) => return Ok((self.code_inter(i, write, None)?, d)),
                 None => None,
             },
             None if self.inter_skip => {
                 let i = self.global_skip()?;
-                return Ok((self.code_inter(i, write)?, inter_block(i)));
+                return Ok((self.code_inter(i, write, None)?, inter_block(i)));
             }
             None => inter::search_inter(self)?,
         };
         if self.speed != Speed::Slow
-            && let Some((_, i)) = searched
-            && i.ends_search()
+            && let Some(b) = searched
+            && b.dec.ends_search()
         {
-            return Ok((self.code_inter(i, write)?, inter_block(i)));
+            let i = b.dec;
+            return Ok((self.code_inter(i, write, b.slot)?, inter_block(i)));
         }
         let mut saved = [[[0u8; 16]; 4]; 3];
         self.block_coef_ctx(&mut saved, false);
-        let (cost, d) = self.code_intra(dec, write)?;
+        // `Prune::INTRA` and `CHROMA` stop the intra search with the cost `u64::MAX` only below a
+        // finite inter cost, so inter wins then.
+        let bound = searched.filter(|b| b.cost < u64::MAX);
+        let (cost, d) = self.code_intra(dec, write, bound)?;
         match searched {
-            Some((inter_cost, i)) if inter_cost < cost => {
+            Some(b) if b.cost < cost => {
                 self.block_coef_ctx(&mut saved, true);
-                Ok((self.code_inter(i, write)?, inter_block(i)))
+                let i = b.dec;
+                Ok((self.code_inter(i, write, b.slot)?, inter_block(i)))
             }
             _ => Ok((cost, d)),
         }
@@ -526,9 +551,24 @@ impl<'a> TileEncoder<'a> {
     /// frame, `is_inter` 0 and `intra_block_mode_info( )` (5.11.22) in an inter frame. As
     /// [`TileEncoder::code_block`].
     ///
+    /// `inter` is the inter winner of the block (finite cost), for the rules of
+    /// docs/inter-encoder.md step 5b. Each returns `u64::MAX` (and the decisions of `inter`),
+    /// with the block not coded:
+    /// - `Prune::INTRA` (gated), when the least luma score of the search's scoring stage plus the
+    ///   rate of `is_inter` 0 is above `(16 + intra_margin) / 16` of `inter.score`;
+    /// - `Prune::CHROMA` (RD-safe), when the luma alone (its squared error, coefficient rate and
+    ///   the rates of `is_inter` 0, `y_mode` and `angle_delta_y`) already costs more than
+    ///   `inter.cost`: every other term of the intra cost is non-negative, so the intra cost
+    ///   would be above it too and inter, which wins only when strictly cheaper, wins either way.
+    ///
     /// # Errors
     /// As [`TileEncoder::code_block`].
-    fn code_intra(&mut self, dec: Option<BlockDec>, write: bool) -> Result<(u64, BlockDec), Error> {
+    fn code_intra(
+        &mut self,
+        dec: Option<BlockDec>,
+        write: bool,
+        inter: Option<InterBest>,
+    ) -> Result<(u64, BlockDec), Error> {
         let (r, c, sub_size) = (self.mi_row, self.mi_col, self.mi_size);
         let bw4 = NUM_4X4_BLOCKS_WIDE[sub_size];
         let bh4 = NUM_4X4_BLOCKS_HIGH[sub_size];
@@ -546,8 +586,24 @@ impl<'a> TileEncoder<'a> {
             None => {
                 self.tx_size = MAX_TX_SIZE_RECT[sub_size];
                 self.tx_types = [DCT_DCT as u8; MAX_TX_BLOCKS];
-                let y = mode::search_luma(self)?;
+                let pruned = inter.map(|b| (u64::MAX, inter_block(b.dec)));
+                let stop = inter
+                    .filter(|b| self.rule(Prune::INTRA) && b.score < u64::MAX)
+                    .map(|b| self.intra_stop(b.score));
+                let Some(y) = mode::search_luma(self, stop)? else {
+                    return pruned.ok_or(Error::Invalid("intra search stopped without inter"));
+                };
                 let (tx_depth, tx_types, done_y) = txfm::search_tx(self, y)?;
+                if let (Some(b), Some((sse_y, rate_y)), Some(p)) = (inter, done_y, pruned)
+                    && self.rule(Prune::CHROMA)
+                {
+                    let rate = rate_y
+                        .saturating_add(self.not_inter_rate())
+                        .saturating_add(self.y_mode_rate(y));
+                    if rd_cost(sse_y, rate, self.lambda) > b.cost {
+                        return Ok(p);
+                    }
+                }
                 let (uv, done_uv) = if self.has_chroma {
                     mode::search_chroma(self, y.mode)?
                 } else {
@@ -700,6 +756,41 @@ impl<'a> TileEncoder<'a> {
         Ok((cost, dec))
     }
 
+    /// `Prune::INTRA`: the `stop` of `mode::search_luma` for the inter score `score`. The luma
+    /// search stops when its least score `s` has `16 * (s + r) > (16 + intra_margin) * score`,
+    /// `r` the `satd_cost` of the rate of `is_inter` 0: when `s` is at least
+    /// `floor((16 + intra_margin) * score / 16) + 1 - r` (always when that is not positive).
+    fn intra_stop(&self, score: u64) -> u64 {
+        let t = u128::from(score) * (16 + u128::from(self.prune.intra_margin)) / 16;
+        let r = satd_cost(0, self.not_inter_rate(), self.lambda);
+        u64::try_from(t)
+            .unwrap_or(u64::MAX)
+            .saturating_add(1)
+            .saturating_sub(r)
+    }
+
+    /// The rate of `is_inter` 0 of the current block of an inter frame.
+    fn not_inter_rate(&self) -> u32 {
+        let (r, c) = (self.mi_row, self.mi_col);
+        let n = ctx::RefNeighbours::new(&*self.fs, r, c, self.avail_u, self.avail_l);
+        let row = self.cdf.is_inter_cdf.get(ctx::is_inter_ctx(&n));
+        row.map_or(0, |row| symbol_cost(row, 0))
+    }
+
+    /// The rate of `y_mode` (in an inter frame) and of `angle_delta_y`, where the block codes
+    /// it, of the luma mode `y` of the current block.
+    fn y_mode_rate(&self, y: PlaneMode) -> u32 {
+        let cdf = &self.cdf;
+        let row = cdf.y_mode_cdf.get(ctx::y_mode_ctx(self.mi_size));
+        let mut rate = row.map_or(0, |row| symbol_cost(row, y.mode));
+        if let Some((k, s)) = mode::angle_symbol(self.mi_size, y)
+            && let Some(row) = cdf.angle_delta_cdf.get(k)
+        {
+            rate = rate.saturating_add(symbol_cost(row, s));
+        }
+        rate
+    }
+
     /// `read_cdef( )` (spec 5.11.56) written for the current block, whose `skip` is `skip`: at
     /// the first non-skip block of the superblock, its `cdef_idx` ([`TileEncoder::cdef_pending`])
     /// as an `L(cdef_bits)` literal, so the CDFs do not depend on it, then stored as the decoder
@@ -729,12 +820,14 @@ impl<'a> TileEncoder<'a> {
     /// is read; the prediction (5.11.33, [`TileEncoder::predict_inter_block`]); and the
     /// residual with `DCT_DCT`, none for `skip`. The frame state takes what the decoder stores
     /// for the block. With `write` the symbols are written and the RD cost is added to
-    /// `rd_cost`. Returns the RD cost.
+    /// `rd_cost`. Returns the RD cost. With `reuse` (`Prune::REUSE`, exact) the prediction is
+    /// the one a trial of the inter search kept in that slot ([`TileEncoder::pred_slot`]): it
+    /// depends only on the block's vector and the references, which do not change in a frame.
     ///
     /// # Errors
     /// `Invalid` for a decision the syntax cannot code, a reference without the plane or a
     /// missing scratch; `AllocLimit` / `OutOfMemory` from the output buffer.
-    fn code_inter(&mut self, d: InterDec, write: bool) -> Result<u64, Error> {
+    fn code_inter(&mut self, d: InterDec, write: bool, reuse: Option<usize>) -> Result<u64, Error> {
         let (r, c, size) = (self.mi_row, self.mi_col, self.mi_size);
         let (avail_u, avail_l) = (self.avail_u, self.avail_l);
         let n = ctx::RefNeighbours::new(self.fs, r, c, avail_u, avail_l);
@@ -762,7 +855,10 @@ impl<'a> TileEncoder<'a> {
 
         // What the decoder stores for the block before compute_prediction( ), which reads it.
         self.set_inter_arrays(&d);
-        self.predict_inter_block()?;
+        match reuse {
+            Some(k) if self.inter_saved.is_some() => self.pred_slot(k, true),
+            _ => self.predict_inter_block()?,
+        }
 
         // residual( ) (spec 5.11.34, one 64x64 chunk): the transform blocks over the
         // prediction, or for `skip` only their squared error, `LoopfilterTxSizes` and
@@ -1167,6 +1263,30 @@ impl<'a> TileEncoder<'a> {
         }
     }
 
+    /// `Prune::REUSE`: copies the samples of every plane of the current block (at most 64x64
+    /// each) from `CurrFrame` into slot `k` of `inter_saved` or, with `load`, back. The areas are
+    /// those [`TileEncoder::predict_inter_block`] writes: `CurrFrame` is a whole number of
+    /// superblocks, so every block is inside it.
+    pub(crate) fn pred_slot(&mut self, k: usize, load: bool) {
+        let planes = if self.has_chroma { 3 } else { 1 };
+        for plane in 0..planes {
+            let (at, w, rows) = self.block_px_area(plane);
+            let start = k.checked_mul(3).and_then(|s| s.checked_add(plane));
+            let start = start.and_then(|s| s.checked_mul(4096));
+            let range = start.zip(start.and_then(|s| s.checked_add(4096)));
+            let saved = self.inter_saved.as_mut();
+            let slot = saved.zip(range).and_then(|(v, (s, e))| v.get_mut(s..e));
+            let (Some(buf), Some(p)) = (slot, self.fs.curr_frame.get_mut(plane)) else {
+                continue;
+            };
+            if load {
+                copy_rect(&mut p.px, at, buf, (0, w), (w, rows));
+            } else {
+                copy_rect(buf, (0, w), &p.px, at, (w, rows));
+            }
+        }
+    }
+
     /// Spec 5.11.35 `transform_block( plane, baseX, baseY, txSz, x, y )`: the prediction `m`
     /// ([`TileEncoder::predict`]; an inter block has its prediction in place), then the
     /// residual ([`TileEncoder::code_residual`]; none for a skip block), coded when `write`.
@@ -1385,7 +1505,33 @@ impl<'a> TileEncoder<'a> {
             (self.mi_row >> sub_y) * MI_SIZE,
         );
         self.predict(plane, x, y, tx_sz, false, false, m);
-        let (w, h) = (TX_WIDTH[tx_sz], TX_HEIGHT[tx_sz]);
+        self.resid_satd(plane, (x, y), (TX_WIDTH[tx_sz], TX_HEIGHT[tx_sz]))
+    }
+
+    /// `Prune::INTRA`: [`crate::simd::satd::satd`] of the source minus `CurrFrame` over the luma
+    /// of the current block (at most 64x64), the inter prediction in place.
+    ///
+    /// # Errors
+    /// `Invalid` for a block above 64x64.
+    pub(crate) fn luma_satd(&mut self) -> Result<u64, Error> {
+        let (w, h) = (
+            4 * NUM_4X4_BLOCKS_WIDE[self.mi_size],
+            4 * NUM_4X4_BLOCKS_HIGH[self.mi_size],
+        );
+        self.resid_satd(0, (self.mi_col * MI_SIZE, self.mi_row * MI_SIZE), (w, h))
+    }
+
+    /// [`crate::simd::satd::satd`] of the source minus `CurrFrame` over the `w` x `h` block at
+    /// (`x`, `y`) of `plane` ([`TileEncoder::load_residual`]).
+    ///
+    /// # Errors
+    /// `Invalid` for a block above 64x64.
+    fn resid_satd(
+        &mut self,
+        plane: usize,
+        (x, y): (usize, usize),
+        (w, h): (usize, usize),
+    ) -> Result<u64, Error> {
         self.load_residual(plane, x, y, w, h)?;
         // `load_residual`: the source and the clipped prediction are in `[0, 2^bit_depth)`.
         Ok(crate::simd::satd::satd(
@@ -1636,7 +1782,14 @@ impl<'a> TileEncoder<'a> {
 
     /// The sum of squared errors of the `w` x `h` block at (`start_x`, `start_y`) of `plane` of
     /// `CurrFrame` against the source, inside the image.
-    fn sse(&self, plane: usize, start_x: usize, start_y: usize, w: usize, h: usize) -> u64 {
+    pub(crate) fn sse(
+        &self,
+        plane: usize,
+        start_x: usize,
+        start_y: usize,
+        w: usize,
+        h: usize,
+    ) -> u64 {
         let (sub_x, sub_y) = self.plane_subsampling(plane);
         let pw = (self.img.width as usize + sub_x) >> sub_x;
         let ph = (self.img.height as usize + sub_y) >> sub_y;

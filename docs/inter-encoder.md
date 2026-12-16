@@ -747,6 +747,147 @@ As built, where it differs from the above:
   - The serial pre-pass and the two quarter-scale reductions (inference: 10 to 20 ms per 1080p
     frame) weigh at 4 threads, as does the row imbalance of the 1x4 tiles (4.9).
 
+**Step 5b. Cheaper inter mode decision (accepted change).**
+Added after step 5 and accepted in review. Reason: step 5 measured 341.56 minutes per minute at
+1 thread and 163.57 at 4 on the x86_64 reference CPU (467.84 and 152.54 on arm64), 7.2 s per
+key frame and 11.5 s per inter frame (x86_64, 1 thread), against the interim 60 and 20 of 6.2.
+Per inter block the encoder runs the full intra search, the whole partition tree and a residual
+trial per inter candidate, and the exact exits of step 5 rarely fire on noisy content. That
+cost multiplies in steps 6 to 8 (four references, compound, skip mode), so it is cut before
+them. Expected by reading (no profile ran): about 2 to 3 times faster, still short of the interim
+target; the rest is sub-pixel motion compensation and the fixed per-frame cost (filter search,
+pass 2), which this step does not touch.
+Scope: pruning rules of the inter mode decision (4.6), each a bit of `Prune::rules`, in inter
+frames only:
+- `INTRA` (1, measured): the intra search stops after its SATD scoring stage when the best
+  intra score loses to the inter winner's by the margin `intra_margin` (in 1/16). SATD is no
+  lower bound of a coded cost (the transform size and type are searched after it), and no
+  RD-safe bound across transform sizes and types was found, so the rule is measured.
+- `SPLIT` (2, measured): no `SPLIT`, `HORZ` or `VERT` after a `PARTITION_NONE` block that is
+  inter and whose luma error is spread evenly over its quadrants (`split_spread`, in 1/16; 48
+  makes the test always true).
+- `KEEP` (4, dropped, see "As built"): the distinct inter vectors were ranked by SATD of the
+  luma prediction plus the mode rate, and only the best `inter_keep` got a residual trial.
+- `CHROMA` (8, RD-safe): no chroma intra search when the partial intra cost of the luma alone
+  (every term non-negative) already exceeds the inter winner's cost; the decision is the one
+  the full search makes.
+- `REUSE` (16, exact): the inter winner's prediction is kept from its trial, not made again.
+Dropped: an RD-safe lower bound on the intra cost (none found, above), skipping `NEWMV` after
+the `GLOBALMV`/`NEARESTMV` exits (it fires only on near-exact content), and new rectangular
+pruning (`rect_gate` already does it).
+Switches: `DebugHooks::prune: Option<Prune>` (feature `fuzzing`; `None` is the speed's
+default). The public encoder takes `Prune::DEFAULT` (`INTRA`, `CHROMA` and `REUSE`; `SPLIT`
+failed the held-out half, see "As built") at `Default`,
+`Quick` and `Fast`; `Slow` takes no rule, whatever is set, so it keeps the full decision. A spec
+string (`av1::fuzzing::prune_spec`: `default`, `<rules>` or
+`<rules>-<intra_margin>-<split_spread>`) selects a variant in the bench and the quality job.
+Conditions of the review, all required:
+1. Every rule is RD-safe or exact (it never changes a decision the full search makes; a test
+   shows the same units with it on and off) or measured: it lands with the quality job at both
+   bit depths, the minimum and the 1st percentile within 1.0 of step 5 (8 bit: min 76.77, p1
+   78.18; 10 bit: min 79.48, p1 80.32), and with the bench cells.
+2. No fitting to the 50 clips: each measured bound is tuned on the clips of even index (6.1)
+   and the PR reports the quality job on both halves (`video_half` of ci.yml: `even`, `odd`;
+   the summary of a run of all clips has the sets `even` and `odd` beside `all`; a half run
+   has only its own half).
+3. The speed gain per rule is an ablation table: one `enc-bench.yml` dispatch with `speeds`
+   `video` and `masks` (for example `27,26,25,19,11,0`: all on, each rule off in turn, all
+   off) times every variant in one `encbench` process on one runner, each frame coded by every
+   variant in order before the next, since the runner CPU moves the numbers by up to 30%.
+4. This entry, with its reason.
+5. The reference CPUs of 6.2: target progress is reported on them only, and the bench summary
+   says whether its runner has one.
+Tuning: one ci.yml dispatch with `video_half` `even` and `video_prune` set to `0` plus one spec
+per bound value (for example `2-0-4,2-0-8,2-0-16,2-0-48` for `SPLIT`); the bound kept is the
+most pruning one whose even-half minimum and 1st percentile are both within 0.5 of variant
+`0`'s at 8 and 10 bit (0.5 leaves room for the rules together). `SPLIT` first, then `INTRA`
+with `SPLIT` fixed. Then one dispatch with `video_half` empty and `video_prune` `0,1,2,27`
+checks condition 1 on each half and on all clips. A rule whose own
+bench cell gains under 3% is dropped.
+Files: `src/enc/{api,tile,partition,inter,mode,motion}.rs`, `src/fuzzing.rs`,
+`examples/{encbench,encq}.rs`, `tests/parity/{bench,enc-quality}.sh`, `.github/ci/Dockerfile`,
+`.github/workflows/{ci,enc-bench}.yml`, `tests/encode.rs`.
+Tests: `CHROMA` and `REUSE` give the same units and reconstruction on and off; `Slow` gives the
+same units with every `prune` value; each measured rule changes the units on content where it
+fires (a test of its switch); a round trip with every rule on; `video_inter_quality_holds` and
+the still and key-frame hashes unchanged.
+Must pass: `enc-oracle`; the quality gate on both halves (condition 1); the ablation table and
+the bench cells at 1 and 4 threads in the PR, the reference CPU marked.
+As built, where it differs from the above or adds to it:
+- Every rule reads `TileEncoder::prune`, which is `Prune::OFF` at `Slow` and in pass 2; none
+  can fire in an intra frame (each needs an inter block or the inter search), so still and
+  key-frame bytes do not move. All arithmetic is integer, ties keep the order of step 5, and
+  the SATD is `simd::satd` (equal on every tier), so the output is the same at every thread
+  count and SIMD tier.
+- `INTRA` (gated): each trial of `inter::search_inter` also takes the SATD of its luma
+  prediction (`TileEncoder::luma_satd`); the winner's score is `satd_cost( SATD, rate )` with
+  the rate of `is_inter` 1 and its mode info (`InterBest::score`). `mode::staged_search` gets a
+  `stop`: with it `DC_PRED` is scored too (it still ranks as 0, so the full trials are those of
+  step 5 when the rule does not fire), and when every stage-1 and stage-2 score `s` has
+  `16 * (s + r) > (16 + intra_margin) * score`, `r` the `satd_cost` of the rate of `is_inter`
+  0, no full trial runs, `search_luma` returns `None` and `code_intra` returns `u64::MAX`, so
+  the block is coded inter. Not with `fixed_modes` or at `Slow` (no scoring stage).
+  `TileEncoder::code_block` passes the inter winner to `code_intra` only with a finite cost.
+- `SPLIT` (gated): in `partition::search`, next to the exit of 4.6, from the luma squared error
+  of the four quarters of the `PARTITION_NONE` block as `CurrFrame` holds it after its trial
+  (`partition::even_error`, `TileEncoder::sse`): no other partition when the block is inter
+  and `64 * max <= (16 + split_spread) * sum`. Every speed but `Slow`, `Fast` too.
+- `KEEP` (gated), dropped: before the trials, each distinct vector was scored by
+  `motion::pred_satd` (one luma prediction into the search scratch) and `satd_cost` with the
+  rate of `is_inter` 1 and its least mode rate; only the `inter_keep` of least score got a
+  trial. The ablation (`enc-bench.yml` run 49684853409, one job, one runner, the 60 frames of
+  1920x1080 10-bit) measured the rule on at +1.5% to +2.1% time per inter frame and -0.10%
+  bytes: the scoring pass costs more than the trials it saves, so it does not pay. The rule,
+  its bound `inter_keep` and its code are gone; bit 4 is free and `prune_spec` refuses it, so
+  the other bits keep their values. The search state of `new_vector` stays
+  `inter::with_search`.
+- `CHROMA` (RD-safe): in `TileEncoder::code_intra` between `txfm::search_tx` and
+  `mode::search_chroma`, from the luma result `search_tx` leaves (`done_y`): when
+  `rd_cost( SSE_y, rate_y + is_inter 0 + y_mode + angle_delta_y )` is above the inter
+  winner's cost, `code_intra` returns `u64::MAX`. The full intra cost adds only non-negative
+  terms to that (`rd_cost` is monotone and saturates), and inter wins only when strictly
+  cheaper, so the decision is the full search's. The state ends the same: `code_inter`
+  rewrites every array and context it reads; `UVModes` of the block keeps an older value,
+  which no reader of an inter block reads.
+- `REUSE` (exact): each trial copies its 3-plane prediction into the slot of its candidate,
+  and `code_inter` of the winner on the search path copies it back
+  (`TileEncoder::pred_slot`) instead of predicting again. The slots are a charged `Vec` of
+  `inter::MAX_CANDS` x 3 x 64x64 samples (147 KB per tile) made by `start_inter` only with the
+  rule on, not in `ResidScratch` as planned, so key frames and still pictures book nothing
+  more. The copied area is the one `predict_inter_block` writes: `CurrFrame` is a whole number
+  of superblocks, so no block is clipped. The write pass and pass 2 predict as before.
+  Kept although its bench cell gained 2%, under the 3% of the drop rule: the rule is exact
+  (the output does not change) and the gain grows with the trials of steps 6 to 8.
+- Tuning (even clips, ci.yml run 49696712428): `INTRA` lost no quality at any margin;
+  `intra_margin` stays 8 (the best intra score must lose by half again, so only clear inter
+  wins stop the search). `SPLIT` never fired at `split_spread` 0, lost up to 0.77 on the even
+  half at 2, and more at 4 and 8.
+- Held-out check (all clips, ci.yml run 49703732301), minimum / 1st percentile:
+
+  | Variant | 8 bit, all | 8 bit, odd | 10 bit, all | 10 bit, odd |
+  |---|---|---|---|---|
+  | `0` (step 5) | 76.77 / 78.18 | 77.28 / 78.13 | 79.48 / 80.32 | 79.48 / 80.22 |
+  | `25` (default) | 77.01 / 78.17 | 77.29 / 78.09 | 79.48 / 80.32 | 79.48 / 80.23 |
+  | `27-8-2` (and `SPLIT`) | 74.43 / 75.00 | 74.43 / 74.76 | 77.61 / 77.90 | 77.61 / 77.73 |
+  | `27-8-4` | 73.76 / 75.07 | 73.76 / 74.40 | 77.28 / 77.70 | 77.28 / 77.50 |
+
+  `SPLIT` fails condition 1 on the odd half at every bound that fires (the even-half tuning
+  overfit), so `Prune::DEFAULT` is rules 25 with `intra_margin` 8 (`split_spread` 16 is kept
+  only as the bound of a `DebugHooks` variant). `SPLIT` stays as a `DebugHooks` option, off by
+  default, as the base of comparison for the RD-based split prune of step 5c, which deletes
+  it.
+- Speed (ablation, enc-bench.yml run 49703728849, one job per cell, minutes per minute):
+  variant `0` 342.70, `25` 170.41 on the x86_64 reference CPU at 1 thread (11.50 and 5.66 s
+  per inter frame); 469.51 and 245.36 on arm64 at 1 thread, 153.15 and 90.17 at 4. Bytes of
+  `25` against `0`: +0.007%. About 2 times faster, short of 60 and 20 (step 5c).
+- Tests (`tests/encode.rs`, `mod video`): `video_prune_exact_rules` (`CHROMA` and `REUSE`
+  each off with the others on, and alone against no rule: the same units and reconstruction,
+  shift and noise at 8 bit, cut and pan at 10 bit, 128x96), `video_prune_off_at_slow`,
+  `video_prune_gated_rules` (each measured rule alone at its most pruning bound round trips on
+  the six moving contents, and `SPLIT` changes the units of at least one: a test of its
+  switch; `INTRA` need not change these small clips, so it is checked for a valid stream
+  only). The existing video tests run at the default hooks, which is `Prune::DEFAULT`.
+
 **Step 6. Four references.**
 Scope: the slot plan of 4.1 (LAST, LAST2, LAST3, GOLDEN, golden every 16 frames into slots 3 to
 7), search over the four, pre-pass seeds scaled by order hint distance.
@@ -829,6 +970,15 @@ fuzz run clean for the new target.
   the first. 8-bit from the 8-bit PNGs, 10-bit from the 16-bit PNGs. Sizes 640x360 (8
   photographs x 5 motions x 30 frames per bit depth) and 1280x720 (2 x 5 x 30): 1,500 frames per
   bit depth. Openly licensed camera clips are open question 3.
+- **Clip index.** The 0-based position of a clip in the job's order: the 1280x720 clips first,
+  then the 640x360 ones; within a size the photographs in the order of
+  `tests/parity/enc-corpus.txt`, and per photograph the motions pan, zoom, noise, cut, slide. So
+  indices 0 to 9 are 1280x720 and the pinned `pan` clip is index 10. The order is fixed by the
+  corpus list and the script (`tests/parity/enc-quality.sh`, `ENCQ_HALF`). The clips of even
+  index and those of odd index are the two halves, 25 clips each with 5 per motion and 5 at
+  1280x720; a photograph appears in both halves (3 and 2 of its clips), so the halves split
+  clips, not photographs. A measured bound is tuned on the even half and reported on both
+  (step 5b).
 - **Measure.** Each frame as the `quality` job does a still (`docs/parity.md` "Encoder
   quality"): BT.601 full range, encode, decode by dav1d, back to RGB, SSIMULACRA2 against the
   source frame. Per bit depth over all frames at the default quality: the minimum at least 60,
@@ -862,6 +1012,15 @@ encoders compare on one table. Per frame, key frames included, N minutes is N x 
 | Stretch (not a gate) | 10 (0.33 s per frame) | 3 (0.1 s per frame) |
 
 The stretch row is the hevc-rs encoder's final target, reported against, never gated.
+
+Reference CPUs (step 5b). A hosted runner's CPU model moves the bench numbers by up to 30%, so
+target progress is reported on one CPU per architecture only, the most common models seen on
+the runners: x86_64 Intel Xeon 6975P-C (`ubuntu-24.04`) and arm64 Neoverse-N2
+(`ubuntu-24.04-arm`). The bench summary prints the runner's CPU model and whether it is the
+reference CPU; a run on another model is information only. On them, step 5 measured 341.56 and
+163.57 minutes per minute at 1 and 4 threads (x86_64) and 467.84 and 152.54 (arm64), with 7.2 s
+per key frame and 11.5 s per inter frame (x86_64, 1 thread). A comparison between two builds
+(an ablation) runs every variant in one job (step 5b), never across dispatches.
 
 For scale (inference): the latest key frame figure, 49.02 s for a 12 MP 8-bit frame at 1 thread
 (`docs/encoder-plan.md:833`), is about 8.5 s for a 1080p frame by area. A key frame every 2 s

@@ -11,6 +11,9 @@ on:
       speeds:
         description: 'Speeds to run, comma separated (default,quick,fast,slow, or video: the 1080p 10-bit video clip, which ignores base); empty = default, fast, slow and video'
         default: ''
+      masks:
+        description: 'Video bench only: prune specs to time in one process (the ablation, examples/encbench.rs), comma separated, for example 27,26,25,19,11,0; empty = no ablation'
+        default: ''
   push: { branches: [main] }
 permissions:
   contents: read
@@ -34,8 +37,10 @@ jobs:
   # `video`; a dispatch runs the speeds of its `speeds` input (all four when empty). `video` is the
   # video bench of docs/inter-encoder.md 6.2 (60 frames of 1080p 10-bit; it fetches one 16-bit
   # photograph, the others the 8-bit photographs, each into its own builder's cache mount; the
-  # runner CPU is in the summary). No cache export: the repository's Actions cache is full, so the
-  # jobs only read the layers that bench.yml's `bench` and ci.yml's `quality` (ssimulacra2) export.
+  # runner CPU is in the summary; `masks` times every listed prune spec of step 5b in each video
+  # job, in one process, so the variants share the runner). No cache export: the repository's
+  # Actions cache is full, so the jobs only read the layers that bench.yml's `bench` and ci.yml's
+  # `quality` (ssimulacra2) export.
   enc:
     strategy:
       fail-fast: false
@@ -71,6 +76,7 @@ jobs:
             ENC_SPEED=${{ matrix.speed }}
             ENC_THREADS=${{ matrix.threads }}
             ENC_BASE_SPEED=${{ inputs.base_speed }}
+            ENC_MASKS=${{ inputs.masks }}
           cache-from: |
             type=gha,scope=${{ matrix.arch == 'arm64' && 'av1-rs-bench-arm64' || 'av1-rs-bench' }}
             type=gha,scope=av1-rs-quality
