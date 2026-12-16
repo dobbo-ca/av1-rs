@@ -616,6 +616,15 @@ impl FrameState {
         Ok(s)
     }
 
+    /// Sets `CdefIdx` of this tile state to the tile's rectangle of that of `f`, the frame
+    /// state: the encoder's pass 2 codes a tile again with the `cdef_idx` of its filter search.
+    pub(crate) fn cdef_idx_from(&mut self, f: &FrameState) {
+        let at = self.mi_row0 * f.mi_cols + self.mi_col0;
+        let src = f.cdef_idx.get(at..).unwrap_or_default();
+        let dims = (self.mi_rows, self.mi_cols);
+        copy_rect(&mut self.cdef_idx, dims.1, (0, 0), src, f.mi_cols, dims);
+    }
+
     /// Copies what the decode of the tile state `t` wrote into this frame state: the tile's
     /// rectangle of every mode-info array, the loop restoration units it set, and the samples of
     /// the superblocks it covers (`sb_size` is 64 or 128). Tiles are disjoint, so the order of

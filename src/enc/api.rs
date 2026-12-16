@@ -4,7 +4,7 @@
 use super::Layout;
 use super::bitwriter::{BitWriter, obu_head, write_obu};
 use super::blocks::Records;
-use super::filters;
+use super::filters::{self, Filters};
 use super::headers::{
     FrameParams, SeqParams, TileLayout, av1c, check_seq, frame_header, level_for_rate,
     sequence_header, tile_layout,
@@ -13,7 +13,6 @@ use super::motion::{self, Luma};
 use super::rdo::lambda;
 use super::tile::TileEncoder;
 use crate::bits::BitReader;
-use crate::cdef::{cdef_alloc, cdef_on};
 use crate::cdf::CdfContext;
 use crate::consts::{
     METADATA_TYPE_HDR_CLL, METADATA_TYPE_HDR_MDCV, METADATA_TYPE_ITUT_T35, MI_SIZE, NUM_REF_FRAMES,
@@ -24,13 +23,12 @@ use crate::error::Error;
 use crate::frame::{Charged, FrameState, RefFrame};
 use crate::header::{FrameHeader, RefState};
 use crate::ledger::Ledger;
-use crate::lf::loop_filter_frame;
-use crate::parallel::run_parallel;
+use crate::parallel::{lock, read_lock, with_team, write_lock};
 use crate::seq::SequenceHeader;
 use crate::simd::Simd;
 use crate::{ColorInfo, Limits, Metadata};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 /// An image to encode: samples, not RGB (colour conversion is the caller's).
 #[derive(Debug, Clone, Copy)]
@@ -467,6 +465,15 @@ pub(crate) struct FrameCtx<'a> {
 /// The bytes of one tile, the ledger bytes charged for them, its RD cost and its block records.
 type TileOut = (Vec<u8>, usize, u64, Records);
 
+/// A stage of a frame on its team ([`encode_frame_in`]): item `i` is tile `i` of pass 1
+/// (`Tile`) or of pass 2 (`Replay`), or item `i` of a stage of the filters (`Filter`).
+#[derive(Debug, Clone, Copy)]
+enum Job {
+    Tile,
+    Replay,
+    Filter(filters::Job),
+}
+
 /// The frame header of `fp` (with `byte_alignment( )`, as in an `OBU_FRAME`), and the
 /// decoder's parse of it against a clone of `refs`, which the decoder processes take.
 fn frame_header_bytes(
@@ -515,12 +522,14 @@ fn sub_image<'a>(img: &Image<'a>, x0: usize, y0: usize) -> Result<Image<'a>, Err
 /// [`encode`] with test hooks; also returns the frame state, the RD cost, the thread count and
 /// the header parameters ([`FrameOut`]).
 ///
-/// Pass 1 searches and reconstructs the tiles, in parallel on `max_threads` threads when there
-/// are several (each on its own tile state, merged into the frame state after it); the filter
-/// search (`crate::enc::filters`) then sets the loop filter and CDEF parameters, and when
-/// `cdef_bits` is not 0 pass 2 codes the tiles again from their records with `cdef_idx` (on
-/// the calling thread: it makes no decision). Last the decoder's loop filter and CDEF turn
-/// `CurrFrame` into the decoder's output.
+/// Pass 1 searches and reconstructs the tiles (when there are several, each on its own tile
+/// state, merged into the frame state after it); the filter search (`crate::enc::filters`)
+/// then sets the loop filter and CDEF parameters, and when `cdef_bits` is not 0 pass 2 codes
+/// the tiles again from their records with `cdef_idx` (on tile states as pass 1). Last the
+/// decoder's loop filter and CDEF turn `CurrFrame` into the decoder's output. Every stage runs
+/// on one team of at most `max_threads` threads (`Job`): the tiles of a pass take a thread
+/// each, the filters split the frame as the decoder's threaded wrapup does, and the output is
+/// the same for every thread count.
 pub(crate) fn encode_frame(
     img: &Image<'_>,
     opts: &EncodeOptions,
@@ -688,7 +697,7 @@ pub(crate) fn encode_frame_in(
         .tile_cols
         .checked_mul(ti.tile_rows)
         .ok_or(Error::AllocLimit)?;
-    // The result list, and the one `run_parallel` collects it in.
+    // The result list of the tiles, and the one it is collected into after the passes.
     ledger.reserve(num_tiles.saturating_mul(2 * size_of::<Option<TileOut>>()))?;
     let sb_rows = AtomicU32::new(0);
     let (live, peak) = (AtomicUsize::new(0), AtomicUsize::new(0));
@@ -718,67 +727,146 @@ pub(crate) fn encode_frame_in(
             &sb_rows,
         )
     };
-    let mut outs: Vec<TileOut> = if num_tiles == 1 {
-        peak.store(1, Ordering::Relaxed);
-        vec![tile(&mut fs, img, (0, 0))?]
-    } else {
-        let frame = Mutex::new(&mut fs);
-        run_parallel(num_tiles, limits.max_threads, |t| {
-            peak.fetch_max(live.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
-            let (row, col) = (t / ti.tile_cols, t % ti.tile_cols);
-            let r = FrameState::new_tile(&fh, &seq, &ledger, row, col).and_then(|mut tfs| {
-                tfs.refs = refs.clone();
-                let src = sub_image(img, tfs.mi_col0 * MI_SIZE, tfs.mi_row0 * MI_SIZE)?;
-                let out = tile(&mut tfs, &src, (0, 0))?;
-                let mut f = frame.lock().unwrap_or_else(|e| e.into_inner());
-                f.merge_tile(&tfs, 64);
-                Ok(out)
-            });
-            live.fetch_sub(1, Ordering::Relaxed);
-            r
-        })?
+    // One team for every stage of the frame (`parallel::with_team`): the tiles of pass 1, the
+    // filter search, the tiles of pass 2 and the in-loop filters. At most `max_threads` threads
+    // and no more than the most items a stage has (the tiles, or the row bands of the filters):
+    // with one thread nothing is spawned and every stage runs here, in item order.
+    let bands = fs.mi_rows.div_ceil(16);
+    let threads = limits.max_threads.max(1).min(num_tiles.max(bands));
+    let filt = Filters::new(&fs, img, &seq, &fh, cancel, threads)?;
+    let fs = RwLock::new(fs);
+    let mut slots = Vec::new();
+    slots
+        .try_reserve_exact(num_tiles)
+        .map_err(|_| Error::OutOfMemory)?;
+    slots.resize_with(num_tiles, || None);
+    let outs: Mutex<Vec<Option<TileOut>>> = Mutex::new(slots);
+    // The header of pass 2 and of the final filters, set after the filter search.
+    let fh2: OnceLock<FrameHeader> = OnceLock::new();
+    // Pass 1 of tile `t` on its own tile state, merged into the frame state after it.
+    let pass1 = |t: usize| -> Result<(), Error> {
+        peak.fetch_max(live.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
+        let (row, col) = (t / ti.tile_cols, t % ti.tile_cols);
+        let r = FrameState::new_tile(&fh, &seq, &ledger, row, col).and_then(|mut tfs| {
+            tfs.refs = refs.clone();
+            let src = sub_image(img, tfs.mi_col0 * MI_SIZE, tfs.mi_row0 * MI_SIZE)?;
+            let out = tile(&mut tfs, &src, (0, 0))?;
+            write_lock(&fs).merge_tile(&tfs, 64);
+            Ok(out)
+        });
+        live.fetch_sub(1, Ordering::Relaxed);
+        let out = r?;
+        if let Some(slot) = lock(&outs).get_mut(t) {
+            *slot = Some(out);
+        }
+        Ok(())
     };
-    let rd_cost = outs.iter().fold(0u64, |s, o| s.saturating_add(o.2));
-
-    if !hooks.no_filters {
-        let lambda = lambda(fh.base_q_idx, seq.bit_depth);
-        filters::search(&mut fs, &seq, &fh, img, opts.speed, lambda, &mut fp, cancel)?;
-    }
-    let (header, fh) = frame_header_bytes(&sp, &fp, &seq, ctx.refs)?;
-    if fp.cdef_bits > 0 {
-        // Pass 2: the same blocks with `cdef_idx`, from the records. A position not coded yet
-        // must read `IsInters` 0 again, as the motion vector scan takes it ("not written").
+    // Pass 2 of tile `t` on the state `tfs` (tile (0, 0) of it): the blocks of pass 1 from the
+    // tile's records, with `cdef_idx`; its bytes replace those of pass 1.
+    let replay = |t: usize, tfs: &mut FrameState| -> Result<(), Error> {
+        let fh = fh2
+            .get()
+            .ok_or(Error::Invalid("pass 2 without its header"))?;
+        let src =sub_image(img, tfs.mi_col0 * MI_SIZE, tfs.mi_row0 * MI_SIZE)?;
+        let steps = lock(&outs)
+            .get_mut(t)
+            .and_then(Option::as_mut)
+            .map(|o| std::mem::take(&mut o.3.list));
+        let mut te = TileEncoder::new(0, 0, &frame_cdf, tfs, fh, &seq, &src)?;
+        te.steps = steps.ok_or(Error::Invalid("pass 2 without the records"))?;
+        te.replay = Some(0);
+        // As in pass 1, so whatever the write path reads of the speed matches.
+        te.speed = opts.speed;
+        if hooks.scalar_inter && inter {
+            te.simd = Simd::scalar();
+        }
         if inter {
-            fs.is_inters.fill(false);
+            te.start_inter(inter_skip)?;
         }
-        for (t, out) in outs.iter_mut().enumerate() {
-            check_cancel(cancel)?;
-            let (row, col) = (t / ti.tile_cols, t % ti.tile_cols);
-            let mut te = TileEncoder::new(row, col, &frame_cdf, &mut fs, &fh, &seq, img)?;
-            te.steps = std::mem::take(&mut out.3.list);
-            te.replay = Some(0);
-            // As in pass 1, so whatever the write path reads of the speed matches.
-            te.speed = opts.speed;
-            if hooks.scalar_inter && inter {
-                te.simd = Simd::scalar();
+        let (bytes, charged, _, _) = te.encode_tile(cancel, None, None, &sb_rows)?;
+        let mut g = lock(&outs);
+        let out = g
+            .get_mut(t)
+            .and_then(Option::as_mut)
+            .ok_or(Error::Invalid("pass 2 without the records"))?;
+        ledger.release(out.1);
+        (out.0, out.1) = (bytes, charged);
+        Ok(())
+    };
+    // Pass 2 of tile `t` on its own tile state, which starts with the frame's `cdef_idx` of the
+    // tile, merged into the frame state after it. The tile reads nothing else of the state that
+    // it has not written itself: a position it has not coded yet reads `IsInters` 0 on a new
+    // tile state as on the frame state after the fill below, and it reads no other tile.
+    let pass2 = |t: usize| -> Result<(), Error> {
+        check_cancel(cancel)?;
+        let fh = fh2
+            .get()
+            .ok_or(Error::Invalid("pass 2 without its header"))?;
+        let (row, col) = (t / ti.tile_cols, t % ti.tile_cols);
+        let mut tfs = FrameState::new_tile(fh, &seq, &ledger, row, col)?;
+        tfs.refs = refs.clone();
+        tfs.cdef_idx_from(&read_lock(&fs));
+        replay(t, &mut tfs)?;
+        write_lock(&fs).merge_tile(&tfs, 64);
+        Ok(())
+    };
+    let item = |job: Job, i: usize| match job {
+        Job::Tile => pass1(i),
+        Job::Replay => pass2(i),
+        Job::Filter(j) => filt.item(&read_lock(&fs), j, i),
+    };
+    let item: &(dyn Fn(Job, usize) -> Result<(), Error> + Sync) = &item;
+    let (header, rd_cost) = with_team(threads, item, |team| -> Result<_, Error> {
+        let run = |j, n| team.run(Job::Filter(j), n);
+        if num_tiles == 1 {
+            peak.store(1, Ordering::Relaxed);
+            let out = tile(&mut write_lock(&fs), img, (0, 0))?;
+            if let Some(slot) = lock(&outs).get_mut(0) {
+                *slot = Some(out);
             }
+        } else {
+            team.run(Job::Tile, num_tiles)?;
+        }
+        let rd_cost = lock(&outs)
+            .iter()
+            .flatten()
+            .fold(0u64, |s, o| s.saturating_add(o.2));
+
+        if !hooks.no_filters {
+            let lambda = lambda(fh.base_q_idx, seq.bit_depth);
+            filt.search(&fs, &run, opts.speed, lambda, &mut fp)?;
+        }
+        let (header, fh) = frame_header_bytes(&sp, &fp, &seq, ctx.refs)?;
+        let fh = fh2.get_or_init(|| fh);
+        if fp.cdef_bits > 0 {
+            // Pass 2: the same blocks with `cdef_idx`, from the records. A position not coded
+            // yet must read `IsInters` 0 again, as the motion vector scan takes it ("not
+            // written").
             if inter {
-                te.start_inter(inter_skip)?;
+                write_lock(&fs).is_inters.fill(false);
             }
-            let (bytes, charged, _, _) = te.encode_tile(cancel, None, None, &sb_rows)?;
-            ledger.release(out.1);
-            (out.0, out.1) = (bytes, charged);
+            if num_tiles == 1 {
+                check_cancel(cancel)?;
+                replay(0, &mut write_lock(&fs))?;
+            } else {
+                team.run(Job::Replay, num_tiles)?;
+            }
         }
-    }
-    check_cancel(cancel)?;
-    // The decoder's in-loop filters (spec 7.14, 7.15) on the reconstruction.
-    loop_filter_frame(&mut fs, &seq, &fh, cancel)?;
-    if cdef_on(&fs, &fs.curr_frame, &seq, &fh, &fs.curr_frame) {
-        let out = cdef_alloc(&fs, &seq, &fh, cancel)?;
-        let old = std::mem::replace(&mut fs.curr_frame, out);
-        ledger.put_planes(old);
-    }
-    check_cancel(cancel)?;
+        // The decoder's in-loop filters (spec 7.14, 7.15) on the reconstruction.
+        filt.finish(&fs, &run, fh)?;
+        check_cancel(cancel)?;
+        Ok((header, rd_cost))
+    })?;
+    let fs = fs.into_inner().unwrap_or_else(|e| e.into_inner());
+    let fh = fh2
+        .into_inner()
+        .ok_or(Error::Invalid("frame without its header"))?;
+    let mut outs: Vec<TileOut> = outs
+        .into_inner()
+        .unwrap_or_else(|e| e.into_inner())
+        .into_iter()
+        .collect::<Option<_>>()
+        .ok_or(Error::Invalid("work item skipped"))?;
 
     // frame_obu( ): the header, then tile_group_obu( ). With more than one tile:
     // tile_start_and_end_present_flag 0 and byte_alignment( ) (one zero byte), then
