@@ -998,8 +998,8 @@ fn same_bytes_every_cpu() {
 }
 
 /// `prune_spec`: `default`, a mask alone, a mask with one or both bounds, the prefix `scalar:`,
-/// and what it refuses (bits 2, 4 and 32, which no rule has, a spec of four fields, an
-/// overflow and an unknown prefix, among them).
+/// and what it refuses (bits 2, 4, 32 and 64, which no rule has, a `new_refs` outside 1 to 4,
+/// a spec of four fields, an overflow and an unknown prefix, among them).
 #[test]
 fn prune_spec_parses() {
     let parse = |s: &str| prune_spec(s).map(|h| (h.prune, h.scalar_inter));
@@ -1014,30 +1014,28 @@ fn prune_spec_parses() {
         ..Prune::DEFAULT
     };
     assert_eq!(parse("1-4"), Some((Some(p), false)));
-    let p = Prune {
-        ref_margin: 48,
-        ..p
-    };
-    assert_eq!(parse("1-4-48"), Some((Some(p), false)));
-    let refs = Prune {
-        rules: Prune::REFS,
+    let p = Prune { new_refs: 1, ..p };
+    assert_eq!(parse("1-4-1"), Some((Some(p), false)));
+    let new_refs = Prune {
+        rules: Prune::NEWREFS,
         ..Prune::DEFAULT
     };
-    assert_eq!(parse("64"), Some((Some(refs), false)));
+    assert_eq!(parse("128"), Some((Some(new_refs), false)));
     let all = Prune {
         rules: Prune::ALL,
         intra_margin: 8,
-        ref_margin: 24,
+        new_refs: 4,
     };
-    assert_eq!(parse("89-8-24"), Some((Some(all), false)));
-    assert_eq!(parse("scalar:89-8-24"), Some((Some(all), true)));
+    assert_eq!(parse("153-8-4"), Some((Some(all), false)));
+    assert_eq!(parse("scalar:153-8-4"), Some((Some(all), true)));
     for bad in [
-        "", "2", "4", "31", "32", "57", "128", "57-8-8", "27-8-2", "1-4-48-2", "1-4-", "1-", "x",
-        "x:25", "1-65536", "-1", "4-0", "scalar:", "scalar:2", "scalar25", "Scalar:1",
+        "", "2", "4", "31", "32", "57", "64", "89", "89-8-24", "57-8-8", "27-8-2", "1-4-48",
+        "153-8-0", "153-8-5", "1-4-1-2", "1-4-", "1-", "x", "x:25", "1-65536", "-1", "4-0",
+        "scalar:", "scalar:2", "scalar25", "Scalar:1",
     ] {
         assert_eq!(parse(bad), None, "{bad}");
     }
-    assert_eq!(parse("64-8-65536"), None);
+    assert_eq!(parse("128-8-65536"), None);
 }
 
 /// With `video`, every frame of a stream gets the same sequence header OBU and `av1C`, at the
@@ -1537,10 +1535,14 @@ mod video {
     /// docs/inter-encoder.md step 5b: `Prune::CHROMA` (RD-safe) and `Prune::REUSE` (exact)
     /// change no unit and no reconstruction, with every other rule on and alone: K P P at
     /// `Default`, 128x96 4:2:0, of the shift and the noise at 8 bit and the cut and the pan at
-    /// 10 bit.
+    /// 10 bit. `new_refs` 1, so that with every rule on `NEWREFS` drops `NEWMV` candidates in
+    /// the second P frame (LAST and LAST2).
     #[test]
     fn video_prune_exact_rules() {
-        let all = Prune::DEFAULT;
+        let all = Prune {
+            new_refs: 1,
+            ..Prune::DEFAULT
+        };
         for (i, (name, f)) in [MOVING[0], MOVING[2], MOVING[3], MOVING[5]]
             .into_iter()
             .enumerate()
@@ -1575,7 +1577,7 @@ mod video {
 
     /// Each measured rule alone at its most pruning bound round trips on every moving content
     /// (K P P at `Default`, 128x96 4:2:0 8-bit): `INTRA` of step 5b at `intra_margin` 0 and
-    /// `REFS` of step 6 at `ref_margin` 0.
+    /// `NEWREFS` of step 6b at `new_refs` 1.
     #[test]
     fn video_prune_gated_rules() {
         let fmt = (128, 96, 8, Layout::Yuv420);
@@ -1584,12 +1586,12 @@ mod video {
             intra_margin: 0,
             ..Prune::DEFAULT
         };
-        let refs = Prune {
-            rules: Prune::REFS,
-            ref_margin: 0,
+        let new_refs = Prune {
+            rules: Prune::NEWREFS,
+            new_refs: 1,
             ..Prune::DEFAULT
         };
-        for (rule, p) in [("INTRA", intra), ("REFS", refs)] {
+        for (rule, p) in [("INTRA", intra), ("NEWREFS", new_refs)] {
             for (name, f) in MOVING {
                 let units = pruned(fmt, Speed::Default, f, 3, Some(p));
                 check(
@@ -1660,13 +1662,16 @@ mod video {
     type Units = Vec<(Unit, Vec<Vec<u16>>)>;
 
     /// The units of `n` frames of `frac_noise` at 128x96 4:2:0 8-bit, `Default`, with the rules
-    /// `prune`, and the sub-pixel searches per reference (`DebugHooks::subpel_counts`).
+    /// `prune`, and the sub-pixel searches per reference (`DebugHooks::subpel_counts`). The
+    /// partition is fixed (`DebugHooks::fixed_partition`), so every variant searches the same
+    /// blocks in each frame.
     fn counted(prune: Prune, n: u64) -> (Units, [u64; 4]) {
         let fmt = (128, 96, 8, Layout::Yuv420);
         let counts: [AtomicU64; 4] = Default::default();
         let hooks = DebugHooks {
             prune: Some(prune),
             subpel_counts: Some(&counts),
+            fixed_partition: true,
             ..DebugHooks::default()
         };
         let limits = [Limits::default()];
@@ -1676,35 +1681,46 @@ mod video {
         (units, counts.map(AtomicU64::into_inner))
     }
 
-    /// docs/inter-encoder.md step 6, `DebugHooks::subpel_counts` and `Prune::REFS`:
-    /// - K P: every slot holds the key frame, so only LAST is searched, and `REFS` at
-    ///   `ref_margin` 0 changes nothing (the one reference is the best);
+    /// docs/inter-encoder.md steps 6 and 6b, `DebugHooks::subpel_counts` and `Prune::NEWREFS`,
+    /// at a fixed partition (the same blocks in every frame and variant):
+    /// - K P: every slot holds the key frame, so only LAST is searched;
     /// - K P P: frame 2 searches LAST and LAST2 (the key frame), so LAST's count grows by
     ///   LAST2's over K P;
-    /// - 8 frames (all four references distinct from frame 4 on): GOLDEN is searched; `REFS`
-    ///   with the largest `ref_margin` gives the units and counts of `REFS` off; at `ref_margin`
-    ///   0 it runs fewer sub-pixel searches and the stream round trips.
+    /// - 8 frames: frame `t` searches the first `min( t, 4 )` references, so all four are
+    ///   searched. With `NEWREFS` at `new_refs` `k` each block runs the sub-pixel search for
+    ///   `min( k, t )` references, so the counts add up to those of the first `k` references
+    ///   without the rule (at `k` 1, one search per block against four for most blocks); each
+    ///   stream round trips, and at `k` 4 the units and counts are those of the rule off.
+    ///
+    /// At the partition search of `Default`, `new_refs` 4 also gives the units of the rule off.
     #[test]
-    fn video_refs_rule() {
+    fn video_newrefs_rule() {
         let off = Prune::DEFAULT;
-        let refs = |ref_margin| Prune {
-            rules: Prune::DEFAULT.rules | Prune::REFS,
-            ref_margin,
+        let rule = |new_refs| Prune {
+            rules: Prune::DEFAULT.rules | Prune::NEWREFS,
+            new_refs,
             ..Prune::DEFAULT
         };
-        let (one, c1) = counted(off, 2);
+        let (_, c1) = counted(off, 2);
         assert!(c1[0] > 0 && c1[1..] == [0; 3], "K P: {c1:?}");
-        assert_eq!(counted(refs(0), 2), (one, c1), "K P, REFS 0");
         let (_, c2) = counted(off, 3);
         assert_eq!(c2, [c1[0] + c2[1], c2[1], 0, 0], "K P P");
         assert!(c2[1] > 0, "K P P: {c2:?}");
         let (units, c) = counted(off, 8);
         assert!(c.iter().all(|&k| k > 0), "8 frames: {c:?}");
-        assert_eq!(counted(refs(u16::MAX), 8), (units, c), "REFS {}", u16::MAX);
-        let (zero, z) = counted(refs(0), 8);
         let keys: Vec<bool> = (0..8).map(|t| t == 0).collect();
-        check(&zero, &keys, "REFS 0");
-        let sum = |c: [u64; 4]| c.iter().sum::<u64>();
-        assert!(sum(z) < sum(c), "REFS 0 {z:?}, off {c:?}");
+        let sum = |s: &[u64]| s.iter().sum::<u64>();
+        for k in 1..=4 {
+            let (got, n) = counted(rule(k), 8);
+            let what = format!("new_refs {k}: {n:?}, off {c:?}");
+            check(&got, &keys, &what);
+            assert_eq!(sum(&n), sum(&c[..usize::from(k)]), "{what}");
+            if k == 4 {
+                assert_eq!((&got, n), (&units, c), "{what}");
+            }
+        }
+        let fmt = (128, 96, 8, Layout::Yuv420);
+        let at = |p| pruned(fmt, Speed::Default, frac_noise, 8, Some(p));
+        assert_eq!(at(rule(4)), at(off), "new_refs 4, partition search");
     }
 }
