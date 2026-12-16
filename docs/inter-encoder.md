@@ -1454,9 +1454,14 @@ Scope:
   so a second rule on it is not needed. Bit 64 is free and `prune_spec` refuses it, as bits 2,
   4 and 32. `DebugHooks::subpel_counts` stays and now shows the effect of `NEWREFS`; the
   ablation table of `bench.sh` names rule 128 `newrefs`.
-Gate, as for `REFS` in step 6: `new_refs` (1 or 2) is tuned on the clips of even index, each
-motion set (pan, zoom, noise, cut, slide) within 0.5 of `NEWREFS` off at the minimum and the
-1st percentile, then checked once on the clips of odd index within 1.0, bytes within +1%. The
+Gate, as for `REFS` in step 6: `new_refs` is tuned on the clips of even index, each motion
+set (pan, zoom, noise, cut, slide) within 0.5 of `NEWREFS` off at the minimum and the 1st
+percentile, then checked once on the clips of odd index within 1.0, bytes within +1%. From
+this step on, the bytes of the video bench clip (6.2, 1920x1080 10-bit, the enc-bench
+ablation) are part of the gate of every gated rule too: within +1% of the rule off. The
+quality clips are 640x360 and 1280x720, and the default copy is 1080p, so a rule that passes
+them can still cost more at 1080p (`new_refs` 2: +0.18% to +0.25% on the even clips, +2.60%
+on the bench clip). The
 PR shows the ablation (`NEWREFS` off and on at each value tried, with the counts) on the four
 reference cells (the reference CPUs of 6.2 at 1 and 4 threads). The quality is also reported
 against step 5c (main 903a071, one reference): a total drop past 1.0 at the minimum or the 1st
