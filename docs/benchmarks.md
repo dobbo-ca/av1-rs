@@ -270,8 +270,8 @@ by `encbench video <clip> 1 default`, built with line tables and frame pointers 
 `--features fuzzing,unstable-video` (one encode at `Prune::DEFAULT`, no one-tile pass), under
 `perf record -F 199 -g`, then a DWARF record of its first 300 s. The reports are `video.*`
 with the sorts of `enc.*`, and two more, in the summary too: `video.groups.txt`, the self time
-in the groups of step 5c (`src/mc.rs`; `src/enc/motion.rs`; `src/enc/rdo.rs` with
-`src/simd/satd`; `src/simd/ftx` with `src/enc/fdct.rs`; `src/simd/quant` with
+in the groups of step 5c (`src/mc.rs` with `src/simd/mc`; `src/enc/motion.rs`; `src/enc/rdo.rs`
+with `src/simd/satd`; `src/simd/ftx` with `src/enc/fdct.rs`; `src/simd/quant` with
 `src/enc/quantize.rs`; the rest), where a sample counts by its source file when that is the
 crate's own and else (an inlined library helper, glibc) by the module of the function it
 landed in; and `video.intra.txt`, the share of the inter frames' samples in the intra search,
@@ -564,7 +564,9 @@ no aomenc in this mode.
 
 The dispatch input `masks` (comma-separated prune specs: `default`, `<rules>` or
 `<rules>-<intra_margin>`, `av1::fuzzing::prune_spec`; rules 1
-intra, 8 chroma, 16 reuse) turns the video jobs into the ablation of
+intra, 8 chroma, 16 reuse; a `scalar:` prefix also runs the motion compensation and SATD of
+the inter frames on the scalar tier, step 5c, and must print the stream hash of the spec
+without it) turns the video jobs into the ablation of
 docs/inter-encoder.md step 5b (build-arg `ENC_MASKS`). `encbench video <clip> <threads>
 <spec>...` then makes one `VideoEncoder` per spec and codes each frame with every variant, in
 the order given, before it reads the next, so all variants run in one process on one runner and
@@ -573,9 +575,10 @@ moves them by up to 30%). The summary has one row per spec: minutes per minute, 
 and per inter frame, bytes, the inter frame time and bytes against the first spec, and the
 stream hash (FNV-1a 64 of all units, which both tables print, so tiers compare across jobs). No
 one-tile encode in this mode. The key frame is the same in every variant, so the spread of its
-time is the noise of the run. The standard list is `25,24,17,9,0` (all on, each rule
-off in turn, all off): at most about 80 minutes at 1 thread on the Xeon 6975P-C and 110 on the
-Neoverse-N2, inside the 355-minute limit.
+time is the noise of the run. The standard list is `25,24,17,9,0,scalar:25` (all on, each rule
+off in turn, all off, all on with the scalar tier). The first five take at most about 80
+minutes at 1 thread on the Xeon 6975P-C and 110 on the Neoverse-N2, inside the 355-minute
+limit; `scalar:25` adds one slower variant, not timed yet.
 
 ### First run
 

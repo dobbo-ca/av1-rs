@@ -70,18 +70,20 @@ if [ "${2:-}" = enc ]; then
         echo "## av1-rs video encoder ablation (information only)"
         echo
         echo "$ARCH, ${CPU:-unknown CPU}, $NT vCPU (nproc). Reference CPU (docs/inter-encoder.md 6.2): $REF. \`Speed::Default\`, $T thread(s) (\`Limits::max_threads\`), default quality, \`key_interval\` 60 (examples/encbench.rs \`video\` with prune specs). $clip"
-        echo "One variant per prune spec (docs/inter-encoder.md step 5b; rules 1 intra, 8 chroma, 16 reuse; \`default\` is \`Prune::DEFAULT\`, rules 25), each with its own encoder, all in one process: each frame is coded by every variant in the order of the table before the next frame, so the variants share the runner and its drift. The time is the wall time of each encode call. The key frame is the same in every variant: the spread of its time is the noise of the run."
+        echo "One variant per prune spec (docs/inter-encoder.md step 5b; rules 1 intra, 8 chroma, 16 reuse; \`default\` is \`Prune::DEFAULT\`, rules 25; a \`scalar:\` prefix also runs the motion compensation and SATD of the inter frames on the scalar tier, step 5c, and must print the stream hash of the spec without it), each with its own encoder, all in one process: each frame is coded by every variant in the order of the table before the next frame, so the variants share the runner and its drift. The time is the wall time of each encode call. The key frame is the same in every variant: the spread of its time is the noise of the run."
         echo
         echo "| spec | rules on | min per min of 1080p30 | s per key frame | s per inter frame (mean) | bytes | s per inter frame vs the first | bytes vs the first | stream hash |"
         echo "|---|---|---|---|---|---|---|---|---|"
         # variant <spec> <frames> <s> <keys> <s per key> <inters> <s per inter> <bytes>
         # <min per min> <hash>
-        awk 'function rules(s,   r, i, o) {
-            if (s == "default") return "intra, chroma, reuse (default)"
+        # A `scalar:` prefix is stripped before the mask is read ("scalar:25" + 0 is 0 in awk).
+        awk 'function rules(s,   r, i, o, sc) {
+            sc = sub(/^scalar:/, "", s) ? "; scalar MC and SATD" : ""
+            if (s == "default") return "intra, chroma, reuse (default)" sc
             split(s, f, "-"); r = f[1] + 0; o = ""
             split("intra - - chroma reuse", nm, " ")
             for (i = 1; i <= 5; i++) if (int(r / 2 ^ (i - 1)) % 2) o = o (o == "" ? "" : ", ") nm[i]
-            return (o == "" ? "none" : o) }
+            return (o == "" ? "none" : o) sc }
           $1 == "variant" { if (!k++) { fi = $8; fb = $9 }
             printf "| %s | %s | %.2f | %.3f | %.3f | %d | %s | %s | %s |\n", $2, rules($2), $10, $6, $8, $9, (fi > 0 ? sprintf("%+.1f%%", ($8 / fi - 1) * 100) : "-"), (fb > 0 ? sprintf("%+.2f%%", ($9 / fb - 1) * 100) : "-"), $11 }' "$REP/encbench.txt"
       } > "$REP/summary.md"

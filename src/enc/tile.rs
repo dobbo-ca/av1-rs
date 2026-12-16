@@ -52,6 +52,7 @@ use crate::predict::{IntraEdges, IntraParams, predict_cfl, predict_intra_simd};
 use crate::recon::{ItxScratch, reconstruct};
 use crate::scan::get_scan;
 use crate::seq::SequenceHeader;
+use crate::simd::Simd;
 use crate::simd::quant::quantize;
 use crate::tables::{
     MAX_TX_DEPTH, MAX_TX_SIZE_RECT, NUM_4X4_BLOCKS_HIGH, NUM_4X4_BLOCKS_WIDE, SUBSAMPLED_SIZE,
@@ -174,6 +175,9 @@ pub(crate) struct TileEncoder<'a> {
     /// The pruning rules of the inter mode decision, resolved for the speed (`Prune::OFF` at
     /// `Speed::Slow`; docs/inter-encoder.md step 5b).
     pub prune: Prune,
+    /// The tier of the motion compensation and the SATD (`simd::mc`, `simd::satd`):
+    /// `simd::best()`, or scalar in an inter frame with `DebugHooks::scalar_inter`.
+    pub simd: Simd,
     /// The sum of the RD cost of the coded blocks and partition symbols
     /// (`EncodeStats::rd_cost`).
     pub rd_cost: u64,
@@ -318,6 +322,7 @@ impl<'a> TileEncoder<'a> {
             fixed_partition: false,
             speed: Speed::Default,
             prune: Prune::OFF,
+            simd: crate::simd::best(),
             rd_cost: 0,
             steps,
             n_steps: 0,
@@ -1016,6 +1021,7 @@ impl<'a> TileEncoder<'a> {
     /// or a missing scratch.
     pub(crate) fn predict_inter_block(&mut self) -> Result<(), Error> {
         let (r, c, size) = (self.mi_row, self.mi_col, self.mi_size);
+        let simd = self.simd;
         let bit_depth = u32::from(self.seq.bit_depth);
         let missing = Error::Invalid("inter prediction scratch missing");
         let planes = if self.has_chroma { 3 } else { 1 };
@@ -1055,7 +1061,7 @@ impl<'a> TileEncoder<'a> {
                         round: rounding(bit_depth, false),
                         intrabc: false,
                     };
-                    predict_translation::<true>(&b, fs.ref_frame(idx, 0), mv, pred, tmp)?;
+                    predict_translation::<true>(&b, fs.ref_frame(idx, 0), mv, pred, tmp, simd)?;
                     let dst = self.fs.curr_frame.get_mut(plane).ok_or(missing)?;
                     let at = (x + px, y + py);
                     put_pred::<true>(&mut dst.px, dst.stride, at, (pw, ph), pred, bit_depth);
@@ -1535,7 +1541,7 @@ impl<'a> TileEncoder<'a> {
         self.load_residual(plane, x, y, w, h)?;
         // `load_residual`: the source and the clipped prediction are in `[0, 2^bit_depth)`.
         Ok(crate::simd::satd::satd(
-            crate::simd::best(),
+            self.simd,
             self.rd.resid.get(..w * h).unwrap_or_default(),
             w,
             h,

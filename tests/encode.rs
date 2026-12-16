@@ -953,23 +953,27 @@ fn same_bytes_every_cpu() {
     assert_eq!(got, WANT, "hashes: [{}]", hex.join(", "));
 }
 
-/// `prune_spec`: `default`, a mask alone, a mask with its bound, and what it refuses (bits 2,
-/// 4 and 32, which no rule has, and any spec of three fields, among them).
+/// `prune_spec`: `default`, a mask alone, a mask with its bound, the prefix `scalar:`, and what
+/// it refuses (bits 2, 4 and 32, which no rule has, any spec of three fields and an unknown
+/// prefix, among them).
 #[test]
 fn prune_spec_parses() {
-    assert_eq!(prune_spec("default"), Some(None));
-    assert_eq!(prune_spec("0"), Some(Some(Prune::OFF)));
-    assert_eq!(prune_spec("25"), Some(Some(Prune::DEFAULT)));
+    let parse = |s: &str| prune_spec(s).map(|h| (h.prune, h.scalar_inter));
+    assert_eq!(parse("default"), Some((None, false)));
+    assert_eq!(parse("0"), Some((Some(Prune::OFF), false)));
+    assert_eq!(parse("25"), Some((Some(Prune::DEFAULT), false)));
+    assert_eq!(parse("scalar:25"), Some((Some(Prune::DEFAULT), true)));
+    assert_eq!(parse("scalar:default"), Some((None, true)));
     let p = Prune {
         rules: Prune::INTRA,
         intra_margin: 4,
     };
-    assert_eq!(prune_spec("1-4"), Some(Some(p)));
+    assert_eq!(parse("1-4"), Some((Some(p), false)));
     for bad in [
         "", "2", "4", "31", "32", "57", "64", "1-4-48", "25-8-8", "1-", "x", "x:25", "1-65536",
-        "-1", "4-0",
+        "-1", "4-0", "scalar:", "scalar:2", "scalar25", "Scalar:1",
     ] {
-        assert_eq!(prune_spec(bad), None, "{bad}");
+        assert_eq!(parse(bad), None, "{bad}");
     }
 }
 

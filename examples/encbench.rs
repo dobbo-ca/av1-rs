@@ -37,7 +37,9 @@
 //!
 //! `video` with prune specs (feature `fuzzing` too; the ablation of docs/inter-encoder.md step
 //! 5b): each spec is `default`, `<rules>` or `<rules>-<intra_margin>`
-//! (`av1::fuzzing::prune_spec`), the pruning rules of one variant (`DebugHooks::prune`). Every
+//! (`av1::fuzzing::prune_spec`), the pruning rules of one variant (`DebugHooks::prune`); the
+//! prefix `scalar:` also puts the variant's inter frames on the scalar motion compensation and
+//! SATD (`DebugHooks::scalar_inter`; step 5c, the same bytes as the spec without it). Every
 //! variant has its own `VideoEncoder` with the options above; each frame is read once and coded
 //! by every variant in argument order, so all variants run in one process on one runner. The
 //! time is that of each `encode_video_debug` call (which also copies out the reconstruction).
@@ -517,11 +519,7 @@ mod video {
         };
         let mut hooks = Vec::with_capacity(specs.len());
         for s in specs {
-            let prune = prune_spec(s).ok_or_else(|| format!("prune spec '{s}'"))?;
-            hooks.push(DebugHooks {
-                prune,
-                ..DebugHooks::default()
-            });
+            hooks.push(prune_spec(s).ok_or_else(|| format!("prune spec '{s}'"))?);
         }
         let mut clip = Clip::open(path)?;
         let mut encs = Vec::with_capacity(specs.len());

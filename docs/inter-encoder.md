@@ -1232,6 +1232,47 @@ As built (part 1), where it differs from the above or adds to it (the numbers go
   block prediction's 2-D rounding and edge clamp, shown by the tier-equality test with blocks
   at the frame edges. (B, gated) the 16 neighbours scored with a bilinear prediction, the
   exact 8-tap only for the winner against the current best, measured like any gated rule.
+As built (part 3), where it differs from the above or adds to it (the numbers go in the PR):
+- `simd::mc::prep` (`src/simd/mc/{mod,avx2,neon}.rs`) takes the arguments of
+  `mc::block_inter_prediction` plus the tier and replaces `block_inter_prediction::<true>` in
+  the encoder's two callers: `motion::pred_satd` (the sub-pixel search) and
+  `intrabc::predict_translation::<true>` (the trials' predictions,
+  `TileEncoder::predict_inter_block`). What a kernel does not take goes to
+  `block_inter_prediction::<true>`, the oracle, and so does the scalar tier.
+- A kernel takes steps of 1024, `InterRound0` 3, `InterRound1` at most 11 (the single and the
+  compound rounding), widths 4 and 8 to 64 by 8, heights 4 to 64, and an 8-tap window inside
+  the plane. The 2x2 chroma parts go to the oracle (sides 4 to 64, as planned). The dispatch
+  also asks for every read inside the slice (a 4-wide block is filtered as 8 wide, so its rows
+  read 15 samples) and for the `pred` and `tmp` lengths the oracle needs, since the oracle
+  writes nothing when they are short. Whole-sample and 1-D vectors have no path of their own:
+  phase 0 is the row `[ 0, 0, 0, 128, 0, 0, 0, 0 ]`, filtered like any other.
+- The 16-bit bound is taken from the sharp filter (184, phase 8; negative taps 56), not the
+  regular one, so every filter is exact at 10 bit: the horizontal `Round2( , 3 )` is within
+  `[ -7161, 23529 ]`. The vertical pass keeps the last 8 intermediate rows in registers, so the
+  kernels use no scratch. AVX2 multiplies tap pairs with `vpmaddwd` (8 columns per strip, the
+  AVX-512 tier runs it too); NEON multiplies one tap at a time with `vmlal_n_s16` and rounds
+  with `vrshr` / `vrshl`. Bounds and checks: docs/safety.md, family `mc`.
+- The tier is the new `TileEncoder::simd`: `simd::best()`, or the scalar tier in an inter frame
+  with `DebugHooks::scalar_inter`. It goes to `Search::simd`, `resid_satd` and the sixth
+  argument of `predict_translation`, so MC and SATD switch together; key frames keep
+  `simd::best()`.
+- The decoder: `src/mc.rs` is unchanged. `predict_translation` is `if ENC { simd::mc::prep }
+  else { block_inter_prediction::<false> }` with a constant `ENC`, so the decoder's instance
+  keeps only its own call; its one call (`intrabc.rs:487`) passes `Simd::scalar()`, which that
+  instance does not read. The count A/B and the times of the speed rule are in the PR.
+- `prune_spec` returns the hooks (`Option<DebugHooks<'static>>`: `prune` and `scalar_inter`)
+  instead of `Option<Option<Prune>>`, so `scalar:25` parses; `encbench` and `encq` take them as
+  they are. `bench.sh` strips `scalar:` before it reads the mask and adds "scalar MC and SATD"
+  to the row's rules. The standard masks gain `scalar:25` (the example of `enc-bench.yml`).
+- `profile.sh` counts `src/simd/mc` in the motion compensation group.
+- Tests (`src/simd/mc/mod.rs`): every side pair of 2 to 64 at every phase pair, 8 and 10 bit,
+  the filter pair going round all 16 along the phases; every filter pair at every phase pair on
+  4x4, 8x8, 16x4 and 4x32 with both roundings; 13 positions each way at, across and past every
+  edge of the plane; 3000 random blocks; and which blocks a kernel takes. A third of the planes
+  hold only 0 and the largest sample. The fuzz target `simd_mc` (`av1::fuzzing::mc`) runs the
+  random block. `prune_spec_parses` accepts `scalar:25` and `scalar:default` and refuses
+  `scalar:`, `scalar:2`, `scalar25` and `Scalar:1`.
+- Part 4 (NEON SATD) is not in this change.
 
 **Step 6. Four references.**
 Scope: the slot plan of 4.1 (LAST, LAST2, LAST3, GOLDEN, golden every 16 frames into slots 3 to

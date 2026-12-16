@@ -500,7 +500,7 @@ fn with_search<T>(
         lambda: te.lambda,
         speed: te.speed,
         integer: te.fh.force_integer_mv,
-        simd: crate::simd::best(),
+        simd: te.simd,
     };
     let (p, tmp) = te.inter_pred.as_mut()?.split_at_mut_checked(PRED_LEN)?;
     f(&s, p, tmp)
