@@ -1679,8 +1679,7 @@ mod video {
     /// PR that makes it updates them (from the failure message).
     #[test]
     fn video_same_bytes_every_cpu() {
-        // Placeholders until CI prints the hashes of step 7 (compound and skip mode).
-        const WANT: [u64; 2] = [0, 0];
+        const WANT: [u64; 2] = [0xc9cb_0a5e_8fd8_f66b, 0xa486_af5b_2054_0a9c];
         let mut got = Vec::new();
         for bit_depth in [8u8, 10] {
             let fmt = (256, 144, bit_depth, Layout::Yuv420);
