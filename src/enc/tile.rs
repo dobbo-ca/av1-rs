@@ -172,7 +172,7 @@ pub(crate) struct TileEncoder<'a> {
     /// How hard the searches try (`crate::enc::partition`, `crate::enc::txfm`).
     pub speed: Speed,
     /// The pruning rules of the inter mode decision, resolved for the speed (`Prune::OFF` at
-    /// `Speed::Slow`; docs/inter-encoder.md step 5b).
+    /// `Speed::Slow`; docs/inter-encoder.md steps 5b and 5c).
     pub prune: Prune,
     /// The sum of the RD cost of the coded blocks and partition symbols
     /// (`EncodeStats::rd_cost`).

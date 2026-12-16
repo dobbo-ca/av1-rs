@@ -219,42 +219,43 @@ pub struct DebugHooks<'a> {
     /// Every block of an inter frame is `skip` with one reference, `GLOBALMV` on `LAST_FRAME`,
     /// at the partition of `fixed_partition`, with no search (`av1::fuzzing::encode_video_debug`).
     pub inter_skip: bool,
-    /// The pruning rules of the inter mode decision (docs/inter-encoder.md step 5b); `None` is
-    /// the speed's default, `Prune::DEFAULT`. `Speed::Slow` takes no rule, whatever is set.
+    /// The pruning rules of the inter mode decision (docs/inter-encoder.md steps 5b and 5c); `None`
+    /// is the speed's default, `Prune::DEFAULT`. `Speed::Slow` takes no rule, whatever is set.
     pub prune: Option<Prune>,
 }
 
-/// The pruning rules of the inter mode decision (docs/inter-encoder.md step 5b): a mask of
-/// rules and the bounds of the measured ones. No rule applies to an intra frame.
+/// The pruning rules of the inter mode decision (docs/inter-encoder.md steps 5b and 5c): a mask
+/// of rules and the bounds of the measured ones. No rule applies to an intra frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Prune {
-    /// The rules on, a sum of `INTRA`, `SPLIT`, `CHROMA` and `REUSE`.
+    /// The rules on, a sum of `INTRA`, `CHROMA`, `REUSE` and `FLOOR`.
     pub rules: u16,
     /// `INTRA`: the margin in 1/16 by which the best intra score must lose to the inter one.
     pub intra_margin: u16,
-    /// `SPLIT`: how unevenly, in 1/16, the error of an inter `PARTITION_NONE` block may be
-    /// spread over its quadrants.
-    pub split_spread: u16,
+    /// `FLOOR`: the error per luma sample, in 1/16 bit of lambda, at or below which every
+    /// quarter of an inter `PARTITION_NONE` block stops the partition search.
+    pub split_floor: u16,
 }
 
 impl Prune {
     /// No intra search past its scoring stage when the inter score wins by `intra_margin`.
     pub const INTRA: u16 = 1;
-    /// No split of an inter `PARTITION_NONE` block whose error is even (`split_spread`).
-    pub const SPLIT: u16 = 2;
     /// No chroma intra search when the luma intra cost already loses to inter (RD-safe).
     pub const CHROMA: u16 = 8;
     /// The winning inter candidate's prediction is kept, not made again (exact).
     pub const REUSE: u16 = 16;
-    /// Every rule (4 is free: the dropped `KEEP` of step 5b).
+    /// No split of an inter `PARTITION_NONE` block whose every luma quarter has an error at or
+    /// below `split_floor`.
+    pub const FLOOR: u16 = 32;
+    /// Every rule (2 and 4 are free: `SPLIT` of step 5b, deleted in step 5c, and `KEEP`).
     #[cfg_attr(not(feature = "fuzzing"), allow(dead_code))]
-    pub const ALL: u16 = Prune::INTRA | Prune::SPLIT | Prune::CHROMA | Prune::REUSE;
-    /// `INTRA`, `CHROMA` and `REUSE`: `SPLIT` failed the held-out clips of the quality job at
-    /// every bound that fires (docs/inter-encoder.md step 5b), so it is off by default.
+    pub const ALL: u16 = Prune::INTRA | Prune::CHROMA | Prune::REUSE | Prune::FLOOR;
+    /// `INTRA`, `CHROMA` and `REUSE`: `FLOOR` is off by default until it is tuned
+    /// (docs/inter-encoder.md step 5c).
     pub const DEFAULT: Prune = Prune {
         rules: Prune::INTRA | Prune::CHROMA | Prune::REUSE,
         intra_margin: 8,
-        split_spread: 16,
+        split_floor: 4,
     };
     /// No rule: the full decision of step 5.
     pub const OFF: Prune = Prune {

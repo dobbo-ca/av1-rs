@@ -982,10 +982,12 @@ Scope, in this order:
    The forward transform and the quantizer, which every residual trial runs, are scalar on
    arm64 too (`src/simd/ftx` and `src/simd/quant` have no `neon.rs`). They are outside the
    accepted scope (the motion search's MC and SATD); the arm64 profile of part 1 gives their
-   shares, and if either is above SATD's, the choice goes back to review before part 4.
+   shares. Accepted in review: when either ranks above SATD there, its NEON tier joins part 4,
+   under the same equal-output test across tiers; a finding that is not exact SIMD (an
+   algorithm change) goes back to review.
 Not done: SAD (LLVM may already vectorise its in-frame loop; the profile says if it matters),
 `put_pred`, the residual loop of `pred_satd`, AVX-512 kernels, and NEON `ftx` and `quant`
-(part 4).
+(unless the arm64 profile brings them into part 4, above).
 Const generic plan (part 3): `src/mc.rs` is unchanged. `block_inter_prediction::<false>` stays
 the decoder's code; `block_inter_prediction::<true>`, the encoder's scalar instance, is the
 fallback and the oracle. `motion::pred_satd` calls

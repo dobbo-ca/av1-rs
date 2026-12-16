@@ -18,7 +18,8 @@
 //! split, or the split and the one partition whose first half is inside (spec 5.11.4). Except
 //! at `Slow`, a block whose `PARTITION_NONE` is an inter block coded as a settled `GLOBALMV`
 //! or `NEARESTMV` skip tries no other partition (docs/inter-encoder.md 4.6), nor, with
-//! `Prune::SPLIT` (step 5b), one whose `PARTITION_NONE` is an inter block of even error.
+//! `Prune::FLOOR` (step 5c), one whose `PARTITION_NONE` is an inter block of low error in every
+//! luma quarter.
 
 use super::Speed;
 use super::api::Prune;
@@ -174,10 +175,13 @@ fn search(te: &mut TileEncoder<'_>, r: usize, c: usize, b_size: usize) -> Result
                 Some(Step::Block(d)) => d.inter,
                 _ => None,
             };
-            // docs/inter-encoder.md step 5b `Prune::SPLIT` (gated): nor does an inter NONE block
-            // whose luma error is spread evenly over its quarters.
+            // docs/inter-encoder.md step 5c `Prune::FLOOR` (gated): nor does an inter NONE block
+            // whose every luma quarter has its error at or below `split_floor`.
             ends = inter.is_some_and(|d| d.ends_search())
-                || (inter.is_some() && te.rule(Prune::SPLIT) && even_error(te, r, c, b_size));
+                || (n > 1
+                    && inter.is_some()
+                    && te.rule(Prune::FLOOR)
+                    && at_floor(te, r, c, b_size));
         }
         match (gated, i) {
             (true, 0) => {
@@ -441,19 +445,21 @@ fn rect_gate(none: u64, split: u64, leaf: bool) -> bool {
         && u128::from(split) * 1000 <= u128::from(none) * (1000 + u128::from(RECT_MARGIN))
 }
 
-/// `Prune::SPLIT`: whether the luma error of the square block of size `b_size` at (`r`, `c`),
-/// as `CurrFrame` holds it, is spread evenly over its four quarters: the squared error of the
-/// largest quarter at most `(16 + split_spread) / 64` of their sum (always with
-/// `split_spread` 48 or more).
-fn even_error(te: &TileEncoder<'_>, r: usize, c: usize, b_size: usize) -> bool {
+/// `Prune::FLOOR`: whether every luma quarter of the square block of size `b_size` at (`r`,
+/// `c`), as `CurrFrame` holds it, has a squared error at or below `split_floor / 16` bits of
+/// lambda per sample: `4096 * sse <= lambda * split_floor * n`, `n` the quarter's samples
+/// inside the image (a quarter with none passes).
+fn at_floor(te: &TileEncoder<'_>, r: usize, c: usize, b_size: usize) -> bool {
     // The side of a quarter in samples.
     let s = NUM_4X4_BLOCKS_WIDE[b_size] * 2;
     let (x, y) = (c * MI_SIZE, r * MI_SIZE);
+    let (w, h) = (te.img.width as usize, te.img.height as usize);
     let at = [(0, 0), (s, 0), (0, s), (s, s)];
-    let q = at.map(|(dx, dy)| te.sse(0, x + dx, y + dy, s, s));
-    let max = q.iter().copied().max().unwrap_or(0);
-    let sum = q.iter().fold(0u64, |a, &v| a.saturating_add(v));
-    u128::from(max) * 64 <= u128::from(sum) * (16 + u128::from(te.prune.split_spread))
+    at.iter().all(|&(dx, dy)| {
+        let n = s.min(w.saturating_sub(x + dx)) * s.min(h.saturating_sub(y + dy));
+        u128::from(te.sse(0, x + dx, y + dy, s, s)) * 4096
+            <= u128::from(te.lambda) * u128::from(te.prune.split_floor) * n as u128
+    })
 }
 
 /// See [`rect_gate`].

@@ -410,7 +410,7 @@ pub use crate::enc::{DebugHooks, Prune};
 
 /// The pruning rules of a spec (`examples/encbench.rs` `video`, `ENCQ_PRUNE` of
 /// `examples/encq.rs`): `default` is `None`, the speed's default; `<rules>` is that mask with
-/// the bounds of `Prune::DEFAULT`; `<rules>-<intra_margin>-<split_spread>` sets the bounds too;
+/// the bounds of `Prune::DEFAULT`; `<rules>-<intra_margin>-<split_floor>` sets the bounds too;
 /// all decimal. Any other string or a rule not in `Prune::ALL` gives `None`.
 pub fn prune_spec(s: &str) -> Option<Option<Prune>> {
     if s == "default" {
@@ -426,7 +426,7 @@ pub fn prune_spec(s: &str) -> Option<Option<Prune>> {
     }
     if let Some(m) = f.next() {
         p.intra_margin = m.parse().ok()?;
-        p.split_spread = f.next()?.parse().ok()?;
+        p.split_floor = f.next()?.parse().ok()?;
     }
     f.next().is_none().then_some(Some(p))
 }

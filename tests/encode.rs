@@ -953,28 +953,31 @@ fn same_bytes_every_cpu() {
     assert_eq!(got, WANT, "hashes: [{}]", hex.join(", "));
 }
 
-/// `prune_spec`: `default`, a mask alone, a mask with its bounds, and what it refuses (bit 4,
-/// the dropped `KEEP`, among them).
+/// `prune_spec`: `default`, a mask alone, a mask with its bounds, and what it refuses (bits 2
+/// and 4, the deleted `SPLIT` and the dropped `KEEP`, among them).
 #[test]
 fn prune_spec_parses() {
     assert_eq!(prune_spec("default"), Some(None));
     assert_eq!(prune_spec("0"), Some(Some(Prune::OFF)));
     assert_eq!(prune_spec("25"), Some(Some(Prune::DEFAULT)));
     let p = Prune {
-        rules: Prune::SPLIT,
+        rules: Prune::FLOOR,
         intra_margin: 4,
-        split_spread: 48,
+        split_floor: 48,
     };
-    assert_eq!(prune_spec("2-4-48"), Some(Some(p)));
+    assert_eq!(prune_spec("32-4-48"), Some(Some(p)));
     for bad in [
         "",
+        "2",
         "4",
         "31",
-        "32",
-        "2-4",
-        "2-4-48-1",
+        "64",
+        "2-4-48",
+        "32-4",
+        "32-4-48-1",
         "x",
-        "2-4-65536",
+        "x:57",
+        "32-4-65536",
         "-1",
         "4-0-16",
     ] {
@@ -1499,7 +1502,7 @@ mod video {
         }
     }
 
-    /// At `Slow` no rule of step 5b applies, whatever the hooks set: the same units with
+    /// At `Slow` no pruning rule applies, whatever the hooks set: the same units with
     /// `None`, every rule and none (K P P of the pan at 64x48).
     #[test]
     fn video_prune_off_at_slow() {
@@ -1514,29 +1517,29 @@ mod video {
         assert_eq!(at(Some(Prune::OFF)), none, "no rule");
     }
 
-    /// The measured rules of step 5b (`INTRA`, `SPLIT`), each alone at its most pruning bound
-    /// (`intra_margin` 0, `split_spread` 48), round trip on every moving content (K P P at
-    /// `Default`, 128x96 4:2:0 8-bit), and `SPLIT` changes the units of at least one: a test of
-    /// the switch, not of the rule.
+    /// The measured rules (`INTRA` of step 5b, `FLOOR` of step 5c), each alone at its most
+    /// pruning bound (`intra_margin` 0, `split_floor` `u16::MAX`), round trip on every moving
+    /// content (K P P at `Default`, 128x96 4:2:0 8-bit), and `FLOOR` changes the units of at
+    /// least one: a test of the switch, not of the rule.
     #[test]
     fn video_prune_gated_rules() {
         let fmt = (128, 96, 8, Layout::Yuv420);
         let most = Prune {
             rules: 0,
             intra_margin: 0,
-            split_spread: 48,
+            split_floor: u16::MAX,
         };
-        let mut split_changed = false;
+        let mut floor_changed = false;
         for (name, f) in MOVING {
             let off = pruned(fmt, Speed::Default, f, 3, Some(Prune::OFF));
-            for bit in [Prune::INTRA, Prune::SPLIT] {
+            for bit in [Prune::INTRA, Prune::FLOOR] {
                 let p = Prune { rules: bit, ..most };
                 let units = pruned(fmt, Speed::Default, f, 3, Some(p));
                 let what = format!("{name} rule {bit}");
                 check(&units, &[true, false, false], &what);
-                split_changed |= bit == Prune::SPLIT && units != off;
+                floor_changed |= bit == Prune::FLOOR && units != off;
             }
         }
-        assert!(split_changed);
+        assert!(floor_changed);
     }
 }
