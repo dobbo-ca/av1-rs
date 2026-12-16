@@ -72,10 +72,10 @@ if [ "${2:-}" = enc ]; then
         echo "$ARCH, ${CPU:-unknown CPU}, $NT vCPU (nproc). Reference CPU (docs/inter-encoder.md 6.2): $REF. \`Speed::Default\`, $T thread(s) (\`Limits::max_threads\`), default quality, \`key_interval\` 60 (examples/encbench.rs \`video\` with prune specs). $clip"
         echo "One variant per prune spec (docs/inter-encoder.md step 5b; rules 1 intra, 8 chroma, 16 reuse; \`default\` is \`Prune::DEFAULT\`, rules 25), each with its own encoder, all in one process: each frame is coded by every variant in the order of the table before the next frame, so the variants share the runner and its drift. The time is the wall time of each encode call. The key frame is the same in every variant: the spread of its time is the noise of the run."
         echo
-        echo "| spec | rules on | min per min of 1080p30 | s per key frame | s per inter frame (mean) | bytes | s per inter frame vs the first | bytes vs the first |"
-        echo "|---|---|---|---|---|---|---|---|"
+        echo "| spec | rules on | min per min of 1080p30 | s per key frame | s per inter frame (mean) | bytes | s per inter frame vs the first | bytes vs the first | stream hash |"
+        echo "|---|---|---|---|---|---|---|---|---|"
         # variant <spec> <frames> <s> <keys> <s per key> <inters> <s per inter> <bytes>
-        # <min per min>
+        # <min per min> <hash>
         awk 'function rules(s,   r, i, o) {
             if (s == "default") return "intra, chroma, reuse (default)"
             split(s, f, "-"); r = f[1] + 0; o = ""
@@ -83,7 +83,7 @@ if [ "${2:-}" = enc ]; then
             for (i = 1; i <= 5; i++) if (int(r / 2 ^ (i - 1)) % 2) o = o (o == "" ? "" : ", ") nm[i]
             return (o == "" ? "none" : o) }
           $1 == "variant" { if (!k++) { fi = $8; fb = $9 }
-            printf "| %s | %s | %.2f | %.3f | %.3f | %d | %s | %s |\n", $2, rules($2), $10, $6, $8, $9, (fi > 0 ? sprintf("%+.1f%%", ($8 / fi - 1) * 100) : "-"), (fb > 0 ? sprintf("%+.2f%%", ($9 / fb - 1) * 100) : "-") }' "$REP/encbench.txt"
+            printf "| %s | %s | %.2f | %.3f | %.3f | %d | %s | %s | %s |\n", $2, rules($2), $10, $6, $8, $9, (fi > 0 ? sprintf("%+.1f%%", ($8 / fi - 1) * 100) : "-"), (fb > 0 ? sprintf("%+.2f%%", ($9 / fb - 1) * 100) : "-"), $11 }' "$REP/encbench.txt"
       } > "$REP/summary.md"
     else
       {
@@ -92,14 +92,14 @@ if [ "${2:-}" = enc ]; then
         echo "$ARCH, ${CPU:-unknown CPU}, $NT vCPU (nproc). Reference CPU (docs/inter-encoder.md 6.2): $REF. \`Speed::Default\`, $T thread(s) (\`Limits::max_threads\`), default quality, \`key_interval\` 60 (examples/encbench.rs \`video\`). $clip"
         echo "The time is the wall time of each \`VideoEncoder::encode\` call; minutes per minute is the encode time over the clip's duration. Targets (docs/inter-encoder.md 6.2, reported on the reference CPUs only), 1 / 4 threads: interim 60 / 20, final 15 / 5, stretch 10 / 3. The one-tile bytes come from a second, untimed encode with the tile layout forced to 1x1 (\`DebugHooks::tile_layout_log2\`), in the 1-thread job only (the bytes do not depend on the thread count)."
         echo
-        echo "| min per min of 1080p30 | s per frame | key frames | s per key frame | inter frames | s per inter frame (mean) | bytes | bytes at one tile | tile cost |"
-        echo "|---|---|---|---|---|---|---|---|---|"
+        echo "| min per min of 1080p30 | s per frame | key frames | s per key frame | inter frames | s per inter frame (mean) | bytes | bytes at one tile | tile cost | stream hash |"
+        echo "|---|---|---|---|---|---|---|---|---|---|"
         # video <w>x<h> <bd> <frames> <s> <keys> <s per key> <inters> <s per inter> <bytes>
-        # <min per min>
+        # <min per min> <hash>
         awk '$1 == "video" { split($0, v, " ") } $1 == "onetile" { o = $2 }
           END { if (!(11 in v)) exit
             c = (o + 0 > 0 ? sprintf("%.2f%%", (v[10] / o - 1) * 100) : "-")
-            printf "| %.2f | %.3f | %d | %.3f | %d | %.3f | %d | %s | %s |\n", v[11], (v[4] > 0 ? v[5] / v[4] : 0), v[6], v[7], v[8], v[9], v[10], (o == "" ? "-" : o), c }' "$REP/encbench.txt"
+            printf "| %.2f | %.3f | %d | %.3f | %d | %.3f | %d | %s | %s | %s |\n", v[11], (v[4] > 0 ? v[5] / v[4] : 0), v[6], v[7], v[8], v[9], v[10], (o == "" ? "-" : o), c, v[12] }' "$REP/encbench.txt"
       } > "$REP/summary.md"
     fi
     [ -s "$REP/failures.txt" ] && { echo; echo "WARNING: a command failed:"; sed 's/^/    /' "$REP/failures.txt"; } >> "$REP/summary.md"

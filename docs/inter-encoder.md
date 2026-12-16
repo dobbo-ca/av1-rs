@@ -1182,6 +1182,31 @@ As built (part 2), where it differs from the above or adds to it:
   little of the chroma search it skips is left. Recorded only: `CHROMA` is RD-safe (the output
   does not change) and stays on. `INTRA` gains 72%, 66% and 49% in the same cells, `REUSE`
   3.4%, 3.3% and 2.5%.
+As built (part 1), where it differs from the above or adds to it (the numbers go in the PR):
+- The profile codes the clip with `encbench video <clip> 1 default`: one encode at
+  `Prune::DEFAULT`, since the plain `video` mode encodes the clip a second time at one tile.
+  The photograph is in the image (`profile.sh video-prep`); `run` builds the clip.
+- `perf report --sort srcfile` gives base names only (`mod.rs`, `avx2.rs`), so the groups
+  (`video.groups.txt`) sum `--sort srcfile,sym --full-source-path`. A sample counts by its
+  source file when that is the crate's own, else (a library helper such as `uint_macros.rs`
+  inlined into the crate, glibc) by the module of the function it landed in. The forward
+  transform is `src/enc/fdct.rs` and the quantizer `src/enc/quantize.rs`.
+- The intra search inlines into `code_block` (`search_luma` does; `code_intra`, with two call
+  sites, may not), so the frame-pointer record cannot tell it from the inter search. Its line
+  (`video.intra.txt`) comes from the DWARF record (the first 300 s), whose inlined frames name
+  it: the samples with `code_intra`, `search_luma`, `search_tx` or `search_chroma` in the
+  stack, over the samples from the first one in `search_inter` or `prepass` (the first inter
+  frame) on. The line includes what the intra search calls and overlaps the groups. It is a
+  lower bound: a stack the 16 KB unwind cuts off below `code_block` cannot show the intra
+  search, so the line also counts the inter-frame samples with no `code_block`.
+- `profile.yml` also gets its own concurrency group per arch. Only x86_64 exports cache
+  layers (the Actions cache is full); both read the layers `bench.yml` exports for the arch.
+- `video_same_bytes_every_cpu` codes `frac` plus noise new in each frame (`hash % 16`) at
+  `Prune::OFF`, K and 5 P, and hashes the concatenated units. The video tests run at
+  `AV1_SIMD=scalar` and `avx2` (x86_64) and `scalar` (arm64) with
+  `--features fuzzing,unstable-video`.
+- `encbench video` prints the hash as the last field of its `video` and `variant` lines, and
+  `bench.sh` adds a "stream hash" column to both tables.
 
 **Step 6. Four references.**
 Scope: the slot plan of 4.1 (LAST, LAST2, LAST3, GOLDEN, golden every 16 frames into slots 3 to
