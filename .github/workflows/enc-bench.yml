@@ -14,6 +14,9 @@ on:
       masks:
         description: 'Video bench only: prune specs to time in one process (the ablation, examples/encbench.rs), comma separated, for example 25,24,17,9,0,scalar:25 (scalar: = scalar MC and SATD in inter frames); empty = no ablation'
         default: ''
+      threads:
+        description: 'Thread counts to run, comma separated (for example 1,2,4,8; above the 4 vCPU of a runner the threads share cores); empty = 1,4'
+        default: ''
   push: { branches: [main] }
 permissions:
   contents: read
@@ -27,11 +30,15 @@ jobs:
     runs-on: ubuntu-24.04
     outputs:
       speeds: ${{ steps.s.outputs.speeds }}
+      threads: ${{ steps.s.outputs.threads }}
     steps:
       - id: s
         env:
           SPEEDS: ${{ github.event_name == 'push' && 'default,video' || inputs.speeds || 'default,fast,slow,video' }}
-        run: echo "speeds=[\"$(echo "$SPEEDS" | tr -d ' ' | sed 's/,/","/g')\"]" >> "$GITHUB_OUTPUT"
+          THREADS: ${{ inputs.threads || '1,4' }}
+        run: |
+          echo "speeds=[\"$(echo "$SPEEDS" | tr -d ' ' | sed 's/,/","/g')\"]" >> "$GITHUB_OUTPUT"
+          echo "threads=[$(echo "$THREADS" | tr -d ' ')]" >> "$GITHUB_OUTPUT"
   # The encoder (tests/parity/bench.sh enc, docs/benchmarks.md): one job per architecture, speed
   # and thread count, because one 12 MP encode takes minutes. A push to main runs `default` and
   # `video`; a dispatch runs the speeds of its `speeds` input (all four when empty). `video` is the
@@ -47,7 +54,7 @@ jobs:
       matrix:
         arch: [x86_64, arm64]
         speed: ${{ fromJSON(needs.plan.outputs.speeds) }}
-        threads: [1, 4]
+        threads: ${{ fromJSON(needs.plan.outputs.threads) }}
     needs: plan
     runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
     timeout-minutes: 355
