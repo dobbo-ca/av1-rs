@@ -29,8 +29,9 @@
 //! `Limits::max_threads` = `<threads>`, timing each `encode` call. It prints
 //! `vframe <t> <key|inter> <seconds> <bytes>` per frame, then
 //! `video <w>x<h> <bit_depth> <frames> <seconds> <key frames> <seconds per key frame>
-//! <inter frames> <seconds per inter frame> <bytes> <minutes per minute>` (one line; the last
-//! is the encode time over the clip's duration), then `onetile <bytes>`: the same clip coded
+//! <inter frames> <seconds per inter frame> <bytes> <minutes per minute> <hash>` (one line;
+//! minutes per minute is the encode time over the clip's duration, the hash the FNV-1a 64 of
+//! the stream, all units in order, in hex), then `onetile <bytes>`: the same clip coded
 //! again at one tile (`DebugHooks::tile_layout_log2`, untimed), or `onetile -` in a build
 //! without the feature `fuzzing` or with `<threads>` other than 1.
 //!
@@ -42,8 +43,9 @@
 //! time is that of each `encode_video_debug` call (which also copies out the reconstruction).
 //! It prints `vframe <spec> <t> <key|inter> <seconds> <bytes>` per frame and variant, then per
 //! variant in argument order `variant <spec> <frames> <seconds> <key frames> <seconds per key
-//! frame> <inter frames> <seconds per inter frame> <bytes> <minutes per minute>`; no one-tile
-//! encode. A bad spec, or a build without `fuzzing`, is an error (exit status 1).
+//! frame> <inter frames> <seconds per inter frame> <bytes> <minutes per minute> <hash>` (the
+//! hash as above, so that variants and SIMD tiers compare across jobs); no one-tile encode. A
+//! bad spec, or a build without `fuzzing`, is an error (exit status 1).
 
 use av1::{ColorInfo, EncodeOptions, Image, Layout, Limits, Speed, encode};
 use std::path::Path;
@@ -280,6 +282,17 @@ mod video {
     /// The frame rate of the clip (`F30:1`, as `encq vy4m` writes it).
     const FPS: u32 = 30;
 
+    /// The FNV-1a 64 offset basis, the start of [`fnv`].
+    const FNV_START: u64 = 0xcbf2_9ce4_8422_2325;
+
+    /// FNV-1a 64 of `b`, continued from `h`: over the units in order, the hash of the stream.
+    fn fnv(mut h: u64, b: &[u8]) -> u64 {
+        for &x in b {
+            h = (h ^ u64::from(x)).wrapping_mul(0x0100_0000_01b3);
+        }
+        h
+    }
+
     /// The planes of one frame: Y, U, V, packed (stride = width).
     type Planes = [Vec<u16>; 3];
 
@@ -409,6 +422,7 @@ mod video {
         // Seconds and frames, of the key frames and of the inter frames.
         let (mut key, mut inter) = ((0.0_f64, 0_usize), (0.0_f64, 0_usize));
         let mut bytes = 0_usize;
+        let mut hash = FNV_START;
         let (frames, fmt) = each_frame(path, &limits, |t, e, frame| {
             let t0 = Instant::now();
             let unit = e
@@ -423,6 +437,7 @@ mod video {
             };
             *sum = (sum.0 + s, sum.1 + 1);
             bytes += n;
+            hash = fnv(hash, &unit.obus);
             println!("vframe {t} {kind} {s:.3} {n}");
             Ok(())
         })?;
@@ -434,7 +449,7 @@ mod video {
         // Minutes of encode per minute of video: the encode time over the clip's duration.
         let per_min = total / (frames as f64 / f64::from(FPS));
         println!(
-            "video {}x{} {} {frames} {total:.3} {} {:.3} {} {:.3} {bytes} {per_min:.2}",
+            "video {}x{} {} {frames} {total:.3} {} {:.3} {} {:.3} {bytes} {per_min:.2} {hash:016x}",
             fmt.width,
             fmt.height,
             fmt.bit_depth,
@@ -478,14 +493,15 @@ mod video {
         Ok("-".to_string())
     }
 
-    /// The seconds and count of the key frames and of the inter frames, and the bytes, of one
-    /// variant of `ablation`.
+    /// The seconds and count of the key frames and of the inter frames, the bytes and the hash
+    /// ([`fnv`]) of one variant of `ablation`.
     #[cfg(feature = "fuzzing")]
     #[derive(Default)]
     struct Tally {
         key: (f64, usize),
         inter: (f64, usize),
         bytes: usize,
+        hash: u64,
     }
 
     /// The ablation (`encbench video <clip> <threads> <spec>...`, feature `fuzzing`): one
@@ -514,7 +530,13 @@ mod video {
                 .map_err(|err| format!("VideoEncoder::new: {err:?}"))?;
             encs.push(e);
         }
-        let mut tally: Vec<Tally> = specs.iter().map(|_| Tally::default()).collect();
+        let mut tally: Vec<Tally> = specs
+            .iter()
+            .map(|_| Tally {
+                hash: FNV_START,
+                ..Tally::default()
+            })
+            .collect();
         let cancel = AtomicBool::new(false);
         let mut t = 0_usize;
         while let Some(planes) = clip.frame()? {
@@ -538,6 +560,7 @@ mod video {
                 };
                 *k = (k.0 + s, k.1 + 1);
                 sum.bytes += n;
+                sum.hash = fnv(sum.hash, &unit.obus);
                 println!("vframe {spec} {t} {kind} {s:.3} {n}");
             }
             t += 1;
@@ -550,12 +573,13 @@ mod video {
             let total = sum.key.0 + sum.inter.0;
             let per_min = total / (t as f64 / f64::from(FPS));
             println!(
-                "variant {spec} {t} {total:.3} {} {:.3} {} {:.3} {} {per_min:.2}",
+                "variant {spec} {t} {total:.3} {} {:.3} {} {:.3} {} {per_min:.2} {:016x}",
                 sum.key.1,
                 mean(sum.key),
                 sum.inter.1,
                 mean(sum.inter),
-                sum.bytes
+                sum.bytes,
+                sum.hash
             );
         }
         Ok(())

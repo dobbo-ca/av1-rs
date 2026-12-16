@@ -1,21 +1,27 @@
 name: profile
-# Where the decoder spends its time (tests/parity/profile.sh), on the bench classes, and the
-# encoder, on the encoder bench's photographs. Dispatch only; information for the speed work,
-# not a check.
+# Where the decoder spends its time (tests/parity/profile.sh), on the bench classes, the
+# encoder, on the encoder bench's photographs, and the video encoder, on the video bench's clip.
+# Dispatch only; information for the speed work, not a check. `arch` picks the runner, as
+# enc-bench.yml does; each arch has its own concurrency group and reads bench.yml's layers.
 on:
   workflow_dispatch:
     inputs:
       simd:
         description: AV1_SIMD tier to profile (empty = best available)
         default: ''
+      arch:
+        description: 'Runner: x86_64 (ubuntu-24.04) or arm64 (ubuntu-24.04-arm)'
+        type: choice
+        options: [x86_64, arm64]
+        default: x86_64
 permissions:
   contents: read
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ inputs.arch }}
   cancel-in-progress: false
 jobs:
   profile:
-    runs-on: ubuntu-24.04
+    runs-on: ${{ inputs.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
     timeout-minutes: 300
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -45,8 +51,12 @@ jobs:
           load: true
           push: false
           tags: av1-profile:local
-          cache-from: type=gha,scope=av1-rs-profile
-          cache-to: type=gha,mode=max,scope=av1-rs-profile
+          # arm64 exports no cache (the Actions cache is full, see enc-bench.yml); it reads
+          # bench.yml's arm64 layers, under which the profile stage builds (FROM bench-bin).
+          cache-from: |
+            type=gha,scope=av1-rs-profile
+            type=gha,scope=${{ inputs.arch == 'arm64' && 'av1-rs-bench-arm64' || 'av1-rs-bench' }}
+          cache-to: ${{ inputs.arch != 'arm64' && 'type=gha,mode=max,scope=av1-rs-profile' || '' }}
       # perf needs perf_event_open, which a BuildKit RUN does not allow; profile.sh falls back
       # to callgrind when perf cannot record here either.
       - env:

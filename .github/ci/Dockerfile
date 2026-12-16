@@ -41,14 +41,17 @@ RUN --mount=type=cache,id=av1-rs-target-ci,sharing=locked,target=/src/target \
     && cargo test --locked --lib -- --nocapture simd_is_detected
 # The whole suite again with each lower SIMD tier forced (src/simd; the default run above uses
 # the best tier: AVX-512 when the runner's CPU has it, else AVX2). The cross-tier kernel tests
-# compare every available tier anyway.
+# compare every available tier anyway. The video tests (`video_same_bytes_every_cpu` among them)
+# run at scalar and AVX2 too.
 RUN --mount=type=cache,id=av1-rs-target-ci,sharing=locked,target=/src/target \
     find src examples tests -name '*.rs' -exec touch {} + \
     && AV1_SIMD=scalar cargo test --locked --no-fail-fast && AV1_SIMD=avx2 cargo test --locked --no-fail-fast \
-    && AV1_SIMD=scalar cargo test --locked --features fuzzing --test encode
+    && AV1_SIMD=scalar cargo test --locked --features fuzzing --test encode \
+    && AV1_SIMD=scalar cargo test --locked --features fuzzing,unstable-video --test encode video:: \
+    && AV1_SIMD=avx2 cargo test --locked --features fuzzing,unstable-video --test encode video::
 
 # aarch64 (job arm64, built natively on an arm64 runner): clippy and the whole suite, with the
-# NEON tier and with the scalar tier forced.
+# NEON tier and with the scalar tier forced (the video tests too).
 FROM src AS arm64
 RUN --mount=type=cache,id=av1-rs-target-arm64,sharing=locked,target=/src/target \
     find src examples tests -name '*.rs' -exec touch {} + && cargo clippy --locked --all-targets -- -D warnings \
@@ -58,7 +61,8 @@ RUN --mount=type=cache,id=av1-rs-target-arm64,sharing=locked,target=/src/target 
     && cargo test --locked --features unstable-video --lib enc::video \
     && cargo test --locked --features fuzzing,unstable-video --test encode video:: \
     && AV1_SIMD=scalar cargo test --locked --no-fail-fast \
-    && AV1_SIMD=scalar cargo test --locked --features fuzzing --test encode
+    && AV1_SIMD=scalar cargo test --locked --features fuzzing --test encode \
+    && AV1_SIMD=scalar cargo test --locked --features fuzzing,unstable-video --test encode video::
 
 # avifdec-new: libavif v1.4.2 (commit c5240fc79fe5) built from source, a second AVIF oracle that
 # follows the dimg order (libavif >= 1.1.1). Its only codec is bookworm's libdav1d-dev (dav1d
@@ -377,10 +381,11 @@ RUN --mount=type=cache,id=av1-rs-data,target=/data,sharing=locked \
 FROM scratch AS enc-bench-report
 COPY --from=enc-bench /report /
 
-# Profile (profile.yml): the oracle and examples/encbench.rs with line tables and frame pointers,
-# perf and valgrind (from bench-bin), and the bench classes and the encoder bench's photographs
-# copied into the image (the workflow runs it with `docker run --privileged`, because
-# perf_event_open is not allowed inside a BuildKit RUN).
+# Profile (profile.yml): the oracle and examples/encbench.rs with line tables and frame pointers
+# (encbench also with `--features fuzzing,unstable-video`, as av1-encbench-video-prof, for the
+# video encoder), perf and valgrind (from bench-bin), and the bench classes, the encoder bench's
+# photographs and the video bench's photograph copied into the image (the workflow runs it with
+# `docker run --privileged`, because perf_event_open is not allowed inside a BuildKit RUN).
 FROM bench-bin AS profile
 RUN apt-get update && apt-get install -y --no-install-recommends linux-perf \
     && rm -rf /var/lib/apt/lists/*
@@ -396,6 +401,9 @@ RUN --mount=type=cache,id=av1-rs-target-bench,sharing=locked,target=/src/target 
        cargo build --locked --release --example oracle --example encbench --target-dir target/prof \
     && cp target/prof/release/examples/oracle /usr/local/bin/av1-oracle-prof \
     && cp target/prof/release/examples/encbench /usr/local/bin/av1-encbench-prof \
+    && RUSTFLAGS="-C force-frame-pointers=yes" CARGO_PROFILE_RELEASE_DEBUG=line-tables-only \
+       cargo build --locked --release --features fuzzing,unstable-video --example encbench --target-dir target/prof \
+    && cp target/prof/release/examples/encbench /usr/local/bin/av1-encbench-video-prof \
     && cargo build --locked --release --example encq && cp target/release/examples/encq /usr/local/bin/av1-encq \
     && RUSTFLAGS="-C force-frame-pointers=yes -C llvm-args=-inline-threshold=0" CARGO_PROFILE_RELEASE_DEBUG=line-tables-only \
        cargo build --locked --release --example oracle --target-dir target/noinline \
@@ -406,6 +414,11 @@ RUN --mount=type=cache,id=av1-rs-data,target=/data,sharing=locked \
 RUN --mount=type=cache,id=av1-rs-data,target=/data,sharing=locked \
     grep -v ' enc/16/' tests/parity/enc-corpus.txt > /enc8.txt && sh tests/parity/fetch.sh /enc8.txt /data \
     && sh tests/parity/profile.sh enc-prep /enc-bench && du -sh /enc-bench
+# The video encoder's input (profile.sh video-prep): the first 16-bit photograph, over which
+# `run` builds the clip of the video bench.
+RUN --mount=type=cache,id=av1-rs-data,target=/data,sharing=locked \
+    grep -m 1 ' enc/16/' tests/parity/enc-corpus.txt > /enc16.txt && sh tests/parity/fetch.sh /enc16.txt /data \
+    && sh tests/parity/profile.sh video-prep /enc-video && du -sh /enc-video
 
 # v4-diag.yml: which false-deps target features this rustc knows (tests/parity/v4-diag.sh).
 # Needs no crate source.

@@ -1519,4 +1519,30 @@ mod video {
             check(&units, &[true, false, false], &format!("{name} rule INTRA"));
         }
     }
+
+    /// The pattern of `frac` (3/4 sample across and 1/2 down per frame) plus noise new in
+    /// each frame.
+    fn frac_noise(t: usize, p: usize, x: usize, y: usize) -> u16 {
+        let frac = MOVING[1].1;
+        frac(t, p, x, y) + (hash(t + 1, p, x, y) % 16) as u16
+    }
+
+    /// docs/inter-encoder.md step 5c, as `same_bytes_every_cpu`: six frames (K and 5 P) of
+    /// `frac_noise` at 256x144 4:2:0, `Default` with every prune rule off, at 8 and 10 bit,
+    /// give the stored hashes of the stream on every CPU and SIMD tier (the Dockerfile runs the
+    /// video tests at each tier). A change to the encoder's inter decisions changes them; the
+    /// PR that makes it updates them (from the failure message).
+    #[test]
+    fn video_same_bytes_every_cpu() {
+        const WANT: [u64; 2] = [0xee30_abdd_b514_d727, 0x22dc_7536_d4d6_a89e];
+        let mut got = Vec::new();
+        for bit_depth in [8u8, 10] {
+            let fmt = (256, 144, bit_depth, Layout::Yuv420);
+            let units = pruned(fmt, Speed::Default, frac_noise, 6, Some(Prune::OFF));
+            let data: Vec<u8> = units.iter().flat_map(|(u, _)| u.obus.clone()).collect();
+            got.push(fnv1a(&data));
+        }
+        let hex: Vec<String> = got.iter().map(|h| format!("{h:#018x}")).collect();
+        assert_eq!(got, WANT, "hashes: [{}]", hex.join(", "));
+    }
 }

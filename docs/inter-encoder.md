@@ -1182,6 +1182,56 @@ As built (part 2), where it differs from the above or adds to it:
   little of the chroma search it skips is left. Recorded only: `CHROMA` is RD-safe (the output
   does not change) and stays on. `INTRA` gains 72%, 66% and 49% in the same cells, `REUSE`
   3.4%, 3.3% and 2.5%.
+As built (part 1), where it differs from the above or adds to it (the numbers go in the PR):
+- The profile codes the clip with `encbench video <clip> 1 default`: one encode at
+  `Prune::DEFAULT`, since the plain `video` mode encodes the clip a second time at one tile.
+  The photograph is in the image (`profile.sh video-prep`); `run` builds the clip.
+- `perf report --sort srcfile` gives base names only (`mod.rs`, `avx2.rs`), so the groups
+  (`video.groups.txt`) sum `--sort srcfile,sym --full-source-path`. A sample counts by its
+  source file when that is the crate's own, else (a library helper such as `uint_macros.rs`
+  inlined into the crate, glibc) by the module of the function it landed in. The forward
+  transform is `src/enc/fdct.rs` and the quantizer `src/enc/quantize.rs`.
+- The intra search inlines into `code_block` (`search_luma` does; `code_intra`, with two call
+  sites, may not), so the frame-pointer record cannot tell it from the inter search. Its line
+  (`video.intra.txt`) comes from the DWARF record (the first 300 s), whose inlined frames name
+  it: the samples with `code_intra`, `search_luma`, `search_tx` or `search_chroma` in the
+  stack, over the samples from the first one in `search_inter` or `prepass` (the first inter
+  frame) on. The line includes what the intra search calls and overlaps the groups. It is a
+  lower bound: a stack the 16 KB unwind cuts off below `code_block` cannot show the intra
+  search, so the line also counts the inter-frame samples with no `code_block`.
+- `profile.yml` also gets its own concurrency group per arch. Only x86_64 exports cache
+  layers (the Actions cache is full); both read the layers `bench.yml` exports for the arch.
+- `video_same_bytes_every_cpu` codes `frac` plus noise new in each frame (`hash % 16`) at
+  `Prune::OFF`, K and 5 P, and hashes the concatenated units. The video tests run at
+  `AV1_SIMD=scalar` and `avx2` (x86_64) and `scalar` (arm64) with
+  `--features fuzzing,unstable-video`.
+- `encbench video` prints the hash as the last field of its `video` and `variant` lines, and
+  `bench.sh` adds a "stream hash" column to both tables.
+- Measured (profile.yml runs 49753854023, x86_64 Xeon 6975P-C, and 49753859284, arm64
+  Neoverse-V3, not the reference N2; both at the best tier, 1 thread, the default rules), self
+  time by group, x86_64 / arm64: motion compensation (`src/mc.rs`) 41.1% / 38.7%, SAD 7.8% /
+  6.5%, SATD 6.2% / 11.2%, forward transform 3.1% / 8.4%, quantizer 1.7% / 1.3%, the rest
+  39.7% / 33.5%. The intra search in inter frames: at least 10.9% / 14.9%. The motion
+  compensation is the symbol `mc::block_inter_prediction::<false>` (44.0% / 39.5% self, with
+  the inlined `predict::round2`, which the `src/mc.rs` group counts in "the rest"); `ENC` is
+  not used inside it, so both instances compile to the same code and perf shows one symbol,
+  though the encoder calls `<true>`. Most of it (20.2 of 25.5 points in the x86_64 caller
+  report) is called from the sub-pixel search of `motion::search_block`. Next in self time:
+  `coefw::coeff_cost` 7.7% / 4.8%, `TileEncoder::code_residual` 4.0% / 5.8%, and on arm64 the
+  scalar `rdo::hadamard::<8>` 6.7% and `fdct::fwd_1d` 5.9%.
+- So part 3 (SIMD motion compensation) goes ahead: 41% is far above the 15% bar. Part 4 is the
+  NEON SATD; the forward transform (8.4%) ranks below SATD (11.2%) on arm64, so NEON `ftx` does
+  not join it. Exact SIMD alone is not expected to reach 60 and 20: with the motion
+  compensation (44%, the symbol's share) 4 to 6 times faster (inference), x86_64 at 1 thread
+  goes from 170 to about 108 to 114 minutes per minute. Most of the gap is in the algorithm:
+  the sub-pixel search alone is about 35% of the time.
+- Options for that gap, not started (review decides after 5c merges, with part 3's numbers):
+  (A, exact) half-sample planes made once per reference frame (the horizontal, vertical and
+  diagonal half phases), so the 8 half-sample neighbours read a plane instead of filtering;
+  about 12 MB per reference at 1080p 10-bit, charged to `Limits`, and exact only with the
+  block prediction's 2-D rounding and edge clamp, shown by the tier-equality test with blocks
+  at the frame edges. (B, gated) the 16 neighbours scored with a bilinear prediction, the
+  exact 8-tap only for the winner against the current best, measured like any gated rule.
 
 **Step 6. Four references.**
 Scope: the slot plan of 4.1 (LAST, LAST2, LAST3, GOLDEN, golden every 16 frames into slots 3 to

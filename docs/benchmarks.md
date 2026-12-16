@@ -260,6 +260,24 @@ summary and `all.dav1d.symbol.txt`.
 The job summary starts with the runner's CPU model and AVX-512 subsets. With `simd=avx512`
 the job stops before the image build on a runner without AVX-512; dispatch it again.
 
+The input `arch` (`x86_64`, the default, or `arm64`) picks the runner (`ubuntu-24.04` or
+`ubuntu-24.04-arm`, as `enc-bench.yml` does); each arch has its own concurrency group, so the
+two dispatches run side by side, and reads the layers `bench.yml` exports for it (only x86_64
+exports its own, since the Actions cache is full). After the decoders and the photo encoder,
+the job profiles the video encoder (docs/inter-encoder.md step 5c): the clip of the video bench
+(below, built in the container from the first `enc/16` photograph, which the image holds) coded
+by `encbench video <clip> 1 default`, built with line tables and frame pointers and
+`--features fuzzing,unstable-video` (one encode at `Prune::DEFAULT`, no one-tile pass), under
+`perf record -F 199 -g`, then a DWARF record of its first 300 s. The reports are `video.*`
+with the sorts of `enc.*`, and two more, in the summary too: `video.groups.txt`, the self time
+in the groups of step 5c (`src/mc.rs`; `src/enc/motion.rs`; `src/enc/rdo.rs` with
+`src/simd/satd`; `src/simd/ftx` with `src/enc/fdct.rs`; `src/simd/quant` with
+`src/enc/quantize.rs`; the rest), where a sample counts by its source file when that is the
+crate's own and else (an inlined library helper, glibc) by the module of the function it
+landed in; and `video.intra.txt`, the share of the inter frames' samples in the intra search,
+from the DWARF record, whose inlined frames name it (the frame-pointer record cannot, since
+the intra search inlines, or may, into `code_block`).
+
 ### The SIMD kernels before the AVX-512 kernels
 
 Profile run 45889645675 (`simd=avx512`, main e0275cf plus the CPU line), AMD EPYC 9V45 (Zen 5,
@@ -552,7 +570,8 @@ docs/inter-encoder.md step 5b (build-arg `ENC_MASKS`). `encbench video <clip> <t
 the order given, before it reads the next, so all variants run in one process on one runner and
 its drift falls on all of them; the times would not compare across dispatches (the runner CPU
 moves them by up to 30%). The summary has one row per spec: minutes per minute, seconds per key
-and per inter frame, bytes, and the inter frame time and bytes against the first spec. No
+and per inter frame, bytes, the inter frame time and bytes against the first spec, and the
+stream hash (FNV-1a 64 of all units, which both tables print, so tiers compare across jobs). No
 one-tile encode in this mode. The key frame is the same in every variant, so the spread of its
 time is the noise of the run. The standard list is `25,24,17,9,0` (all on, each rule
 off in turn, all off): at most about 80 minutes at 1 thread on the Xeon 6975P-C and 110 on the
