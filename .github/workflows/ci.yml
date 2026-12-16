@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       video_prune:
-        description: 'quality-video only: prune specs (examples/encbench.rs), comma separated, one job per spec and bit depth, for example 0,2-0-8-0,31; empty = default'
+        description: 'quality-video only: prune specs (examples/encbench.rs), comma separated, one job per spec and bit depth, for example 0,2-0-8,27; empty = default'
         default: ''
       video_half:
         description: 'quality-video only: the clips of even or odd index (docs/inter-encoder.md 6.1); empty = all'

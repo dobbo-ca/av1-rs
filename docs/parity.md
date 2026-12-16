@@ -204,7 +204,7 @@ fixed in the clip), else as an encoder failure. The job fails in both cases.
 Two dispatch inputs of `ci` tune and check the pruning rules of docs/inter-encoder.md step 5b;
 a dispatch that sets either skips `parity`, `parity-arm64`, `enc-oracle`, `quality` and
 `quality-quick`. `video_prune` is a comma-separated list of prune specs (`default`, `<rules>` or
-`<rules>-<intra_margin>-<split_spread>-<inter_keep>`, `av1::fuzzing::prune_spec`): one job per
+`<rules>-<intra_margin>-<split_spread>`, `av1::fuzzing::prune_spec`): one job per
 spec and bit depth (job `video-plan` makes the list; empty = `default`), each with the build-arg
 `ENCQ_PRUNE` (encq is built with `--features fuzzing,unstable-video`), its artifact
 `quality-video-<depth>-<spec>`. `video_half` (`even` or `odd`; empty = all) sets `ENCQ_HALF`:

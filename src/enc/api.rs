@@ -228,15 +228,13 @@ pub struct DebugHooks<'a> {
 /// rules and the bounds of the measured ones. No rule applies to an intra frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Prune {
-    /// The rules on, a sum of `INTRA`, `SPLIT`, `KEEP`, `CHROMA` and `REUSE`.
+    /// The rules on, a sum of `INTRA`, `SPLIT`, `CHROMA` and `REUSE`.
     pub rules: u16,
     /// `INTRA`: the margin in 1/16 by which the best intra score must lose to the inter one.
     pub intra_margin: u16,
     /// `SPLIT`: how unevenly, in 1/16, the error of an inter `PARTITION_NONE` block may be
     /// spread over its quadrants.
     pub split_spread: u16,
-    /// `KEEP`: the inter candidates that get a residual trial.
-    pub inter_keep: u8,
 }
 
 impl Prune {
@@ -244,21 +242,18 @@ impl Prune {
     pub const INTRA: u16 = 1;
     /// No split of an inter `PARTITION_NONE` block whose error is even (`split_spread`).
     pub const SPLIT: u16 = 2;
-    /// A residual trial for the `inter_keep` best inter candidates by SATD only.
-    pub const KEEP: u16 = 4;
     /// No chroma intra search when the luma intra cost already loses to inter (RD-safe).
     pub const CHROMA: u16 = 8;
     /// The winning inter candidate's prediction is kept, not made again (exact).
     pub const REUSE: u16 = 16;
-    /// Every rule.
-    pub const ALL: u16 = Prune::INTRA | Prune::SPLIT | Prune::KEEP | Prune::CHROMA | Prune::REUSE;
+    /// Every rule (4 is free: the dropped `KEEP` of step 5b).
+    pub const ALL: u16 = Prune::INTRA | Prune::SPLIT | Prune::CHROMA | Prune::REUSE;
     /// Every rule, with first bounds by reasoning, not measured yet: they are to be tuned on the
     /// even clips of the quality job (docs/inter-encoder.md step 5b).
     pub const DEFAULT: Prune = Prune {
         rules: Prune::ALL,
         intra_margin: 8,
         split_spread: 16,
-        inter_keep: 2,
     };
     /// No rule: the full decision of step 5.
     pub const OFF: Prune = Prune {

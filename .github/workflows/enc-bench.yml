@@ -12,7 +12,7 @@ on:
         description: 'Speeds to run, comma separated (default,quick,fast,slow, or video: the 1080p 10-bit video clip, which ignores base); empty = default, fast, slow and video'
         default: ''
       masks:
-        description: 'Video bench only: prune specs to time in one process (the ablation, examples/encbench.rs), comma separated, for example 31,30,29,27,23,15,0; empty = no ablation'
+        description: 'Video bench only: prune specs to time in one process (the ablation, examples/encbench.rs), comma separated, for example 27,26,25,19,11,0; empty = no ablation'
         default: ''
   push: { branches: [main] }
 permissions:

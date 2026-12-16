@@ -557,11 +557,9 @@ pub(crate) struct InterBest {
 /// samples of the block are left changed. Returns the winner; `None` without `LAST_FRAME` or a
 /// candidate the syntax codes.
 ///
-/// The rules of docs/inter-encoder.md step 5b that are on in `te.prune`: `KEEP` (gated) runs
-/// the trial only for the `inter_keep` vectors of least `satd_cost` of the SATD of their luma
-/// prediction and the rate of `is_inter` 1 and their cheapest mode info, ties to the earlier;
-/// the others cannot win. `INTRA` scores the winner ([`InterBest::score`]); `REUSE` keeps the
-/// prediction of each trial in a slot ([`InterBest::slot`]).
+/// The rules of docs/inter-encoder.md step 5b that are on in `te.prune`: `INTRA` scores the
+/// winner ([`InterBest::score`]); `REUSE` keeps the prediction of each trial in a slot
+/// ([`InterBest::slot`]).
 ///
 /// # Errors
 /// `AllocLimit` / `OutOfMemory`, `Invalid` from the prediction or the transform block path.
@@ -632,38 +630,6 @@ pub(crate) fn search_inter(te: &mut TileEncoder<'_>) -> Result<Option<InterBest>
         cands.iter().position(|c| Some(c.0.mv) == mv).unwrap_or(i)
     });
     let lambda = te.lambda;
-    // Step 5b `KEEP` (gated): whether the vector of each candidate gets a trial.
-    let mut keep = [true; MAX_CANDS];
-    if te.rule(Prune::KEEP) {
-        let mut score = [u64::MAX; MAX_CANDS];
-        with_search(te, [0; 2], |s, p, tmp| {
-            let p = p.get_mut(..s.size.0.checked_mul(s.size.1)?)?;
-            for (i, &(d, _)) in cands.iter().enumerate() {
-                if first.get(i) != Some(&i) {
-                    continue;
-                }
-                let same = cands.iter().filter(|c| c.0.mv == d.mv);
-                let rate = same.map(|c| c.1).min().unwrap_or(0);
-                let satd = motion::pred_satd(s, d.mv.map(i32::from), p, tmp);
-                if let (Some(satd), Some(v)) = (satd, score.get_mut(i)) {
-                    *v = satd_cost(satd, inter_rate.saturating_add(rate), lambda);
-                }
-            }
-            Some(())
-        });
-        // (score of the vector, its first candidate): the least first.
-        let rank = |i: usize| {
-            let f = first.get(i).copied().unwrap_or(i);
-            (score.get(f).copied().unwrap_or(u64::MAX), f)
-        };
-        let n = usize::from(te.prune.inter_keep);
-        for (i, k) in keep.iter_mut().enumerate().take(cands.len()) {
-            let ahead = (0..cands.len())
-                .filter(|&j| first.get(j) == Some(&j) && rank(j) < rank(i))
-                .count();
-            *k = ahead < n;
-        }
-    }
 
     // (skip, residual) cost of each candidate, whether its skip is settled and its score
     // (`INTRA`), from one trial per vector; `REUSE` keeps each trial's prediction in the slot
@@ -672,7 +638,7 @@ pub(crate) fn search_inter(te: &mut TileEncoder<'_>) -> Result<Option<InterBest>
     let mut costs = [(u64::MAX, u64::MAX, false, u64::MAX); MAX_CANDS];
     let mut done = [false; MAX_CANDS];
     for (i, &(d, _)) in cands.iter().enumerate() {
-        if done.get(i).is_none_or(|&f| f) || keep.get(i) != Some(&true) {
+        if done.get(i).is_none_or(|&f| f) {
             continue;
         }
         let (skip_sse, coded, satd) = trial(te, &d, skip_rate, split_rate, reuse.then_some(i))?;

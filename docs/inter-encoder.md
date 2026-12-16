@@ -766,8 +766,8 @@ frames only:
 - `SPLIT` (2, measured): no `SPLIT`, `HORZ` or `VERT` after a `PARTITION_NONE` block that is
   inter and whose luma error is spread evenly over its quadrants (`split_spread`, in 1/16; 48
   makes the test always true).
-- `KEEP` (4, measured): the distinct inter vectors are ranked by SATD of the luma prediction
-  plus the mode rate, and only the best `inter_keep` get a residual trial.
+- `KEEP` (4, dropped, see "As built"): the distinct inter vectors were ranked by SATD of the
+  luma prediction plus the mode rate, and only the best `inter_keep` got a residual trial.
 - `CHROMA` (8, RD-safe): no chroma intra search when the partial intra cost of the luma alone
   (every term non-negative) already exceeds the inter winner's cost; the decision is the one
   the full search makes.
@@ -780,8 +780,7 @@ default). The public encoder takes `Prune::DEFAULT` (every rule; its bounds are 
 reasoning until the even-clip tuning below lands) at `Default`,
 `Quick` and `Fast`; `Slow` takes no rule, whatever is set, so it keeps the full decision. A spec
 string (`av1::fuzzing::prune_spec`: `default`, `<rules>` or
-`<rules>-<intra_margin>-<split_spread>-<inter_keep>`) selects a variant in the bench and the
-quality job.
+`<rules>-<intra_margin>-<split_spread>`) selects a variant in the bench and the quality job.
 Conditions of the review, all required:
 1. Every rule is RD-safe or exact (it never changes a decision the full search makes; a test
    shows the same units with it on and off) or measured: it lands with the quality job at both
@@ -792,18 +791,18 @@ Conditions of the review, all required:
    the summary of a run of all clips has the sets `even` and `odd` beside `all`; a half run
    has only its own half).
 3. The speed gain per rule is an ablation table: one `enc-bench.yml` dispatch with `speeds`
-   `video` and `masks` (for example `31,30,29,27,23,15,0`: all on, each rule off in turn, all
+   `video` and `masks` (for example `27,26,25,19,11,0`: all on, each rule off in turn, all
    off) times every variant in one `encbench` process on one runner, each frame coded by every
    variant in order before the next, since the runner CPU moves the numbers by up to 30%.
 4. This entry, with its reason.
 5. The reference CPUs of 6.2: target progress is reported on them only, and the bench summary
    says whether its runner has one.
 Tuning: one ci.yml dispatch with `video_half` `even` and `video_prune` set to `0` plus one spec
-per bound value (for example `2-0-4-0,2-0-8-0,2-0-16-0,2-0-48-0` for `SPLIT`); the bound kept
-is the most pruning one whose even-half minimum and 1st percentile are both within 0.5 of
-variant `0`'s at 8 and 10 bit (0.5 leaves room for the rules together). `SPLIT` first, then
-`INTRA` with `SPLIT` fixed, then `KEEP`. Then one dispatch with `video_half` empty and
-`video_prune` `0,1,2,4,31` checks condition 1 on each half and on all clips. A rule whose own
+per bound value (for example `2-0-4,2-0-8,2-0-16,2-0-48` for `SPLIT`); the bound kept is the
+most pruning one whose even-half minimum and 1st percentile are both within 0.5 of variant
+`0`'s at 8 and 10 bit (0.5 leaves room for the rules together). `SPLIT` first, then `INTRA`
+with `SPLIT` fixed. Then one dispatch with `video_half` empty and `video_prune` `0,1,2,27`
+checks condition 1 on each half and on all clips. A rule whose own
 bench cell gains under 3% is dropped.
 Files: `src/enc/{api,tile,partition,inter,mode,motion}.rs`, `src/fuzzing.rs`,
 `examples/{encbench,encq}.rs`, `tests/parity/{bench,enc-quality}.sh`, `.github/ci/Dockerfile`,
@@ -833,11 +832,15 @@ As built, where it differs from the above or adds to it:
   of the four quarters of the `PARTITION_NONE` block as `CurrFrame` holds it after its trial
   (`partition::even_error`, `TileEncoder::sse`): no other partition when the block is inter
   and `64 * max <= (16 + split_spread) * sum`. Every speed but `Slow`, `Fast` too.
-- `KEEP` (gated): before the trials, each distinct vector is scored by `motion::pred_satd`
-  (one luma prediction into the search scratch, not `CurrFrame`) and `satd_cost` with the
-  rate of `is_inter` 1 and the least mode rate of the candidates with that vector; the
-  `inter_keep` of least score, ties to the earlier, get a trial, the others keep the cost
-  `u64::MAX`. The search state of `new_vector` became `inter::with_search`, used by both.
+- `KEEP` (gated), dropped: before the trials, each distinct vector was scored by
+  `motion::pred_satd` (one luma prediction into the search scratch) and `satd_cost` with the
+  rate of `is_inter` 1 and its least mode rate; only the `inter_keep` of least score got a
+  trial. The ablation (`enc-bench.yml` run 49684853409, one job, one runner, the 60 frames of
+  1920x1080 10-bit) measured the rule on at +1.5% to +2.1% time per inter frame and -0.10%
+  bytes: the scoring pass costs more than the trials it saves, so it does not pay. The rule,
+  its bound `inter_keep` and its code are gone; bit 4 is free and `prune_spec` refuses it, so
+  the other bits keep their values. The search state of `new_vector` stays
+  `inter::with_search`.
 - `CHROMA` (RD-safe): in `TileEncoder::code_intra` between `txfm::search_tx` and
   `mode::search_chroma`, from the luma result `search_tx` leaves (`done_y`): when
   `rd_cost( SSE_y, rate_y + is_inter 0 + y_mode + angle_delta_y )` is above the inter
@@ -857,16 +860,14 @@ As built, where it differs from the above or adds to it:
   the ci.yml dispatch above: `intra_margin` 8 (the best intra score must lose by half again,
   so only clear inter wins stop the search), `split_spread` 16 (the worst quarter holds at
   most half of the error: noise, pans and fades spread it near a quarter each, while an error
-  confined to one quarter, as the moving block's, keeps the split), `inter_keep` 2 (of the
-  usual 2 to 4 distinct vectors, the two best by SATD; a near tie between them still gets the
-  RD trial).
+  confined to one quarter, as the moving block's, keeps the split).
 - Tests (`tests/encode.rs`, `mod video`): `video_prune_exact_rules` (`CHROMA` and `REUSE`
   each off with the others on, and alone against no rule: the same units and reconstruction,
   shift and noise at 8 bit, cut and pan at 10 bit, 128x96), `video_prune_off_at_slow`,
   `video_prune_gated_rules` (each measured rule alone at its most pruning bound round trips on
   the six moving contents, and `SPLIT` changes the units of at least one: a test of its
-  switch; `INTRA` and `KEEP` need not change these small clips, so they are checked for a
-  valid stream only). Every rule on: the existing video tests run at the default hooks, which
+  switch; `INTRA` need not change these small clips, so it is checked for a valid stream
+  only). Every rule on: the existing video tests run at the default hooks, which
   is `Prune::DEFAULT`.
 - Not measured when written: the share of each rule, the tuned bounds, both halves and the
   ablation table; their numbers are in the PR.
