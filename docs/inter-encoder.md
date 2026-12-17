@@ -1841,11 +1841,11 @@ is 74. Results to come.
 
 (c) Switchable filters, as built (measured, kept, in the default):
 - Bit: `Prune::FILTERS` = 2048, in `Prune::ALL` and in `Prune::DEFAULT`, whose mask is 2457
-  (409 is the default without the filters; 512 and 1024 are tools (a) and a1, not in the default). It is
-  a tool bit, not a prune: `encode_frame_in` reads it once per frame from `DebugHooks::prune`
-  (`None` is `Prune::DEFAULT`, so on) and sets `FrameParams::switchable` in inter frames, at
-  every speed, `Slow` too (the tile rules are off at `Slow`, the bit is not). The A/B is
-  `video_prune` `409` against `2457` and enc-bench `masks` `409,2457`.
+  (409 is the default without the filters; 512 and 1024 are tools (a) and a1, not in the
+  default). It is a tool bit, not a prune: `encode_frame_in` reads it once per frame from
+  `DebugHooks::prune` (`None` is `Prune::DEFAULT`, so on) and sets `FrameParams::switchable` in
+  inter frames, at every speed, `Slow` too (the tile rules are off at `Slow`, the bit is not).
+  The A/B is `video_prune` `409` against `2457` and enc-bench `masks` `409,2457`.
 - Header: `is_filter_switchable` 1 (`interpolation_filter` `SWITCHABLE`), checked when the
   header is parsed back. `enable_dual_filter` stays 0, so a block codes one `interp_filter` and
   stores it for both directions; compound blocks use it for both references, as the syntax has
@@ -1877,8 +1877,8 @@ is 74. Results to come.
   coded, the refusals), `video_switchable_filters` (409 codes no symbol; 2457, the default,
   codes `EIGHTTAP_SMOOTH`; `Slow`; two tile columns the same at 1 and 2
   threads), `prune_spec_parses` (2048 and 2457, which is `Prune::DEFAULT`; 409 is the default
-  without the bit; 3993 is `Prune::ALL`; refuses 4096), `video_prune_exact_rules` (`REUSE` stays exact
-  with the bit, which is in `Prune::ALL`). `video_newrefs_rule` and `video_comprefs_rule` take
+  without the bit; 3993 is `Prune::ALL`; refuses 4096), `video_prune_exact_rules` (`REUSE` stays
+  exact with the bit, which is in `Prune::ALL`). `video_newrefs_rule` and `video_comprefs_rule` take
   the bit off (`refs_off`), as their counts were measured without it.
   `DebugHooks::filter_counts` counts the written blocks per filter; `examples/encx.rs` adds
   three `_filters` streams (128x96 `Default`, 128x96 `Slow`, 256x192 in two tile columns),
