@@ -1802,7 +1802,7 @@ masks `2457,2969`. Off, every
 stream keeps its bytes. On, `encode_frame_in` decides per video frame, from
 `DebugHooks::prune` and not from the tile's resolved rules: the tool applies at every speed,
 `Slow` included (where the other rules are off, so `2457` and `2969` differ by the tool alone);
-a lone image never uses it.
+an encode without `video` never uses it.
 Every frame then codes `disable_frame_end_update_cdf` 0 (key frames too, so frame 1 starts
 from the key frame's adapted CDFs) and an inter frame codes `primary_ref_frame` 0 where LAST's
 slot saved CDFs. Shared with the decoder: `init_frame_cdfs` (now `pub(crate)`) sets up the
@@ -1835,7 +1835,7 @@ nothing have one set. Memory: one more `CdfContext` per frame and per tile encod
 ledger. Cost: the write pass walks the syntax twice in those frames; the search is unchanged.
 No path decides on the inherited CDFs: the plain tool (a) was removed, and with it the bit
 `CDFS_SPLIT` (1024), which `prune_spec` now refuses.
-Tests: `video_cdfs_round_trip` (K and 7 P; two tile columns at 1 and 2 threads),
+Tests: `video_cdfs_round_trip` (K and 7 P; K and 5 P in two tile columns at 1 and 2 threads),
 `video_cdfs_decides_as_without` (K and 7 P of `frac` 8-bit and `pan` 10-bit at 128x96: the same
 reconstructions and search counts as `2457`, other inter units, decodes), `cdfs_decides_as_without`
 in `src/enc/video.rs` (also the RD cost, `cdef_bits` and a hash of the block decisions per

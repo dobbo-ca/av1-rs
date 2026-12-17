@@ -1675,6 +1675,7 @@ mod video {
             ..Prune::DEFAULT
         }));
         assert_ne!(no_cdfs, none, "no cdfs");
+        check(&no_cdfs, &[true, false, false], "no cdfs at Slow");
         check(&none, &[true, false, false], "cdfs at Slow");
     }
 

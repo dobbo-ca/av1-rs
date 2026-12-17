@@ -291,7 +291,7 @@ impl Prune {
     /// LAST's (`primary_ref_frame` 0), but every rate and decision reads a second set that
     /// starts from the defaults and adapts over the same symbols, so the decisions and the
     /// reconstruction are those without `CDFS`; only the bytes change. Decided per frame from
-    /// `DebugHooks::prune`, so it applies at `Speed::Slow` too; no effect on a lone image.
+    /// `DebugHooks::prune`, so it applies at `Speed::Slow` too; no effect without `video`.
     pub const CDFS: u16 = 512;
     /// A tool of docs/inter-encoder.md step 10, not a prune: switchable interpolation filters
     /// in every inter frame (`is_filter_switchable` 1), each inter block that codes
@@ -1023,6 +1023,11 @@ pub(crate) fn encode_frame_in(
     if cdfs {
         let t = fh.tile_info.context_update_tile_id;
         let exit = outs.get(t).and_then(|o| o.4.as_deref());
+        // The header says the frame end update is on: without the exit CDFs the saved set would
+        // be the frame's start, which the decoder does not save.
+        if exit.is_none() {
+            return Err(Error::Invalid("tile without its exit CDFs"));
+        }
         save_end_cdfs(&mut fs.saved, exit, &fh, t);
     }
 
