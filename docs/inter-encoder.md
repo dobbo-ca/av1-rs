@@ -349,12 +349,14 @@ Per block, in the partition search that exists today (`src/enc/partition.rs`), w
   so at `Slow` the 4xN and Nx4 blocks are single reference.
 - **Intra.** Today's luma and chroma search, as a candidate beside the inter modes.
 - **Residual.** For each inter candidate, `skip` (no residual; for inter blocks the deblocking
-  then skips the inner transform edges) against coding the residual. Until step 9 the transform
-  is the largest the block allows (`txfm_split` 0) with `DCT_DCT`; with `reduced_tx_set` 0 a
-  non-skip inter block up to 32x32 still codes `inter_tx_type`, so the writer codes the `DCT_DCT`
-  index with the inter set CDFs wherever `get_tx_set` gives a set above 0. Step 9 adds the split
-  search to depth 2 and the other inter transform types, which need the forward flipADST (an ADST
-  of the reversed input) and identity 32 that `src/enc/fdct.rs` lacks.
+  then skips the inner transform edges) against coding the residual. The trials code the
+  largest transform the block allows (`txfm_split` 0) with `DCT_DCT`; with `reduced_tx_set` 0 a
+  non-skip inter block up to 32x32 still codes `inter_tx_type`, so the writer codes the type's
+  index with the inter set CDFs wherever `get_tx_set` gives a set above 0. Step 9 adds, at
+  `Slow` only, for the cheapest residual candidate of each block, the split search to depth 2
+  and the other inter transform types, with the forward flipADST (an ADST of the reversed
+  input) and identity 32 in `src/enc/fdct.rs`; `Default`, `Quick` and `Fast` keep the largest
+  transform with `DCT_DCT`.
 - **Early exits (search only, never the format).** A candidate whose skip RD cost is at most the
   least the residual could cost (no error, no coefficient bits) is coded as skip without the
   residual search: the decision the search would make. At `Default`, `Quick` and `Fast`, a block
@@ -573,7 +575,7 @@ As built, where it differs from the above:
   raster order; the vector is then coded at the `RefMvIdx` with the least mode and MV rate.
   Positions whose reference block leaves the frame by more than 128 samples are not tried.
 - `TxTypes` is not written for inter blocks: every inter transform is `DCT_DCT`, the initial
-  value (step 9 must fill it).
+  value (step 9 now fills it; see its as-built notes).
 - The RD `Snapshot` also saves `InterTxSizes`, `RefFrames`, `IsInters` and `Mvs`; `SkipModes`
   and the compound arrays are not saved (step 7 must add them).
 - The encoder has its own `txfm_split_ctx` (depth 0), tested against the decoder's.
@@ -1662,6 +1664,9 @@ level conformance before any copy is used. The API stays behind `unstable-video`
 but from here every stream passes the `enc-oracle` and quality gates and conforms to its level
 (with `rate_cap` set to the level's bitrate), so a caller that builds with the feature may use
 the streams. Steps 9 to 11 improve bytes and speed.
+Reached at version 0.2.0 (step 8, 08137bb). Speed then, on the bench clip at `Default`: x86 4
+threads 146 minutes per minute (Xeon 6975P-C) against the interim 20 of 6.2; x86 1 thread 346
+against 60.
 
 **Step 9. Inter transforms.**
 Scope: `txfm_split` search to depth 2 for inter blocks; the other inter transform types of
@@ -1671,6 +1676,84 @@ Files: `src/enc/{txfm,fdct,coefw}.rs`, `src/simd/ftx/*`, `tests/encode.rs`.
 Tests: forward against inverse for each new type and size; the `simd::ftx` tiers equal to the
 scalar one.
 Must pass: `enc-oracle` (streams at every speed); quality gate; bytes and time in the PR.
+
+Measured (step 9), the full search (option A: the depth and type search below, on at every
+speed) at `Default`, ci.yml runs 49974205022 (default) and 49979344343 (sweep
+`409@87..91`): matched bytes against step 8 neutral (every clip -0.14 to +0.20 on the
+minimum); pan worse at every point (8-bit -0.03 to -0.19, 10-bit -0.16 to -0.21 on the
+minimum), zoom -0.34 to +0.11, noise 8-bit -0.31 and -0.25 at the two lowest points; against
+5c better on every set. Bench clip bytes +19% (4,037,091 to 4,807,777), time +9 to +12% (x86 1
+thread 346.31 to 383.14, x86 4 threads 146.02 to 159.59, arm 1 thread 434.14 to 486.65, arm 4
+threads 122.40 to 135.30; enc-bench 49974213532).
+Decision: the search is on only at `Slow` (`txfm::searches_inter_tx`, the one place that says
+which speeds search). `Default`, `Quick` and `Fast` keep depth 0 with `DCT_DCT` and give the
+bytes of step 8; do not turn the search on at another speed without new evidence.
+One measured variant, C1: the depth search with `DCT_DCT` only, at `Default`, for an inter block
+whose largest transform has a side of 64, as a rule bit off by default (ci 50004512593, enc-bench
+50004518933, rule off against on). It passed, negligible: every motion set's minimum and 1st
+percentile unchanged at 8 and 10 bit (the even half's 1st percentile -0.11 at 10 bit, +0.02 at
+8 bit), set bytes -0.36% to +0.33%, so at matched bytes no set loses more than about 0.01;
+bench clip bytes -0.14% (4,037,091 to 4,031,577) for +0.1 to +0.4% time on the four reference
+cells. The depth search seldom picks a split at `Default`, so the +19% of the full search did not
+come from the 64-sided case. A rule that pays nothing is not kept: C1's code was not merged.
+
+As built (step 9), where it differs from the above or adds to it (the numbers go in the PR):
+- Forward kernels: identity 32 (`wrapping_mul( 4 )`, the transpose of the decoder's) in the
+  scalar `fwd_1d` and as `vsll( v, 2 )` in the AVX2 and AVX-512 ones. FLIPADST is not a kernel:
+  `simd::ftx::forward` mirrors the residual (rows for `flip_ud`, columns for `flip_lr`) into a
+  256-entry buffer and runs the ADST of every tier on it, as the decoder's inverse mirrors its
+  output. `fdct::plan` accepts every type of the inter sets and refuses a flipped type with a
+  side above 16 (no set has one).
+- Speeds: the search runs only at `Slow` (`txfm::searches_inter_tx`, see the decision above);
+  at the other speeds `search_inter` never calls it and every bound below takes `txfm_split`
+  0, so their streams are byte for byte those of step 8 (`video_same_bytes_every_cpu` keeps
+  its hashes). The writer changes (`var_tx`, the per-node `txfm_split_ctx`, the
+  `transform_tree( )` order, `TxTypes`) code depth 0 with `DCT_DCT` as before.
+- Ranking is unchanged: every trial of `search_inter` codes the largest transform with
+  `DCT_DCT`. Then one search per block (`txfm::search_inter_tx`) on the candidate whose residual
+  costs least (the first of them), from its prediction, unless its residual cannot beat the
+  least skip cost even with no error and no coefficient bits. The searched cost replaces that
+  candidate's residual cost when lower. That bound takes the lesser of the root `txfm_split`
+  rates 0 and 1, as the search may code 1 (the skip exit, `skip_settled`, does not run at
+  `Slow`).
+- Depth: one `txfm_split` depth for the whole block, 0 to 2 (`MAX_VARTX_DEPTH`), each a luma
+  trial with `DCT_DCT`, with the intra search's early exit (`depth_stop`, shared) except at
+  `Slow` (so unused while only `Slow` searches). A depth per node is allowed by the syntax but
+  not searched. `TileEncoder::var_tx`
+  writes `read_var_tx_size( )` for it: `InterTxSizes` over the block takes the leaf size first,
+  which is what the decoder has stored wherever a later node's context reads, then each
+  `txfm_split` with the decoder's per-node context (`txfm_split_ctx` now takes the node).
+- Types at that depth: `txfm::search_type` per luma transform block over the inter set, `Slow`
+  the whole set (16, 12 or `DCT_DCT` and `IDTX`), `Default` and `Quick` `DCT_DCT`, `ADST_DCT`,
+  `DCT_ADST`, `ADST_ADST` (inter set 3: `DCT_DCT`, `IDTX`), `Fast` `DCT_DCT` (it still searches
+  the depth). The lists for `Default`, `Quick` and `Fast` are not tuned and unused while only
+  `Slow` searches.
+- Coding order: the luma of an inter block goes in the order of `transform_tree( )`
+  (`txfm::tree_order`), which differs from raster order at depth 2 of 64x64, 32x32, 32x16 and
+  others; chroma keeps the raster loop. `TxTypes` is written by each luma transform block from
+  what is coded (`DCT_DCT` for `all_zero`), so chroma reads the decoder's type
+  (`compute_tx_type`): a 4:2:0 chroma 32x32 takes `IDTX` or `DCT_DCT`, a chroma 16x16 can take
+  FLIPADST at `Slow`. `TxTypes` is not in the `Snapshot`: only the chroma of the block that just
+  wrote its luma reads it.
+- Decisions: `InterBest::tx` and, in the records, `BlockDec::tx_depth` and `tx_types` (unused
+  for inter blocks until now), so `BlockDec` does not grow; `code_inter` takes them. The
+  `inter_skip` streams code `DCT_TX` and keep their bytes. The `Quick` rule that reads the
+  `PARTITION_NONE` block's `tx_depth` skips inter blocks, which keeps the partitions of `Quick`.
+- Tests (video is 4:2:0 or monochrome: `VideoEncoder::new` refuses 4:4:4):
+  `grain_uses_inter_transforms` (`src/enc/video.rs`, 4:2:0: at `Slow` split transforms and
+  types other than `DCT_DCT` in frames 1 and 2, at `Default` none; each frame decoded back to
+  its reconstruction), `frac_noise` at `Slow` in `video_moving_round_trip`,
+  `tree_order_is_transform_trees`, every node of each depth in
+  `txfm_split_ctx_is_the_decoders`, and the fdct tests over the inter sets (every intra set is
+  a subset of the inter set of the same size).
+- Proof in the `enc-oracle` streams: `DebugHooks::inter_tx_counts` counts the luma transform
+  blocks of the coded non-skip inter blocks at depth 1, at depth 2, with a FLIPADST type and
+  with `IDTX` at a side of 32. `examples/encx.rs` sums them over its `Slow` streams, prints
+  them and exits with status 1 if any is 0; a stream for that (`dots_128x96_420_8b_slow`, flat
+  32x32 tiles under sharp dots new in each frame) joins them, so `MIN_V` is 66. At `Default`
+  the counts stay 0 (`counted` in `tests/encode.rs`).
+- Pins: `video_same_bytes_every_cpu` (`Default`) and `same_bytes_every_cpu` (key frames) keep
+  the hashes of step 8.
 
 **Step 10. Measured tools.**
 Scope, each a separate commit kept only if the quality job shows at least 1% fewer bytes at the

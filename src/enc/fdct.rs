@@ -1,5 +1,7 @@
-//! Forward transforms for the intra transform sets (`crate::ctx::get_tx_set`): DCT 4 to 64,
-//! ADST and identity 4 to 16, as the inverse of the decoder's own (`crate::transform`).
+//! Forward transforms for the intra and inter transform sets (`crate::ctx::get_tx_set`): DCT 4
+//! to 64, ADST 4 to 16 and identity 4 to 32, as the inverse of the decoder's own
+//! (`crate::transform`). A FLIPADST type is the ADST of the mirrored residual (the decoder's
+//! inverse mirrors its output); `crate::simd::ftx::forward` mirrors it before any tier runs.
 //!
 //! Every 1D inverse transform of spec 7.13.2 of length N is `sqrt( N / 2 )` times an orthonormal
 //! matrix `M` (the DCT and ADST to within the 12-bit rounding of their constants, the identity
@@ -27,7 +29,7 @@
 //! at most 1.00012 (`c^2 + s^2 <= 1.00024 * 4096^2` in the table), and every node of a 1D pass of
 //! length N is at most `N / sqrt( 2 )` times the input (the Hadamard levels of each kernel
 //! combine disjoint pairs: `sqrt( N ) * sqrt( 2 )^( n - 1 )` for the ADSTs, the same for the DCT
-//! by recursion; ADST4 2.67, identity 1.41, 2, 2.83). So the column pass stays below `2^29.51`,
+//! by recursion; ADST4 2.67, identity 1.41, 2, 2.83, 4). So the column pass stays below `2^29.51`,
 //! the mid values below `2^( 29.51 - b )` and the row pass below `2^30.01`. The bound holds at
 //! every node, Hadamard outputs included, and `2^30.01 < 2^31`, so no step can wrap.
 //!
@@ -366,7 +368,7 @@ fn fwd_adst16(t: &mut [i32; 64]) {
 }
 
 /// The forward 1D transform `kind` of length `1 << n` (the transpose of the decoder's), for the
-/// pairs of the intra sets; any other pair leaves `t` unchanged.
+/// pairs of the transform sets; any other pair leaves `t` unchanged.
 fn fwd_1d(t: &mut [i32; 64], kind: Kind, n: u32) {
     match (kind, n) {
         (Kind::Dct, 2..=6) => fwd_dct(t, n),
@@ -374,12 +376,13 @@ fn fwd_1d(t: &mut [i32; 64], kind: Kind, n: u32) {
         (Kind::Adst, 3) => fwd_adst8(t),
         (Kind::Adst, 4) => fwd_adst16(t),
         // The identity is diagonal: its own transpose.
-        (Kind::Identity, 2..=4) => {
+        (Kind::Identity, 2..=5) => {
             for v in t.iter_mut().take(1 << n) {
                 *v = match n {
                     2 => ((i64::from(*v) * 5793 + 2048) >> 12) as i32,
                     3 => v.wrapping_add(*v),
-                    _ => ((i64::from(*v) * 11586 + 2048) >> 12) as i32,
+                    4 => ((i64::from(*v) * 11586 + 2048) >> 12) as i32,
+                    _ => v.wrapping_mul(4),
                 };
             }
         }
@@ -388,9 +391,9 @@ fn fwd_1d(t: &mut [i32; 64], kind: Kind, n: u32) {
 }
 
 /// The plan of the forward transform `tx_type` of size `tx_sz` for residuals of `bit_depth`, or
-/// `None` for an invalid size, type or bit depth, a flipped (FLIPADST) type, an ADST or identity
-/// longer than 16 (no intra set has one; set membership is not checked) or slices too short (`src_len < w * h`,
-/// `out_len < tw * th`).
+/// `None` for an invalid size, type or bit depth, a flipped (FLIPADST) type with a side above
+/// 16, an ADST longer than 16 or an identity longer than 32 (no set has one; set membership is
+/// not checked) or slices too short (`src_len < w * h`, `out_len < tw * th`).
 pub(crate) fn plan(
     tx_type: usize,
     tx_sz: usize,
@@ -400,16 +403,15 @@ pub(crate) fn plan(
 ) -> Option<Plan> {
     let p = Plan::new(tx_sz, tx_type, false, u32::from(bit_depth), 1, 1)?;
     let (w, h) = (p.w(), p.h());
-    let intra = |k: Kind, n: u32| {
+    let known = |k: Kind, n: u32| {
         matches!(
             (k, n),
-            (Kind::Dct, 2..=6) | (Kind::Adst | Kind::Identity, 2..=4)
+            (Kind::Dct, 2..=6) | (Kind::Adst, 2..=4) | (Kind::Identity, 2..=5)
         )
     };
-    if p.flip_ud
-        || p.flip_lr
-        || !intra(p.row_kind, p.log2_w)
-        || !intra(p.col_kind, p.log2_h)
+    if ((p.flip_ud || p.flip_lr) && (w > 16 || h > 16))
+        || !known(p.row_kind, p.log2_w)
+        || !known(p.col_kind, p.log2_h)
         || src_len < w * h
         || out_len < w.min(32) * h.min(32)
     {
@@ -470,8 +472,9 @@ pub(crate) fn finish(p: &Plan, y: i32) -> i32 {
 /// `src`, within rounding, to `out[ i * tw + j ]` (`tw = Min( 32, w )`, the layout of
 /// `Quant[ ]`), for the coded `Min( 32, h )` x `tw` (a 64-point transform keeps its 32 lowest
 /// frequencies, as the bitstream codes). Each value is clamped to the dequantizer range of the
-/// bit depth. `src` is clamped to `±2^12` on entry (the range of the module doc); the plan
-/// never flips (no intra type does).
+/// bit depth. `src` is clamped to `±2^12` on entry (the range of the module doc). The flips of
+/// the plan are ignored: `crate::simd::ftx::forward` mirrors the residual of a FLIPADST type
+/// before it calls this.
 ///
 /// `mid` is scratch, kept by the caller across calls: the column pass writes the part the row
 /// pass reads (`th` rows of `w` values), so it needs no zeroing.
@@ -507,8 +510,9 @@ pub(crate) fn forward(p: &Plan, src: &[i32], out: &mut [i32], mid: &mut [i32; MI
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::coef::{TX_TYPE_INTER_INV_SET1, TX_TYPE_INTER_INV_SET2, TX_TYPE_INTER_INV_SET3};
     use crate::consts::*;
-    use crate::ctx::{TX_TYPE_INTRA_INV_SET1, TX_TYPE_INTRA_INV_SET2, get_tx_set};
+    use crate::ctx::get_tx_set;
     use crate::enc::quantize::{quantize, tdist};
     use crate::recon::{ItxScratch, ReconParams, reconstruct};
     use crate::scan::get_scan;
@@ -569,6 +573,17 @@ mod tests {
             if src.len() < w * h || out.len() < tw * th {
                 return;
             }
+            // A FLIPADST type is the ADST of the residual mirrored as the inverse mirrors its
+            // output.
+            let mirrored: Vec<i32> = (0..w * h)
+                .map(|i| {
+                    let (y, x) = (i / w, i % w);
+                    let y = if p.flip_ud { h - 1 - y } else { y };
+                    let x = if p.flip_lr { w - 1 - x } else { x };
+                    src[y * w + x]
+                })
+                .collect();
+            let src = &mirrored;
             let mw = basis(p.row_kind, p.log2_w);
             let mh = basis(p.col_kind, p.log2_h);
             let mut c = [[0i128; 64]; 32];
@@ -598,14 +613,15 @@ mod tests {
     }
 
     /// `forward` is within 1 of the reference everywhere, and equal to it on at least 99% of
-    /// the coefficients, for every size, every intra type of it and bit depths 8, 10 and 12, on
-    /// residuals at the encoder's limits `±( 2^bitDepth - 1 )` (source minus prediction, both in
-    /// `0..2^bitDepth`): constant, checkerboard, stripes, impulses at the corners, and the sign
-    /// pattern that maximises one coefficient (DC, the last coded one and random ones), and on
-    /// random residuals from a fixed seed: small ones (rounding halves) and uniform ones over the
-    /// whole range. Every coded position is compared (`got` starts as a sentinel), so this also
-    /// checks that `forward` writes the whole coded region. One `mid` scratch, never cleared,
-    /// serves every call, as in the encoder.
+    /// the coefficients, for every size, every type its inter set has and bit depths 8, 10 and
+    /// 12, on residuals at the encoder's limits `±( 2^bitDepth - 1 )` (source minus prediction,
+    /// both in `0..2^bitDepth`): constant, checkerboard, stripes, impulses at the corners, and
+    /// the sign pattern that maximises one coefficient (DC, the last coded one and random ones;
+    /// of the unflipped type for a FLIPADST one), and on random residuals from a fixed seed:
+    /// small ones (rounding halves) and uniform ones over the whole range. Every coded position
+    /// is compared (`got` starts as a sentinel), so this also checks that `forward` writes the
+    /// whole coded region. One `mid` scratch, never cleared, serves every call, as in the
+    /// encoder.
     #[test]
     fn forward_close_to_reference() {
         let mut rng = XorShift(0x5eed_fdc7);
@@ -614,7 +630,7 @@ mod tests {
         for tx_sz in 0..TX_SIZES_ALL {
             let (w, h) = (TX_WIDTH[tx_sz], TX_HEIGHT[tx_sz]);
             let (tw, th) = (w.min(32), h.min(32));
-            for &tx_type in intra_types(tx_sz) {
+            for &tx_type in inter_types(tx_sz) {
                 let p = Plan::new(tx_sz, tx_type, false, 8, 1, 1).expect("plan");
                 let mw = reference::basis(p.row_kind, p.log2_w);
                 let mh = reference::basis(p.col_kind, p.log2_h);
@@ -675,9 +691,10 @@ mod tests {
         );
     }
 
-    /// A type no intra set has at this size (ADST_ADST at 32x32) is left unwritten.
+    /// A type no set has at this size (ADST_ADST at 32x32, FLIPADST_DCT at 64x16) is left
+    /// unwritten.
     #[test]
-    fn forward_skips_non_intra_kinds() {
+    fn forward_skips_unused_kinds() {
         let mut out = [0x5555; 1024];
         let ok = ftx::forward(
             crate::simd::best(),
@@ -690,13 +707,13 @@ mod tests {
         );
         assert!(!ok && out.iter().all(|&v| v == 0x5555));
         for simd in crate::simd::available() {
-            let mut out = [0x5555; 64];
+            let mut out = [0x5555; 512];
             let ok = ftx::forward(
                 simd,
                 FLIPADST_DCT,
-                TX_8X8,
+                TX_64X16,
                 8,
-                &[1; 64],
+                &[1; 1024],
                 &mut out,
                 &mut [0; MID_LEN],
             );
@@ -704,11 +721,13 @@ mod tests {
         }
     }
 
-    /// The types an intra block of size `tx_sz` can take.
-    fn intra_types(tx_sz: usize) -> &'static [usize] {
-        match get_tx_set(tx_sz, false, false) {
-            TX_SET_INTRA_1 => &TX_TYPE_INTRA_INV_SET1,
-            TX_SET_INTRA_2 => &TX_TYPE_INTRA_INV_SET2,
+    /// The types an inter block of size `tx_sz` can take: every intra set is a subset of the
+    /// inter set of the same size, so these are all the types any block can take.
+    fn inter_types(tx_sz: usize) -> &'static [usize] {
+        match get_tx_set(tx_sz, true, false) {
+            TX_SET_INTER_1 => &TX_TYPE_INTER_INV_SET1,
+            TX_SET_INTER_2 => &TX_TYPE_INTER_INV_SET2,
+            TX_SET_INTER_3 => &TX_TYPE_INTER_INV_SET3,
             _ => &[DCT_DCT],
         }
     }
@@ -737,7 +756,7 @@ mod tests {
         for tx_sz in 0..TX_SIZES_ALL {
             let (w, h) = (TX_WIDTH[tx_sz], TX_HEIGHT[tx_sz]);
             let (tw, th) = (w.min(32), h.min(32));
-            for &tx_type in intra_types(tx_sz) {
+            for &tx_type in inter_types(tx_sz) {
                 for n in 0..100 {
                     let bd = if n % 2 == 0 { 8u32 } else { 10 };
                     let max = (1i32 << bd) - 1;
@@ -787,7 +806,7 @@ mod tests {
     }
 
     /// The squared error of the reconstruction in samples is `tdist / 64` (RDOQ's distortion
-    /// scale) within 5% over every size and intra type, quantized at q = 120. A 64-point size
+    /// scale) within 5% over every size and type, quantized at q = 120. A 64-point size
     /// gets a smooth source, as in `forward_inverse_round_trip`, since `tdist` does not see the
     /// frequencies it drops.
     #[test]
@@ -801,7 +820,7 @@ mod tests {
         for tx_sz in 0..TX_SIZES_ALL {
             let (w, h) = (TX_WIDTH[tx_sz], TX_HEIGHT[tx_sz]);
             let (tw, th) = (w.min(32), h.min(32));
-            for &tx_type in intra_types(tx_sz) {
+            for &tx_type in inter_types(tx_sz) {
                 let scan = get_scan(tx_sz, tx_type);
                 for _ in 0..20 {
                     let src: Vec<i32> = if w == 64 || h == 64 {

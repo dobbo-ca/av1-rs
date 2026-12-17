@@ -1435,7 +1435,7 @@ mod video {
     /// `Slow`, `Quick` and `Fast` each content in one format (each speed sees all four); K P K P
     /// of the moving block at every speed; 65x33 (odd; the edge splits stop at 8x8, so 4x4
     /// blocks and the sub-8x8 chroma rule only where the `Slow` search picks them) of the
-    /// fractional shift and the pan at `Slow`.
+    /// fractional shift and the pan at `Slow`; K P P of `frac_noise` at 64x48 at `Slow`.
     #[test]
     fn video_moving_round_trip() {
         let speeds = [Speed::Default, Speed::Slow, Speed::Quick, Speed::Fast];
@@ -1460,6 +1460,15 @@ mod video {
             let units = moving((65, 33, 8, Layout::Yuv420), (Speed::Slow, 0), f, 3);
             check(&units, &[true, false, false], &what);
         }
+        // Noise at `Slow`: split inter transforms and the whole inter sets, the chroma taking
+        // the luma types (FLIPADST to 16x16, IDTX to 32x32).
+        let fmt = (64, 48, 8, Layout::Yuv420);
+        let units = moving(fmt, (Speed::Slow, 0), frac_noise, 3);
+        check(
+            &units,
+            &[true, false, false],
+            "frac_noise 64x48 Yuv420 8-bit Slow",
+        );
     }
 
     /// On content shifted by whole samples, an inter frame costs less than 4/5 of the key frame.
@@ -1727,15 +1736,18 @@ mod video {
     /// `prune`, the sub-pixel searches per reference (`DebugHooks::subpel_counts`) and the
     /// candidates of the inter search (`DebugHooks::cand_counts`: single reference, compound,
     /// skip mode, blocks). The partition is fixed (`DebugHooks::fixed_partition`), so every
-    /// variant searches the same blocks in each frame.
+    /// variant searches the same blocks in each frame. `Default` has no inter transform search
+    /// (docs/inter-encoder.md step 9), so `DebugHooks::inter_tx_counts` must stay all 0.
     fn counted(prune: Prune, n: u64) -> (Units, [u64; 4], [u64; 4]) {
         let fmt = (128, 96, 8, Layout::Yuv420);
         let counts: [AtomicU64; 4] = Default::default();
         let cands: [AtomicU64; 4] = Default::default();
+        let tx: [AtomicU64; 4] = Default::default();
         let hooks = DebugHooks {
             prune: Some(prune),
             subpel_counts: Some(&counts),
             cand_counts: Some(&cands),
+            inter_tx_counts: Some(&tx),
             fixed_partition: true,
             ..DebugHooks::default()
         };
@@ -1743,6 +1755,8 @@ mod video {
         let units = encode_frames(fmt, (Speed::Default, 0), &hooks, &limits, n, |t| {
             moving_frame(frac_noise, t, fmt)
         });
+        let tx = tx.map(AtomicU64::into_inner);
+        assert_eq!(tx, [0; 4], "inter transform counts at Default");
         (
             units,
             counts.map(AtomicU64::into_inner),

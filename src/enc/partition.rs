@@ -33,7 +33,8 @@ use crate::tables::{BLOCK_HEIGHT, BLOCK_WIDTH, NUM_4X4_BLOCKS_WIDE, PARTITION_SU
 
 /// The decisions of one block: the luma prediction, the U and V predictions (`DC_PRED` without
 /// chroma), `tx_depth` and the luma transform type of each transform block in coding order;
-/// for an inter block, its inter decision instead (the other fields are not read).
+/// for an inter block, its inter decision, with its `txfm_split` depth in `tx_depth` and its
+/// luma types in `tx_types` (the prediction fields are not read).
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct BlockDec {
     pub y: PlaneMode,
@@ -128,9 +129,12 @@ fn search(te: &mut TileEncoder<'_>, r: usize, c: usize, b_size: usize) -> Result
             }
         }
         if te.speed == Speed::Quick && gated && te.fs.num_planes > 1 {
-            // `Quick` only: a block of at most 16x16 whose NONE kept `tx_depth` 0 is not split
-            // (nor tried as HORZ or VERT).
-            if i == 1 && b_size <= BLOCK_16X16 && none_dec.is_some_and(|d| d.tx_depth == 0) {
+            // `Quick` only: a block of at most 16x16 whose NONE is inter or kept `tx_depth` 0
+            // is not split (nor tried as HORZ or VERT).
+            if i == 1
+                && b_size <= BLOCK_16X16
+                && none_dec.is_some_and(|d| d.inter.is_some() || d.tx_depth == 0)
+            {
                 break;
             }
             // `Quick` only: no HORZ after a NONE of a vertical-ish luma mode, no VERT after a
@@ -451,9 +455,10 @@ const BREAKOUT_MBPP: u64 = 64;
 /// info arrays of the frame state the context derivations, `find_mv_stack` and the inter
 /// prediction read, the above and left coefficient contexts, `BlockDecoded` and the samples of
 /// `CurrFrame`. The arrays an inter frame leaves at one value in this encoder are not saved:
-/// `InterpFilters` (`EIGHTTAP`), `TxTypes` (`DCT_DCT`), `CompGroupIdxs` (0) and `CompoundIdxs`
-/// (1). Arrays the frame does not have (the inter ones in an intra frame) are skipped by
-/// `copy_rect`.
+/// `InterpFilters` (`EIGHTTAP`), `CompGroupIdxs` (0) and `CompoundIdxs` (1); nor is `TxTypes`,
+/// which only the chroma of an inter block reads, in its own area, after its luma (in every
+/// pass) wrote it. Arrays the frame does not have (the inter ones in an intra frame) are
+/// skipped by `copy_rect`.
 struct Snapshot {
     r: usize,
     c: usize,

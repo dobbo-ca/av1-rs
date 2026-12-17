@@ -25,7 +25,7 @@ use super::motion::{self, Luma, Search};
 use super::rdo::{rd_cost, satd_cost};
 use super::symbol::SymbolEncoder;
 use super::tile::{TileEncoder, put};
-use super::txfm::MAX_TX_BLOCKS;
+use super::txfm::{self, DCT_TX, InterTx, MAX_TX_BLOCKS};
 use crate::cdf::CdfContext;
 use crate::consts::*;
 use crate::ctx::{self, RefNeighbours};
@@ -470,37 +470,40 @@ impl MvCost {
     }
 }
 
-/// The `ctx` of `txfm_split` (spec 9.3) at depth 0 of the block (`r`, `c`, `size`) of `fs`, for
-/// its largest transform `Max_Tx_Size_Rect[ size ]` at the block's origin, as
-/// `TileDecoder::txfm_split_ctx` derives it (`get_above_tx_width( )`, `get_left_tx_height( )`).
+/// The `ctx` of `txfm_split` (spec 9.3) of the node (`row`, `col`, `tx_sz`) of
+/// `read_var_tx_size( )` in the block (`r`, `c`, `size`) of `fs`, as
+/// `TileDecoder::txfm_split_ctx` derives it (`get_above_tx_width( )`, `get_left_tx_height( )`):
+/// inside the block it reads the block's own `InterTxSizes`.
 pub(crate) fn txfm_split_ctx(
     fs: &crate::frame::FrameState,
     (r, c, size): (usize, usize, usize),
+    (row, col, tx_sz): (usize, usize, usize),
     avail_u: bool,
     avail_l: bool,
 ) -> usize {
-    use crate::tables::{
-        BLOCK_HEIGHT, BLOCK_WIDTH, MAX_TX_SIZE_RECT, TX_HEIGHT, TX_SIZE_SQR_UP, TX_WIDTH,
-    };
+    use crate::tables::{BLOCK_HEIGHT, BLOCK_WIDTH, TX_HEIGHT, TX_SIZE_SQR_UP, TX_WIDTH};
     let tab = |t: &[usize], i: usize| t.get(i).copied().unwrap_or(0);
     let flag = |v: &[bool], i: usize| v.get(i).copied().unwrap_or(false);
     let byte = |v: &[u8], i: usize| usize::from(v.get(i).copied().unwrap_or(0));
-    // The above (left) block's width (height) when it is a skip inter block, else the width
-    // (height) of its transform at the column (row).
-    let side = |i: usize, block: &[usize], tx: &[usize]| {
-        if flag(&fs.skips, i) && flag(&fs.is_inters, i) {
+    // At the block's edge (`edge`), the above (left) block's width (height) when it is a skip
+    // inter block; else the width (height) of the transform at the column (row).
+    let side = |i: usize, edge: bool, block: &[usize], tx: &[usize]| {
+        if edge && flag(&fs.skips, i) && flag(&fs.is_inters, i) {
             tab(block, byte(&fs.mi_sizes, i))
         } else {
             tab(tx, byte(&fs.inter_tx_sizes, i))
         }
     };
-    let tx_sz = tab(&MAX_TX_SIZE_RECT, size);
-    let above_w = match r.checked_sub(1) {
-        Some(above) if avail_u => side(above * fs.mi_cols + c, &BLOCK_WIDTH, &TX_WIDTH),
+    let above_w = match row.checked_sub(1) {
+        Some(up) if row > r || avail_u => {
+            side(up * fs.mi_cols + col, row == r, &BLOCK_WIDTH, &TX_WIDTH)
+        }
         _ => 64,
     };
-    let left_h = match c.checked_sub(1) {
-        Some(left) if avail_l => side(r * fs.mi_cols + left, &BLOCK_HEIGHT, &TX_HEIGHT),
+    let left_h = match col.checked_sub(1) {
+        Some(lc) if col > c || avail_l => {
+            side(row * fs.mi_cols + lc, col == c, &BLOCK_HEIGHT, &TX_HEIGHT)
+        }
         _ => 64,
     };
     let above = above_w < tab(&TX_WIDTH, tx_sz);
@@ -703,7 +706,8 @@ fn new_vectors(te: &mut TileEncoder<'_>, refs: &[usize], stacks: &[MvStack]) -> 
 /// The early exit of docs/inter-encoder.md 4.6, not at `Slow`: whether a candidate of the
 /// current block of `te` whose prediction has the squared error `sse` over the block's planes
 /// is coded as `skip` without the residual trial, from the rates of `skip` (`skip_rate`) and of
-/// `txfm_split` 0 (`split_rate`). With `R` the rest of the candidate's rate, the residual costs
+/// the root `txfm_split` (`split_rate`: 0, or the lesser of 0 and 1 where the transform search
+/// runs and may split the block). With `R` the rest of the candidate's rate, the residual costs
 /// at least `rd_cost( 0, R + skip_rate[ 0 ] + split_rate )` (no error, no coefficient bits) and
 /// skip costs `rd_cost( sse, R + skip_rate[ 1 ] )`; when skip's cost is at most that bound the
 /// residual cannot win (ties go to `skip`), so the decision is the one the trial would give.
@@ -739,6 +743,9 @@ pub(crate) struct InterBest {
     /// `Prune::REUSE`: the slot of `TileEncoder::inter_saved` that holds the prediction of
     /// `dec` (the index of the candidate whose trial made it).
     pub slot: Option<usize>,
+    /// The transforms of `dec` (`txfm::search_inter_tx`), `txfm::DCT_TX` where none was
+    /// searched or `dec` is `skip`.
+    pub tx: InterTx,
 }
 
 /// The decision of docs/inter-encoder.md 4.6 for the current block of `te`. The candidates, in
@@ -764,11 +771,17 @@ pub(crate) struct InterBest {
 /// coefficients; skip mode only `skip_mode` 1). Candidates with the same references and vectors
 /// share one prediction and one trial, so the compound predictions are the only new ones and
 /// no motion search runs for them. The least `D + lambda * R` wins, ties to the earlier
-/// candidate and to `skip`. Each trial stores the block's `YModes`, `RefFrames`, `Mvs` and
-/// `InterpFilters` and its prediction, and runs its passes as trials, which put the contexts and
-/// `BlockDecoded` back; those arrays, `LoopfilterTxSizes` and the samples of the block are left
-/// changed. Returns the winner; `None` without `LAST_FRAME` or a candidate the syntax codes.
-/// With `DebugHooks::cand_counts` the candidates of each kind are counted.
+/// candidate and to `skip`. Before that, at `Slow` ([`txfm::searches_inter_tx`]), the
+/// candidate whose residual costs least (the first of them) gets the transform search of
+/// docs/inter-encoder.md step 9 ([`txfm::search_inter_tx`], from its prediction) unless its
+/// residual cannot win even with no error and no coefficient bits (`rd_cost` of its rates with
+/// the lesser root `txfm_split` rate at least the least skip cost); the searched cost replaces
+/// its residual cost when lower ([`InterBest::tx`]). Each trial stores the block's `YModes`,
+/// `RefFrames`, `Mvs` and `InterpFilters` and its prediction, and runs its passes as trials,
+/// which put the contexts and `BlockDecoded` back; those arrays, `LoopfilterTxSizes`,
+/// `InterTxSizes`, `TxTypes` and the samples of the block are left changed. Returns the
+/// winner; `None` without `LAST_FRAME` or a candidate the syntax codes. With
+/// `DebugHooks::cand_counts` the candidates of each kind are counted.
 ///
 /// The rules of docs/inter-encoder.md steps 5b, 6b and 7 that are on in `te.prune`: `INTRA`
 /// scores the winner ([`InterBest::score`]); `REUSE` keeps the prediction of each trial in a
@@ -793,14 +806,24 @@ pub(crate) fn search_inter(te: &mut TileEncoder<'_>) -> Result<Option<InterBest>
         .map_or([0; 2], |row| [symbol_cost(row, 0), symbol_cost(row, 1)]);
     let is_inter = symbol_cost(&te.cdf.is_inter_cdf[ctx::is_inter_ctx(&n)], 1);
     let inter_rate = sm_rate[0].saturating_add(is_inter);
-    let split_rate = if codes_txfm_split(te.fh, size) {
-        let k = txfm_split_ctx(te.fs, (r, c, size), au, al);
-        te.cdf
-            .txfm_split_cdf
-            .get(k)
-            .map_or(0, |row| symbol_cost(row, 0))
+    // The rates of `txfm_split` 0 and 1 at the root (the largest transform at the origin):
+    // the residual trials code 0; where the transform search runs it may code 1, so the bounds
+    // of the skip exit (`skip_settled`) and of the search take the lesser.
+    let search_tx = txfm::searches_inter_tx(te.speed);
+    let split_cost = if codes_txfm_split(te.fh, size) {
+        let max = crate::tables::MAX_TX_SIZE_RECT.get(size).copied();
+        let root = (r, c, max.unwrap_or(TX_4X4));
+        let k = txfm_split_ctx(te.fs, (r, c, size), root, au, al);
+        let row = te.cdf.txfm_split_cdf.get(k);
+        row.map_or([0; 2], |row| [symbol_cost(row, 0), symbol_cost(row, 1)])
     } else {
-        0
+        [0; 2]
+    };
+    let split_rate = split_cost[0];
+    let split_floor = if search_tx {
+        split_rate.min(split_cost[1])
+    } else {
+        split_rate
     };
     let dec = |ref_frame: [i8; 2], mode: usize, ref_mv_idx: usize, mv: [[i16; 2]; 2]| InterDec {
         ref_frame,
@@ -966,7 +989,7 @@ pub(crate) fn search_inter(te: &mut TileEncoder<'_>) -> Result<Option<InterBest>
         let shared = |e: &InterDec| key(e) == key(&d);
         let residual = cands.iter().skip(i).any(|(e, _)| shared(e) && !e.skip_mode);
         let save = reuse.then_some(i);
-        let (skip_sse, coded, satd) = trial(te, &d, skip_rate, split_rate, save, residual)?;
+        let (skip_sse, coded, satd) = trial(te, &d, skip_rate, split_floor, save, residual)?;
         for (j, &(e, rate)) in cands.iter().enumerate().skip(i) {
             if !shared(&e) {
                 continue;
@@ -976,7 +999,7 @@ pub(crate) fn search_inter(te: &mut TileEncoder<'_>) -> Result<Option<InterBest>
             };
             *f = true;
             if e.skip_mode {
-                let settled = skip_settled(te, skip_sse, skip_rate, split_rate);
+                let settled = skip_settled(te, skip_sse, skip_rate, split_floor);
                 let skip = rd_cost(skip_sse, rate, lambda);
                 *cost = (skip, u64::MAX, settled, satd_cost(satd, rate, lambda));
                 continue;
@@ -992,6 +1015,41 @@ pub(crate) fn search_inter(te: &mut TileEncoder<'_>) -> Result<Option<InterBest>
             });
             let skip = rd_cost(skip_sse, base.saturating_add(skip_rate[1]), lambda);
             *cost = (skip, res, coded.is_none(), satd_cost(satd, base, lambda));
+        }
+    }
+    // docs/inter-encoder.md step 9, at the speeds of `txfm::searches_inter_tx`: the transform
+    // search, once per block, on the candidate whose residual costs least (the first of them),
+    // from its prediction; not when that residual cannot beat the least skip cost even with no
+    // error and no coefficient bits.
+    let tried = costs.get(..cands.len()).unwrap_or_default();
+    let least = tried
+        .iter()
+        .map(|c| c.1)
+        .enumerate()
+        .min_by_key(|&(_, res)| res);
+    let skip_best = tried.iter().map(|c| c.0).min().unwrap_or(u64::MAX);
+    let mut tx_won: Option<(usize, InterTx)> = None;
+    if search_tx
+        && let Some((j, res)) = least
+        && res < u64::MAX
+        && let Some(&(d, rate)) = cands.get(j)
+    {
+        // The rate before `read_block_tx_size( )`: `skip_mode` 0, `is_inter`, the mode info and
+        // `skip` 0.
+        let rate = inter_rate.saturating_add(rate).saturating_add(skip_rate[0]);
+        if rd_cost(0, rate.saturating_add(split_floor), lambda) < skip_best {
+            te.set_inter_arrays(&d);
+            match first.get(j).filter(|_| reuse) {
+                Some(&k) => te.pred_slot(k, true),
+                None => te.predict_inter_block()?,
+            }
+            if let Some((cost, t)) = txfm::search_inter_tx(te, rate)?
+                && let Some(c) = costs.get_mut(j)
+                && cost < c.1
+            {
+                c.1 = cost;
+                tx_won = Some((j, t));
+            }
         }
     }
     let mut best: Option<InterBest> = None;
@@ -1012,11 +1070,13 @@ pub(crate) fn search_inter(te: &mut TileEncoder<'_>) -> Result<Option<InterBest>
             if best.is_none_or(|b| cost < b.cost) {
                 let mut e = InterDec { skip, ..d };
                 e.settled = skip && settled;
+                let won = tx_won.filter(|&(w, _)| w == j && !skip);
                 best = Some(InterBest {
                     cost,
                     dec: e,
                     score,
                     slot,
+                    tx: won.map_or(DCT_TX, |(_, t)| t),
                 });
             }
         }
@@ -1102,7 +1162,7 @@ mod tests {
     use crate::ledger::Ledger;
     use crate::mvpred::{Block, find_mv_stack};
     use crate::seq::SequenceHeader;
-    use crate::tables::MAX_TX_SIZE_RECT;
+    use crate::tables::{MAX_TX_SIZE_RECT, TX_HEIGHT, TX_WIDTH};
     use crate::tile::{TileDecoder, fill_rows};
     use std::sync::Arc;
 
@@ -1546,8 +1606,9 @@ mod tests {
         }
     }
 
-    /// `txfm_split_ctx` is the decoder's, on random neighbours, for every block size, places
-    /// in and at the edges of the frame, and each availability.
+    /// `txfm_split_ctx` is the decoder's, on random neighbours and random `InterTxSizes` inside
+    /// the block, for every block size, places in and at the edges of the frame, each
+    /// availability, and every node of each `txfm_split` depth inside the frame.
     #[test]
     fn txfm_split_ctx_is_the_decoders() {
         let (h, seq, mut fs) = frame((false, false));
@@ -1575,11 +1636,32 @@ mod tests {
                     }
                     (td.mi_row, td.mi_col, td.mi_size) = (r, c, size);
                     (td.avail_u, td.avail_l) = (au, al);
-                    let want = td.txfm_split_ctx(r, c, MAX_TX_SIZE_RECT[size]);
-                    let got = txfm_split_ctx(td.fs, (r, c, size), au, al);
-                    assert_eq!(got, want, "{size} {r} {c} {au} {al}");
+                    for (row, col, tx) in var_tx_nodes(r, c, size) {
+                        let want = td.txfm_split_ctx(row, col, tx);
+                        let got = txfm_split_ctx(td.fs, (r, c, size), (row, col, tx), au, al);
+                        assert_eq!(got, want, "{size} {r} {c} {au} {al} {row} {col} {tx}");
+                    }
                 }
             }
         }
+    }
+
+    /// The nodes (`row`, `col`, `txSz`) of each depth of `read_var_tx_size( )` in the block
+    /// (`r`, `c`, `size`), inside the 16 x 16 test frame.
+    fn var_tx_nodes(r: usize, c: usize, size: usize) -> Vec<(usize, usize, usize)> {
+        let max = MAX_TX_SIZE_RECT[size];
+        let mut out = Vec::new();
+        for depth in 0..=MAX_VARTX_DEPTH {
+            let tx = txfm::tx_size_at(size, depth);
+            let (h4, w4) = (TX_HEIGHT[tx] >> 2, TX_WIDTH[tx] >> 2);
+            for i in (0..TX_HEIGHT[max] >> 2).step_by(h4) {
+                for j in (0..TX_WIDTH[max] >> 2).step_by(w4) {
+                    if r + i < 16 && c + j < 16 {
+                        out.push((r + i, c + j, tx));
+                    }
+                }
+            }
+        }
+        out
     }
 }
