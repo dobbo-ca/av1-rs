@@ -1030,9 +1030,8 @@ fn same_bytes_every_cpu() {
 }
 
 /// `prune_spec`: `default`, a mask alone, a mask with one or both bounds, the prefix `scalar:`,
-/// the tool bits `CDFS` (512), `CDFS_SPLIT` (1024) and `FILTERS` (2048) of
-/// docs/inter-encoder.md step 10, and what it refuses (bits 2, 4, 32, 64 and 4096, which no rule
-/// has, a `new_refs` outside 1 to 4, a spec of four fields, an overflow and an unknown prefix,
+/// the tool bits `CDFS` (512) and `FILTERS` (2048) of docs/inter-encoder.md step 10, and what it
+/// refuses (bits 2, 4, 32, 64, 1024 and 4096, which no rule has, a `new_refs` outside 1 to 4, a spec of four fields, an overflow and an unknown prefix,
 /// among them).
 #[test]
 fn prune_spec_parses() {
@@ -1082,7 +1081,7 @@ fn prune_spec_parses() {
         ..Prune::DEFAULT
     };
     assert_eq!(parse("256"), Some((Some(comp_refs), false)));
-    // The tool bits of docs/inter-encoder.md step 10: switchable filters and (a) the CDF
+    // The tool bits of docs/inter-encoder.md step 10: switchable filters and (a1) the CDF
     // inheritance, each alone, and the default rules with the latter.
     let filters = Prune {
         rules: Prune::FILTERS,
@@ -1099,29 +1098,18 @@ fn prune_spec_parses() {
         ..Prune::DEFAULT
     };
     assert_eq!(parse("2969"), Some((Some(default_cdfs), false)));
-    // Variant a1 of step 10 (a), `CDFS_SPLIT`: alone (nothing without `CDFS`) and with `CDFS`
-    // on the default rules.
-    let split = Prune {
-        rules: Prune::CDFS_SPLIT,
-        ..Prune::DEFAULT
-    };
-    assert_eq!(parse("1024"), Some((Some(split), false)));
-    let a1 = Prune {
-        rules: default_cdfs.rules | Prune::CDFS_SPLIT,
-        ..Prune::DEFAULT
-    };
-    assert_eq!(parse("3993"), Some((Some(a1), false)));
     let all = Prune {
         rules: Prune::ALL,
         intra_margin: 8,
         new_refs: 4,
     };
-    assert_eq!(parse("3993-8-4"), Some((Some(all), false)));
-    assert_eq!(parse("scalar:3993-8-4"), Some((Some(all), true)));
+    assert_eq!(parse("2969-8-4"), Some((Some(all), false)));
+    assert_eq!(parse("scalar:2969-8-4"), Some((Some(all), true)));
     for bad in [
         "", "2", "4", "31", "32", "57", "64", "89", "89-8-24", "57-8-8", "27-8-2", "1-4-48",
-        "153-8-0", "153-8-5", "409-8-0", "409-8-5", "4096", "1-4-1-2", "1-4-", "1-", "x", "x:25",
-        "1-65536", "-1", "4-0", "scalar:", "scalar:2", "scalar25", "Scalar:1",
+        "153-8-0", "153-8-5", "409-8-0", "409-8-5", "1024", "3993", "3993-8-4", "4096", "1-4-1-2",
+        "1-4-", "1-", "x", "x:25", "1-65536", "-1", "4-0", "scalar:", "scalar:2", "scalar25",
+        "Scalar:1",
     ] {
         assert_eq!(parse(bad), None, "{bad}");
     }
@@ -1662,7 +1650,7 @@ mod video {
     /// At `Slow` no rule of step 5b applies, whatever the hooks set: the same units with
     /// `None`, every rule and none (K P P of the pan at 64x48). The tool bit `FILTERS` of step
     /// 10 is not a rule and applies at `Slow` too (`None` has it), so it is on in each; so does
-    /// the frame tool `Prune::CDFS` of step (a): other units, which decode to the
+    /// the frame tool `Prune::CDFS` of step (a1): other units, which decode to the
     /// reconstructions.
     #[test]
     fn video_prune_off_at_slow() {
@@ -1687,8 +1675,8 @@ mod video {
         check(&cdfs, &[true, false, false], "cdfs at Slow");
     }
 
-    /// docs/inter-encoder.md step 10 (a), `Prune::CDFS` with the default rules: every frame
-    /// saves its frame-end CDFs and each inter frame starts from LAST's. K and 7 P of the
+    /// docs/inter-encoder.md step 10 (a1), `Prune::CDFS` with the default rules: every frame
+    /// saves its frame-end CDFs and each inter frame codes with LAST's. K and 7 P of the
     /// fractional shift (8 bit) and the pan (10 bit) at 128x96 decode to the reconstructions,
     /// and so do K and 5 P of the pan in two tile columns at 256x192, with the same units at 1
     /// and 2 threads (the frame saves the CDFs of tile 0, whichever tile ends first).
@@ -1725,15 +1713,15 @@ mod video {
         assert_eq!(at(2), one, "two tile columns, 2 threads");
     }
 
-    /// docs/inter-encoder.md step 10 (a1): `Prune::CDFS_SPLIT` with `CDFS` on the default rules
-    /// (3993) codes with LAST's CDFs but decides as the default rules alone (2457). K and 7 P of
+    /// docs/inter-encoder.md step 10 (a1): `Prune::CDFS` on the default rules (2969) codes with
+    /// LAST's CDFs but decides as the default rules alone (2457). K and 7 P of
     /// the fractional shift (8 bit) and the pan (10 bit) at 128x96 give the same reconstruction
     /// in every frame and the same sub-pixel searches and candidates (`DebugHooks::subpel_counts`,
     /// `cand_counts`), other inter units, and decode to the reconstructions. The RD costs and
     /// block decisions, and tiles with pass 2, are compared in `src/enc/video.rs`
-    /// (`cdfs_split_decides_as_without`).
+    /// (`cdfs_decides_as_without`).
     #[test]
-    fn video_cdfs_split_round_trip() {
+    fn video_cdfs_decides_as_without() {
         let at = |rules: u16, fmt: (u32, u32, u8, Layout), f: Moving| {
             let subpel: [AtomicU64; 4] = Default::default();
             let cands: [AtomicU64; 4] = Default::default();
@@ -1753,7 +1741,7 @@ mod video {
             let subpel = subpel.map(AtomicU64::into_inner);
             (units, (subpel, cands.map(AtomicU64::into_inner)))
         };
-        let a1_rules = Prune::DEFAULT.rules | Prune::CDFS | Prune::CDFS_SPLIT;
+        let a1_rules = Prune::DEFAULT.rules | Prune::CDFS;
         for (bit_depth, (name, f)) in [(8, MOVING[1]), (10, MOVING[5])] {
             let fmt = (128, 96, bit_depth, Layout::Yuv420);
             let what = format!("{name} {bit_depth}-bit");

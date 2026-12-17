@@ -224,8 +224,8 @@ pub struct DebugHooks<'a> {
     pub inter_skip: bool,
     /// The pruning rules of the inter mode decision (docs/inter-encoder.md step 5b); `None` is
     /// the speed's default, `Prune::DEFAULT`. `Speed::Slow` takes no rule, whatever is set,
-    /// except the tool bits of step 10 (`Prune::CDFS`, `Prune::CDFS_SPLIT` and
-    /// `Prune::FILTERS`), which every speed reads per frame.
+    /// except the tool bits of step 10 (`Prune::CDFS` and `Prune::FILTERS`), which every speed
+    /// reads per frame.
     pub prune: Option<Prune>,
     /// The motion compensation and the SATD of an inter frame on the scalar tier, not
     /// `simd::best()` (the ablation of docs/inter-encoder.md step 5c). The output is the same.
@@ -258,11 +258,11 @@ pub struct DebugHooks<'a> {
 
 /// The pruning rules of the inter mode decision (docs/inter-encoder.md steps 5b, 5c, 6b and 7)
 /// and the tool bits of step 10: a mask of rules and the bounds of the measured ones. No rule
-/// but `CDFS` (and `CDFS_SPLIT`) applies to an intra frame.
+/// but `CDFS` applies to an intra frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Prune {
-    /// The rules on, a sum of `INTRA`, `CHROMA`, `REUSE`, `NEWREFS`, `COMPREFS`, `CDFS`,
-    /// `CDFS_SPLIT` and `FILTERS`.
+    /// The rules on, a sum of `INTRA`, `CHROMA`, `REUSE`, `NEWREFS`, `COMPREFS`, `CDFS`
+    /// and `FILTERS`.
     pub rules: u16,
     /// `INTRA`: the margin in 1/16 by which the best intra score must lose to the inter one.
     pub intra_margin: u16,
@@ -286,16 +286,13 @@ impl Prune {
     /// A compound pair (docs/inter-encoder.md step 7) only when both its references are among
     /// the `new_refs` of least integer search cost; skip mode is not bounded (gated).
     pub const COMPREFS: u16 = 256;
-    /// Not a prune but a frame tool of docs/inter-encoder.md step 10 (a), measured as a rule:
-    /// every frame of a video stream saves its frame-end CDFs and an inter frame starts from
-    /// LAST's (`primary_ref_frame` 0). Decided per frame from `DebugHooks::prune`, so it
-    /// applies at `Speed::Slow` too; no effect on a lone image.
+    /// Not a prune but a frame tool of docs/inter-encoder.md step 10 (a1), measured as a rule:
+    /// every frame of a video stream saves its frame-end CDFs and an inter frame codes with
+    /// LAST's (`primary_ref_frame` 0), but every rate and decision reads a second set that
+    /// starts from the defaults and adapts over the same symbols, so the decisions and the
+    /// reconstruction are those without `CDFS`; only the bytes change. Decided per frame from
+    /// `DebugHooks::prune`, so it applies at `Speed::Slow` too; no effect on a lone image.
     pub const CDFS: u16 = 512;
-    /// Only together with `CDFS` (variant a1 of docs/inter-encoder.md step 10 (a)): a frame that
-    /// loads LAST's CDFs codes with them, but every rate and decision reads a second set that
-    /// starts from the defaults, as without `CDFS`, and adapts over the same symbols, so the
-    /// decisions and the reconstruction are those without `CDFS`; only the bytes change.
-    pub const CDFS_SPLIT: u16 = 1024;
     /// A tool of docs/inter-encoder.md step 10, not a prune: switchable interpolation filters
     /// in every inter frame (`is_filter_switchable` 1), each inter block that codes
     /// `interp_filter` choosing `EIGHTTAP`, `EIGHTTAP_SMOOTH` or `EIGHTTAP_SHARP` (measured).
@@ -310,7 +307,6 @@ impl Prune {
         | Prune::NEWREFS
         | Prune::COMPREFS
         | Prune::CDFS
-        | Prune::CDFS_SPLIT
         | Prune::FILTERS;
     /// The rules that passed their review: no split prune did (`SPLIT` in step 5b, the one of
     /// step 5c); `NEWREFS` passed its gate at `new_refs` 3 (docs/inter-encoder.md step 6b);
@@ -813,10 +809,10 @@ pub(crate) fn encode_frame_in(
     if cdfs {
         fs.prepare_saved_cdfs(&frame_cdf)?;
     }
-    // `Prune::CDFS_SPLIT` where the frame loads LAST's CDFs: the tiles decide on the defaults
+    // `Prune::CDFS` where the frame loads LAST's CDFs: the tiles decide on the defaults
     // for `base_q_idx`, as without `Prune::CDFS`, and code with `frame_cdf`
     // (`TileEncoder::code_with`). Elsewhere both sets would be the same, so there is one.
-    let split = if fp.load_last_cdfs && rules & Prune::CDFS_SPLIT != 0 {
+    let split = if fp.load_last_cdfs {
         ledger.reserve(size_of::<CdfContext>())?;
         let mut defaults = CdfContext::new_boxed();
         init_frame_cdfs(&mut defaults, &fh, None)?;

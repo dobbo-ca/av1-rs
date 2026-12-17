@@ -42,7 +42,7 @@ impl SymbolEncoder {
     }
 
     /// An encoder that adapts the CDFs it is given as [`SymbolEncoder::new`] does but codes
-    /// nothing, so its output stays empty: the decision CDFs of `Prune::CDFS_SPLIT`
+    /// nothing, so its output stays empty: the decision CDFs of `Prune::CDFS`
     /// (`crate::enc::tile::twin`).
     pub(crate) fn adapt_only(disable_cdf_update: bool) -> Self {
         SymbolEncoder {

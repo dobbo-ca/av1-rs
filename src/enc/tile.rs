@@ -116,7 +116,7 @@ pub(crate) struct TileEncoder<'a> {
     pub enc: SymbolEncoder,
     /// The tile's working copy of the CDFs, which every rate and decision reads.
     pub cdf: Box<CdfContext>,
-    /// `Prune::CDFS_SPLIT` ([`TileEncoder::code_with`]): the CDFs `enc` codes with, when they
+    /// `Prune::CDFS` ([`TileEncoder::code_with`]): the CDFs `enc` codes with, when they
     /// are not `cdf`; [`twin`] adapts both.
     coded: Option<Box<CdfContext>>,
     /// The adapt-only encoder that [`twin`] adapts `cdf` with while `enc` codes with `coded`.
@@ -400,7 +400,7 @@ impl<'a> TileEncoder<'a> {
         self.prune.rules & bit != 0
     }
 
-    /// `Prune::CDFS_SPLIT` (docs/inter-encoder.md step 10 (a1)): the tile codes its symbols
+    /// `Prune::CDFS` (docs/inter-encoder.md step 10 (a1)): the tile codes its symbols
     /// with its copy of `frame_cdf` (spec 8.2.2), booked here, while `cdf`, the copy of the
     /// frame CDFs [`TileEncoder::new`] took, stays the set every rate and decision reads;
     /// [`twin`] adapts both over the symbols the write pass writes. The exit CDFs
@@ -2177,7 +2177,7 @@ fn count_inter_tx(counts: &[AtomicU64; 4], mi_size: usize, tx_sz: usize, t: usiz
 }
 
 /// Runs the writer `f` of a block's symbols: in the write pass (`write`) with the coded CDFs
-/// `coded` of `Prune::CDFS_SPLIT` (docs/inter-encoder.md step 10 (a1)), first on them with the
+/// `coded` of `Prune::CDFS` (docs/inter-encoder.md step 10 (a1)), first on them with the
 /// real encoder `enc`, then on the decision CDFs `cdf` with the adapt-only `shadow`, and returns
 /// what the second run returns: the rate the decisions read, counted once. The symbols a writer
 /// codes depend on the decisions and the contexts, not on the CDF values, so both runs code the
