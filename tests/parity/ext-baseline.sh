@@ -79,10 +79,10 @@ timed() {
 # 1. Timed, one at a time, nothing else running: ours first (the video bench binary), then each
 # external encoder. SVT-AV1 sizes its threads from the online CPUs, not the affinity, so it gets
 # --lp 1 at one thread (taskset bounds it either way).
-t0=$(date +%s%N)
+a0=$(date +%s%N)
 timeout 3600 taskset -c "0-$((C - 1))" av1-encbench-video video "$E/clip.y4m" "$T" > "$REP/encbench.txt" \
   || echo "encbench video failed or over 3600 s" >> "$REP/failures.txt"
-t1=$(date +%s%N)
+a1=$(date +%s%N)
 lp=; [ "$T" = 1 ] && lp="--lp 1"
 for p in $SVT_PRESETS; do for c in $SVT_CRFS; do
   o=$E/svt-$p-$c.ivf
@@ -132,7 +132,7 @@ for q in $SWEEP; do
 done
 sort -n "$E/ours" > "$E/ours.sorted"
 # av1-rs time: the wall time of the process, as `timed` measures the external encoders.
-dsec=$(awk -v ms=$(((t1 - t0) / 1000000)) 'BEGIN { printf "%.3f", ms / 1000 }'); dmpm=$(awk -v s="$dsec" -v n=$N 'BEGIN { printf "%.2f", s / (n / 30) }')
+dsec=$(awk -v ms=$(((a1 - a0) / 1000000)) 'BEGIN { printf "%.3f", ms / 1000 }'); dmpm=$(awk -v s="$dsec" -v n=$N 'BEGIN { printf "%.2f", s / (n / 30) }')
 {
   echo "cpu $ARCH $NT $REF $T ${CPU:-unknown CPU}"
   echo "clip $h0 $N 30 $(basename "$vp")"
