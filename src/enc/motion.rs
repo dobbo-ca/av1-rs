@@ -17,6 +17,7 @@ use crate::mc::{self, RefPlane};
 use crate::mvpred::narrow_mv;
 use crate::simd::Simd;
 use crate::simd::mc::prep;
+use crate::simd::pix;
 use crate::simd::satd::satd;
 
 /// How far the reference block of a searched vector may reach outside the frame, in luma
@@ -113,8 +114,9 @@ fn inside(p: usize, (lo, hi): (i32, i32), len: usize, n: usize, margin: isize) -
 /// The SAD of the `w` x `h` block of `src` at `at` (cut to `src`) against the block of `r` whose
 /// top-left is `(x, y)`, the reads of `r` clamped to the plane as 7.11.3.3 clamps the reference
 /// position, so it is the SAD of the prediction of a whole-sample vector. It stops once the sum
-/// is above `limit`.
+/// is above `limit`. The whole rows run on the tier `simd`.
 fn sad(
+    simd: Simd,
     src: Luma<'_>,
     at: (usize, usize),
     r: Luma<'_>,
@@ -131,18 +133,17 @@ fn sad(
         let s = src.row((at.0, at.1.saturating_add(i)), w);
         let rrow = r.row((0, (y + i as isize).clamp(0, last_y) as usize), r.w);
         // At most 128 x 65535 per row.
-        let mut row = 0u32;
-        if x >= 0 && x + s.len() as isize <= last_x + 1 {
+        let row = if x >= 0 && x + s.len() as isize <= last_x + 1 {
             let rrow = rrow.get(x as usize..).unwrap_or_default();
-            for (&a, &b) in s.iter().zip(rrow) {
-                row += u32::from(a.abs_diff(b));
-            }
+            pix::sad(simd, s, rrow.get(..s.len()).unwrap_or(rrow))
         } else {
+            let mut row = 0u32;
             for (j, &a) in s.iter().enumerate() {
                 let rx = (x + j as isize).clamp(0, last_x) as usize;
                 row += u32::from(a.abs_diff(rrow.get(rx).copied().unwrap_or(a)));
             }
-        }
+            row
+        };
         sum += u64::from(row);
         if sum > limit {
             break;
@@ -247,6 +248,7 @@ pub(crate) fn prepass(src4: Luma<'_>, last4: Luma<'_>, out: &mut [[i16; 2]], sb_
     if sb_cols == 0 {
         return;
     }
+    let simd = crate::simd::best();
     for k in 0..out.len() {
         let (r, c) = (k / sb_cols, k % sb_cols);
         let at = (c * PREPASS_SB, r * PREPASS_SB);
@@ -262,7 +264,7 @@ pub(crate) fn prepass(src4: Luma<'_>, last4: Luma<'_>, out: &mut [[i16; 2]], sb_
                 return None;
             }
             let p = (x + v[1] as isize, y + v[0] as isize);
-            Some(sad(src4, at, last4, p, size, best.saturating_sub(1)))
+            Some(sad(simd, src4, at, last4, p, size, best.saturating_sub(1)))
         };
         // The neighbours' results at the quarter scale; a missing one repeats zero.
         let seed = |m: Option<&[i16; 2]>| m.map_or([0; 2], |m| m.map(|x| i32::from(x) >> 5));
@@ -394,7 +396,7 @@ pub(crate) fn search_int(s: &Search<'_>, seeds: &[[i32; 2]]) -> Option<([i32; 2]
         // The largest SAD whose score is below `best`.
         let limit = (best - base - 1) >> SAD_SHIFT;
         let p = (x + (v[1] >> 3) as isize, y + (v[0] >> 3) as isize);
-        let sum = sad(s.src, s.at, s.reference, p, s.size, limit);
+        let sum = sad(s.simd, s.src, s.at, s.reference, p, s.size, limit);
         Some(satd_cost(sum.saturating_mul(8), rate, s.satd_mult))
     };
     let round: fn([i32; 2]) -> [i32; 2] = |v| v.map(|c| c.saturating_add(4) & !7);

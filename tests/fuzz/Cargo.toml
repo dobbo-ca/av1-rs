@@ -92,6 +92,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "simd_pix"
+path = "fuzz_targets/simd_pix.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "simd_mc"
 path = "fuzz_targets/simd_mc.rs"
 test = false

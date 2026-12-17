@@ -55,6 +55,7 @@ use crate::recon::{ItxScratch, reconstruct};
 use crate::scan::get_scan;
 use crate::seq::SequenceHeader;
 use crate::simd::Simd;
+use crate::simd::pix;
 use crate::simd::quant::quantize;
 use crate::tables::{
     MAX_TX_DEPTH, MAX_TX_SIZE_RECT, NUM_4X4_BLOCKS_HIGH, NUM_4X4_BLOCKS_WIDE, SPLIT_TX_SIZE,
@@ -512,7 +513,8 @@ impl<'a> TileEncoder<'a> {
                 // when it writes, so it is built there too: `cdef_idx` is a literal, so the
                 // CDFs at the start of each superblock are those of pass 1 and so is the table.
                 self.rd.tab.build(&self.cdf);
-                if !self.fh.frame_is_intra {
+                // The replay pass searches nothing, so nothing reads the table there.
+                if !self.fh.frame_is_intra && self.replay.is_none() {
                     self.mv_cost = MvCost::new(&self.cdf, self.fh);
                 }
                 partition::encode_superblock(&mut self, r, c)?;
@@ -1886,6 +1888,7 @@ impl<'a> TileEncoder<'a> {
         let pw = (self.img.width as usize + sub_x) >> sub_x;
         let ph = (self.img.height as usize + sub_y) >> sub_y;
         let (src, src_stride) = (self.img.planes[plane], self.img.strides[plane]);
+        let simd = self.simd;
         let fp = &self.fs.curr_frame[plane];
         let Some(resid) = self.rd.resid.get_mut(..w * h) else {
             return Err(Error::Invalid("transform block above 64x64"));
@@ -1907,11 +1910,11 @@ impl<'a> TileEncoder<'a> {
         // A block not clipped on the right has a row length known at compile time.
         let fast = n == w
             && match w {
-                4 => sub_rows::<4>(resid, s, src_stride, p, fp.stride, rows),
-                8 => sub_rows::<8>(resid, s, src_stride, p, fp.stride, rows),
-                16 => sub_rows::<16>(resid, s, src_stride, p, fp.stride, rows),
-                32 => sub_rows::<32>(resid, s, src_stride, p, fp.stride, rows),
-                64 => sub_rows::<64>(resid, s, src_stride, p, fp.stride, rows),
+                4 => sub_rows::<4>(simd, resid, s, src_stride, p, fp.stride, rows),
+                8 => sub_rows::<8>(simd, resid, s, src_stride, p, fp.stride, rows),
+                16 => sub_rows::<16>(simd, resid, s, src_stride, p, fp.stride, rows),
+                32 => sub_rows::<32>(simd, resid, s, src_stride, p, fp.stride, rows),
+                64 => sub_rows::<64>(simd, resid, s, src_stride, p, fp.stride, rows),
                 _ => false,
             };
         if fast {
@@ -1923,9 +1926,7 @@ impl<'a> TileEncoder<'a> {
             if let (Some(p), Some(s), Some(row)) =
                 (fp.px.get(p0..p0 + n), src.get(s0..s0 + n), row.get_mut(..n))
             {
-                for ((r, &p), &s) in row.iter_mut().zip(p).zip(s) {
-                    *r = i32::from(s) - i32::from(p);
-                }
+                pix::sub(simd, row, s, p);
                 continue;
             }
             for (j, r) in row.iter_mut().take(pw.saturating_sub(start_x)).enumerate() {
@@ -2133,13 +2134,7 @@ impl<'a> TileEncoder<'a> {
             // overflow within a row, and the sum over rows saturates.
             let row = if let (Some(r), Some(s)) = (fp.px.get(p0..p0 + cols), src.get(s0..s0 + cols))
             {
-                r.iter()
-                    .zip(s)
-                    .map(|(&r, &s)| {
-                        let d = u64::from(r.abs_diff(s));
-                        d * d
-                    })
-                    .sum::<u64>()
+                pix::sse(self.simd, r, s)
             } else {
                 let mut row = 0u64;
                 for x in start_x..start_x + cols {
@@ -2251,6 +2246,7 @@ pub(crate) fn copy_rect<T: Copy>(
 /// (rows `ss` and `ps` apart). Returns false at the first row either input slice is too
 /// short for, the earlier rows written.
 fn sub_rows<const N: usize>(
+    simd: Simd,
     out: &mut [i32],
     src: &[u16],
     ss: usize,
@@ -2265,18 +2261,16 @@ fn sub_rows<const N: usize>(
         ) else {
             return false;
         };
-        for ((o, &s), &p) in o.iter_mut().zip(s).zip(p) {
-            *o = i32::from(s) - i32::from(p);
-        }
+        pix::sub(simd, o, s, p);
     }
     true
 }
 
 #[cfg(test)]
 mod tests {
-    use super::sub_rows;
+    use super::{Simd, sub_rows};
 
-    fn check<const N: usize>() {
+    fn check<const N: usize>(simd: Simd) {
         let mut seed = 0x9e37_79b9_u32 ^ N as u32;
         let mut next = move || {
             seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
@@ -2298,7 +2292,9 @@ mod tests {
                     };
                     let (src, pred) = (mk(), mk());
                     let mut out = vec![i32::MIN; rows * N];
-                    assert!(sub_rows::<N>(&mut out, &src, stride, &pred, stride, rows));
+                    assert!(sub_rows::<N>(
+                        simd, &mut out, &src, stride, &pred, stride, rows
+                    ));
                     for r in 0..rows {
                         for c in 0..N {
                             let want =
@@ -2308,9 +2304,13 @@ mod tests {
                     }
                     if rows > 0 {
                         let short = &src[..(rows - 1) * stride + N - 1];
-                        assert!(!sub_rows::<N>(&mut out, short, stride, &pred, stride, rows));
+                        assert!(!sub_rows::<N>(
+                            simd, &mut out, short, stride, &pred, stride, rows
+                        ));
                         let short = &pred[..(rows - 1) * stride + N - 1];
-                        assert!(!sub_rows::<N>(&mut out, &src, stride, short, stride, rows));
+                        assert!(!sub_rows::<N>(
+                            simd, &mut out, &src, stride, short, stride, rows
+                        ));
                     }
                 }
             }
@@ -2319,10 +2319,12 @@ mod tests {
 
     #[test]
     fn sub_rows_matches_naive() {
-        check::<4>();
-        check::<8>();
-        check::<16>();
-        check::<32>();
-        check::<64>();
+        for simd in crate::simd::available() {
+            check::<4>(simd);
+            check::<8>(simd);
+            check::<16>(simd);
+            check::<32>(simd);
+            check::<64>(simd);
+        }
     }
 }

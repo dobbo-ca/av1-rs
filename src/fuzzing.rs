@@ -275,6 +275,21 @@ pub fn satd(data: &[u8]) {
     crate::simd::satd::check_random(&mut next);
 }
 
+/// Kernel family `pix`: two rows of samples (bit depth, lengths up to and past 4096, sometimes
+/// unequal) built from the bytes, `sad`, `sse` and `sub` of every tier against scalar. Bytes
+/// past the end read as zero.
+pub fn pix(data: &[u8]) {
+    let mut bytes = data.iter().copied();
+    let mut next = move || {
+        let mut v = 0u32;
+        for _ in 0..4 {
+            v = (v << 8) | u32::from(bytes.next().unwrap_or(0));
+        }
+        v
+    };
+    crate::simd::pix::check_random(&mut next);
+}
+
 /// Kernel family `mc`: one block of the encoder's motion compensation (size, position inside,
 /// across or past the edges of the plane, phases, filters, bit depth, rounding, samples within
 /// the bit depth) built from the bytes, every tier against scalar. Bytes past the end read as

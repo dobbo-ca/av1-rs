@@ -18,6 +18,7 @@ its temporal units. Seeds: the parity corpus (`run.sh seeds`).
 | `simd_itx` | `av1::fuzzing::itx`: one inverse transform + add block (size, type, bit depth, coded region, coefficients, samples) on every tier against scalar |
 | `simd_ftx` | `av1::fuzzing::ftx`: one forward transform block (size, type, bit depth, residual of any value) on every tier against scalar |
 | `simd_satd` | `av1::fuzzing::satd`: one residual block (size, bit depth, samples within the bit depth, sometimes a slice one sample short) on every tier against scalar |
+| `simd_pix` | `av1::fuzzing::pix`: two rows of samples (8, 10, 12 or 16 bit, lengths up to and past 4096, sometimes unequal) for SAD, SSE and the residual subtraction on every tier against scalar |
 | `simd_mc` | `av1::fuzzing::mc`: one block of the encoder's motion compensation (size, position inside, across or past the plane's edges, phases, filters, 8 or 10 bit, rounding) on every tier against scalar |
 | `simd_quant` | `av1::fuzzing::quant`: one quantize block and one dequantization region (transform size, quantizers, coefficients of any magnitude and sign, sometimes a slice one sample short) on every tier against scalar |
 | `simd_threads` | `av1::fuzzing::threads`: the threaded frame wrapup on a frame built from the input (format, bit depth, superres, filter parameters, mode info, samples) with 1, 2 and 3 threads; the outputs must be equal |

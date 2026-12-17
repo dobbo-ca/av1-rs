@@ -927,6 +927,24 @@ Unit tests: `rdo::tests::satd_cost_with_hoisted_mult_is_the_inline_formula`,
 `inter::tests::mv_cost_table_matches_write_mv_over_a_range` and
 `simd::mc::tests::edge_patch_clamps_at_last_x_and_y` (with `blocks_at_the_edges`).
 
+### Exact speed fixes, part 2
+
+Again no change to any output byte or sample; no measurements yet.
+
+- `simd::pix` (AVX2, also on the AVX-512 tier, and NEON) holds the row kernels of the integer
+  SAD of the motion search (`motion::sad`), of `TileEncoder::sse` and of the source minus
+  prediction rows of `TileEncoder::load_residual`, exact for every `u16` sample. They were
+  scalar: `motion::sad` was 6.22% (x86_64) and 5.53% (aarch64) of the `video` profile,
+  `sse` 2.98% and 1.39%, `load_residual` 1.91% and 0.92%.
+- `MvCost::new` is no longer built per superblock in the replay pass, which searches nothing.
+- Not done: the residual loop of `motion::pred_satd` stays a separate loop before the SATD
+  kernels. Both kernels read an `i32` residual and narrow it, so fusing the clamped source
+  minus prediction into them means a second input with its own stride and the clamps in each
+  of the 4x4 and 8x8 loads on both architectures, for at most 3%.
+
+Unit tests: `simd::pix::tests::random_rows_match_scalar` and `long_and_unequal_rows`, and
+`enc::tile::tests::sub_rows_matches_naive` on every tier.
+
 ## Earlier runs
 
 2026-11-23, main 49f2864 (old bench, 24 streams, 100 frames, `.yuv` written by av1-rs only):
