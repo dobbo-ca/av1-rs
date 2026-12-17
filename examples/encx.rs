@@ -285,8 +285,9 @@ fn main() {
 /// suffix `_filters`), 6 frames of the fractional shift under noise new in each frame at 128x96
 /// 4:2:0 8-bit `Default`, 10-bit `Slow`, and at 256x192 8-bit `Default` in two tile columns
 /// (a searched multi-tile stream); for the CDF inheritance of docs/inter-encoder.md step 10
-/// (a1), with `Prune::CDFS` set explicitly (suffix `_cdfs`; it is in the default now), 8 frames of the fractional
-/// shift at 128x96 4:2:0 8-bit `Default`, 6 of it at 128x96 monochrome 10-bit `Slow` and 6 of
+/// (a1), with `Prune::CDFS` set explicitly (suffix `_cdfs`; it is in the default now), 8 frames
+/// of the fractional shift at 128x96 4:2:0 8-bit `Default`, 6 of it at 128x96 monochrome 10-bit
+/// `Slow` and 6 of
 /// regions that want different CDEF strengths (the `quads` image of `tests/encode.rs`, moving)
 /// in 2x2 tiles at 256x192 4:2:0 8-bit `Default`, quality 40. Each is `v-<name>.obu`, its
 /// temporal units one after another, and `v-<name>.recon.yuv`, the reconstruction of every

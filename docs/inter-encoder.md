@@ -1890,10 +1890,10 @@ their counts and bytes need; `video_same_bytes_every_cpu` uses `Prune::OFF` and 
   so the count A/B runs.
 - Tests: `inter_headers_parse` (`is_filter_switchable` 0 and 1),
   `inter_mode_info_round_trips_through_the_decoder` (a `SWITCHABLE` frame, each filter where
-  coded, the refusals), `video_switchable_filters` (409 codes no symbol; 2457, then the default,
-  codes `EIGHTTAP_SMOOTH`; `Slow`; two tile columns the same at 1 and 2
+  coded, the refusals), `video_switchable_filters` (921, the default without the bit, codes no
+  symbol; 2969, the default, codes `EIGHTTAP_SMOOTH`; `Slow`; two tile columns the same at 1 and 2
   threads), `prune_spec_parses` (2048 and 2457, now the default without `CDFS`; 409 is the default
-  without the bit; 2969 is `Prune::ALL`; refuses 4096), `video_prune_exact_rules` (`REUSE` stays
+  without the bit and `CDFS`; 2969 is `Prune::ALL`; refuses 4096), `video_prune_exact_rules` (`REUSE` stays
   exact with the bit, which is in `Prune::ALL`). `video_newrefs_rule` and `video_comprefs_rule` take
   the bit off (`refs_off`), as their counts were measured without it.
   `DebugHooks::filter_counts` counts the written blocks per filter; `examples/encx.rs` adds
