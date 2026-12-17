@@ -601,9 +601,9 @@ from another candidate's shared trial, the blocks searched, and how many blocks 
 search of the blocks of side 64, 32, 16, 8 and 4 with the searches inside them, then the coding
 of the blocks of the partitions other than split (square and rectangular) by the side of their
 parent square, without the smaller searches. The clock is read only when the counter is set, which
-encbench does only with `ENCBENCH_PTIME` set (the line is printed then), so
-the variant times carry no clock cost otherwise. No one-tile encode in this mode. The key frame is the same in every variant, so the
-spread of its time is the noise of the run. The standard list is
+encbench does only with `ENCBENCH_PTIME` set (the line is printed then), so the variant times
+carry no clock cost otherwise. No one-tile encode in this mode. The key frame is the same in
+every variant, so the spread of its time is the noise of the run. The standard list is
 `409,408,401,393,281,153,0,scalar:409` (all on, each rule off in turn, all off, all on with the
 scalar tier; all without the filters, the cdfs and mfmv, which `7065` adds). Before step 6b the five specs `25,24,17,9,0` took at most about 80 minutes at 1 thread
 on the Xeon 6975P-C and 110 on the Neoverse-N2; the sixth adds about a fifth, still inside the
