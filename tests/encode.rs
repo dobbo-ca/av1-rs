@@ -1435,7 +1435,7 @@ mod video {
     /// `Slow`, `Quick` and `Fast` each content in one format (each speed sees all four); K P K P
     /// of the moving block at every speed; 65x33 (odd; the edge splits stop at 8x8, so 4x4
     /// blocks and the sub-8x8 chroma rule only where the `Slow` search picks them) of the
-    /// fractional shift and the pan at `Slow`.
+    /// fractional shift and the pan at `Slow`; K P P of `frac_noise` at 64x48 at `Slow`.
     #[test]
     fn video_moving_round_trip() {
         let speeds = [Speed::Default, Speed::Slow, Speed::Quick, Speed::Fast];
@@ -1460,6 +1460,15 @@ mod video {
             let units = moving((65, 33, 8, Layout::Yuv420), (Speed::Slow, 0), f, 3);
             check(&units, &[true, false, false], &what);
         }
+        // Noise at `Slow`: split inter transforms and the whole inter sets, the chroma taking
+        // the luma types (FLIPADST to 16x16, IDTX to 32x32).
+        let fmt = (64, 48, 8, Layout::Yuv420);
+        let units = moving(fmt, (Speed::Slow, 0), frac_noise, 3);
+        check(
+            &units,
+            &[true, false, false],
+            "frac_noise 64x48 Yuv420 8-bit Slow",
+        );
     }
 
     /// On content shifted by whole samples, an inter frame costs less than 4/5 of the key frame.

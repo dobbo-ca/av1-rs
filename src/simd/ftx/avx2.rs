@@ -418,12 +418,14 @@ fn fwd_1d<const N: usize>(t: &mut [V; N], kind: Kind, n: u32) {
         (Kind::Adst, 2) => fwd_adst4(t),
         (Kind::Adst, 3) => fwd_adst8(t),
         (Kind::Adst, 4) => fwd_adst16(t),
-        (Kind::Identity, 2..=4) => {
+        (Kind::Identity, 2..=5) => {
             for v in t.iter_mut().take(1 << n) {
                 *v = match n {
                     2 => lin([*v], [5793]),
                     3 => vadd(*v, *v),
-                    _ => lin([*v], [11586]),
+                    4 => lin([*v], [11586]),
+                    // A logical shift: the scalar `wrapping_mul( 4 )` on every lane.
+                    _ => vsll(*v, 2),
                 };
             }
         }

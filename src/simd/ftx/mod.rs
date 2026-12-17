@@ -1,5 +1,6 @@
-//! Kernel family `ftx`: the 2D forward transforms of the encoder (DCT 4..64, ADST and identity
-//! 4..16, `enc::fdct`). The scalar oracle is `enc::fdct::forward`, which `aarch64` also runs.
+//! Kernel family `ftx`: the 2D forward transforms of the encoder (DCT 4..64, ADST 4..16,
+//! identity 4..32, `enc::fdct`; FLIPADST as the ADST of the residual mirrored by `forward`).
+//! The scalar oracle is `enc::fdct::forward`, which `aarch64` also runs.
 //!
 //! The AVX2 kernel runs 8 1D transforms at once, one per `i32` lane: the column pass takes 8
 //! columns of the residual, the row pass 8 coded rows of `mid` (column-major, so one load), and
@@ -33,6 +34,7 @@ use crate::enc::fdct;
 use crate::simd::Simd;
 #[cfg(target_arch = "x86_64")]
 use crate::simd::Tier;
+use crate::transform::Plan;
 
 #[cfg(target_arch = "x86_64")]
 mod avx2;
@@ -40,9 +42,10 @@ mod avx2;
 mod avx512;
 
 /// `fdct::forward` on the tier `simd`, after `fdct::plan`: returns false and leaves `out`
-/// untouched for an invalid size, type or bit depth, a flipped type, an ADST or identity longer
-/// than 16 or slices too short; otherwise writes every value of `out[ ..tw * th ]` and returns true.
-#[allow(unsafe_code)]
+/// untouched for an invalid size, type or bit depth, a flipped type with a side above 16, an
+/// ADST longer than 16, an identity longer than 32 or slices too short; otherwise writes every
+/// value of `out[ ..tw * th ]` and returns true. A FLIPADST type runs the ADST kernels on the
+/// mirrored residual, so every tier needs no flip of its own.
 pub(crate) fn forward(
     simd: Simd,
     tx_type: usize,
@@ -55,22 +58,43 @@ pub(crate) fn forward(
     let Some(p) = fdct::plan(tx_type, tx_sz, bit_depth, src.len(), out.len()) else {
         return false;
     };
+    if !(p.flip_ud || p.flip_lr) {
+        run(simd, &p, src, out, mid);
+        return true;
+    }
+    // FLIPADST is the ADST of the mirrored residual (the inverse mirrors its output); `plan`
+    // keeps flipped types to 16x16, so 256 values hold it.
+    let (w, h) = (p.w(), p.h());
+    let mut buf = [0i32; 256];
+    for (i, v) in buf.iter_mut().take(w * h).enumerate() {
+        let (y, x) = (i / w, i % w);
+        let y = if p.flip_ud { h - 1 - y } else { y };
+        let x = if p.flip_lr { w - 1 - x } else { x };
+        *v = src.get(y * w + x).copied().unwrap_or(0);
+    }
+    run(simd, &p, buf.get(..w * h).unwrap_or_default(), out, mid);
+    true
+}
+
+/// The kernel of the tier `simd` for the plan `p` of `fdct::plan` (which checked the slice
+/// lengths).
+#[allow(unsafe_code)]
+fn run(simd: Simd, p: &Plan, src: &[i32], out: &mut [i32], mid: &mut [i32; fdct::MID_LEN]) {
     #[cfg(target_arch = "x86_64")]
     if matches!(simd.tier(), Tier::Avx2 | Tier::Avx512) {
         if simd.tier() == Tier::Avx512 && p.w() >= 16 && p.h() >= 16 {
             // SAFETY: `simd` is a detected tier (only `simd::available`/`best` make one), and
             // the Avx512 tier guarantees AVX-512F (the kernel's feature).
-            unsafe { avx512::forward(&p, src, out, mid) }
+            unsafe { avx512::forward(p, src, out, mid) }
         } else {
             // SAFETY: as above; AVX-512 implies AVX2 (the kernel's feature).
-            unsafe { avx2::forward(&p, src, out, mid) }
+            unsafe { avx2::forward(p, src, out, mid) }
         }
-        return true;
+        return;
     }
     #[cfg(not(target_arch = "x86_64"))]
     let _ = simd;
-    fdct::forward(&p, src, out, mid);
-    true
+    fdct::forward(p, src, out, mid);
 }
 
 /// Checks every available tier against the scalar oracle on one block (tests and the fuzz

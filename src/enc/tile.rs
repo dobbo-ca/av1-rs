@@ -37,7 +37,7 @@ use super::mode::{self, PlaneMode};
 use super::partition::{self, BlockDec, MAX_STEPS, Step};
 use super::rdo::{lambda, rd_cost, satd_cost};
 use super::symbol::SymbolEncoder;
-use super::txfm::{self, MAX_TX_BLOCKS};
+use super::txfm::{self, DCT_TX, InterTx, MAX_TX_BLOCKS};
 use super::{Image, Speed};
 use crate::cdf::CdfContext;
 use crate::coef::{QUANT_LEN, recon_params, set_ctx};
@@ -57,8 +57,8 @@ use crate::seq::SequenceHeader;
 use crate::simd::Simd;
 use crate::simd::quant::quantize;
 use crate::tables::{
-    MAX_TX_DEPTH, MAX_TX_SIZE_RECT, NUM_4X4_BLOCKS_HIGH, NUM_4X4_BLOCKS_WIDE, SUBSAMPLED_SIZE,
-    TX_HEIGHT, TX_HEIGHT_LOG2, TX_WIDTH, TX_WIDTH_LOG2,
+    MAX_TX_DEPTH, MAX_TX_SIZE_RECT, NUM_4X4_BLOCKS_HIGH, NUM_4X4_BLOCKS_WIDE, SPLIT_TX_SIZE,
+    SUBSAMPLED_SIZE, TX_HEIGHT, TX_HEIGHT_LOG2, TX_WIDTH, TX_WIDTH_LOG2,
 };
 use crate::tile::fill_rows;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -77,11 +77,13 @@ const MAX_SB4: usize = 32;
 /// blocks.
 const SB_SYMBOLS: usize = 85 + 256 * 9;
 
-/// [`SB_SYMBOLS`] of an inter frame: at most 70 symbols per block, those of a compound
+/// [`SB_SYMBOLS`] of an inter frame: at most 70 symbols per 4x4 unit, those of a compound
 /// `NEW_NEWMV` block (`skip_mode`, `skip`, `is_inter`, `comp_mode`, `comp_ref_type`, 3
 /// `uni_comp_ref` bits, `compound_mode`, 2 `drl_mode`, and per list `mv_joint` and per
-/// component `mv_sign`, `mv_class`, 10 `mv_bit`, `mv_fr` and `mv_hp`, and `txfm_split`); a
+/// component `mv_sign`, `mv_class`, 10 `mv_bit`, `mv_fr` and `mv_hp`, and one `txfm_split`); a
 /// single reference block codes fewer, an intra block `skip_mode`, `is_inter` and the 9 above.
+/// A block with more `txfm_split` (3 for a 2:1 block split in two, 5 for a square split in four)
+/// is at least 4x16 or 16x16, so 4 or 16 units' worth.
 const SB_SYMBOLS_INTER: usize = 85 + 256 * 70;
 
 /// The buffers of [`TileEncoder::code_residual`], kept across its calls: each call writes the
@@ -531,12 +533,18 @@ impl<'a> TileEncoder<'a> {
         // `Prune::REUSE` (its slot).
         let searched = match dec {
             Some(d) => match d.inter {
-                Some(i) => return Ok((self.code_inter(i, write, None)?, d)),
+                Some(i) => {
+                    let cost = self.code_inter(i, (d.tx_depth, d.tx_types), write, None)?;
+                    return Ok((cost, d));
+                }
                 None => None,
             },
             None if self.inter_skip => {
                 let i = self.global_skip()?;
-                return Ok((self.code_inter(i, write, None)?, inter_block(i)));
+                return Ok((
+                    self.code_inter(i, DCT_TX, write, None)?,
+                    inter_block(i, DCT_TX),
+                ));
             }
             None => inter::search_inter(self)?,
         };
@@ -545,7 +553,10 @@ impl<'a> TileEncoder<'a> {
             && b.dec.ends_search()
         {
             let i = b.dec;
-            return Ok((self.code_inter(i, write, b.slot)?, inter_block(i)));
+            return Ok((
+                self.code_inter(i, b.tx, write, b.slot)?,
+                inter_block(i, b.tx),
+            ));
         }
         let mut saved = [[[0u8; 16]; 4]; 3];
         self.block_coef_ctx(&mut saved, false);
@@ -557,7 +568,10 @@ impl<'a> TileEncoder<'a> {
             Some(b) if b.cost < cost => {
                 self.block_coef_ctx(&mut saved, true);
                 let i = b.dec;
-                Ok((self.code_inter(i, write, b.slot)?, inter_block(i)))
+                Ok((
+                    self.code_inter(i, b.tx, write, b.slot)?,
+                    inter_block(i, b.tx),
+                ))
             }
             _ => Ok((cost, d)),
         }
@@ -603,7 +617,7 @@ impl<'a> TileEncoder<'a> {
             None => {
                 self.tx_size = MAX_TX_SIZE_RECT[sub_size];
                 self.tx_types = [DCT_DCT as u8; MAX_TX_BLOCKS];
-                let pruned = inter.map(|b| (u64::MAX, inter_block(b.dec)));
+                let pruned = inter.map(|b| (u64::MAX, inter_block(b.dec, b.tx)));
                 let stop = inter
                     .filter(|b| self.rule(Prune::INTRA) && b.score < u64::MAX)
                     .map(|b| self.intra_stop(b.score));
@@ -839,21 +853,29 @@ impl<'a> TileEncoder<'a> {
     /// the first non-skip block of the superblock ([`TileEncoder::write_cdef`]), `is_inter` 1
     /// (5.11.20), then [`write_inter_block_mode_info`]. Nothing else of the mode info is coded:
     /// no interintra, motion mode or compound type (all off), no interpolation filter (not
-    /// `SWITCHABLE`). Then `read_block_tx_size( )` (5.11.16): the largest transform,
-    /// `txfm_split` 0 where it is read; the prediction (5.11.33,
-    /// [`TileEncoder::predict_inter_block`]); and the residual with `DCT_DCT`, none for `skip`.
-    /// The frame state takes what the decoder stores for the block. With `write` the symbols
-    /// are written and the RD cost is added to `rd_cost`. Returns the RD cost. With `reuse`
-    /// (`Prune::REUSE`, exact) the prediction is the one a trial of the inter search kept in
-    /// that slot ([`TileEncoder::pred_slot`]): it depends only on the block's references and
-    /// vectors, which do not change in a frame.
+    /// `SWITCHABLE`). Then `read_block_tx_size( )` (5.11.16): where `read_var_tx_size( )` reads
+    /// `txfm_split` (a non-skip block, [`codes_txfm_split`]), every node above the depth `tx.0`
+    /// split ([`TileEncoder::var_tx`]), else the largest transform; the prediction (5.11.33,
+    /// [`TileEncoder::predict_inter_block`]); and the residual with the luma types `tx.1` in
+    /// the order of `transform_tree( )`, none for `skip`. The frame state takes what the
+    /// decoder stores for the block. With `write` the symbols are written and the RD cost is
+    /// added to `rd_cost`. Returns the RD cost. With `reuse` (`Prune::REUSE`, exact) the
+    /// prediction is the one a trial of the inter search kept in that slot
+    /// ([`TileEncoder::pred_slot`]): it depends only on the block's references and vectors,
+    /// which do not change in a frame.
     ///
     /// # Errors
     /// `Invalid` for a decision the syntax cannot code (skip mode where the block codes no
     /// `skip_mode`, or other than `NEAREST_NEARESTMV` on `SkipModeFrame` with the stack's
     /// vectors and `skip`), a reference without the plane or a missing scratch; `AllocLimit` /
     /// `OutOfMemory` from the output buffer.
-    fn code_inter(&mut self, d: InterDec, write: bool, reuse: Option<usize>) -> Result<u64, Error> {
+    fn code_inter(
+        &mut self,
+        d: InterDec,
+        tx: InterTx,
+        write: bool,
+        reuse: Option<usize>,
+    ) -> Result<u64, Error> {
         let (r, c, size) = (self.mi_row, self.mi_col, self.mi_size);
         let (avail_u, avail_l) = (self.avail_u, self.avail_l);
         let n = ctx::RefNeighbours::new(self.fs, r, c, avail_u, avail_l);
@@ -895,15 +917,19 @@ impl<'a> TileEncoder<'a> {
             rate += write_inter_block_mode_info(enc, write, cdf, self.fh, b, &d)?;
         }
 
-        // read_block_tx_size( ): the largest transform (no block is lossless, `base_q_idx` is
-        // never 0), which read_var_tx_size( ) reads as `txfm_split` 0 where it reads one.
-        self.tx_size = MAX_TX_SIZE_RECT[size];
-        self.tx_types = [DCT_DCT as u8; MAX_TX_BLOCKS];
-        if !d.skip && codes_txfm_split(self.fh, size) {
-            let ctx = txfm_split_ctx(self.fs, (r, c, size), avail_u, avail_l);
-            if let Some(row) = self.cdf.txfm_split_cdf.get_mut(ctx) {
-                rate += put(&mut self.enc, write, 0, row);
-            }
+        // read_block_tx_size( ) (no block is lossless, `base_q_idx` is never 0): where
+        // read_var_tx_size( ) reads `txfm_split`, the leaves of the depth `tx.0` (uniform over
+        // the block); else the largest transform.
+        let coded = !d.skip && codes_txfm_split(self.fh, size);
+        let depth = if coded {
+            tx.0.min(MAX_TX_DEPTH[size]).min(MAX_VARTX_DEPTH)
+        } else {
+            0
+        };
+        self.tx_size = txfm::tx_size_at(size, depth);
+        self.tx_types = tx.1;
+        if coded {
+            rate = rate.saturating_add(self.var_tx(depth, write));
         }
 
         // What the decoder stores for the block before compute_prediction( ), which reads it.
@@ -930,8 +956,9 @@ impl<'a> TileEncoder<'a> {
         }
 
         // What the decoder stores for the block after residual( ). `SegmentIds`,
-        // `PaletteSizes` and `DeltaLFs` stay 0, as the frame state starts, and `TxTypes`
-        // `DCT_DCT` (0), the only type coded.
+        // `PaletteSizes` and `DeltaLFs` stay 0, as the frame state starts; `TxTypes` was stored
+        // by each luma transform block (`code_residual`). `TxSizes` and `InterTxSizes` take the
+        // leaf size (uniform, so the last leaf's), or for `skip` the largest transform.
         let (mi_rows, mi_cols) = (self.fs.mi_rows, self.fs.mi_cols);
         let rows = NUM_4X4_BLOCKS_HIGH[size].min(mi_rows.saturating_sub(r));
         let cols = NUM_4X4_BLOCKS_WIDE[size].min(mi_cols.saturating_sub(c));
@@ -948,6 +975,70 @@ impl<'a> TileEncoder<'a> {
             self.rd_cost = self.rd_cost.saturating_add(cost);
         }
         Ok(cost)
+    }
+
+    /// `read_var_tx_size( )` (spec 5.11.17) of the current block written with every node above
+    /// the depth `depth` split (at most `MAX_TX_DEPTH[ MiSize ]` and `MAX_VARTX_DEPTH`): first
+    /// `InterTxSizes` over the block (clipped to the frame) takes the leaf size, which is what
+    /// the decoder has stored at every position a later node's context reads (the units above
+    /// and left of a node inside the block are in nodes coded before it), then each
+    /// `txfm_split` is costed and, with `write`, coded. Returns the rate.
+    pub(crate) fn var_tx(&mut self, depth: usize, write: bool) -> u32 {
+        let (r, c, size) = (self.mi_row, self.mi_col, self.mi_size);
+        let mi_cols = self.fs.mi_cols;
+        let rows = NUM_4X4_BLOCKS_HIGH[size].min(self.fs.mi_rows.saturating_sub(r));
+        let cols = NUM_4X4_BLOCKS_WIDE[size].min(mi_cols.saturating_sub(c));
+        let leaf = txfm::tx_size_at(size, depth) as u8;
+        fill_rows(&mut self.fs.inter_tx_sizes, mi_cols, r, c, rows, cols, leaf);
+        self.var_tx_node((r, c, MAX_TX_SIZE_RECT[size]), 0, depth, write)
+    }
+
+    /// The node (`row`, `col`, `tx_sz`) at `depth` of [`TileEncoder::var_tx`], split when
+    /// `depth < split_to`: its `txfm_split` where the decoder reads one (a node inside the
+    /// frame, above `TX_4X4` and `MAX_VARTX_DEPTH`), then its children in raster order.
+    fn var_tx_node(
+        &mut self,
+        (row, col, tx_sz): (usize, usize, usize),
+        depth: usize,
+        split_to: usize,
+        write: bool,
+    ) -> u32 {
+        if row >= self.fs.mi_rows
+            || col >= self.fs.mi_cols
+            || tx_sz == TX_4X4
+            || depth == MAX_VARTX_DEPTH
+        {
+            return 0;
+        }
+        let split = depth < split_to;
+        let blk = (self.mi_row, self.mi_col, self.mi_size);
+        let (au, al) = (self.avail_u, self.avail_l);
+        let k = txfm_split_ctx(self.fs, blk, (row, col, tx_sz), au, al);
+        let mut rate = 0u32;
+        if let Some(cdf) = self.cdf.txfm_split_cdf.get_mut(k) {
+            rate = put(&mut self.enc, write, usize::from(split), cdf);
+        }
+        if split {
+            let sub = SPLIT_TX_SIZE[tx_sz];
+            let (sw, sh) = (TX_WIDTH[sub] >> 2, TX_HEIGHT[sub] >> 2);
+            for i in (0..TX_HEIGHT[tx_sz] >> 2).step_by(sh.max(1)) {
+                for j in (0..TX_WIDTH[tx_sz] >> 2).step_by(sw.max(1)) {
+                    let n = self.var_tx_node((row + i, col + j, sub), depth + 1, split_to, write);
+                    rate = rate.saturating_add(n);
+                }
+            }
+        }
+        rate
+    }
+
+    /// `TxTypes[ y4 + j ][ x4 + i ] = t` over the luma transform block of size `tx_sz` at
+    /// (`x4`, `y4`), as the decoder stores it for an inter block (`crate::coef`); positions
+    /// outside the frame are not stored.
+    pub(crate) fn set_tx_types(&mut self, x4: usize, y4: usize, tx_sz: usize, t: u8) {
+        let mi_cols = self.fs.mi_cols;
+        let rows = (TX_HEIGHT[tx_sz] >> 2).min(self.fs.mi_rows.saturating_sub(y4));
+        let cols = (TX_WIDTH[tx_sz] >> 2).min(mi_cols.saturating_sub(x4));
+        fill_rows(&mut self.fs.tx_types, mi_cols, y4, x4, rows, cols, t);
     }
 
     /// The `ctx` of `skip_mode` (spec 8.3.2) of the current block where `read_skip_mode( )`
@@ -1214,14 +1305,26 @@ impl<'a> TileEncoder<'a> {
             }
         }
         let (mut sse, mut rate) = (0u64, 0u32);
-        let mut k = 0;
-        for y in (0..num4x4_h).step_by(step_y) {
-            for x in (0..num4x4_w).step_by(step_x) {
+        if plane == 0 && self.is_inter {
+            // The luma of an inter block goes in the order of `transform_tree( )` (5.11.36).
+            let mut order = [(0, 0); MAX_TX_BLOCKS];
+            let n = txfm::tree_order((num4x4_w, num4x4_h), (step_x, step_y), &mut order);
+            for (k, &(x, y)) in order.iter().take(n).enumerate() {
                 let (s, bits) =
                     self.transform_block(plane, base_x, base_y, tx_sz, (x, y, k), m, write)?;
                 sse = sse.saturating_add(s);
                 rate = rate.saturating_add(bits);
-                k += 1;
+            }
+        } else {
+            let mut k = 0;
+            for y in (0..num4x4_h).step_by(step_y) {
+                for x in (0..num4x4_w).step_by(step_x) {
+                    let (s, bits) =
+                        self.transform_block(plane, base_x, base_y, tx_sz, (x, y, k), m, write)?;
+                    sse = sse.saturating_add(s);
+                    rate = rate.saturating_add(bits);
+                    k += 1;
+                }
             }
         }
         if trial {
@@ -1869,6 +1972,12 @@ impl<'a> TileEncoder<'a> {
                 simd,
             );
         }
+        // `TxTypes` of an inter block's luma, as the decoder stores it from what is coded:
+        // `DCT_DCT` for `all_zero`, else the type.
+        if plane == 0 && self.is_inter {
+            let t = if eob == 0 { DCT_DCT } else { tx_type };
+            self.set_tx_types(x4, y4, tx_sz, t as u8);
+        }
         Ok((self.sse(plane, start_x, start_y, w, h), rate))
     }
 
@@ -1918,13 +2027,15 @@ impl<'a> TileEncoder<'a> {
     }
 }
 
-/// The decisions of a block coded as the inter decision `d` (the intra fields are not read).
-fn inter_block(d: InterDec) -> BlockDec {
+/// The decisions of a block coded as the inter decision `d` with the transforms `tx`: its
+/// `txfm_split` depth and luma types go in `tx_depth` and `tx_types` (the intra fields are not
+/// read).
+fn inter_block(d: InterDec, (tx_depth, tx_types): InterTx) -> BlockDec {
     BlockDec {
         y: mode::DC,
         uv: [mode::DC; 2],
-        tx_depth: 0,
-        tx_types: [DCT_DCT as u8; MAX_TX_BLOCKS],
+        tx_depth,
+        tx_types,
         inter: Some(d),
     }
 }

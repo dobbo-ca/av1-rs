@@ -158,7 +158,7 @@ Modules (`src/enc/`):
 | `headers.rs` | sequence header, frame header (KEY_FRAME, reduced still header), level table (Annex A.3) and level selection |
 | `symbol.rs` | range encoder (spec 8.2 inverse, libaom `od_ec_enc` shape), CDF adaptation shared with `crate::symbol::adapt_cdf` |
 | `cost.rs` | symbol costs in 1/512 bit from the current CDFs |
-| `fdct.rs` | forward transforms for the intra sets: DCT 4..64, ADST 4..16, identity 4..16, in `i32` (the scalar tier and oracle of `simd::ftx`; the module doc has the shifts, range and error bound) |
+| `fdct.rs` | forward transforms for the intra and inter sets: DCT 4..64, ADST 4..16, identity 4..32, in `i32`, FLIPADST as the ADST of the residual that `simd::ftx::forward` mirrors (the scalar tier and oracle of `simd::ftx`; the module doc has the shifts, range and error bound) |
 | `quantize.rs` | dead-zone quantization, and the transform-domain distortion RDOQ uses (RDOQ itself is in `coefw.rs`) |
 | `rdo.rs` | lambda from qindex, RD cost `D + lambda * R` in integers |
 | `partition.rs`, `mode.rs`, `txfm.rs` | the searches |

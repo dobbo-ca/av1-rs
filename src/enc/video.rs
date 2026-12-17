@@ -148,6 +148,14 @@ pub struct VideoEncoder {
     /// The 4x4 units of the last frame coded as skip mode.
     #[cfg(test)]
     skip_mode_units: usize,
+    /// The 4x4 units of the last frame coded inter, not `skip`, with a transform below the
+    /// block's largest (`txfm_split`).
+    #[cfg(test)]
+    split_units: usize,
+    /// The 4x4 units of the last frame coded inter, not `skip`, with a luma type other than
+    /// `DCT_DCT`.
+    #[cfg(test)]
+    typed_units: usize,
 }
 
 impl VideoEncoder {
@@ -240,6 +248,10 @@ impl VideoEncoder {
             comp_units: 0,
             #[cfg(test)]
             skip_mode_units: 0,
+            #[cfg(test)]
+            split_units: 0,
+            #[cfg(test)]
+            typed_units: 0,
         })
     }
 
@@ -402,6 +414,20 @@ impl VideoEncoder {
             let units = fs.ref_frames1.iter().zip(&fs.is_inters);
             self.comp_units = units.filter(|&(&r, &inter)| inter && r > 0).count();
             self.skip_mode_units = fs.skip_modes.iter().filter(|&&s| s).count();
+            let coded = |i: usize| {
+                let flag = |v: &[bool]| v.get(i).copied().unwrap_or(false);
+                flag(&fs.is_inters) && !flag(&fs.skips)
+            };
+            let max_tx = |i: usize| {
+                let size = usize::from(*fs.mi_sizes.get(i)?);
+                crate::tables::MAX_TX_SIZE_RECT.get(size).copied()
+            };
+            let tx = |i: usize| fs.inter_tx_sizes.get(i).map(|&t| usize::from(t));
+            let split = |i: usize| coded(i) && tx(i) != max_tx(i);
+            let typed = |i: usize| coded(i) && fs.tx_types.get(i).is_some_and(|&t| t != 0);
+            let units = 0..fs.is_inters.len();
+            self.split_units = units.clone().filter(|&i| split(i)).count();
+            self.typed_units = units.filter(|&i| typed(i)).count();
         }
         // The frame's ledger lives on in the planes; what it pooled goes now.
         let ledger = Arc::clone(&fs.ledger);
@@ -1044,7 +1070,7 @@ mod tests {
     }
 
     /// Codes the planes `pl` as frame `t` of `e` (`pts` `t * 20`) at the default hooks.
-    fn put_planes(e: &mut VideoEncoder, pl: &[Vec<u16>], t: u64) {
+    fn put_planes(e: &mut VideoEncoder, pl: &[Vec<u16>], t: u64) -> Unit {
         let f = e.format;
         let frame = VideoFrame {
             image: image(&f, pl),
@@ -1055,7 +1081,42 @@ mod tests {
         let hooks = DebugHooks::default();
         let cancel = AtomicBool::new(false);
         e.encode_with(&frame, &Limits::default(), &cancel, &hooks)
-            .unwrap();
+            .unwrap()
+            .0
+    }
+
+    /// The inter transform search (docs/inter-encoder.md step 9) on a still texture under
+    /// grain, at `Slow` and `Default`: frames 1 and 2 code non-skip inter blocks with split
+    /// transforms and with luma types other than `DCT_DCT`, and the decoder gives back each
+    /// frame's reconstruction.
+    #[test]
+    fn grain_uses_inter_transforms() {
+        let f = format(64, 64, 8, Layout::Yuv420);
+        let base = planes(&f, 0);
+        for speed in [Speed::Slow, Speed::Default] {
+            let o = VideoOptions {
+                speed,
+                ..options(0)
+            };
+            let mut e = VideoEncoder::new(&f, &o, &Limits::default()).unwrap();
+            let (mut units, mut recons) = (Vec::new(), Vec::new());
+            let (mut split, mut typed) = (0, 0);
+            for t in 0..3u64 {
+                units.push(put_planes(&mut e, &grain(&f, &base, t + 1), t));
+                recons.push(recon(&e));
+                if t > 0 {
+                    split += e.split_units;
+                    typed += e.typed_units;
+                }
+            }
+            assert!(split > 0 && typed > 0, "{speed:?} {split} {typed}");
+            let frames = decode_all(&units);
+            assert_eq!(frames.len(), 3, "{speed:?}");
+            for (t, (fr, r)) in frames.iter().zip(&recons).enumerate() {
+                let got: Vec<Vec<u16>> = fr.planes.iter().map(samples).collect();
+                assert_eq!(&got, r, "{speed:?} frame {t}");
+            }
+        }
     }
 
     /// A still texture under fresh grain each frame is coded in good part from the average of
