@@ -902,6 +902,27 @@ alternating; median over the 5 photographs, seconds per image:
 Per photograph the ratio is 0.98 to 1.05 at `Default` and 1.00 to 1.05 at `Fast`: a gain of
 about 1% to 2%, near the noise of one photograph.
 
+### Exact speed fixes, part 1
+
+Three changes that leave every output byte as it was (not yet timed in an A/B run; the shares
+are those of the `video` profile before them):
+
+- `rdo::satd_mult` is `isqrt( lambda * 256 )`, taken once per tile (`TileEncoder::satd_mult`,
+  `Search::satd_mult`) instead of in every `rdo::satd_cost` (about 4% of the time on x86_64,
+  about 1.5% on aarch64).
+- `MvCost` keeps the cost of each component magnitude below 64 samples without its sign, built
+  with the CDFs of the superblock, so `Search::rate` adds two table entries and two sign costs
+  (part of the 2.9% of `Search::rate`).
+- `simd::mc::prep` copies the window of a block that crosses the edge of the reference, with
+  the oracle's clamp, into a stack patch and runs the kernel on it, instead of the scalar
+  oracle (the edge part of the 4.45% x86_64 and 3.37% aarch64 of
+  `mc::block_inter_prediction`). The reference planes are not padded, so the ledger is
+  unchanged.
+
+Unit tests: `rdo::tests::satd_cost_with_hoisted_mult_is_the_inline_formula`,
+`inter::tests::mv_cost_table_matches_write_mv_over_a_range` and
+`simd::mc::tests::edge_patch_clamps_at_last_x_and_y` (with `blocks_at_the_edges`).
+
 ## Earlier runs
 
 2026-11-23, main 49f2864 (old bench, 24 streams, 100 frames, `.yuv` written by av1-rs only):

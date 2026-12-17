@@ -431,9 +431,15 @@ pub(crate) fn write_inter_block_mode_info(
 pub(crate) struct MvCost {
     joint: [u32; MV_JOINTS],
     comp: [CompCost; 2],
+    /// Per component, the cost of `|v|` = `z + 1` without the sign (`u32::MAX` for a `v`
+    /// finer than the precision), for `z` below [`MAG_TAB`].
+    mag: [[u32; MAG_TAB]; 2],
     force_integer_mv: bool,
     high_precision: bool,
 }
+
+/// The magnitudes (1/8 samples, less one) [`MvCost`] tabulates: 64 samples.
+const MAG_TAB: usize = 512;
 
 /// The costs of the symbols of one component in [`MvCost`].
 struct CompCost {
@@ -463,42 +469,62 @@ impl MvCost {
             fr: costs(&cdf.mv_fr_cdf[0][c]),
             hp: costs(&cdf.mv_hp_cdf[0][c]),
         };
-        MvCost {
+        let mut cost = MvCost {
             joint: costs(&cdf.mv_joint_cdf[0]),
             comp: [comp(0), comp(1)],
+            mag: [[u32::MAX; MAG_TAB]; 2],
             force_integer_mv: fh.force_integer_mv,
             high_precision: fh.allow_high_precision_mv,
+        };
+        cost.mag = std::array::from_fn(|c| {
+            std::array::from_fn(|z| cost.mag_rate(c, z as i32 + 1).unwrap_or(u32::MAX))
+        });
+        cost
+    }
+
+    /// The cost of the component `c` of magnitude `|v|` (not 0) without its sign; `None` for a
+    /// `v` [`write_mv`] refuses.
+    fn mag_rate(&self, c: usize, v: i32) -> Option<u32> {
+        let Ok(Some(m)) = mv_comp(self.force_integer_mv, self.high_precision, v) else {
+            return None;
+        };
+        let c = &self.comp[c];
+        let mut rate = c.class[m.class];
+        let (fr, hp) = if m.class == MV_CLASS_0 {
+            rate += c.class0_bit[m.int];
+            (c.class0_fr[m.int][m.fr], c.class0_hp[m.hp])
+        } else {
+            for (i, bit) in c.bits.iter().enumerate().take(m.class) {
+                rate += bit[(m.int >> i) & 1];
+            }
+            (c.fr[m.fr], c.hp[m.hp])
+        };
+        if !self.force_integer_mv {
+            rate += fr;
         }
+        if self.high_precision {
+            rate += hp;
+        }
+        Some(rate)
     }
 
     /// The cost of [`write_mv`] for `diff`; `u32::MAX` for a difference it refuses.
     pub(crate) fn cost(&self, diff: [i32; 2]) -> u32 {
-        let comp = |v| mv_comp(self.force_integer_mv, self.high_precision, v);
-        let (Ok(row), Ok(col)) = (comp(diff[0]), comp(diff[1])) else {
-            return u32::MAX;
-        };
-        let joint = (usize::from(row.is_some()) << 1) | usize::from(col.is_some());
+        let joint = (usize::from(diff[0] != 0) << 1) | usize::from(diff[1] != 0);
         let mut rate = self.joint[joint];
-        for (c, m) in self.comp.iter().zip([row, col]) {
-            let Some(m) = m else {
+        for (c, v) in diff.into_iter().enumerate() {
+            if v == 0 {
                 continue;
-            };
-            rate += c.sign[m.sign] + c.class[m.class];
-            let (fr, hp) = if m.class == MV_CLASS_0 {
-                rate += c.class0_bit[m.int];
-                (c.class0_fr[m.int][m.fr], c.class0_hp[m.hp])
-            } else {
-                for (i, bit) in c.bits.iter().enumerate().take(m.class) {
-                    rate += bit[(m.int >> i) & 1];
-                }
-                (c.fr[m.fr], c.hp[m.hp])
-            };
-            if !self.force_integer_mv {
-                rate += fr;
             }
-            if self.high_precision {
-                rate += hp;
+            let z = v.unsigned_abs() as usize - 1;
+            let mag = match self.mag[c].get(z) {
+                Some(&r) => r,
+                None => self.mag_rate(c, v.saturating_abs()).unwrap_or(u32::MAX),
+            };
+            if mag == u32::MAX {
+                return u32::MAX;
             }
+            rate += mag + self.comp[c].sign[usize::from(v < 0)];
         }
         rate
     }
@@ -642,7 +668,7 @@ fn with_search<T>(
         bit_depth: te.seq.bit_depth,
         cost: &te.mv_cost,
         pred,
-        lambda: te.lambda,
+        satd_mult: te.satd_mult,
         speed: te.speed,
         integer: te.fh.force_integer_mv,
         simd: te.simd,
@@ -1017,7 +1043,7 @@ pub(crate) fn search_inter(te: &mut TileEncoder<'_>) -> Result<Option<InterBest>
             .position(|c| Some(key(&c.0)) == want)
             .unwrap_or(i)
     });
-    let lambda = te.lambda;
+    let (lambda, mult) = (te.lambda, te.satd_mult);
 
     // (skip, residual) cost of each candidate, whether its skip is settled and its score
     // (`INTRA`), from one trial per references and vectors; `REUSE` keeps each trial's
@@ -1031,7 +1057,7 @@ pub(crate) fn search_inter(te: &mut TileEncoder<'_>) -> Result<Option<InterBest>
         if e.skip_mode {
             let settled = skip_settled(te, skip_sse, skip_rate, split_floor);
             let skip = rd_cost(skip_sse, rate, lambda);
-            return (skip, u64::MAX, settled, satd_cost(satd, rate, lambda));
+            return (skip, u64::MAX, settled, satd_cost(satd, rate, mult));
         }
         let base = inter_rate.saturating_add(rate);
         // A settled skip (`skip_settled`) beats the residual, which is not tried.
@@ -1043,7 +1069,7 @@ pub(crate) fn search_inter(te: &mut TileEncoder<'_>) -> Result<Option<InterBest>
             rd_cost(sse, res, lambda)
         });
         let skip = rd_cost(skip_sse, base.saturating_add(skip_rate[1]), lambda);
-        (skip, res, coded.is_none(), satd_cost(satd, base, lambda))
+        (skip, res, coded.is_none(), satd_cost(satd, base, mult))
     };
     let mut costs = [(u64::MAX, u64::MAX, false, u64::MAX); MAX_CANDS];
     // The luma SATD of each candidate's trial (`u64::MAX` without `INTRA`).
@@ -1240,7 +1266,7 @@ fn screen_filter(
             }
         };
         let rate = rates.get(usize::from(f)).copied().unwrap_or(u32::MAX);
-        let cost = satd_cost(s, rate, te.lambda);
+        let cost = satd_cost(s, rate, te.satd_mult);
         if cost < best.0 {
             best = (cost, f);
         }
@@ -1463,6 +1489,28 @@ mod tests {
             for diff in list {
                 let want = write_mv(&mut e, false, &mut cdf, &h, diff).unwrap_or(u32::MAX);
                 assert_eq!(cost.cost(diff), want, "{prec:?} {diff:?}");
+            }
+        }
+    }
+
+    /// The magnitude table of `MvCost` agrees with `write_mv` for every component from below the
+    /// table to past its end, both signs, in each joint, at each precision.
+    #[test]
+    fn mv_cost_table_matches_write_mv_over_a_range() {
+        let m = MAG_TAB as i32;
+        for prec in PRECISIONS {
+            let (h, _, _) = frame(prec);
+            let mut cdf = CdfContext::new_boxed().init_symbol_cdfs();
+            let mut e = SymbolEncoder::new(false);
+            for &(_, diff) in &cases(prec) {
+                write_mv(&mut e, true, &mut cdf, &h, diff).unwrap();
+            }
+            let cost = MvCost::new(&cdf, &h);
+            for v in -(m + 40)..=(m + 40) {
+                for diff in [[v, 0], [0, v], [v, 24 - v / 3]] {
+                    let want = write_mv(&mut e, false, &mut cdf, &h, diff).unwrap_or(u32::MAX);
+                    assert_eq!(cost.cost(diff), want, "{prec:?} {diff:?}");
+                }
             }
         }
     }

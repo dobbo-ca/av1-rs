@@ -95,16 +95,18 @@ fn hadamard<const N: usize>(t: &mut [[i32; N]; N]) {
     }
 }
 
+/// The rate multiplier of [`satd_cost`] for `lambda` from [`lambda`] (in SSE per bit times 256):
+/// `sqrt( lambda ) / 2` per bit, the usual SATD-domain multiplier, scaled by 2^18. Computed once
+/// per `lambda`.
+pub(crate) fn satd_mult(lambda: u64) -> u64 {
+    lambda.saturating_mul(256).isqrt()
+}
+
 /// The score that ranks the mode candidates before their RD trials: `satd` from [`satd`] plus
-/// `sqrt( lambda ) / 2` per bit of `rate` (1/512 bit; `lambda` from [`lambda`], in SSE per bit
-/// times 256), the usual SATD-domain multiplier, both scaled by 2^18. Saturates.
-pub(crate) fn satd_cost(satd: u64, rate: u32, lambda: u64) -> u64 {
-    satd.saturating_mul(1 << 15).saturating_add(
-        lambda
-            .saturating_mul(256)
-            .isqrt()
-            .saturating_mul(u64::from(rate)),
-    )
+/// `mult` from [`satd_mult`] per bit of `rate` (1/512 bit), both scaled by 2^18. Saturates.
+pub(crate) fn satd_cost(satd: u64, rate: u32, mult: u64) -> u64 {
+    satd.saturating_mul(1 << 15)
+        .saturating_add(mult.saturating_mul(u64::from(rate)))
 }
 
 #[cfg(test)]
@@ -133,7 +135,32 @@ mod tests {
         assert_eq!(satd(&[1; 64], 4, 16), 4 * 32);
         // At lambda 1024 (4 SSE per bit, sqrt 2), one bit weighs 1 orthonormal SATD unit:
         // 8 (8 times 1) against 512.
-        assert_eq!(satd_cost(8, 0, 1024), satd_cost(0, 512, 1024));
+        let m = satd_mult(1024);
+        assert_eq!(satd_cost(8, 0, m), satd_cost(0, 512, m));
+    }
+
+    /// The hoisted multiplier scores as the formula with `isqrt` inside, for the lambda of every
+    /// qindex and depth, and for the extremes.
+    #[test]
+    fn satd_cost_with_hoisted_mult_is_the_inline_formula() {
+        let old = |satd: u64, rate: u32, lambda: u64| {
+            satd.saturating_mul(1 << 15).saturating_add(
+                lambda
+                    .saturating_mul(256)
+                    .isqrt()
+                    .saturating_mul(u64::from(rate)),
+            )
+        };
+        let mut lambdas = vec![0, 1, 2, 1023, 1024, u64::MAX / 256, u64::MAX];
+        for bd in [8u8, 10, 12] {
+            lambdas.extend((0..=255u8).map(|q| lambda(q, bd)));
+        }
+        for l in lambdas {
+            let m = satd_mult(l);
+            for (s, r) in [(0, 0), (8, 512), (1 << 40, 70_000), (u64::MAX, u32::MAX)] {
+                assert_eq!(satd_cost(s, r, m), old(s, r, l), "{l} {s} {r}");
+            }
+        }
     }
 
     #[test]

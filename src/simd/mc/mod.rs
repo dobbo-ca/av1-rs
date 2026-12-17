@@ -7,9 +7,10 @@
 //! into a 16-bit intermediate, then the vertical pass. The filter row is an argument, so the
 //! 4-tap rows of a side of 4 run the same kernel. It takes steps of 1024 only (the encoder never
 //! scales a reference), `InterRound0` 3 (8 and 10 bit), widths 4 and 8 to 64 by 8, heights 4 to
-//! 64, and blocks whose 8-tap window is inside the plane, so the clamp of the reference position
-//! never acts. Anything else, and the scalar tier, run the oracle. The kernels work in strips of
-//! 8 columns (a 4-wide block computes 8 and keeps 4) and are exact:
+//! 64, on a window inside the plane, so the clamp of the reference position never acts. A block
+//! whose window is not inside is first copied with the clamp into a patch ([`prep_edge`]) that
+//! the kernel reads. Anything else, and the scalar tier, run the oracle. The kernels work in
+//! strips of 8 columns (a 4-wide block computes 8 and keeps 4) and are exact:
 //! - The samples are at most 10 bits (the caller's guarantee: a reference of a frame of 8 or 10
 //!   bits). The largest sum of positive taps of `Subpel_Filters` is 184 (`EIGHTTAP_SHARP`, phase
 //!   8) and of negative ones 56, so a horizontal sum is within `[ -57288, 188232 ]` and its
@@ -49,6 +50,29 @@ struct Block<'a> {
     round1: u32,
 }
 
+/// Whether a kernel takes the shape of the block of [`block`]: everything but where its window
+/// lies in the plane.
+fn shape_ok(
+    r: &RefPlane,
+    pos: Position,
+    (w, h): (usize, usize),
+    round: Rounding,
+    (pred, tmp): (usize, usize),
+) -> bool {
+    let unit = 1i64 << SCALE_SUBPEL_BITS;
+    let width = w == 4 || (w.is_multiple_of(8) && (8..=MAX_SIDE).contains(&w));
+    width
+        && (4..=MAX_SIDE).contains(&h)
+        && pos.step_x == unit
+        && pos.step_y == unit
+        && round.round0 == 3
+        && round.round1 <= 11
+        && pred >= w * h
+        && tmp >= (h + 7) * w
+        && r.last_x < r.stride
+        && r.last_y < r.px.len() / r.stride
+}
+
 /// The block of [`prep`] when a kernel takes it (see the module doc), with `pred` and `tmp`
 /// the lengths of the output and of the oracle's scratch: the oracle writes nothing when they
 /// are short, so neither does a kernel.
@@ -58,21 +82,9 @@ fn block<'a>(
     (w, h): (usize, usize),
     filter: [u8; 2],
     round: Rounding,
-    (pred, tmp): (usize, usize),
+    lens: (usize, usize),
 ) -> Option<Block<'a>> {
-    let unit = 1i64 << SCALE_SUBPEL_BITS;
-    let width = w == 4 || (w.is_multiple_of(8) && (8..=MAX_SIDE).contains(&w));
-    if !width
-        || !(4..=MAX_SIDE).contains(&h)
-        || pos.step_x != unit
-        || pos.step_y != unit
-        || round.round0 != 3
-        || round.round1 > 11
-        || pred < w * h
-        || tmp < (h + 7) * w
-        || r.last_x >= r.stride
-        || r.last_y >= r.px.len() / r.stride
-    {
+    if !shape_ok(r, pos, (w, h), round, lens) {
         return None;
     }
     let left = usize::try_from((pos.start_x >> SCALE_SUBPEL_BITS) - 3).ok()?;
@@ -105,7 +117,6 @@ fn block<'a>(
 
 /// `mc::block_inter_prediction::<true>` (same arguments and output) on the tier `simd`; the
 /// reference samples must be at most 10 bits (see the module doc).
-#[allow(unsafe_code)]
 pub(crate) fn prep(
     simd: Simd,
     r: &RefPlane,
@@ -116,11 +127,77 @@ pub(crate) fn prep(
     pred: &mut [i32],
     tmp: &mut [i32],
 ) {
+    let lens = (pred.len(), tmp.len());
     let b = if simd.tier() == Tier::Scalar {
         None
     } else {
-        block(r, pos, size, filter, round, (pred.len(), tmp.len()))
+        block(r, pos, size, filter, round, lens)
     };
+    if b.is_none() && simd.tier() != Tier::Scalar && shape_ok(r, pos, size, round, lens) {
+        return prep_edge(simd, r, pos, size, filter, round, pred, tmp);
+    }
+    run(simd, b, r, pos, size, filter, round, pred, tmp);
+}
+
+/// The side of the square patch of [`prep_edge`]: the 8-tap window of the largest block.
+const PATCH: usize = MAX_SIDE + 7;
+
+/// [`prep`] for a block of a shape the kernels take whose window is not inside the plane: the
+/// window is copied with the clamp of the oracle's reads (`[ 0, last_x ] x [ 0, last_y ]`) into
+/// a patch that holds it from its top-left, and the kernel predicts from the patch, so the
+/// result is the oracle's. The phases are those of `pos`.
+fn prep_edge(
+    simd: Simd,
+    r: &RefPlane,
+    pos: Position,
+    (w, h): (usize, usize),
+    filter: [u8; 2],
+    round: Rounding,
+    pred: &mut [i32],
+    tmp: &mut [i32],
+) {
+    let mut patch = [[0u16; PATCH]; PATCH];
+    let (x0, y0) = (
+        (pos.start_x >> SCALE_SUBPEL_BITS) - 3,
+        (pos.start_y >> SCALE_SUBPEL_BITS) - 3,
+    );
+    let (last_x, last_y) = (r.last_x as i64, r.last_y as i64);
+    for (i, out) in patch.iter_mut().take(h + 7).enumerate() {
+        let row = (y0 + i as i64).clamp(0, last_y) as usize * r.stride;
+        for (j, o) in out.iter_mut().take(w + 7).enumerate() {
+            let x = (x0 + j as i64).clamp(0, last_x) as usize;
+            *o = r.px.get(row + x).copied().unwrap_or(0);
+        }
+    }
+    let unit = 1i64 << SCALE_SUBPEL_BITS;
+    let at = Position {
+        start_x: 3 * unit + (pos.start_x & (unit - 1)),
+        start_y: 3 * unit + (pos.start_y & (unit - 1)),
+        ..pos
+    };
+    let p = RefPlane {
+        px: patch.as_flattened(),
+        stride: PATCH,
+        last_x: w + 6,
+        last_y: h + 6,
+    };
+    let b = block(&p, at, (w, h), filter, round, (pred.len(), tmp.len()));
+    run(simd, b, &p, at, (w, h), filter, round, pred, tmp);
+}
+
+/// The kernel of `simd` on `b`, or the oracle when there is none.
+#[allow(unsafe_code)]
+fn run(
+    simd: Simd,
+    b: Option<Block>,
+    r: &RefPlane,
+    pos: Position,
+    size: (usize, usize),
+    filter: [u8; 2],
+    round: Rounding,
+    pred: &mut [i32],
+    tmp: &mut [i32],
+) {
     match (simd.tier(), b) {
         #[cfg(target_arch = "x86_64")]
         (Tier::Avx2 | Tier::Avx512, Some(b)) => {
@@ -283,7 +360,8 @@ mod tests {
     }
 
     /// Blocks at, across and past every edge of the plane: the oracle clamps those reads, so
-    /// the tiers must give the oracle's prediction (a kernel takes only the blocks inside).
+    /// the tiers must give the oracle's prediction (the edge patch feeds the kernel those not
+    /// inside).
     #[test]
     fn blocks_at_the_edges() {
         let mut next = xorshift(0x2468_ace1);
@@ -320,6 +398,58 @@ mod tests {
                             };
                             check(&c, &mut next);
                         }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The edge patch clamps at `last_x` and `last_y`, not at the end of the stored rows: on a
+    /// plane with stored samples past both, every filter pair and size at positions around its
+    /// last column and row, and past its first, gives the oracle's prediction on each tier.
+    #[test]
+    fn edge_patch_clamps_at_last_x_and_y() {
+        let mut next = xorshift(0x5eed_1234);
+        let (stride, rows) = (131, 120);
+        let px: Vec<u16> = (0..stride * rows).map(|_| (next() & 1023) as u16).collect();
+        let r = RefPlane {
+            px: &px,
+            stride,
+            last_x: 100,
+            last_y: 90,
+        };
+        let round = mc::rounding(10, false);
+        let mut tmp = vec![0; mc::INTERMEDIATE_LEN];
+        let mut want = vec![0; mc::PRED_LEN];
+        let at: [(i64, i64); 7] = [
+            (-9, -9),
+            (-3, 40),
+            (0, 0),
+            (90, 20),
+            (97, 87),
+            (101, 91),
+            (120, 110),
+        ];
+        let sizes = [(4, 4), (8, 4), (4, 64), (16, 16), (64, 8), (64, 64)];
+        for (w, h) in sizes {
+            for f in 0..16 {
+                let filter = [FILTERS[f / 4], FILTERS[f % 4]];
+                for (x, y) in at {
+                    let phase = |p: u32| i64::from(p & 15) << 6;
+                    let pos = Position {
+                        start_x: (x << 10) + phase(next()),
+                        start_y: (y << 10) + phase(next()),
+                        step_x: 1024,
+                        step_y: 1024,
+                    };
+                    want.fill(i32::MIN);
+                    let size = (w, h);
+                    let oracle = mc::block_inter_prediction::<true>;
+                    oracle(&r, pos, size, filter, round, &mut want, &mut tmp);
+                    for simd in crate::simd::available() {
+                        let mut got = vec![i32::MIN; mc::PRED_LEN];
+                        prep(simd, &r, pos, size, filter, round, &mut got, &mut tmp);
+                        assert_eq!(got, want, "{:?} {size:?} {x} {y} {f}", simd.tier());
                     }
                 }
             }

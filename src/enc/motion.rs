@@ -293,10 +293,11 @@ pub(crate) struct Search<'a> {
     /// `interpolation_filter` of the frame header, `EIGHTTAP` for `SWITCHABLE` (both directions).
     pub filter: u8,
     pub bit_depth: u8,
-    /// The MV rate: the costs of the superblock, `PredMv` of `RefMvIdx` 0 and the RD lambda.
+    /// The MV rate: the costs of the superblock, `PredMv` of `RefMvIdx` 0.
     pub cost: &'a MvCost,
     pub pred: [i32; 2],
-    pub lambda: u64,
+    /// `rdo::satd_mult` of the RD lambda.
+    pub satd_mult: u64,
     pub speed: Speed,
     /// `force_integer_mv`: no sub-pixel steps.
     pub integer: bool,
@@ -371,7 +372,7 @@ fn pred_satd(s: &Search<'_>, v: [i32; 2], pred: &mut [i32], tmp: &mut [i32]) -> 
 /// vector, in 1/8 samples, and its score, from `seeds` (1/8 samples, in the order stack, zero,
 /// pre-pass):
 /// - the seeds rounded to whole samples (ties up), each scored by `satd_cost( 8 * SAD, rate,
-///   lambda )` with the rate of [`Search::rate`]; the cheapest, ties to the earlier;
+///   satd_mult )` with the rate of [`Search::rate`]; the cheapest, ties to the earlier;
 /// - every whole sample within [`WINDOW`] of it ([`window`]), then from the best of those the
 ///   small diamond of whole samples within a radius by speed (`Slow` 32, `Default` 16, `Quick`
 ///   8, `Fast` 4 samples of the best seed), until the centre wins.
@@ -386,7 +387,7 @@ pub(crate) fn search_int(s: &Search<'_>, seeds: &[[i32; 2]]) -> Option<([i32; 2]
     let (x, y) = (s.pos.0 as isize, s.pos.1 as isize);
     let mut sad_score = |v: [i32; 2], best: u64| -> Option<u64> {
         let rate = s.rate(v)?;
-        let base = satd_cost(0, rate, s.lambda);
+        let base = satd_cost(0, rate, s.satd_mult);
         if base >= best {
             return Some(base);
         }
@@ -394,7 +395,7 @@ pub(crate) fn search_int(s: &Search<'_>, seeds: &[[i32; 2]]) -> Option<([i32; 2]
         let limit = (best - base - 1) >> SAD_SHIFT;
         let p = (x + (v[1] >> 3) as isize, y + (v[0] >> 3) as isize);
         let sum = sad(s.src, s.at, s.reference, p, s.size, limit);
-        Some(satd_cost(sum.saturating_mul(8), rate, s.lambda))
+        Some(satd_cost(sum.saturating_mul(8), rate, s.satd_mult))
     };
     let round: fn([i32; 2]) -> [i32; 2] = |v| v.map(|c| c.saturating_add(4) & !7);
     let start = best_seed(seeds, round, &mut sad_score)?;
@@ -411,7 +412,7 @@ pub(crate) fn search_int(s: &Search<'_>, seeds: &[[i32; 2]]) -> Option<([i32; 2]
 /// Step 4 of docs/inter-encoder.md 4.5 for the block of `s` from the whole-sample vector `int`
 /// of [`search_int`]: without `integer`, the 8 neighbours at half a sample, then (not at
 /// `Fast`) at a quarter, in raster order around the best, each scored by `satd_cost( SATD,
-/// rate, lambda )` of the decoder's prediction ([`pred_satd`]); a neighbour replaces the best
+/// rate, satd_mult )` of the decoder's prediction ([`pred_satd`]); a neighbour replaces the best
 /// only when strictly cheaper. Returns the vector and whether this sub-pixel search ran (not
 /// with `integer`, a block over 64 samples, short scratch or `int` out of range, which keep
 /// `int`).
@@ -438,7 +439,7 @@ pub(crate) fn search_sub(
     };
     let mut satd_score = |v: [i32; 2]| -> Option<u64> {
         let rate = s.rate(v)?;
-        Some(satd_cost(pred_satd(s, v, pred, tmp)?, rate, s.lambda))
+        Some(satd_cost(pred_satd(s, v, pred, tmp)?, rate, s.satd_mult))
     };
     let Some(c) = satd_score(int) else {
         return whole;
@@ -481,7 +482,7 @@ mod tests {
     use super::*;
     use crate::cdf::CdfContext;
     use crate::consts::EIGHTTAP;
-    use crate::enc::rdo::lambda;
+    use crate::enc::rdo::{lambda, satd_mult};
     use crate::header::FrameHeader;
     use crate::mc::{INTERMEDIATE_LEN, PRED_LEN};
 
@@ -675,7 +676,7 @@ mod tests {
                 bit_depth: self.bd,
                 cost: &self.cost,
                 pred: [0; 2],
-                lambda: lambda(1, self.bd),
+                satd_mult: satd_mult(lambda(1, self.bd)),
                 speed,
                 integer: false,
                 simd,

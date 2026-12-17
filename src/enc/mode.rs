@@ -235,7 +235,7 @@ pub(crate) fn search_luma(
     let ran = staged_search(mi_size, fixed, speed, kept(speed), stop, |m, full| {
         let rate = y_cost[m.mode].saturating_add(mode_angle_cost(&angle_cost, mi_size, m));
         if !full {
-            let score = satd_cost(te.pred_satd(0, m)?, rate, te.lambda);
+            let score = satd_cost(te.pred_satd(0, m)?, rate, te.satd_mult);
             #[cfg(test)]
             tests::record_score(m, score);
             return Ok(score);
@@ -309,7 +309,7 @@ pub(crate) fn search_chroma(
             try_chroma(te, [m; 2], rate, &mut best)
         } else {
             let satd = te.pred_satd(1, m)?.saturating_add(te.pred_satd(2, m)?);
-            Ok(satd_cost(satd, rate, te.lambda))
+            Ok(satd_cost(satd, rate, te.satd_mult))
         }
     })?;
     if cfl && !te.fixed_modes {
