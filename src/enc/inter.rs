@@ -1,19 +1,21 @@
 //! The mode info of an inter block written: the inverse of `inter_block_mode_info( )` (spec
-//! 5.11.23) of `crate::inter` for one reference, with `read_ref_frames( )` (5.11.25), the DRL
-//! index, `assign_mv( 0 )` (5.11.26) and `read_mv( )` / `read_mv_component( )` (5.11.31,
-//! 5.11.32) of `crate::intrabc`. The contexts are the decoder's: `crate::ctx` over
-//! [`RefNeighbours`] and the [`MvStack`] of `find_mv_stack( )` (`crate::mvpred`).
+//! 5.11.23) of `crate::inter` for one reference or an average compound pair, with
+//! `read_ref_frames( )` (5.11.25), `compound_mode`, the DRL index, `assign_mv( isCompound )`
+//! (5.11.26) and `read_mv( )` / `read_mv_component( )` (5.11.31, 5.11.32) of `crate::intrabc`.
+//! The contexts are the decoder's: `crate::ctx` over [`RefNeighbours`] and the [`MvStack`] of
+//! `find_mv_stack( )` (`crate::mvpred`).
 //!
 //! Each writer returns the cost of its symbols in 1/512 bit from the CDFs as they are, and
 //! codes them only with `write`, so a call without `write` is the mode cost of the RD search.
 //!
-//! The inter decision of a block ([`search_inter`], docs/inter-encoder.md 4.6, one reference
-//! per candidate): `GLOBALMV`, `NEARESTMV`, `NEARMV` and `NEWMV` on each of `LAST_FRAME`,
-//! `LAST2_FRAME`, `LAST3_FRAME` and `GOLDEN_FRAME` ([`SEARCHED`]), each with and without
-//! residual, the `NEWMV` vectors from the motion search of `crate::enc::motion`
-//! ([`new_vectors`], fewer with `Prune::NEWREFS`), and the skip exit of 4.6 ([`skip_settled`]).
-//! The CDFs are frozen while a superblock is searched, so the writers without `write` and
-//! [`MvCost`] are its mode and vector cost tables.
+//! The inter decision of a block ([`search_inter`], docs/inter-encoder.md 4.6): `GLOBALMV`,
+//! `NEARESTMV`, `NEARMV` and `NEWMV` on each of `LAST_FRAME`, `LAST2_FRAME`, `LAST3_FRAME` and
+//! `GOLDEN_FRAME` ([`SEARCHED`]), each with and without residual, the `NEWMV` vectors from the
+//! motion search of `crate::enc::motion` ([`new_vectors`], fewer with `Prune::NEWREFS`); from
+//! step 7 the average compound candidates of the pairs [`PAIRS`] (fewer with
+//! `Prune::COMPREFS`) and skip mode; and the skip exit of 4.6 ([`skip_settled`]). The CDFs are
+//! frozen while a superblock is searched, so the writers without `write` and [`MvCost`] are its
+//! mode and vector cost tables.
 
 use super::Speed;
 use super::api::Prune;
@@ -29,25 +31,33 @@ use crate::consts::*;
 use crate::ctx::{self, RefNeighbours};
 use crate::error::Error;
 use crate::header::{FrameHeader, get_relative_dist};
+use crate::inter::{get_mode, has_nearmv};
 use crate::mc::PRED_LEN;
 use crate::mvpred::{MvStack, narrow_mv};
 use std::ops::RangeInclusive;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-/// The inter decision of one block with one reference (`RefFrame[ 1 ]` is `NONE`).
+/// The inter decision of one block: one reference (`RefFrame[ 1 ]` `NONE`) or an average
+/// compound pair, or skip mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct InterDec {
-    /// `RefFrame[ 0 ]`, `LAST_FRAME` to `ALTREF_FRAME`.
-    pub ref_frame: i8,
-    /// `YMode`: `NEARESTMV`, `NEARMV`, `GLOBALMV` or `NEWMV`.
+    /// `RefFrame`: `[ 0 ]` `LAST_FRAME` to `ALTREF_FRAME`; `[ 1 ]` `NONE` for one reference,
+    /// else the second reference of the pair.
+    pub ref_frame: [i8; 2],
+    /// `YMode`: `NEARESTMV` to `NEWMV` with one reference, `NEAREST_NEARESTMV` to `NEW_NEWMV`
+    /// with two.
     pub mode: u8,
     /// `RefMvIdx`, one of [`ref_mv_idxs`].
     pub ref_mv_idx: u8,
-    /// `Mv[ 0 ]`, `[ row, col ]` in 1/8 sample units.
-    pub mv: [i16; 2],
+    /// `Mv[ 0 ]` and `Mv[ 1 ]`, `[ row, col ]` in 1/8 sample units; `Mv[ 1 ]` is 0 with one
+    /// reference, as the decoder stores it.
+    pub mv: [[i16; 2]; 2],
     /// `skip`: no residual.
     pub skip: bool,
+    /// `skip_mode` (spec 5.11.10): `NEAREST_NEARESTMV` on `SkipModeFrame`, `RefMvIdx` 0 and
+    /// `skip`, none of them coded.
+    pub skip_mode: bool,
     /// The encoder's, not coded: `skip` taken by the exit of docs/inter-encoder.md 4.6
     /// ([`skip_settled`], not at `Slow`), the prediction's error worth less than the rate any
     /// residual adds.
@@ -56,37 +66,53 @@ pub(crate) struct InterDec {
 
 impl InterDec {
     /// Whether a block that chose `self` ends its search by the exits of docs/inter-encoder.md
-    /// 4.6 (not at `Slow`): a `settled` skip with `GLOBALMV` or `NEARESTMV`, which tries no
-    /// intra mode and, as `PARTITION_NONE`, no smaller partition. Its squared error over the
-    /// whole block is at most `lambda` times a few bits ([`skip_settled`]), so no alternative
-    /// can be visibly better.
+    /// 4.6 (not at `Slow`): a `settled` skip with `GLOBALMV`, `NEARESTMV`, `GLOBAL_GLOBALMV` or
+    /// `NEAREST_NEARESTMV` (skip mode among them), which tries no intra mode and, as
+    /// `PARTITION_NONE`, no smaller partition. Its squared error over the whole block is at most
+    /// `lambda` times a few bits ([`skip_settled`]), so no alternative can be visibly better.
     pub(crate) fn ends_search(&self) -> bool {
-        self.settled && matches!(usize::from(self.mode), GLOBALMV | NEARESTMV)
+        let modes = matches!(
+            usize::from(self.mode),
+            GLOBALMV | NEARESTMV | GLOBAL_GLOBALMV | NEAREST_NEARESTMV
+        );
+        self.settled && modes
     }
 }
 
-/// `PredMv[ 0 ]` of `assign_mv( 0 )` (spec 5.11.26, `src/inter.rs`) for a block with one
-/// reference, `YMode` equal to `mode` and `RefMvIdx` equal to `ref_mv_idx`, from the stack `st`.
-/// Every mode but `NEWMV` has this as its `Mv[ 0 ]` (after `narrow_mv`).
-pub(crate) fn pred_mv(st: &MvStack, mode: usize, ref_mv_idx: usize) -> [i32; 2] {
+/// `PredMv[ list ]` of `assign_mv( isCompound )` (spec 5.11.26, `src/inter.rs`) for the list
+/// `list` of a block whose mode for that list (`get_mode( list )`) is `mode`, with `RefMvIdx`
+/// equal to `ref_mv_idx`, from the stack `st`. Every list whose mode is not `NEWMV` has this as
+/// its `Mv[ list ]` (after `narrow_mv`).
+pub(crate) fn pred_mv(st: &MvStack, mode: usize, ref_mv_idx: usize, list: usize) -> [i32; 2] {
+    let at = |m: &[[i32; 2]; 2]| m.get(list).copied().unwrap_or_default();
     if mode == GLOBALMV {
-        st.global_mvs[0]
+        at(&st.global_mvs)
     } else if mode == NEARESTMV || (mode == NEWMV && st.num <= 1) {
-        st.mv[0][0]
+        at(&st.mv[0])
     } else {
-        st.mv.get(ref_mv_idx).map_or([0; 2], |m| m[0])
+        st.mv.get(ref_mv_idx).map_or([0; 2], at)
     }
 }
 
 /// The `RefMvIdx` values the `drl_mode` symbols of spec 5.11.23 code for a block with `YMode`
-/// equal to `mode` and the stack `st`: up to 2 above 0 for `NEWMV`, up to 2 above 1 for `NEARMV`,
-/// each only while `NumMvFound` has an entry past it; 0 for the other modes.
+/// equal to `mode` and the stack `st`: up to 2 above 0 for `NEWMV` and `NEW_NEWMV`, up to 2
+/// above 1 for the modes with `has_nearmv( )`, each only while `NumMvFound` has an entry past
+/// it; 0 for the other modes.
 pub(crate) fn ref_mv_idxs(st: &MvStack, mode: usize) -> RangeInclusive<usize> {
     match mode {
-        NEWMV => 0..=st.num.saturating_sub(1).min(2),
-        NEARMV => 1..=st.num.max(2).saturating_sub(1).min(3),
+        NEWMV | NEW_NEWMV => 0..=st.num.saturating_sub(1).min(2),
+        m if has_nearmv(m) => 1..=st.num.max(2).saturating_sub(1).min(3),
         _ => 0..=0,
     }
+}
+
+/// Whether `read_ref_frames( )` (spec 5.11.25) reads `comp_mode` for a block of size `size`:
+/// with `reference_select`, for a block of at least 8x8 (`Min( bw4, bh4 )` at least 2), the
+/// blocks where `read_skip_mode( )` reads `skip_mode` too when it is present.
+pub(crate) fn codes_comp_mode(fh: &FrameHeader, size: usize) -> bool {
+    use crate::tables::{NUM_4X4_BLOCKS_HIGH, NUM_4X4_BLOCKS_WIDE};
+    let n4 = |t: &[usize]| t.get(size).copied().unwrap_or(0);
+    fh.reference_select && n4(&NUM_4X4_BLOCKS_WIDE).min(n4(&NUM_4X4_BLOCKS_HIGH)) >= 2
 }
 
 /// One coded component of a motion vector difference: the symbols of spec 5.11.32
@@ -214,81 +240,140 @@ pub(crate) fn write_mv(
 }
 
 /// The symbols of spec 5.11.23 `inter_block_mode_info( )` after `is_inter` for the decision
-/// `d`, in a frame with `reference_select`, segmentation, `skip_mode`, interintra, switchable
-/// motion modes and switchable filters off: the single reference bits of `read_ref_frames( )`
-/// (any of `LAST_FRAME` to `ALTREF_FRAME`), `new_mv`, `zero_mv` and `ref_mv`, the `drl_mode`
-/// symbols, and for `NEWMV` [`write_mv`] of `d.mv - PredMv[ 0 ]`. `n` are the block's
-/// neighbours and `st` the stack of `find_mv_stack::<true>` for `RefFrame` `[ d.ref_frame,
-/// NONE ]`. Returns the cost; codes the symbols when `write`.
+/// `d` (not skip mode, which codes none), in a frame with segmentation, interintra, switchable
+/// motion modes, switchable filters, `enable_jnt_comp` and `enable_masked_compound` off:
+/// `read_ref_frames( )` (`comp_mode` where [`codes_comp_mode`]; then for one reference the
+/// single reference bits, any of `LAST_FRAME` to `ALTREF_FRAME`, and `new_mv`, `zero_mv` and
+/// `ref_mv`; for a compound pair `comp_ref_type` `UNIDIR_COMP_REFERENCE`, the `uni_comp_ref`
+/// bits and `compound_mode`), the `drl_mode` symbols, and [`write_mv`] of the difference
+/// `Mv[ i ] - PredMv[ i ]` of each list `i` whose mode is `NEWMV`, list 0 first. No
+/// `comp_group_idx` or `compound_idx` is coded: the compound type is `COMPOUND_AVERAGE`. The
+/// block is `n`, its neighbours, `st`, the stack of `find_mv_stack::<true>` for `RefFrame`
+/// `d.ref_frame`, and `size`, its `MiSize`. Returns the cost; codes the symbols when `write`.
 ///
 /// # Errors
-/// `Invalid`, before anything is coded, for a reference or mode out of range, a `RefMvIdx`
-/// outside [`ref_mv_idxs`], a vector the decoder refuses (`narrow_mv`), a vector other than
-/// `PredMv[ 0 ]` for a mode other than `NEWMV`, or a difference [`write_mv`] refuses.
+/// `Invalid`, before anything is coded, for skip mode, a reference or pair out of range (a
+/// pair must be unidirectional: `LAST_FRAME` with `LAST2_FRAME`, `LAST3_FRAME` or
+/// `GOLDEN_FRAME`, or `BWDREF_FRAME` with `ALTREF_FRAME`, in a block that codes `comp_mode`),
+/// a mode of the other kind, a `RefMvIdx` outside [`ref_mv_idxs`], a nonzero `Mv[ 1 ]` with one
+/// reference, a vector the decoder refuses (`narrow_mv`), a vector other than `PredMv[ i ]` for
+/// a list whose mode is not `NEWMV`, or a difference [`write_mv`] refuses.
 pub(crate) fn write_inter_block_mode_info(
     enc: &mut SymbolEncoder,
     write: bool,
     cdf: &mut CdfContext,
     fh: &FrameHeader,
-    n: &RefNeighbours,
-    st: &MvStack,
+    (n, st, size): (&RefNeighbours, &MvStack, usize),
     d: &InterDec,
 ) -> Result<u32, Error> {
     let bad = Error::Invalid("inter decision the syntax cannot code");
-    let r = usize::try_from(d.ref_frame).map_err(|_| bad)?;
+    let r = usize::try_from(d.ref_frame[0]).map_err(|_| bad)?;
     let (mode, ref_mv_idx) = (usize::from(d.mode), usize::from(d.ref_mv_idx));
-    if !(LAST_FRAME..=ALTREF_FRAME).contains(&r)
-        || !(NEARESTMV..=NEWMV).contains(&mode)
+    let comp_mode = codes_comp_mode(fh, size);
+    // The second reference of a compound pair.
+    let second = usize::try_from(d.ref_frame[1])
+        .ok()
+        .filter(|&b| b > INTRA_FRAME);
+    let refs_ok = match second {
+        Some(b) => {
+            let pair = (r == LAST_FRAME && matches!(b, LAST2_FRAME | LAST3_FRAME | GOLDEN_FRAME))
+                || (r == BWDREF_FRAME && b == ALTREF_FRAME);
+            comp_mode && pair
+        }
+        None => {
+            let single = d.ref_frame[1] == NONE && d.mv[1] == [0; 2];
+            single && (LAST_FRAME..=ALTREF_FRAME).contains(&r)
+        }
+    };
+    let modes = if second.is_some() {
+        NEAREST_NEARESTMV..=NEW_NEWMV
+    } else {
+        NEARESTMV..=NEWMV
+    };
+    if d.skip_mode
+        || !refs_ok
+        || !modes.contains(&mode)
         || !ref_mv_idxs(st, mode).contains(&ref_mv_idx)
     {
         return Err(bad);
     }
-    let pred = pred_mv(st, mode, ref_mv_idx);
-    let mv = narrow_mv(d.mv.map(i32::from))?.map(i32::from);
-    let diff = if mode == NEWMV {
-        let diff = [0, 1].map(|i| mv[i].saturating_sub(pred[i]));
-        mv_comps(fh, diff)?;
-        Some(diff)
-    } else if narrow_mv(pred)? == d.mv {
-        None
-    } else {
-        return Err(bad);
-    };
-
-    // read_single_ref( ).
-    let mut bit = |k: usize, c: usize, b: bool| {
-        put(enc, write, usize::from(b), &mut cdf.single_ref_cdf[c][k])
-    };
-    let mut rate = bit(0, ctx::single_ref_p1_ctx(n), r >= BWDREF_FRAME);
-    if r >= BWDREF_FRAME {
-        rate += bit(1, ctx::comp_bwdref_ctx(n), r == ALTREF_FRAME);
-        if r != ALTREF_FRAME {
-            rate += bit(5, ctx::comp_bwdref_p1_ctx(n), r == ALTREF2_FRAME);
+    // The difference of each list whose mode is NEWMV; every other list must be its PredMv.
+    let lists = 1 + usize::from(second.is_some());
+    let mut diffs: [Option<[i32; 2]>; 2] = [None; 2];
+    for (i, (diff, &v)) in diffs.iter_mut().zip(&d.mv).enumerate().take(lists) {
+        let m = get_mode(mode, i);
+        let pred = pred_mv(st, m, ref_mv_idx, i);
+        if m == NEWMV {
+            let mv = narrow_mv(v.map(i32::from))?.map(i32::from);
+            let dv = [0, 1].map(|k| mv[k].saturating_sub(pred[k]));
+            mv_comps(fh, dv)?;
+            *diff = Some(dv);
+        } else if narrow_mv(pred)? != v {
+            return Err(bad);
         }
-    } else if r >= LAST3_FRAME {
-        rate += bit(2, ctx::comp_ref_ctx(n), true);
-        rate += bit(4, ctx::comp_ref_p2_ctx(n), r == GOLDEN_FRAME);
-    } else {
-        rate += bit(2, ctx::comp_ref_ctx(n), false);
-        rate += bit(3, ctx::comp_ref_p1_ctx(n), r == LAST2_FRAME);
     }
 
-    // new_mv, zero_mv, ref_mv: 0 is NEWMV, GLOBALMV, NEARESTMV in turn.
-    let new_mv = usize::from(mode != NEWMV);
-    rate += put(enc, write, new_mv, &mut cdf.new_mv_cdf[st.new_mv_context]);
-    if mode != NEWMV {
-        let zero_mv = usize::from(mode != GLOBALMV);
-        let row = &mut cdf.zero_mv_cdf[st.zero_mv_context];
-        rate += put(enc, write, zero_mv, row);
-        if mode != GLOBALMV {
-            let ref_mv = usize::from(mode == NEARMV);
-            rate += put(enc, write, ref_mv, &mut cdf.ref_mv_cdf[st.ref_mv_context]);
+    // read_ref_frames( ).
+    let mut rate = 0;
+    if comp_mode {
+        let row = &mut cdf.comp_mode_cdf[ctx::comp_mode_ctx(n)];
+        rate += put(enc, write, usize::from(second.is_some()), row);
+    }
+    if let Some(b) = second {
+        let row = &mut cdf.comp_ref_type_cdf[ctx::comp_ref_type_ctx(n)];
+        rate += put(enc, write, UNIDIR_COMP_REFERENCE, row);
+        // read_uni_comp_refs( ): 1 is (BWDREF, ALTREF); then 0 is (LAST, LAST2); then 1 is
+        // (LAST, GOLDEN), 0 (LAST, LAST3).
+        let mut bit = |k: usize, c: usize, v: bool| {
+            put(enc, write, usize::from(v), &mut cdf.uni_comp_ref_cdf[c][k])
+        };
+        rate += bit(0, ctx::single_ref_p1_ctx(n), r == BWDREF_FRAME);
+        if r == LAST_FRAME {
+            rate += bit(1, ctx::uni_comp_ref_p1_ctx(n), b != LAST2_FRAME);
+            if b != LAST2_FRAME {
+                rate += bit(2, ctx::comp_ref_p2_ctx(n), b == GOLDEN_FRAME);
+            }
+        }
+        // compound_mode, from the contexts of the compound stack.
+        let k = ctx::compound_mode_ctx(st.new_mv_context, st.ref_mv_context);
+        let s = mode.saturating_sub(NEAREST_NEARESTMV);
+        rate += put(enc, write, s, &mut cdf.compound_mode_cdf[k]);
+    } else {
+        // read_single_ref( ).
+        let mut bit = |k: usize, c: usize, b: bool| {
+            put(enc, write, usize::from(b), &mut cdf.single_ref_cdf[c][k])
+        };
+        rate += bit(0, ctx::single_ref_p1_ctx(n), r >= BWDREF_FRAME);
+        if r >= BWDREF_FRAME {
+            rate += bit(1, ctx::comp_bwdref_ctx(n), r == ALTREF_FRAME);
+            if r != ALTREF_FRAME {
+                rate += bit(5, ctx::comp_bwdref_p1_ctx(n), r == ALTREF2_FRAME);
+            }
+        } else if r >= LAST3_FRAME {
+            rate += bit(2, ctx::comp_ref_ctx(n), true);
+            rate += bit(4, ctx::comp_ref_p2_ctx(n), r == GOLDEN_FRAME);
+        } else {
+            rate += bit(2, ctx::comp_ref_ctx(n), false);
+            rate += bit(3, ctx::comp_ref_p1_ctx(n), r == LAST2_FRAME);
+        }
+
+        // new_mv, zero_mv, ref_mv: 0 is NEWMV, GLOBALMV, NEARESTMV in turn.
+        let new_mv = usize::from(mode != NEWMV);
+        rate += put(enc, write, new_mv, &mut cdf.new_mv_cdf[st.new_mv_context]);
+        if mode != NEWMV {
+            let zero_mv = usize::from(mode != GLOBALMV);
+            let row = &mut cdf.zero_mv_cdf[st.zero_mv_context];
+            rate += put(enc, write, zero_mv, row);
+            if mode != GLOBALMV {
+                let ref_mv = usize::from(mode == NEARMV);
+                rate += put(enc, write, ref_mv, &mut cdf.ref_mv_cdf[st.ref_mv_context]);
+            }
         }
     }
 
     // drl_mode: 1 moves on to the next index while the stack has an entry past it.
-    if mode == NEWMV || mode == NEARMV {
-        let first = usize::from(mode == NEARMV);
+    if mode == NEWMV || mode == NEW_NEWMV || has_nearmv(mode) {
+        let first = usize::from(has_nearmv(mode));
         for idx in first..first + 2 {
             if st.num > idx + 1 {
                 let more = ref_mv_idx != idx;
@@ -301,7 +386,7 @@ pub(crate) fn write_inter_block_mode_info(
         }
     }
 
-    if let Some(diff) = diff {
+    for diff in diffs.into_iter().flatten() {
         rate += write_mv(enc, write, cdf, fh, diff)?;
     }
     Ok(rate)
@@ -548,23 +633,26 @@ fn distinct_refs(te: &TileEncoder<'_>) -> ([usize; SEARCHED.len()], usize) {
     (out, n)
 }
 
+/// What [`new_vectors`] gives for each reference of its `refs`, in order: the `NEWMV` vector,
+/// and whether the reference is kept, among the `Prune::new_refs` of least integer cost.
+type NewVectors = ([Option<[i16; 2]>; SEARCHED.len()], [bool; SEARCHED.len()]);
+
 /// The `NEWMV` vector of the current block of `te` on each reference of `refs` (stacks
 /// `stacks`), docs/inter-encoder.md 4.5: first the integer search of every reference
 /// ([`motion::search_int`], from [`seeds`], the MV rate to the predictor of `RefMvIdx` 0), then
 /// the sub-pixel search ([`motion::search_sub`]) of each, counted in
-/// `TileEncoder::subpel_counts`. With `Prune::NEWREFS` (docs/inter-encoder.md step 6b) only the
-/// `new_refs` references of least integer cost (SAD plus MV rate; ties to the earlier one in
-/// `refs`) get the sub-pixel search and a vector; the others get `None`, so no `NEWMV`. `None`
-/// for a reference where no seed is in range (or without its luma or the scratch).
-fn new_vectors(
-    te: &mut TileEncoder<'_>,
-    refs: &[usize],
-    stacks: &[MvStack],
-) -> [Option<[i16; 2]>; SEARCHED.len()] {
+/// `TileEncoder::subpel_counts`. The references rank by integer cost (SAD plus MV rate; ties to
+/// the earlier one in `refs`), a reference where no seed is in range after every one with a
+/// result. With `Prune::NEWREFS` (docs/inter-encoder.md step 6b) only the `new_refs` first get
+/// the sub-pixel search and a vector; the others get `None`, so no `NEWMV`. A reference is
+/// kept when it ranks among the first `new_refs`, whether the rule is on or not
+/// (`Prune::COMPREFS` reads it; with `new_refs` 4 or more every reference is kept). `None` for a
+/// reference where no seed is in range (or without its luma or the scratch).
+fn new_vectors(te: &mut TileEncoder<'_>, refs: &[usize], stacks: &[MvStack]) -> NewVectors {
     let mut ints: [Option<([i32; 2], u64)>; SEARCHED.len()] = [None; SEARCHED.len()];
     for ((int, &r), st) in ints.iter_mut().zip(refs).zip(stacks) {
         let (list, n) = seeds(te, st, r);
-        let pred = pred_mv(st, NEWMV, 0);
+        let pred = pred_mv(st, NEWMV, 0, 0);
         let from = list.get(..n).unwrap_or_default();
         *int = with_search(te, r, pred, |s, _, _| motion::search_int(s, from));
     }
@@ -574,22 +662,33 @@ fn new_vectors(
     } else {
         SEARCHED.len()
     };
+    let kept_refs = usize::from(te.prune.new_refs);
     let mut out = [None; SEARCHED.len()];
-    for (k, ((new, &r), st)) in out.iter_mut().zip(refs).zip(stacks).enumerate() {
-        let Some((v, c)) = ints.get(k).copied().flatten() else {
+    let mut kept = [false; SEARCHED.len()];
+    let lists = out.iter_mut().zip(&mut kept).zip(refs).zip(stacks);
+    for (k, (((new, is_kept), &r), st)) in lists.enumerate() {
+        let int = ints.get(k).copied().flatten();
+        // The references that rank before this one: a lower cost, or the same and earlier; a
+        // reference without a result ranks after every one with one, and after the earlier
+        // ones without.
+        let mut before = 0;
+        for (j, o) in ints.iter().enumerate().take(refs.len()) {
+            let first = match (o, int) {
+                (Some((_, d)), Some((_, c))) => *d < c || (*d == c && j < k),
+                (Some(_), None) => true,
+                (None, None) => j < k,
+                (None, Some(_)) => false,
+            };
+            before += usize::from(first);
+        }
+        *is_kept = before < kept_refs;
+        let Some((v, _)) = int else {
             continue;
         };
-        // The references that rank before this one: a lower cost, or the same and earlier.
-        let mut before = 0;
-        for (j, o) in ints.iter().enumerate() {
-            if o.is_some_and(|(_, d)| d < c || (d == c && j < k)) {
-                before += 1;
-            }
-        }
         if before >= keep {
             continue;
         }
-        let pred = pred_mv(st, NEWMV, 0);
+        let pred = pred_mv(st, NEWMV, 0, 0);
         let found = with_search(te, r, pred, |s, p, tmp| motion::search_sub(s, v, p, tmp));
         let i = r.checked_sub(LAST_FRAME);
         let count = te.subpel_counts.zip(i).and_then(|(a, i)| a.get(i));
@@ -598,7 +697,7 @@ fn new_vectors(
         }
         *new = found.map(|(v, _)| v);
     }
-    out
+    (out, kept)
 }
 
 /// The early exit of docs/inter-encoder.md 4.6, not at `Slow`: whether a candidate of the
@@ -608,19 +707,24 @@ fn new_vectors(
 /// at least `rd_cost( 0, R + skip_rate[ 0 ] + split_rate )` (no error, no coefficient bits) and
 /// skip costs `rd_cost( sse, R + skip_rate[ 1 ] )`; when skip's cost is at most that bound the
 /// residual cannot win (ties go to `skip`), so the decision is the one the trial would give.
-/// Far below `u64::MAX`, `rd_cost` adds the rates linearly and `R` cancels.
+/// Far below `u64::MAX`, `rd_cost` adds the rates linearly and `R` cancels. A skip mode
+/// candidate takes the same test of its error for [`InterDec::ends_search`].
 fn skip_settled(te: &TileEncoder<'_>, sse: u64, skip_rate: [u32; 2], split_rate: u32) -> bool {
     let bound = rd_cost(0, skip_rate[0].saturating_add(split_rate), te.lambda);
     te.speed != Speed::Slow && rd_cost(sse, skip_rate[1], te.lambda) <= bound
 }
 
 /// One inter candidate of [`search_inter`]: the decision and the rate of its mode info after
-/// `is_inter` ([`write_inter_block_mode_info`]).
+/// `is_inter` ([`write_inter_block_mode_info`]); for skip mode, the rate of `skip_mode` 1.
 type Cand = (InterDec, u32);
 
+/// The compound pairs [`search_inter`] tries (docs/inter-encoder.md 4.6), in this order.
+const PAIRS: [[usize; 2]; 2] = [[LAST_FRAME, LAST2_FRAME], [LAST_FRAME, GOLDEN_FRAME]];
+
 /// The most candidates of [`search_inter`]: per reference of [`SEARCHED`], `GLOBALMV`,
-/// `NEARESTMV`, `NEARMV` at 3 `RefMvIdx` and `NEWMV`.
-pub(crate) const MAX_CANDS: usize = 6 * SEARCHED.len();
+/// `NEARESTMV`, `NEARMV` at 3 `RefMvIdx` and `NEWMV`; per pair of [`PAIRS`],
+/// `GLOBAL_GLOBALMV`, `NEAREST_NEARESTMV` and `NEW_NEWMV`; skip mode.
+pub(crate) const MAX_CANDS: usize = 6 * SEARCHED.len() + 3 * PAIRS.len() + 1;
 
 /// The winner of [`search_inter`].
 #[derive(Debug, Clone, Copy)]
@@ -629,32 +733,47 @@ pub(crate) struct InterBest {
     pub cost: u64,
     pub dec: InterDec,
     /// `Prune::INTRA`: `satd_cost` of the SATD of the luma prediction of `dec` and the rate of
-    /// `is_inter` 1 and its mode info; `u64::MAX` without the rule.
+    /// `is_inter` 1 and its mode info (of `skip_mode` 1 for skip mode); `u64::MAX` without the
+    /// rule.
     pub score: u64,
     /// `Prune::REUSE`: the slot of `TileEncoder::inter_saved` that holds the prediction of
     /// `dec` (the index of the candidate whose trial made it).
     pub slot: Option<usize>,
 }
 
-/// The decision of docs/inter-encoder.md 4.6 for the current block of `te`, one reference per
-/// candidate: for each reference of [`distinct_refs`] in the order of [`SEARCHED`], the
-/// candidates in the fixed order `GLOBALMV`, `NEARESTMV`, `NEARMV` at each `RefMvIdx` of
-/// [`ref_mv_idxs`], then `NEWMV` with the reference's vector of [`new_vectors`] (none when its
-/// search finds none or `Prune::NEWREFS` drops it) at the `RefMvIdx` whose mode info costs
-/// least, ties to the lower; each with `skip` (the squared error of the prediction) and with
-/// the residual (the largest transform, `DCT_DCT`, `txfm_split` 0), the residual not tried for
-/// a candidate whose skip is settled ([`skip_settled`]). The rates are those of the writers
-/// from the CDFs of the superblock (`skip`, `is_inter` 1, the mode info with the reference bits,
-/// `txfm_split`, the coefficients). Candidates with the same reference and vector share one
-/// prediction and one residual trial. The least `D + lambda * R` wins, ties to the earlier
+/// The decision of docs/inter-encoder.md 4.6 for the current block of `te`. The candidates, in
+/// this fixed order:
+/// - for each reference of [`distinct_refs`] in the order of [`SEARCHED`], `GLOBALMV`,
+///   `NEARESTMV`, `NEARMV` at each `RefMvIdx` of [`ref_mv_idxs`], then `NEWMV` with the
+///   reference's vector of [`new_vectors`] (none when its search finds none or
+///   `Prune::NEWREFS` drops it) at the `RefMvIdx` whose mode info costs least, ties to the
+///   lower;
+/// - in a block that codes `comp_mode` ([`codes_comp_mode`]), for each pair of [`PAIRS`] whose
+///   references are both distinct references (and both kept by [`new_vectors`] with
+///   `Prune::COMPREFS`), on the pair's own stack: `GLOBAL_GLOBALMV`, `NEAREST_NEARESTMV`, then
+///   `NEW_NEWMV` with the two references' `NEWMV` vectors when both have one, at the
+///   `RefMvIdx` of least mode rate;
+/// - skip mode where the block codes `skip_mode` (`TileEncoder::skip_mode_ctx`), not bounded by
+///   any rule.
+///
+/// Each is tried with `skip` (the squared error of the prediction) and with the residual (the
+/// largest transform, `DCT_DCT`, `txfm_split` 0), the residual not tried for a candidate whose
+/// skip is settled ([`skip_settled`]) nor for skip mode, which has no residual. The rates are
+/// those of the writers from the CDFs of the superblock (`skip_mode` 0 where it is coded,
+/// `skip`, `is_inter` 1, the mode info with the reference bits, `txfm_split`, the
+/// coefficients; skip mode only `skip_mode` 1). Candidates with the same references and vectors
+/// share one prediction and one trial, so the compound predictions are the only new ones and
+/// no motion search runs for them. The least `D + lambda * R` wins, ties to the earlier
 /// candidate and to `skip`. Each trial stores the block's `YModes`, `RefFrames`, `Mvs` and
 /// `InterpFilters` and its prediction, and runs its passes as trials, which put the contexts and
 /// `BlockDecoded` back; those arrays, `LoopfilterTxSizes` and the samples of the block are left
 /// changed. Returns the winner; `None` without `LAST_FRAME` or a candidate the syntax codes.
+/// With `DebugHooks::cand_counts` the candidates of each kind are counted.
 ///
-/// The rules of docs/inter-encoder.md steps 5b and 6b that are on in `te.prune`: `INTRA` scores
-/// the winner ([`InterBest::score`]); `REUSE` keeps the prediction of each trial in a slot
-/// ([`InterBest::slot`]); `NEWREFS` limits `NEWMV` and the sub-pixel searches ([`new_vectors`]).
+/// The rules of docs/inter-encoder.md steps 5b, 6b and 7 that are on in `te.prune`: `INTRA`
+/// scores the winner ([`InterBest::score`]); `REUSE` keeps the prediction of each trial in a
+/// slot ([`InterBest::slot`]); `NEWREFS` limits `NEWMV` and the sub-pixel searches
+/// ([`new_vectors`]); `COMPREFS` the compound pairs.
 ///
 /// # Errors
 /// `AllocLimit` / `OutOfMemory`, `Invalid` from the prediction or the transform block path.
@@ -667,7 +786,13 @@ pub(crate) fn search_inter(te: &mut TileEncoder<'_>) -> Result<Option<InterBest>
     let n = RefNeighbours::new(te.fs, r, c, au, al);
     let skip_row = &te.cdf.skip_cdf[ctx::skip_ctx(te.fs, r, c, au, al)];
     let skip_rate = [symbol_cost(skip_row, 0), symbol_cost(skip_row, 1)];
-    let inter_rate = symbol_cost(&te.cdf.is_inter_cdf[ctx::is_inter_ctx(&n)], 1);
+    // `skip_mode` where the block codes it: 0 before the `skip` of every other candidate.
+    let sm = te.skip_mode_ctx();
+    let sm_rate = sm
+        .and_then(|k| te.cdf.skip_mode_cdf.get(k))
+        .map_or([0; 2], |row| [symbol_cost(row, 0), symbol_cost(row, 1)]);
+    let is_inter = symbol_cost(&te.cdf.is_inter_cdf[ctx::is_inter_ctx(&n)], 1);
+    let inter_rate = sm_rate[0].saturating_add(is_inter);
     let split_rate = if codes_txfm_split(te.fh, size) {
         let k = txfm_split_ctx(te.fs, (r, c, size), au, al);
         te.cdf
@@ -677,32 +802,35 @@ pub(crate) fn search_inter(te: &mut TileEncoder<'_>) -> Result<Option<InterBest>
     } else {
         0
     };
-    let dec = |ref_frame: usize, mode: usize, ref_mv_idx: usize, mv: [i16; 2]| InterDec {
-        ref_frame: ref_frame as i8,
+    let dec = |ref_frame: [i8; 2], mode: usize, ref_mv_idx: usize, mv: [[i16; 2]; 2]| InterDec {
+        ref_frame,
         mode: mode as u8,
         ref_mv_idx: ref_mv_idx as u8,
         mv,
         skip: false,
+        skip_mode: false,
         settled: false,
     };
     let (refs, nr) = distinct_refs(te);
     let refs = refs.get(..nr).unwrap_or_default();
     let mut stacks: [MvStack; SEARCHED.len()] = Default::default();
     for (s, &rf) in stacks.iter_mut().zip(refs) {
-        *s = te.mv_stack(rf as i8);
+        *s = te.mv_stack([rf as i8, NONE]);
     }
-    let news = new_vectors(te, refs, &stacks);
+    let (news, kept) = new_vectors(te, refs, &stacks);
 
     // The candidates in order, with the rates of their mode info.
-    let mut cands = [(dec(LAST_FRAME, GLOBALMV, 0, [0; 2]), 0); MAX_CANDS];
+    let none = dec([LAST_FRAME as i8, NONE], GLOBALMV, 0, [[0; 2]; 2]);
+    let mut cands = [(none, 0); MAX_CANDS];
     let mut k = 0;
     for ((&rf, st), new) in refs.iter().zip(&stacks).zip(news) {
+        let rfs = [rf as i8, NONE];
         let near = ref_mv_idxs(st, NEARMV).map(|i| (NEARMV, i));
         for (mode, idx) in [(GLOBALMV, 0), (NEARESTMV, 0)].into_iter().chain(near) {
-            let Ok(mv) = narrow_mv(pred_mv(st, mode, idx)) else {
+            let Ok(mv) = narrow_mv(pred_mv(st, mode, idx, 0)) else {
                 continue;
             };
-            let d = dec(rf, mode, idx, mv);
+            let d = dec(rfs, mode, idx, [mv, [0; 2]]);
             if let (Some(rate), Some(slot)) = (mode_rate(te, &n, st, &d), cands.get_mut(k)) {
                 *slot = (d, rate);
                 k += 1;
@@ -711,7 +839,7 @@ pub(crate) fn search_inter(te: &mut TileEncoder<'_>) -> Result<Option<InterBest>
         let mut best_new: Option<Cand> = None;
         if let Some(mv) = new {
             for idx in ref_mv_idxs(st, NEWMV) {
-                let d = dec(rf, NEWMV, idx, mv);
+                let d = dec(rfs, NEWMV, idx, [mv, [0; 2]]);
                 if let Some(rate) = mode_rate(te, &n, st, &d)
                     && best_new.is_none_or(|(_, r)| rate < r)
                 {
@@ -724,22 +852,110 @@ pub(crate) fn search_inter(te: &mut TileEncoder<'_>) -> Result<Option<InterBest>
             k += 1;
         }
     }
+    // The compound pairs (docs/inter-encoder.md step 7). The stack of the pair that is
+    // `SkipModeFrame` is kept for skip mode.
+    let fh = te.fh;
+    let mut skip_stack: Option<MvStack> = None;
+    if codes_comp_mode(fh, size) {
+        let comprefs = te.rule(Prune::COMPREFS);
+        for pair in PAIRS {
+            let [Some(i0), Some(i1)] = pair.map(|p| refs.iter().position(|&q| q == p)) else {
+                continue;
+            };
+            let both = kept.get(i0).is_some_and(|&x| x) && kept.get(i1).is_some_and(|&x| x);
+            if comprefs && !both {
+                continue;
+            }
+            let rfs = pair.map(|p| p as i8);
+            let st = te.mv_stack(rfs);
+            // `Mv` of a mode with no `NEWMV` list: `PredMv` of each list.
+            let preds = |m: usize| -> Option<[[i16; 2]; 2]> {
+                let v = |i: usize| narrow_mv(pred_mv(&st, get_mode(m, i), 0, i)).ok();
+                Some([v(0)?, v(1)?])
+            };
+            for mode in [GLOBAL_GLOBALMV, NEAREST_NEARESTMV] {
+                let Some(mv) = preds(mode) else {
+                    continue;
+                };
+                let d = dec(rfs, mode, 0, mv);
+                if let (Some(rate), Some(slot)) = (mode_rate(te, &n, &st, &d), cands.get_mut(k)) {
+                    *slot = (d, rate);
+                    k += 1;
+                }
+            }
+            if let (Some(&Some(a)), Some(&Some(b))) = (news.get(i0), news.get(i1)) {
+                let mut best_new: Option<Cand> = None;
+                for idx in ref_mv_idxs(&st, NEW_NEWMV) {
+                    let d = dec(rfs, NEW_NEWMV, idx, [a, b]);
+                    if let Some(rate) = mode_rate(te, &n, &st, &d)
+                        && best_new.is_none_or(|(_, r)| rate < r)
+                    {
+                        best_new = Some((d, rate));
+                    }
+                }
+                if let (Some(cand), Some(slot)) = (best_new, cands.get_mut(k)) {
+                    *slot = cand;
+                    k += 1;
+                }
+            }
+            if pair == fh.skip_mode_frame {
+                skip_stack = Some(st);
+            }
+        }
+    }
+    // Skip mode: `NEAREST_NEARESTMV` on `SkipModeFrame` with `RefMvIdx` 0, `skip`.
+    if sm.is_some() {
+        let pair = fh.skip_mode_frame;
+        let rfs = pair.map(|p| p.min(ALTREF_FRAME) as i8);
+        let st = skip_stack.unwrap_or_else(|| te.mv_stack(rfs));
+        let v = |i: usize| narrow_mv(pred_mv(&st, NEARESTMV, 0, i)).ok();
+        if let (Some(a), Some(b)) = (v(0), v(1))
+            && let Some(slot) = cands.get_mut(k)
+        {
+            let d = InterDec {
+                skip: true,
+                skip_mode: true,
+                ..dec(rfs, NEAREST_NEARESTMV, 0, [a, b])
+            };
+            *slot = (d, sm_rate[1]);
+            k += 1;
+        }
+    }
     let cands = cands.get(..k).unwrap_or_default();
+    if let Some(counts) = te.cand_counts {
+        // Single reference, compound (not skip mode), skip mode, blocks.
+        let mut add = [0u64, 0, 0, 1];
+        for (d, _) in cands {
+            let kind = if d.skip_mode {
+                2
+            } else {
+                usize::from(d.ref_frame[1] > INTRA_FRAME as i8)
+            };
+            if let Some(a) = add.get_mut(kind) {
+                *a += 1;
+            }
+        }
+        for (a, v) in counts.iter().zip(add) {
+            a.fetch_add(v, Ordering::Relaxed);
+        }
+    }
 
-    // The first candidate with the reference and vector of each candidate: the one whose trial
-    // it shares.
+    // The first candidate with the references and vectors of each candidate: the one whose
+    // trial it shares.
+    let key = |d: &InterDec| (d.ref_frame, d.mv);
     let first: [usize; MAX_CANDS] = std::array::from_fn(|i| {
-        let key = cands.get(i).map(|c| (c.0.ref_frame, c.0.mv));
+        let want = cands.get(i).map(|c| key(&c.0));
         cands
             .iter()
-            .position(|c| Some((c.0.ref_frame, c.0.mv)) == key)
+            .position(|c| Some(key(&c.0)) == want)
             .unwrap_or(i)
     });
     let lambda = te.lambda;
 
     // (skip, residual) cost of each candidate, whether its skip is settled and its score
-    // (`INTRA`), from one trial per reference and vector; `REUSE` keeps each trial's prediction
-    // in the slot of its candidate.
+    // (`INTRA`), from one trial per references and vectors; `REUSE` keeps each trial's
+    // prediction in the slot of its candidate. A trial whose candidates are all skip mode runs
+    // no residual.
     let reuse = te.rule(Prune::REUSE);
     let mut costs = [(u64::MAX, u64::MAX, false, u64::MAX); MAX_CANDS];
     let mut done = [false; MAX_CANDS];
@@ -747,37 +963,52 @@ pub(crate) fn search_inter(te: &mut TileEncoder<'_>) -> Result<Option<InterBest>
         if done.get(i).is_none_or(|&f| f) {
             continue;
         }
-        let (skip_sse, coded, satd) = trial(te, &d, skip_rate, split_rate, reuse.then_some(i))?;
+        let shared = |e: &InterDec| key(e) == key(&d);
+        let residual = cands.iter().skip(i).any(|(e, _)| shared(e) && !e.skip_mode);
+        let save = reuse.then_some(i);
+        let (skip_sse, coded, satd) = trial(te, &d, skip_rate, split_rate, save, residual)?;
         for (j, &(e, rate)) in cands.iter().enumerate().skip(i) {
-            if (e.ref_frame, e.mv) != (d.ref_frame, d.mv) {
+            if !shared(&e) {
                 continue;
             }
-            if let (Some(f), Some(cost)) = (done.get_mut(j), costs.get_mut(j)) {
-                *f = true;
-                let base = inter_rate.saturating_add(rate);
-                // A settled skip (`skip_settled`) beats the residual, which is not tried.
-                let res = coded.map_or(u64::MAX, |(sse, coef_rate)| {
-                    let res = base
-                        .saturating_add(skip_rate[0])
-                        .saturating_add(split_rate)
-                        .saturating_add(coef_rate);
-                    rd_cost(sse, res, lambda)
-                });
-                let skip = rd_cost(skip_sse, base.saturating_add(skip_rate[1]), lambda);
-                *cost = (skip, res, coded.is_none(), satd_cost(satd, base, lambda));
+            let (Some(f), Some(cost)) = (done.get_mut(j), costs.get_mut(j)) else {
+                continue;
+            };
+            *f = true;
+            if e.skip_mode {
+                let settled = skip_settled(te, skip_sse, skip_rate, split_rate);
+                let skip = rd_cost(skip_sse, rate, lambda);
+                *cost = (skip, u64::MAX, settled, satd_cost(satd, rate, lambda));
+                continue;
             }
+            let base = inter_rate.saturating_add(rate);
+            // A settled skip (`skip_settled`) beats the residual, which is not tried.
+            let res = coded.map_or(u64::MAX, |(sse, coef_rate)| {
+                let res = base
+                    .saturating_add(skip_rate[0])
+                    .saturating_add(split_rate)
+                    .saturating_add(coef_rate);
+                rd_cost(sse, res, lambda)
+            });
+            let skip = rd_cost(skip_sse, base.saturating_add(skip_rate[1]), lambda);
+            *cost = (skip, res, coded.is_none(), satd_cost(satd, base, lambda));
         }
     }
     let mut best: Option<InterBest> = None;
     for (j, (&(d, _), &(skip_cost, res_cost, settled, score))) in
         cands.iter().zip(&costs).enumerate()
     {
-        // The trial of the candidate's vector ran, so its prediction is in that slot.
+        // The trial of the candidate's vectors ran, so its prediction is in that slot.
         let slot = first
             .get(j)
             .copied()
             .filter(|_| reuse && done.get(j) == Some(&true));
-        for (cost, skip) in [(skip_cost, true), (res_cost, false)] {
+        // Skip mode has no residual.
+        let tries = if d.skip_mode { 1 } else { 2 };
+        for (cost, skip) in [(skip_cost, true), (res_cost, false)]
+            .into_iter()
+            .take(tries)
+        {
             if best.is_none_or(|b| cost < b.cost) {
                 let mut e = InterDec { skip, ..d };
                 e.settled = skip && settled;
@@ -802,19 +1033,20 @@ fn mode_rate(
     st: &MvStack,
     d: &InterDec,
 ) -> Option<u32> {
-    let fh = te.fh;
-    write_inter_block_mode_info(&mut te.enc, false, &mut te.cdf, fh, n, st, d).ok()
+    let (fh, size) = (te.fh, te.mi_size);
+    write_inter_block_mode_info(&mut te.enc, false, &mut te.cdf, fh, (n, st, size), d).ok()
 }
 
 /// What [`trial`] gives: the skip squared error, the coded squared error and rate, the SATD.
 type Trial = (u64, Option<(u64, u32)>, u64);
 
 /// One trial of [`search_inter`]: the current block of `te` predicted for `d`, then the
-/// squared error of the prediction (`skip`) and, unless skip is settled by the rates
-/// `skip_rate` and `split_rate` ([`skip_settled`]), the squared error and the coefficient rate
-/// of the residual coded over it (the largest transform, `DCT_DCT`), each plane as a trial pass.
-/// Last, the SATD of the luma prediction with `Prune::INTRA` (else `u64::MAX`). With `save`
-/// the prediction is kept in that slot (`Prune::REUSE`, `TileEncoder::pred_slot`).
+/// squared error of the prediction (`skip`) and, with `residual` and unless skip is settled by
+/// the rates `skip_rate` and `split_rate` ([`skip_settled`]), the squared error and the
+/// coefficient rate of the residual coded over it (the largest transform, `DCT_DCT`), each
+/// plane as a trial pass. Last, the SATD of the luma prediction with `Prune::INTRA` (else
+/// `u64::MAX`). With `save` the prediction is kept in that slot (`Prune::REUSE`,
+/// `TileEncoder::pred_slot`).
 ///
 /// # Errors
 /// As [`search_inter`].
@@ -824,6 +1056,7 @@ fn trial(
     skip_rate: [u32; 2],
     split_rate: u32,
     save: Option<usize>,
+    residual: bool,
 ) -> Result<Trial, Error> {
     te.set_inter_arrays(d);
     te.predict_inter_block()?;
@@ -849,7 +1082,7 @@ fn trial(
         skip_sse = skip_sse.saturating_add(s);
     }
     te.skip = false;
-    if skip_settled(te, skip_sse, skip_rate, split_rate) {
+    if !residual || skip_settled(te, skip_sse, skip_rate, split_rate) {
         return Ok((skip_sse, None, satd));
     }
     let (mut sse, mut rate) = (0u64, 0u32);
@@ -1021,8 +1254,12 @@ mod tests {
 
     /// Fills `fs` with 8x8 blocks: each inter, `LAST_FRAME` or another reference, with a vector
     /// of its own, an inter mode and `skip` from `rng`, or intra (`INTRA_FRAME`, `DC_PRED`) at a
-    /// fixed pattern of places.
+    /// fixed pattern of places. At another pattern a `LAST_FRAME` block is a compound block (a
+    /// second reference and vector, a compound mode), and at a third an inter block has
+    /// `skip_mode`.
     fn neighbours(fs: &mut FrameState, rng: &mut Rng) {
+        // The second references of the compound blocks, in turn.
+        let second = [LAST2_FRAME, LAST3_FRAME, GOLDEN_FRAME, ALTREF_FRAME];
         for r in (0..fs.mi_rows).step_by(2) {
             for c in (0..fs.mi_cols).step_by(2) {
                 let (r2, c2) = (r / 2, c / 2);
@@ -1042,25 +1279,49 @@ mod tests {
                     DC_PRED
                 };
                 let skip = rng.below(2) == 1;
+                let (rf1, mv1, y) = if rf == LAST_FRAME && (r2 + 2 * c2).is_multiple_of(3) {
+                    let y = NEAREST_NEARESTMV + (r2 + c2) % 8;
+                    (second[(r2 + c2) % 4] as i8, [k - 100, 60 - k], y)
+                } else {
+                    (NONE, [0; 2], y)
+                };
+                let skip_mode = inter && (r2 * c2) % 3 == 1;
                 let cols = fs.mi_cols;
                 fill_rows(&mut fs.mi_sizes, cols, r, c, 2, 2, BLOCK_8X8 as u8);
                 fill_rows(&mut fs.is_inters, cols, r, c, 2, 2, inter);
                 fill_rows(&mut fs.ref_frames0, cols, r, c, 2, 2, rf as i8);
-                fill_rows(&mut fs.ref_frames1, cols, r, c, 2, 2, NONE);
-                fill_rows(&mut fs.mvs, cols, r, c, 2, 2, [mv, [0; 2]]);
+                fill_rows(&mut fs.ref_frames1, cols, r, c, 2, 2, rf1);
+                fill_rows(&mut fs.mvs, cols, r, c, 2, 2, [mv, mv1]);
                 fill_rows(&mut fs.y_modes, cols, r, c, 2, 2, y as u8);
                 fill_rows(&mut fs.skips, cols, r, c, 2, 2, skip);
+                fill_rows(&mut fs.skip_modes, cols, r, c, 2, 2, skip_mode);
             }
         }
     }
 
-    /// The mode info of inter blocks written (`skip`, `is_inter` 1 and
+    /// The unidirectional compound pairs the writer codes.
+    const UNI_PAIRS: [[usize; 2]; 4] = [
+        [LAST_FRAME, LAST2_FRAME],
+        [LAST_FRAME, LAST3_FRAME],
+        [LAST_FRAME, GOLDEN_FRAME],
+        [BWDREF_FRAME, ALTREF_FRAME],
+    ];
+
+    /// The `NEWMV` differences tried (list 1 takes `[ d[ 1 ], -d[ 0 ] ]`).
+    const DIFFS: [[i32; 2]; 4] = [[0, 0], [6, -10], [-200, 34], [1000, 0]];
+
+    /// The mode info of inter blocks written (`skip_mode`, `skip`, `is_inter` 1 and
     /// `write_inter_block_mode_info`) and read back by the decoder's `inter_frame_mode_info`,
-    /// for every reference, mode and `RefMvIdx`, with neighbours deep enough for every DRL
-    /// index; and the decisions the writer refuses.
+    /// in a frame with `reference_select` and `skip_mode_present`: for every reference, every
+    /// unidirectional pair where the block codes `comp_mode`, every mode and `RefMvIdx`, and
+    /// skip mode where the block codes it, with neighbours deep enough for every DRL index and
+    /// compound and skip mode neighbours; and the decisions the writer refuses.
     #[test]
     fn inter_mode_info_round_trips_through_the_decoder() {
-        let (h, seq, mut fs) = frame((false, false));
+        let (mut h, seq, mut fs) = frame((false, false));
+        h.reference_select = true;
+        h.skip_mode_present = true;
+        h.skip_mode_frame = [LAST_FRAME, LAST2_FRAME];
         neighbours(&mut fs, &mut Rng(7));
         let frame_cdf = CdfContext::new_boxed();
         let mut cdf = frame_cdf.init_symbol_cdfs();
@@ -1071,6 +1332,7 @@ mod tests {
             (10, 2, BLOCK_16X8),
             (0, 4, BLOCK_8X8),
             (6, 0, BLOCK_8X8),
+            (12, 5, BLOCK_4X8),
         ];
         let mut blocks = Vec::new();
         // The largest RefMvIdx coded for NEWMV and NEARMV.
@@ -1079,7 +1341,11 @@ mod tests {
             let (au, al) = (r > 0, c > 0);
             let n = RefNeighbours::new(&fs, r, c, au, al);
             let inter_ctx = ctx::is_inter_ctx(&n);
-            for rf in LAST_FRAME..=ALTREF_FRAME {
+            let skip_ctx = ctx::skip_ctx(&fs, r, c, au, al);
+            // `skip_mode` is coded for a block of 8x8 or more, as `comp_mode` is.
+            let codes_sm = codes_comp_mode(&h, size);
+            let sm_ctx = ctx::skip_mode_ctx(&fs, r, c, au, al);
+            let stack = |ref_frame: [i8; 2]| {
                 let block = Block {
                     fs: &fs,
                     fh: &h,
@@ -1088,36 +1354,62 @@ mod tests {
                     mi_row: r,
                     mi_col: c,
                     mi_size: size,
-                    ref_frame: [rf as i8, NONE],
+                    ref_frame,
                     motion_field: &[],
                 };
-                let st = find_mv_stack::<true>(&block);
-                for mode in NEARESTMV..=NEWMV {
-                    let diffs: &[[i32; 2]] = if mode == NEWMV {
-                        &[[0, 0], [6, -10], [-200, 34], [1000, 0]]
-                    } else {
-                        &[[0, 0]]
-                    };
+                find_mv_stack::<true>(&block)
+            };
+            let singles = (LAST_FRAME..=ALTREF_FRAME).map(|q| [q as i8, NONE]);
+            let pairs = UNI_PAIRS.map(|p| p.map(|q| q as i8));
+            for rfs in singles.chain(pairs) {
+                let st = stack(rfs);
+                let compound = rfs[1] > INTRA_FRAME as i8;
+                let modes = if compound {
+                    NEAREST_NEARESTMV..=NEW_NEWMV
+                } else {
+                    NEARESTMV..=NEWMV
+                };
+                let lists = 1 + usize::from(compound);
+                for mode in modes {
+                    let news = (0..lists).any(|i| get_mode(mode, i) == NEWMV);
+                    let diffs: &[[i32; 2]] = if news { &DIFFS } else { &DIFFS[..1] };
                     for idx in ref_mv_idxs(&st, mode) {
-                        let pred = pred_mv(&st, mode, idx);
                         for &diff in diffs {
-                            let Ok(mv) = narrow_mv([pred[0] + diff[0], pred[1] + diff[1]]) else {
+                            let ds = [diff, [diff[1], -diff[0]]];
+                            let list = |i: usize| {
+                                let m = get_mode(mode, i);
+                                let p = pred_mv(&st, m, idx, i);
+                                let d = if m == NEWMV { ds[i] } else { [0; 2] };
+                                narrow_mv([p[0] + d[0], p[1] + d[1]]).ok()
+                            };
+                            let second = if compound { list(1) } else { Some([0; 2]) };
+                            let (Some(mv0), Some(mv1)) = (list(0), second) else {
                                 continue;
                             };
                             let d = InterDec {
-                                ref_frame: rf as i8,
+                                ref_frame: rfs,
                                 mode: mode as u8,
                                 ref_mv_idx: idx as u8,
-                                mv,
+                                mv: [mv0, mv1],
                                 skip: blocks.len().is_multiple_of(3),
+                                skip_mode: false,
                                 settled: false,
                             };
-                            let skip_ctx = ctx::skip_ctx(&fs, r, c, au, al);
+                            let b = (&n, &st, size);
+                            let cost =
+                                write_inter_block_mode_info(&mut e, false, &mut cdf, &h, b, &d);
+                            // A block below 8x8 codes no `comp_mode`, so no pair.
+                            assert_eq!(cost.is_ok(), codes_sm || !compound, "{d:?}");
+                            if cost.is_err() {
+                                continue;
+                            }
+                            if codes_sm {
+                                put(&mut e, true, 0, &mut cdf.skip_mode_cdf[sm_ctx]);
+                            }
                             let skip = usize::from(d.skip);
                             put(&mut e, true, skip, &mut cdf.skip_cdf[skip_ctx]);
                             put(&mut e, true, 1, &mut cdf.is_inter_cdf[inter_ctx]);
-                            write_inter_block_mode_info(&mut e, true, &mut cdf, &h, &n, &st, &d)
-                                .unwrap();
+                            write_inter_block_mode_info(&mut e, true, &mut cdf, &h, b, &d).unwrap();
                             blocks.push((r, c, size, d));
                             if mode == NEWMV {
                                 deepest[0] = deepest[0].max(idx);
@@ -1127,69 +1419,130 @@ mod tests {
                         }
                     }
                 }
-                if (r, c, rf) != (8, 8, LAST_FRAME) {
-                    continue;
-                }
-                // Refusals, nothing written.
-                let pred = narrow_mv(pred_mv(&st, NEARESTMV, 0)).unwrap();
-                let good = InterDec {
-                    ref_frame: LAST_FRAME as i8,
-                    mode: NEARESTMV as u8,
-                    ref_mv_idx: 0,
-                    mv: pred,
-                    skip: false,
-                    settled: false,
-                };
-                let new = InterDec {
-                    mode: NEWMV as u8,
-                    ..good
-                };
-                let mut ok = |d: InterDec| {
-                    write_inter_block_mode_info(&mut e, false, &mut cdf, &h, &n, &st, &d).is_ok()
-                };
-                assert!(ok(good));
-                assert!(ok(new));
-                assert!(!ok(InterDec {
-                    mv: [pred[0] + 2, pred[1]],
-                    ..good
-                }));
-                assert!(!ok(InterDec { mode: 13, ..good }));
-                assert!(!ok(InterDec {
-                    ref_frame: INTRA_FRAME as i8,
-                    ..good
-                }));
-                assert!(!ok(InterDec {
-                    ref_frame: 8,
-                    ..good
-                }));
-                assert!(!ok(InterDec {
-                    mode: NEARMV as u8,
-                    ..good
-                }));
-                assert!(!ok(InterDec {
-                    ref_mv_idx: 3,
-                    ..new
-                }));
-                assert!(!ok(InterDec {
-                    mv: [16384, 0],
-                    ..new
-                }));
-                assert!(!ok(InterDec {
-                    mv: [pred[0] + 1, pred[1]],
-                    ..new
-                }));
+            }
+            let pair = [LAST_FRAME as i8, LAST2_FRAME as i8];
+            let st2 = stack(pair);
+            let p2 = |i| narrow_mv(pred_mv(&st2, NEARESTMV, 0, i)).unwrap();
+            // Skip mode: only `skip_mode` 1 is coded.
+            let skip_mode = InterDec {
+                ref_frame: pair,
+                mode: NEAREST_NEARESTMV as u8,
+                ref_mv_idx: 0,
+                mv: [p2(0), p2(1)],
+                skip: true,
+                skip_mode: true,
+                settled: false,
+            };
+            if codes_sm {
+                put(&mut e, true, 1, &mut cdf.skip_mode_cdf[sm_ctx]);
+                blocks.push((r, c, size, skip_mode));
+            }
+            if (r, c) != (8, 8) {
+                continue;
+            }
+            // `PredMv[ 1 ]` is read from the second list of the stack.
+            assert_eq!(pred_mv(&st2, GLOBALMV, 0, 1), st2.global_mvs[1]);
+            assert_eq!(pred_mv(&st2, NEARESTMV, 0, 1), st2.mv[0][1]);
+            assert_eq!(pred_mv(&st2, NEARMV, 1, 1), st2.mv[1][1]);
+            // Refusals, nothing written.
+            let st = stack([LAST_FRAME as i8, NONE]);
+            let pred = narrow_mv(pred_mv(&st, NEARESTMV, 0, 0)).unwrap();
+            let good = InterDec {
+                ref_frame: [LAST_FRAME as i8, NONE],
+                mode: NEARESTMV as u8,
+                ref_mv_idx: 0,
+                mv: [pred, [0; 2]],
+                skip: false,
+                skip_mode: false,
+                settled: false,
+            };
+            let new = InterDec {
+                mode: NEWMV as u8,
+                ..good
+            };
+            let good2 = InterDec {
+                skip: false,
+                skip_mode: false,
+                ..skip_mode
+            };
+            let mut ok = |d: InterDec| {
+                let s = if d.ref_frame[1] > 0 { &st2 } else { &st };
+                let b = (&n, s, size);
+                write_inter_block_mode_info(&mut e, false, &mut cdf, &h, b, &d).is_ok()
+            };
+            assert!(ok(good));
+            assert!(ok(new));
+            assert!(ok(good2));
+            assert!(!ok(InterDec {
+                mv: [[pred[0] + 2, pred[1]], [0; 2]],
+                ..good
+            }));
+            assert!(!ok(InterDec { mode: 13, ..good }));
+            assert!(!ok(InterDec {
+                ref_frame: [INTRA_FRAME as i8, NONE],
+                ..good
+            }));
+            assert!(!ok(InterDec {
+                ref_frame: [8, NONE],
+                ..good
+            }));
+            assert!(!ok(InterDec {
+                mode: NEARMV as u8,
+                ..good
+            }));
+            assert!(!ok(InterDec {
+                ref_mv_idx: 3,
+                ..new
+            }));
+            assert!(!ok(InterDec {
+                mv: [[16384, 0], [0; 2]],
+                ..new
+            }));
+            assert!(!ok(InterDec {
+                mv: [[pred[0] + 1, pred[1]], [0; 2]],
+                ..new
+            }));
+            // A second vector with one reference, a compound mode with one reference, a single
+            // mode with two, a bidirectional pair, a pair vector other than `PredMv[ 1 ]`, and
+            // skip mode.
+            let second_mv = InterDec {
+                mv: [pred, [2, 0]],
+                ..good
+            };
+            let one_ref = InterDec {
+                mode: NEW_NEWMV as u8,
+                ..good
+            };
+            let two_refs = InterDec {
+                mode: NEWMV as u8,
+                ..good2
+            };
+            let bidir = InterDec {
+                ref_frame: [LAST_FRAME as i8, ALTREF_FRAME as i8],
+                ..good2
+            };
+            let off = InterDec {
+                mv: [p2(0), [p2(1)[0] + 2, p2(1)[1]]],
+                ..good2
+            };
+            for d in [second_mv, one_ref, two_refs, bidir, off, skip_mode] {
+                assert!(!ok(d), "{d:?}");
             }
         }
         assert_eq!(deepest, [2, 3]);
+        assert!(blocks.iter().any(|b| b.3.skip_mode));
+        assert!(blocks.iter().any(|b| b.3.mode == NEW_NEWMV as u8));
         let data = e.finish().unwrap();
         let mut td = TileDecoder::new(&data, 0, 0, &frame_cdf, &mut fs, &h, &seq).unwrap();
         for &(r, c, size, d) in &blocks {
             (td.mi_row, td.mi_col, td.mi_size) = (r, c, size);
             (td.avail_u, td.avail_l) = (r > 0, c > 0);
             td.inter_frame_mode_info().unwrap();
-            let got = (td.skip, td.is_inter, td.ref_frame, td.y_mode, td.mv[0]);
-            let want = (d.skip, true, [d.ref_frame, NONE], usize::from(d.mode), d.mv);
+            let mode = usize::from(d.mode);
+            let got = (td.skip_mode, td.skip, td.ref_frame, td.y_mode, td.mv);
+            let want = (d.skip_mode, d.skip, d.ref_frame, mode, d.mv);
             assert_eq!(got, want, "{r} {c} {size} {d:?}");
+            assert!(td.is_inter, "{r} {c} {size} {d:?}");
         }
     }
 

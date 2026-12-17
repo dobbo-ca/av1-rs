@@ -15,13 +15,14 @@ use super::tile::TileEncoder;
 use crate::bits::BitReader;
 use crate::cdf::CdfContext;
 use crate::consts::{
-    METADATA_TYPE_HDR_CLL, METADATA_TYPE_HDR_MDCV, METADATA_TYPE_ITUT_T35, MI_SIZE, NUM_REF_FRAMES,
-    OBU_FRAME, OBU_METADATA, OBU_SEQUENCE_HEADER, REFS_PER_FRAME,
+    GOLDEN_FRAME, LAST_FRAME, LAST2_FRAME, METADATA_TYPE_HDR_CLL, METADATA_TYPE_HDR_MDCV,
+    METADATA_TYPE_ITUT_T35, MI_SIZE, NUM_REF_FRAMES, OBU_FRAME, OBU_METADATA, OBU_SEQUENCE_HEADER,
+    REFS_PER_FRAME, TOTAL_REFS_PER_FRAME,
 };
 use crate::decoder::check_cancel;
 use crate::error::Error;
 use crate::frame::{Charged, FrameState, RefFrame};
-use crate::header::{FrameHeader, RefState};
+use crate::header::{FrameHeader, RefState, skip_mode_frames};
 use crate::ledger::Ledger;
 use crate::parallel::{lock, read_lock, with_team, write_lock};
 use crate::seq::SequenceHeader;
@@ -233,18 +234,25 @@ pub struct DebugHooks<'a> {
     /// reference whose sub-pixel search ran (half sample, then quarter except at `Fast`). The
     /// output is the same.
     pub subpel_counts: Option<&'a [AtomicU64; 4]>,
+    /// Counts the candidates of the inter mode decision (docs/inter-encoder.md step 7):
+    /// single-reference, compound (skip mode not among them) and skip mode candidates, then the
+    /// blocks searched (a block tried in several partitions counts once per try). The output is
+    /// the same.
+    pub cand_counts: Option<&'a [AtomicU64; 4]>,
 }
 
-/// The pruning rules of the inter mode decision (docs/inter-encoder.md steps 5b, 5c and 6b): a
-/// mask of rules and the bounds of the measured ones. No rule applies to an intra frame.
+/// The pruning rules of the inter mode decision (docs/inter-encoder.md steps 5b, 5c, 6b and 7):
+/// a mask of rules and the bounds of the measured ones. No rule applies to an intra frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Prune {
-    /// The rules on, a sum of `INTRA`, `CHROMA`, `REUSE` and `NEWREFS`.
+    /// The rules on, a sum of `INTRA`, `CHROMA`, `REUSE`, `NEWREFS` and `COMPREFS`.
     pub rules: u16,
     /// `INTRA`: the margin in 1/16 by which the best intra score must lose to the inter one.
     pub intra_margin: u16,
-    /// `NEWREFS`: how many references of a block, the least integer search costs first, keep
-    /// their `NEWMV` candidate and sub-pixel search (0 keeps none, 4 or more keeps every one).
+    /// `NEWREFS` and `COMPREFS`: how many references of a block, the least integer search
+    /// costs first, are kept: with `NEWREFS` they keep their `NEWMV` candidate and sub-pixel
+    /// search, with `COMPREFS` only pairs of them are tried as compound references (0 keeps
+    /// none, 4 or more keeps every one).
     pub new_refs: u16,
 }
 
@@ -258,14 +266,19 @@ impl Prune {
     /// `NEWMV` and the sub-pixel search only for the `new_refs` references of least integer
     /// search cost; every reference keeps `GLOBALMV`, `NEARESTMV` and `NEARMV` (gated).
     pub const NEWREFS: u16 = 128;
+    /// A compound pair (docs/inter-encoder.md step 7) only when both its references are among
+    /// the `new_refs` of least integer search cost; skip mode is not bounded (gated).
+    pub const COMPREFS: u16 = 256;
     /// Every rule (2, 4, 32 and 64 are free: `SPLIT` of step 5b, `KEEP`, `FLOOR` of step 5c
     /// and `REFS` of step 6).
     #[cfg_attr(not(feature = "fuzzing"), allow(dead_code))]
-    pub const ALL: u16 = Prune::INTRA | Prune::CHROMA | Prune::REUSE | Prune::NEWREFS;
+    pub const ALL: u16 =
+        Prune::INTRA | Prune::CHROMA | Prune::REUSE | Prune::NEWREFS | Prune::COMPREFS;
     /// The rules that passed their review: no split prune did (`SPLIT` in step 5b, the one of
-    /// step 5c); `NEWREFS` passed its gate at `new_refs` 3 (docs/inter-encoder.md step 6b).
+    /// step 5c); `NEWREFS` passed its gate at `new_refs` 3 (docs/inter-encoder.md step 6b);
+    /// `COMPREFS` bounds the compound pairs of step 7 from the start, at the same `new_refs`.
     pub const DEFAULT: Prune = Prune {
-        rules: Prune::INTRA | Prune::CHROMA | Prune::REUSE | Prune::NEWREFS,
+        rules: Prune::INTRA | Prune::CHROMA | Prune::REUSE | Prune::NEWREFS | Prune::COMPREFS,
         intra_margin: 8,
         new_refs: 3,
     };
@@ -492,6 +505,13 @@ fn frame_header_bytes(
     w.f(((8 - w.bit_len() % 8) % 8) as u32, 0);
     let header = w.into_bytes();
     let fh = FrameHeader::parse(&mut BitReader::new(&header), seq, &mut refs.clone(), 0, 0)?;
+    // A `skip_mode_present` written where the parse reads none (or the reverse) could still
+    // parse.
+    if fh.reference_select != fp.reference_select
+        || fh.skip_mode_present != fp.skip_mode_present.unwrap_or(false)
+    {
+        return Err(Error::Invalid("compound flags parsed back otherwise"));
+    }
     Ok((header, fh))
 }
 
@@ -665,9 +685,37 @@ pub(crate) fn encode_frame_in(
         tiles,
         order_hint: ctx.order_hint,
         inter: ctx.inter,
+        reference_select: false,
+        skip_mode_present: None,
     };
     let seq_payload = sequence_header(&sp)?;
     let seq = SequenceHeader::parse(&seq_payload, 0)?;
+    // docs/inter-encoder.md step 7: `reference_select` where a compound pair of the search,
+    // (LAST, LAST2) or (LAST, GOLDEN), names two different frames (not in the first frame after
+    // a key frame, whose slots all hold it), and then `skip_mode_present` wherever
+    // `skipModeAllowed` is 1.
+    if let Some((_, idx)) = ctx.inter {
+        let frame = |r: usize| {
+            let slot = r.checked_sub(LAST_FRAME).and_then(|k| idx.get(k));
+            let slot = slot.and_then(|&i| ctx.store.get(usize::from(i)));
+            slot.and_then(Option::as_ref)
+        };
+        let differ = |a: usize, b: usize| match (frame(a), frame(b)) {
+            (Some(x), Some(y)) => !Arc::ptr_eq(x, y),
+            _ => false,
+        };
+        fp.reference_select = differ(LAST_FRAME, LAST2_FRAME) || differ(LAST_FRAME, GOLDEN_FRAME);
+        if fp.reference_select {
+            // `OrderHints[ LAST_FRAME + i ]`, as the parse sets them.
+            let mut hints = [0u32; TOTAL_REFS_PER_FRAME];
+            for (h, &i) in hints.iter_mut().skip(LAST_FRAME).zip(&idx) {
+                let slot = ctx.refs.slots.get(usize::from(i));
+                *h = slot.map_or(0, |s| s.ref_order_hint);
+            }
+            let allowed = skip_mode_frames(&seq, u32::from(ctx.order_hint), &hints);
+            fp.skip_mode_present = allowed.map(|_| true);
+        }
+    }
     let (_, fh) = frame_header_bytes(&sp, &fp, &seq, ctx.refs)?;
     // An inter frame's tiles predict from the references; with `DebugHooks::inter_skip` every
     // block is `skip` with `GLOBALMV` on `LAST_FRAME`, at the partition of `fixed_partition`.
@@ -723,6 +771,7 @@ pub(crate) fn encode_frame_in(
         }
         te.prepass = &vectors;
         te.subpel_counts = hooks.subpel_counts;
+        te.cand_counts = hooks.cand_counts;
         if inter {
             te.start_inter(inter_skip)?;
         }

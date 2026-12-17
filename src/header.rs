@@ -382,6 +382,51 @@ pub(crate) fn get_relative_dist(seq: &SequenceHeader, a: u32, b: u32) -> i32 {
     (diff & (m - 1)) - (diff & m)
 }
 
+/// `skipModeAllowed` and `SkipModeFrame` of spec 5.9.22 `skip_mode_params( )` for the
+/// `OrderHint` `order_hint` and the `OrderHints` `order_hints` (`LAST_FRAME` to `ALTREF_FRAME`
+/// read): the two references, lower first, or `None` where skip mode is not allowed (always
+/// without `enable_order_hint`, where every distance is 0). The frame header parse and the
+/// encoder's header writer both take it from here.
+pub(crate) fn skip_mode_frames(
+    seq: &SequenceHeader,
+    order_hint: u32,
+    order_hints: &[u32; TOTAL_REFS_PER_FRAME],
+) -> Option<[usize; 2]> {
+    let dist = |a: u32, b: u32| get_relative_dist(seq, a, b);
+    let refs = || order_hints.iter().copied().enumerate().skip(LAST_FRAME);
+    // (reference frame, its hint)
+    let mut forward: Option<(usize, u32)> = None;
+    let mut backward: Option<(usize, u32)> = None;
+    for (ref_frame, ref_hint) in refs() {
+        if dist(ref_hint, order_hint) < 0 {
+            if forward.is_none_or(|(_, hint)| dist(ref_hint, hint) > 0) {
+                forward = Some((ref_frame, ref_hint));
+            }
+        } else if dist(ref_hint, order_hint) > 0
+            && backward.is_none_or(|(_, hint)| dist(ref_hint, hint) < 0)
+        {
+            backward = Some((ref_frame, ref_hint));
+        }
+    }
+    let (forward_frame, forward_hint) = forward?;
+    let mut second = backward;
+    if backward.is_none() {
+        for (ref_frame, ref_hint) in refs() {
+            if dist(ref_hint, forward_hint) < 0
+                && second.is_none_or(|(_, hint)| dist(ref_hint, hint) > 0)
+            {
+                second = Some((ref_frame, ref_hint));
+            }
+        }
+    }
+    // `skipModeAllowed` is 1 when there are two.
+    let (second_frame, _) = second?;
+    Some([
+        forward_frame.min(second_frame),
+        forward_frame.max(second_frame),
+    ])
+}
+
 /// `decode_subexp( numSyms )` (spec 5.9.28), `num_syms` above 0: a value below it.
 fn decode_subexp(r: &mut BitReader<'_>, num_syms: u32) -> Result<u32, Error> {
     let mut mk = 0;
@@ -843,42 +888,8 @@ impl FrameHeader {
         if self.frame_is_intra || !self.reference_select || !seq.enable_order_hint {
             return Ok(());
         }
-        let dist = |a: u32, b: u32| get_relative_dist(seq, a, b);
-        // (reference frame, its hint)
-        let mut forward: Option<(usize, u32)> = None;
-        let mut backward: Option<(usize, u32)> = None;
-        for ref_frame in LAST_FRAME..=ALTREF_FRAME {
-            let ref_hint = self.order_hints[ref_frame];
-            if dist(ref_hint, self.order_hint) < 0 {
-                if forward.is_none_or(|(_, hint)| dist(ref_hint, hint) > 0) {
-                    forward = Some((ref_frame, ref_hint));
-                }
-            } else if dist(ref_hint, self.order_hint) > 0
-                && backward.is_none_or(|(_, hint)| dist(ref_hint, hint) < 0)
-            {
-                backward = Some((ref_frame, ref_hint));
-            }
-        }
-        let Some((forward_frame, forward_hint)) = forward else {
-            return Ok(());
-        };
-        let mut second = backward;
-        if backward.is_none() {
-            for ref_frame in LAST_FRAME..=ALTREF_FRAME {
-                let ref_hint = self.order_hints[ref_frame];
-                if dist(ref_hint, forward_hint) < 0
-                    && second.is_none_or(|(_, hint)| dist(ref_hint, hint) > 0)
-                {
-                    second = Some((ref_frame, ref_hint));
-                }
-            }
-        }
-        // `skipModeAllowed` is 1 when there are two.
-        if let Some((second_frame, _)) = second {
-            self.skip_mode_frame = [
-                forward_frame.min(second_frame),
-                forward_frame.max(second_frame),
-            ];
+        if let Some(f) = skip_mode_frames(seq, self.order_hint, &self.order_hints) {
+            self.skip_mode_frame = f;
             self.skip_mode_present = r.flag()?;
         }
         Ok(())

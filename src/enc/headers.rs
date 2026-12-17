@@ -58,6 +58,11 @@ pub(crate) struct FrameParams {
     /// `None`: a shown `KEY_FRAME`. `Some((refresh_frame_flags, ref_frame_idx))`: a shown
     /// `INTER_FRAME` (full sequence header only), each `ref_frame_idx` below 8.
     pub inter: Option<(u8, [u8; REFS_PER_FRAME])>,
+    /// An inter frame's `reference_select`.
+    pub reference_select: bool,
+    /// `skip_mode_present`, coded only where `skipModeAllowed` is 1
+    /// ([`crate::header::skip_mode_frames`], which the caller computes): `None` where it is not.
+    pub skip_mode_present: Option<bool>,
 }
 
 /// The colour rules of `color_config()` (spec 5.5.2): the identity matrix needs 4:4:4,
@@ -517,11 +522,14 @@ fn tile_info(w: &mut BitWriter, width: u32, height: u32, t: TileLayout) {
 
 /// `uncompressed_header()` (spec 5.9.2) of a shown KEY_FRAME, or of a shown INTER_FRAME
 /// (`f.inter`) with `primary_ref_frame` `PRIMARY_REF_NONE`, no error resilience, the sequence's
-/// frame size, `EIGHTTAP`, no high precision MVs, no switchable motion mode, no reference
-/// select and identity global motion; without trailing bits.
+/// frame size, `EIGHTTAP`, no high precision MVs, no switchable motion mode, the
+/// `reference_select` and `skip_mode_present` of `f` and identity global motion; without
+/// trailing bits.
 ///
 /// Fails with `InvalidInput` when `s` fails [`check_seq`], a field is out of its coded range,
-/// `f.tiles` fails [`tile_layout_valid`], or an inter frame has a reduced sequence header.
+/// `f.tiles` fails [`tile_layout_valid`], an inter frame has a reduced sequence header, or
+/// `reference_select` is set in a key frame or `skip_mode_present` without `reference_select`
+/// and order hints.
 pub(crate) fn frame_header(w: &mut BitWriter, s: &SeqParams, f: &FrameParams) -> Result<(), Error> {
     check_seq(s)?;
     let in_range = |d: i8| (-64..=63).contains(&d);
@@ -552,6 +560,14 @@ pub(crate) fn frame_header(w: &mut BitWriter, s: &SeqParams, f: &FrameParams) ->
         if idx.iter().any(|&i| usize::from(i) >= NUM_REF_FRAMES) {
             return Err(Error::InvalidInput("ref_frame_idx out of range"));
         }
+    }
+    if f.reference_select && f.inter.is_none() {
+        return Err(Error::InvalidInput("reference_select in a key frame"));
+    }
+    if f.skip_mode_present.is_some() && !(f.reference_select && s.order_hints) {
+        return Err(Error::InvalidInput(
+            "skip_mode_present needs reference_select and order hints",
+        ));
     }
     let reduced = s.still_picture;
     let planes_gt1 = s.layout != Layout::Mono;
@@ -643,9 +659,12 @@ pub(crate) fn frame_header(w: &mut BitWriter, s: &SeqParams, f: &FrameParams) ->
         w.f(1, 1); // tx_mode_select
     }
     if f.inter.is_some() {
-        // skip_mode_present is not coded without reference_select, allow_warped_motion not
+        w.f(1, u64::from(f.reference_select));
+        // skip_mode_present only where skipModeAllowed; allow_warped_motion is not coded
         // without enable_warped_motion.
-        w.f(1, 0); // reference_select
+        if let Some(s) = f.skip_mode_present {
+            w.f(1, u64::from(s));
+        }
     }
     w.f(1, 0); // reduced_tx_set
     if f.inter.is_some() {
@@ -659,7 +678,7 @@ pub(crate) fn frame_header(w: &mut BitWriter, s: &SeqParams, f: &FrameParams) ->
 mod tests {
     use super::*;
     use crate::bits::BitReader;
-    use crate::header::{FrameHeader, RefState};
+    use crate::header::{FrameHeader, RefState, skip_mode_frames};
     use crate::seq::SequenceHeader;
 
     fn ci(cp: u8, tc: u8, mc: u8, range: bool, csp: u8) -> ColorInfo {
@@ -789,6 +808,8 @@ mod tests {
                         },
                         order_hint: 0,
                         inter: None,
+                        reference_select: false,
+                        skip_mode_present: None,
                     };
                     v.push((s, f));
                 }
@@ -1048,6 +1069,21 @@ mod tests {
                 ..f
             },
         );
+        // skip_mode_present without reference_select, reference_select in a key frame.
+        bad(
+            &video,
+            FrameParams {
+                skip_mode_present: Some(false),
+                ..inter
+            },
+        );
+        bad(
+            &video,
+            FrameParams {
+                reference_select: true,
+                ..f
+            },
+        );
         let still = SeqParams {
             order_hints: true,
             ..p
@@ -1056,6 +1092,49 @@ mod tests {
             sequence_header(&still),
             Err(Error::InvalidInput(_))
         ));
+    }
+
+    /// docs/inter-encoder.md step 7: inter frames with `reference_select` parsed back, every
+    /// bit read. The first after the key frame (every slot holds order hint 0) has no
+    /// `skipModeAllowed`, so it codes `reference_select` alone; the second (LAST holds hint 1,
+    /// the others 0) codes `skip_mode_present` too, with `SkipModeFrame` LAST and LAST2.
+    #[test]
+    fn compound_header_parses() {
+        let (p, f) = frame_cases()[9];
+        assert!(!p.still_picture);
+        let p = SeqParams {
+            order_hints: true,
+            ..p
+        };
+        let seq = SequenceHeader::parse(&sequence_header(&p).unwrap(), 0).unwrap();
+        let mut refs = RefState::default();
+        let key = parse_with(&p, &f, &seq, &mut refs);
+        refs.update(&key, &seq);
+        let first = FrameParams {
+            order_hint: 1,
+            inter: Some((0x01, [2, 1, 0, 3, 3, 3, 3])),
+            reference_select: true,
+            ..f
+        };
+        let h = parse_with(&p, &first, &seq, &mut refs.clone());
+        assert!(h.reference_select && !h.skip_mode_present);
+        assert_eq!(skip_mode_frames(&seq, h.order_hint, &h.order_hints), None);
+        refs.update(&h, &seq);
+        for present in [true, false] {
+            let second = FrameParams {
+                order_hint: 2,
+                inter: Some((0x02, [0, 2, 1, 3, 3, 3, 3])),
+                reference_select: true,
+                skip_mode_present: Some(present),
+                ..f
+            };
+            let h = parse_with(&p, &second, &seq, &mut refs.clone());
+            let pair = [LAST_FRAME, LAST2_FRAME];
+            let allowed = skip_mode_frames(&seq, h.order_hint, &h.order_hints);
+            assert_eq!(allowed, Some(pair));
+            assert!(h.reference_select);
+            assert_eq!((h.skip_mode_present, h.skip_mode_frame), (present, pair));
+        }
     }
 
     #[test]
