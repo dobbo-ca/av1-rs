@@ -1075,6 +1075,9 @@ pub(crate) fn search_inter(te: &mut TileEncoder<'_>) -> Result<Option<InterBest>
     // The luma SATD of each candidate's trial (`u64::MAX` without `INTRA`).
     let mut satds = [u64::MAX; MAX_CANDS];
     let mut done = [false; MAX_CANDS];
+    // `DebugHooks::trial_counts`: trials run, with a residual coded, settled, candidates that
+    // took another's trial.
+    let mut tc = [0u64; 4];
     for (i, &(d, _)) in cands.iter().enumerate() {
         if done.get(i).is_none_or(|&f| f) {
             continue;
@@ -1083,10 +1086,14 @@ pub(crate) fn search_inter(te: &mut TileEncoder<'_>) -> Result<Option<InterBest>
         let residual = cands.iter().skip(i).any(|(e, _)| shared(e) && !e.skip_mode);
         let save = reuse.then_some(i);
         let t = trial(te, &d, skip_rate, split_floor, save, residual)?;
+        tc[0] += 1;
+        tc[1] += u64::from(t.1.is_some());
+        tc[2] += u64::from(residual && t.1.is_none());
         for (j, &(e, rate)) in cands.iter().enumerate().skip(i) {
             if !shared(&e) {
                 continue;
             }
+            tc[3] += u64::from(j > i);
             let (Some(f), Some(cost)) = (done.get_mut(j), costs.get_mut(j)) else {
                 continue;
             };
@@ -1120,6 +1127,9 @@ pub(crate) fn search_inter(te: &mut TileEncoder<'_>) -> Result<Option<InterBest>
         let symbol = rates.get(usize::from(filter)).copied().unwrap_or(u32::MAX);
         let rate = rate.saturating_sub(rates[0]).saturating_add(symbol);
         let t = trial(te, &e, skip_rate, split_floor, None, true)?;
+        tc[0] += 1;
+        tc[1] += u64::from(t.1.is_some());
+        tc[2] += u64::from(t.1.is_none());
         let c = cost_of(te, &e, rate, t);
         if let (Some(old), Some(cand)) = (costs.get_mut(j), cands.get_mut(j))
             && c.0.min(c.1) < old.0.min(old.1)
@@ -1192,6 +1202,25 @@ pub(crate) fn search_inter(te: &mut TileEncoder<'_>) -> Result<Option<InterBest>
                     tx: won.map_or(DCT_TX, |(_, t)| t),
                 });
             }
+        }
+    }
+    if let Some(counts) = te.trial_counts {
+        // Trials, coded, settled, shared, blocks, then the histogram of trials per block.
+        let bin = match tc[0] {
+            0 => None,
+            1 => Some(0),
+            2 => Some(1),
+            3 | 4 => Some(2),
+            5..=8 => Some(3),
+            9..=16 => Some(4),
+            _ => Some(5),
+        };
+        let add = tc.into_iter().chain([1]);
+        for (a, v) in counts.iter().zip(add) {
+            a.fetch_add(v, Ordering::Relaxed);
+        }
+        if let Some(a) = bin.and_then(|b| counts.get(5 + b)) {
+            a.fetch_add(1, Ordering::Relaxed);
         }
     }
     Ok(best)

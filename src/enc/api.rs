@@ -261,6 +261,18 @@ pub struct DebugHooks<'a> {
     /// differs from the one without the motion field (a rate cap's retries count again). Both
     /// stay 0 without `Prune::MFMV`. The output is the same.
     pub mfmv_counts: Option<&'a [AtomicU64; 2]>,
+    /// Counts the residual trials of the inter mode decision (docs/benchmarks.md): `[0]` the
+    /// trials run (one per distinct mode, reference, vector and filter reaching the residual
+    /// pass), `[1]` of them that coded a residual, `[2]` that skip settled (no residual coded),
+    /// `[3]` the candidates answered from another candidate's shared trial, `[4]` the blocks
+    /// searched, `[5..11]` the blocks with 1, 2, 3-4, 5-8, 9-16 and more than 16 trials. The
+    /// output is the same.
+    pub trial_counts: Option<&'a [AtomicU64; 11]>,
+    /// Wall time in nanoseconds of the partition search (no clock is read when unset): `[0..5]`
+    /// the search of the blocks of side 64, 32, 16, 8 and 4, children included, `[5..10]` the
+    /// coding of the blocks of the partitions other than split, by the side of their parent
+    /// square. The output is the same.
+    pub part_ns: Option<&'a [AtomicU64; 10]>,
 }
 
 /// The pruning rules of the inter mode decision (docs/inter-encoder.md steps 5b, 5c, 6b and 7)
@@ -903,6 +915,8 @@ pub(crate) fn encode_frame_in(
         te.inter_tx_counts = hooks.inter_tx_counts;
         te.filter_counts = hooks.filter_counts;
         te.mfmv_counts = hooks.mfmv_counts;
+        te.trial_counts = hooks.trial_counts;
+        te.part_ns = hooks.part_ns;
         te.keep_cdf = cdfs;
         if inter {
             te.start_inter(inter_skip)?;

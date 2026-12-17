@@ -30,6 +30,8 @@ use crate::consts::*;
 use crate::ctx;
 use crate::error::Error;
 use crate::tables::{BLOCK_HEIGHT, BLOCK_WIDTH, NUM_4X4_BLOCKS_WIDE, PARTITION_SUBSIZE};
+use std::sync::atomic::Ordering;
+use std::time::Instant;
 
 /// The decisions of one block: the luma prediction, the U and V predictions (`DC_PRED` without
 /// chroma), `tx_depth` and the luma transform type of each transform block in coding order;
@@ -91,6 +93,7 @@ fn search(te: &mut TileEncoder<'_>, r: usize, c: usize, b_size: usize) -> Result
     if r >= te.fs.mi_rows || c >= te.fs.mi_cols {
         return Ok(0);
     }
+    let t0 = te.part_ns.map(|_| Instant::now());
     let half = NUM_4X4_BLOCKS_WIDE[b_size] >> 1;
     let has_rows = r + half < te.fs.mi_rows;
     let has_cols = c + half < te.fs.mi_cols;
@@ -217,7 +220,23 @@ fn search(te: &mut TileEncoder<'_>, r: usize, c: usize, b_size: usize) -> Result
     if let (true, Some(w)) = (best.2 != last, &win) {
         w.restore(te);
     }
+    add_ns(te, depth(b_size), t0);
     Ok(best.0)
+}
+
+/// The depth of the square `b_size`: 0 for 64x64 to 4 for 4x4.
+fn depth(b_size: usize) -> usize {
+    4usize.saturating_sub(NUM_4X4_BLOCKS_WIDE[b_size].trailing_zeros() as usize)
+}
+
+/// Adds the time since `t0` to `DebugHooks::part_ns` slot `slot` (`t0` is `None` when unset).
+fn add_ns(te: &TileEncoder<'_>, slot: usize, t0: Option<Instant>) {
+    if let (Some(a), Some(t)) = (te.part_ns, t0)
+        && let Some(x) = a.get(slot)
+    {
+        let ns = u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        x.fetch_add(ns, Ordering::Relaxed);
+    }
 }
 
 /// Tries partition `p` of the block at (`r`, `c`): its blocks are searched and costed (a split
@@ -238,7 +257,9 @@ fn try_partition(
         let b = if p == PARTITION_SPLIT {
             search(te, br, bc, bs)?
         } else {
+            let t0 = te.part_ns.map(|_| Instant::now());
             let (b, dec) = te.code_block(br, bc, bs, None, false)?;
+            add_ns(te, 5 + depth(b_size), t0);
             push(te, Step::Block(dec))?;
             b
         };
