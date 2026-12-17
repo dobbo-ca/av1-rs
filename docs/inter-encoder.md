@@ -1513,7 +1513,7 @@ on the bench clip). The
 PR shows the ablation (`NEWREFS` off and on at each value tried, with the counts) on the four
 reference cells (the reference CPUs of 6.2 at 1 and 4 threads). The quality is also reported
 against step 5c (main 903a071, one reference): a total drop past 1.0 at the minimum or the 1st
-percentile stops the merge.
+percentile is the trigger of the cumulative check (section 6.1).
 Files: `src/enc/{api,inter}.rs`, `src/fuzzing.rs`, `examples/encbench.rs`,
 `tests/parity/bench.sh`, `tests/encode.rs`, `docs/{benchmarks,parity}.md`.
 Gate result (spec `153-8-3` against `25`, `NEWREFS` off): every motion set of the even clips
@@ -1625,6 +1625,38 @@ quality 100 with a small cap lowers the quality or returns `RateCap`, and after 
 next call codes as if the failed frame was never tried.
 Must pass: `enc-oracle`; quality gate (no cap in it, so unchanged).
 
+As built (step 8), where it differs from the above or adds to it:
+- Window: the units whose `pts` `p` lie in `(pts - window, pts]`, this frame's included. The
+  start is `pts.checked_sub(window)`; while `pts` is below `window` the window starts at 0. A
+  unit counts with all of `Unit::obus`: the temporal delimiter, the sequence header of a key
+  frame, the metadata and the frame, so the cap holds for what `encode` returns (an ISOBMFF
+  sample, `Unit::sample`, is 2 bytes less). Sums saturate.
+- Retry: the whole frame (`encode_frame_in`, the pre-pass included) is coded again at
+  `quality` minus 15, then minus 30, each `saturating_sub`; a quality equal to the one before
+  is not tried again (quality 10: 10 and 0; quality 0: once). Each attempt's frame state and
+  ledger are dropped before the next, so the memory peak is that of one attempt. Key frames are
+  capped too; the frame type, order hint and slot plan do not change between attempts.
+- State: the cap ring `capped` of `(pts, bytes)`, reserved at `new` (`try_reserve_exact`) for
+  `cap_entries` = `max_frames_per_second * ceil(window / timescale)` entries, the 16 bytes each
+  that `stream_charge` books (unchanged from step 2). The frame rate check bounds the frames in
+  any `timescale` ticks, so the ring never grows past it. It is pruned and pushed only on `Ok`,
+  so `RateCap`, like every other error, leaves it as it was. Without a cap it has no capacity
+  and is not touched, and the first attempt is the only one: the bytes of step 7, every pinned
+  hash unchanged.
+- `Error::RateCap`: class `rate_cap`, Display `rate cap exceeded`, unconditional. `class` and
+  `Display` in `src/error.rs` are the only exhaustive matches on `Error` in the crate, tests,
+  examples and fuzz targets. `src/facts.rs` has no list of error classes, so it does not
+  change. Version 0.2.0 in `Cargo.toml` and in both lock files (CI builds with `--locked`).
+- Tests: `rate_cap_leaves_no_trace` (`src/enc/video.rs`: a cap of the key frame's bytes over
+  40 ticks refuses frame 1 with the state, the cap ring included, unchanged; frame 2, its
+  window past the key frame, gives the unit of a stream that never tried frame 1);
+  `video_rate_cap` (`tests/encode.rs`, the moving noise at quality 100, every capped stream
+  checked by `check_cap`, which sums the returned units per window on its own and decodes
+  them): a cap never reached gives the units of no cap; a cap 1 byte below the first two units
+  within 2 ticks codes frame 1 at a higher `base_q_idx` or refuses it; a cap of the key frame's
+  bytes refuses frame 1, codes frame 2, and every result after the refusal equals that of a
+  stream without frame 1; `class_and_display` checks the new class.
+
 **First ship point.** Steps 1 to 8. The rate cap is in it because the caller needs the cap for
 level conformance before any copy is used. The API stays behind `unstable-video` until step 11,
 but from here every stream passes the `enc-oracle` and quality gates and conforms to its level
@@ -1665,6 +1697,15 @@ bytes, round trip through the decoder exact, no panic); the `unstable-video` fea
 Files: as listed, plus `tests/fuzz/fuzz_targets/encode_video.rs`, `tests/fuzz/Cargo.toml`.
 Must pass: every gate of section 6 at the default on the final head; `enc-oracle`; the weekly
 fuzz run clean for the new target.
+Grain loss on noisy content at the default quality (step 7: the 10-bit noise set's minimum
+77.64 at quality 85, against 79.45 at step 6b/T2). Low-light phone video has this grain. Cause:
+at the same qindex the average of two references cancels part of the grain, so the prediction
+is smooth and the residual of the grain falls under the quantizer. Fix option: a qindex offset
+by content for inter frames, gated on the noise set at the default quality, with the bytes of
+the bench clip.
+The default quality stays 85 (`DEFAULT_QUALITY` in `src/enc/api.rs`): it sets the size and the
+look of every stream, so changing it is a product decision outside these steps, not a tuning
+item.
 
 ## 6. Quality and speed targets
 
@@ -1706,6 +1747,20 @@ fuzz run clean for the new target.
   job), not on every run (risk 14).
 
 A PR that changes an encoder decision runs the job by dispatch and puts its numbers in the PR.
+
+**Cumulative check (from step 6b).** Each step's PR also checks the quality against step 5c, in
+two parts. The fixed-quality check against step 5c (main 903a071; all clips, minimum / 1st
+percentile: 8-bit 77.01 / 78.17, 10-bit 79.48 / 80.32) is the trigger: when the total drop at
+either bit depth is more than 1.0, the step is not merged on it. Then a matched-bytes comparison
+per motion set decides. The clips are coded again at higher qualities (a ci.yml dispatch with
+`video_prune` `<spec>@<quality>`, comma separated, for example `409@87` to `409@91`), the
+minimum and the 1st percentile of each set are interpolated linearly in log bytes to the bytes
+of the base for that set, and the step passes if no set is below step 5c (or the last merged
+step) at matched bytes. Caveats: the 1st percentile of a set at the default quality, from an
+even and an odd run, is a lower bound (the lower of the two); and where the bytes change a lot
+from one quality to the next, the values are linear estimates over a wide step. First use: step
+7 (PR #163). At the default quality its 10-bit minimum was 77.64 (the noise set, coded with 62%
+fewer bytes); at matched bytes every set was above step 5c and step 6b/T2.
 
 ### 6.2 Speed targets
 

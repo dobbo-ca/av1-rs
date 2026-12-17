@@ -56,13 +56,15 @@ pub struct VideoOptions {
     pub timing: VideoTiming,
     /// Most frames from one key frame to the next; 0: key frames only where forced.
     pub key_interval: u32,
-    /// A byte cap over a sliding window of presentation time; `None`: no cap. Its buffers are
-    /// booked at [`VideoEncoder::new`]; the cap itself is not applied yet.
+    /// A byte cap over a sliding window of presentation time; `None`: no cap. Its buffer is
+    /// booked at [`VideoEncoder::new`].
     pub rate_cap: Option<RateCap>,
 }
 
 /// At most `max_bytes` bytes of the units whose `pts` lie in the `window` ticks up to and
-/// including a frame's.
+/// including a frame's, `(pts - window, pts]` (from 0 while `pts` is below `window`). A unit
+/// counts with all of [`Unit::obus`]: the temporal delimiter, the sequence header, the metadata
+/// and the frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RateCap {
     /// Not 0.
@@ -131,6 +133,8 @@ pub struct VideoEncoder {
     /// The `pts` of the frames in the last `timescale` ticks, oldest first; the last frame's is
     /// the newest.
     recent: VecDeque<u64>,
+    /// With a rate cap, `(pts, bytes)` of the units in the last `window` ticks, oldest first.
+    capped: VecDeque<(u64, u64)>,
     /// The ledger peak of the last frame.
     #[cfg(test)]
     peak: u64,
@@ -202,6 +206,11 @@ impl VideoEncoder {
         recent
             .try_reserve_exact(n)
             .map_err(|_| Error::OutOfMemory)?;
+        // Booked in `stream_charge`, as `recent`.
+        let mut capped = VecDeque::new();
+        capped
+            .try_reserve_exact(cap_entries(opts).ok_or(Error::AllocLimit)?)
+            .map_err(|_| Error::OutOfMemory)?;
         // Booked in `stream_charge` (as the quarter-scale planes).
         let (w, h) = (format.width as usize, format.height as usize);
         let (_, _, n4) = quarter_size(w, h).ok_or(Error::AllocLimit)?;
@@ -222,6 +231,7 @@ impl VideoEncoder {
             last_quarter,
             since_key: None,
             recent,
+            capped,
             #[cfg(test)]
             peak: 0,
             #[cfg(test)]
@@ -242,6 +252,9 @@ impl VideoEncoder {
     /// not depend on it) and `max_metadata` caps `frame.metadata`. Cancel is checked as in
     /// [`crate::encode`].
     ///
+    /// With `rate_cap`, a frame whose unit would put the window over `max_bytes` is coded again
+    /// at `quality` minus 15, then minus 30 (at least 0).
+    ///
     /// Any error, cancel included, leaves the encoder as it was before the call: the frame may
     /// be tried again or dropped.
     ///
@@ -250,7 +263,9 @@ impl VideoEncoder {
     /// a `pts` not above the previous frame's, a gap below `timing.min_gap`, or more than
     /// `timing.max_frames_per_second` frames in the window `(pts - timescale, pts]`; the
     /// metadata errors of [`crate::encode_with_metadata`]; the limit errors of
-    /// [`crate::encode`]; `AllocLimit`, `OutOfMemory`; `Cancelled`.
+    /// [`crate::encode`]; `AllocLimit`, `OutOfMemory`; `Cancelled`; `RateCap` when the frame
+    /// breaks the rate cap at each quality tried (the same frame fails the same way again, so
+    /// the caller drops it or starts a new stream at a lower `quality`).
     pub fn encode(
         &mut self,
         frame: &VideoFrame<'_>,
@@ -323,8 +338,31 @@ impl VideoEncoder {
             preload: self.stream_bytes,
             last_quarter: &self.last_quarter,
         };
-        let (encoded, out) =
-            encode_frame_in(img, &opts, frame.metadata, limits, cancel, hooks, &ctx)?;
+        // The rate cap (docs/inter-encoder.md 4.10): the units in (pts - window, pts], this one
+        // included, hold at most `max_bytes`. A frame over it is coded again at `quality` minus
+        // 15, then minus 30, each attempt dropped before the next.
+        let cap = self.opts.rate_cap;
+        let cap_start = cap.and_then(|c| frame.pts.checked_sub(c.window));
+        let in_cap = |e: &&(u64, u64)| cap_start.is_none_or(|s| e.0 > s);
+        let held = self.capped.iter().filter(in_cap);
+        let held = held.map(|e| e.1).fold(0, u64::saturating_add);
+        let q = opts.quality;
+        let (mut coded, mut tried) = (None, None);
+        for quality in [q, q.saturating_sub(15), q.saturating_sub(30)] {
+            if tried.replace(quality) == Some(quality) {
+                continue;
+            }
+            let opts = EncodeOptions { quality, ..opts };
+            let (encoded, out) =
+                encode_frame_in(img, &opts, frame.metadata, limits, cancel, hooks, &ctx)?;
+            let bytes = encoded.obus.len() as u64;
+            let fits = |c: RateCap| held.saturating_add(bytes) <= c.max_bytes;
+            if cap.is_none_or(fits) {
+                coded = Some((encoded, out, bytes));
+                break;
+            }
+        }
+        let (encoded, out, bytes) = coded.ok_or(Error::RateCap)?;
 
         // Commit: nothing above changed the encoder.
         let FrameOut { mut fs, fh, fp, .. } = out;
@@ -386,6 +424,15 @@ impl VideoEncoder {
             }
         }
         self.recent.push_back(frame.pts);
+        // Within the capacity booked at `new` (`cap_entries`); none without a cap.
+        if cap.is_some() {
+            if let Some(s) = cap_start {
+                while self.capped.front().is_some_and(|&(p, _)| p <= s) {
+                    self.capped.pop_front();
+                }
+            }
+            self.capped.push_back((frame.pts, bytes));
+        }
         let unit = Unit {
             obus: encoded.obus,
             key,
@@ -445,13 +492,20 @@ fn stream_charge(format: &VideoFormat, opts: &VideoOptions) -> Option<usize> {
     let (w, h, layout) = (format.width as usize, format.height as usize, format.layout);
     let refs = planes_bytes(w, h, layout, 128)?.checked_mul(HELD_FRAMES)?;
     let quarter = planes_bytes(w.div_ceil(4), h.div_ceil(4), layout, 1)?;
+    let fps = opts.timing.max_frames_per_second as usize;
+    let cap = cap_entries(opts)?.checked_mul(16)?;
+    let rings = fps.checked_mul(8)?.checked_add(cap)?;
+    refs.checked_add(quarter)?.checked_add(rings)
+}
+
+/// Entries of the cap ring (docs/inter-encoder.md 4.11): the frame rate times the window in
+/// whole seconds, `ceil(window / timescale)`, the most frames in a window under the frame rate
+/// check of [`VideoEncoder::encode`]; 0 without a rate cap; `None` on overflow.
+fn cap_entries(opts: &VideoOptions) -> Option<usize> {
     let ts = u64::from(opts.timing.timescale.max(1));
     let seconds = opts.rate_cap.map_or(0, |c| c.window.div_ceil(ts));
-    let fps = u64::from(opts.timing.max_frames_per_second);
-    let cap = fps.checked_mul(seconds)?.checked_mul(16)?;
-    let rings = fps.checked_mul(8)?.checked_add(cap)?;
-    let rings = usize::try_from(rings).ok()?;
-    refs.checked_add(quarter)?.checked_add(rings)
+    let n = u64::from(opts.timing.max_frames_per_second).checked_mul(seconds)?;
+    usize::try_from(n).ok()
 }
 
 #[cfg(test)]
@@ -617,6 +671,7 @@ mod tests {
         Option<u64>,
         Vec<u64>,
         Vec<u16>,
+        Vec<(u64, u64)>,
     );
 
     fn state(e: &VideoEncoder) -> State {
@@ -628,6 +683,7 @@ mod tests {
             e.since_key,
             e.recent.iter().copied().collect(),
             e.last_quarter.clone(),
+            e.capped.iter().copied().collect(),
         )
     }
 
@@ -713,6 +769,36 @@ mod tests {
             (a.refs, a.since_key, a.recent),
             (b.refs, b.since_key, b.recent)
         );
+    }
+
+    /// With a cap of the key frame's bytes over 40 ticks, frame 1 (`pts` 20, the key frame in
+    /// its window) breaks it at every quality: `RateCap`, the state unchanged. Frame 2 at `pts`
+    /// 40, whose window `(0, 40]` leaves the key frame out, then gives the unit of a stream that
+    /// never tried frame 1, and the cap ring holds that unit alone.
+    #[test]
+    fn rate_cap_leaves_no_trace() {
+        let f = format(64, 64, 8, Layout::Yuv420);
+        let o = options(0);
+        let mut free = VideoEncoder::new(&f, &o, &Limits::default()).unwrap();
+        let key = put(&mut free, 0, 0).unwrap().obus.len() as u64;
+        let rate_cap = Some(RateCap {
+            max_bytes: key,
+            window: 40,
+        });
+        let o = VideoOptions { rate_cap, ..o };
+        let mut a = VideoEncoder::new(&f, &o, &Limits::default()).unwrap();
+        let mut b = VideoEncoder::new(&f, &o, &Limits::default()).unwrap();
+        for e in [&mut a, &mut b] {
+            put(e, 0, 0).unwrap();
+            assert_eq!(e.capped, [(0, key)]);
+        }
+        let before = state(&a);
+        assert_eq!(put(&mut a, 1, 20), Err(Error::RateCap));
+        assert_eq!(state(&a), before);
+        let u = put(&mut b, 2, 40).unwrap();
+        assert_eq!(put(&mut a, 2, 40).as_ref(), Ok(&u));
+        assert_eq!(a.capped, [(40, u.obus.len() as u64)]);
+        assert_eq!(a.capped, b.capped);
     }
 
     /// A forced key frame that is cancelled leaves no trace; the next frame, an inter frame,
