@@ -693,8 +693,8 @@ Each timed encode runs alone on the first `min(threads, nproc)` CPUs (`taskset`)
   (its default is one tile at 1080p, which barely scales with threads, so it gets our 2x2).
 - On the `pan-noise` clip only, three more rows to see what the temporal filter and the
   lookahead do to the score (settings marked with `+`): aomenc `cpu-used` 6 at `--cq-level` 24
-  with `--enable-tf=0` and with `--lag-in-frames=0`, and SVT-AV1 preset 8 at `--crf 30` with
-  `--enable-tf 0`.
+  with `--enable-keyframe-filtering=0 --arnr-strength=0` (no key frame or ALTREF filtering) and
+  with `--lag-in-frames=0`, and SVT-AV1 preset 8 at `--crf 30` with `--enable-tf 0`.
 
 Our curves: `encq vclip` codes each synthetic clip at `Speed::Default` at qualities default, 60,
 65, 70, 75, 80, 90 and 95, at `Speed::Fast` (`ENCQ_SPEED=fast`) at default, 70 and 95, and at

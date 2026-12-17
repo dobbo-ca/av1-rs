@@ -177,7 +177,7 @@ while read -r cl kind src <&3; do
   done; done
   # On the pan-noise clip: what the temporal filter and the lookahead do to the score.
   if [ "$cl" = pan-noise ]; then
-    aom 6 24 "+enable-tf=0" --enable-tf=0
+    aom 6 24 "+tf=0" --enable-keyframe-filtering=0 --arnr-strength=0
     aom 6 24 "+lag-in-frames=0" --lag-in-frames=0
     svt 8 30 "+enable-tf=0" --enable-tf 0
   fi
@@ -276,7 +276,7 @@ done 3< "$E/clips"
   echo
   echo "$ARCH, ${CPU:-unknown CPU}, $NT vCPU (nproc). Reference CPU (docs/inter-encoder.md 6.2): $REF. $T thread(s), 10-bit, one key frame per 60 frames; every encode on the first $C CPU(s) (taskset). Pins: $(awk '$1 == "pin" { printf "%s%s %s %s", (k++ ? "; " : ""), $2, $3, substr($4, 1, 12) }' "$REP/results.txt")."
   echo "Clips: 1920x1080 10-bit 4:2:0, $N frames at 30 fps (2 s): \`pan-noise\` is a pan with noise over $(basename "$vp") (\`encq vy4m pan-noise\`, the clip of the video bench), \`pan\` the same pan with no noise (\`encq vy4m pan\`), others the natural clips of tests/parity/ext-clips.txt (the first $N frames, converted to 10-bit 30 fps; a 25 fps source is timed and reported as 30 fps frames, so minutes per minute count frames)."
-  echo "Time: wall time of the encoder process, Y4M read and output included (av1-rs: the whole \`av1-encbench-video\` process); minutes per minute is the time over the clip's 2 s. Bytes: the IVF file (av1-rs: the OBU units). SSIMULACRA2: dav1d, \`encq torgbn\`, ssimulacra2 (tests/parity/enc-quality.sh) against the clip's frames, mean and minimum over the $N frames. \`av1-rs Fast\` and \`Quick\` are timed at the default quality. A rate control of \`q85+8\` is our Default at quality 85 with the base_q_idx of every inter frame raised by 8 (\`DebugHooks::inter_q_offset\`, untimed); the qindex column is that of the first key frame and the first inter frame. A setting with \`+\` is the encoder with that option (\`--enable-tf=0\`, \`--lag-in-frames=0\`, SVT-AV1 \`--enable-tf 0\`). The last two columns interpolate our Default sweep (the second table of the clip) in log bytes at the score of the row, and compare: negative = we need fewer bytes at that score. Differences of prediction structure, tiles and rate control: docs/benchmarks.md, External encoders."
+  echo "Time: wall time of the encoder process, Y4M read and output included (av1-rs: the whole \`av1-encbench-video\` process); minutes per minute is the time over the clip's 2 s. Bytes: the IVF file (av1-rs: the OBU units). SSIMULACRA2: dav1d, \`encq torgbn\`, ssimulacra2 (tests/parity/enc-quality.sh) against the clip's frames, mean and minimum over the $N frames. \`av1-rs Fast\` and \`Quick\` are timed at the default quality. A rate control of \`q85+8\` is our Default at quality 85 with the base_q_idx of every inter frame raised by 8 (\`DebugHooks::inter_q_offset\`, untimed); the qindex column is that of the first key frame and the first inter frame. A setting with \`+\` is the encoder with that option (aomenc \`+tf=0\`: \`--enable-keyframe-filtering=0 --arnr-strength=0\`; \`--lag-in-frames=0\`; SVT-AV1 \`--enable-tf 0\`). The last two columns interpolate our Default sweep (the second table of the clip) in log bytes at the score of the row, and compare: negative = we need fewer bytes at that score. Differences of prediction structure, tiles and rate control: docs/benchmarks.md, External encoders."
   grep '^clip ' "$REP/results.txt" | while read -r _ c kind h n fps src; do
     echo
     echo "### Clip $c ($kind, $h, $src)"

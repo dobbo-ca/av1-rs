@@ -592,7 +592,7 @@ fn open_y4m(path: &str) -> Result<Y4m, String> {
     if tokens.next() != Some("YUV4MPEG2") {
         return Err(format!("{path}: not a Y4M"));
     }
-    let (mut w, mut h, mut bits) = (0, 0, 8);
+    let (mut w, mut h, mut bits) = (0usize, 0usize, 8);
     for t in tokens {
         let (key, v) = t.split_at(1);
         match key {
