@@ -904,8 +904,12 @@ about 1% to 2%, near the noise of one photograph.
 
 ### Exact speed fixes, part 1
 
-Three changes that leave every output byte as it was (not yet timed in an A/B run; the shares
-are those of the `video` profile before them):
+Three changes that leave every output byte as it was (the shares are those of the `video`
+profile before them). The bench clip stays 3,765,374 bytes with stream hash 9f76f081e865ae85,
+as on main. Neoverse-N2 (enc-bench runs 50154821899 and 50167640970 against run 50130499337 of
+main): 1 thread 426.56 to 395.02 and 394.38 min per min (-7.5%), 4 threads 119.65 to 110.73
+(-7.5%). The 1-thread x86_64 cell did not get the Xeon 6975P-C in three tries (EPYC 9V74 and
+Xeon 8573C twice); the 6975P-C 4-thread cell is 130.90.
 
 - `rdo::satd_mult` is `isqrt( lambda * 256 )`, taken once per tile (`TileEncoder::satd_mult`,
   `Search::satd_mult`) instead of in every `rdo::satd_cost` (about 4% of the time on x86_64,
