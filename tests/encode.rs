@@ -1038,13 +1038,21 @@ fn prune_spec_parses() {
     let parse = |s: &str| prune_spec(s).map(|h| (h.prune, h.scalar_inter));
     assert_eq!(parse("default"), Some((None, false)));
     assert_eq!(parse("0"), Some((Some(Prune::OFF), false)));
-    assert_eq!(parse("409"), Some((Some(Prune::DEFAULT), false)));
-    assert_eq!(parse("409-8-3"), Some((Some(Prune::DEFAULT), false)));
-    assert_eq!(parse("scalar:409"), Some((Some(Prune::DEFAULT), true)));
+    assert_eq!(parse("2457"), Some((Some(Prune::DEFAULT), false)));
+    assert_eq!(parse("2457-8-3"), Some((Some(Prune::DEFAULT), false)));
+    assert_eq!(parse("scalar:2457"), Some((Some(Prune::DEFAULT), true)));
     assert_eq!(parse("scalar:default"), Some((None, true)));
-    // `COMPREFS` off, the default bounds otherwise.
+    // 409 is the default without `FILTERS`.
+    let no_filters = Prune {
+        rules: Prune::DEFAULT.rules & !Prune::FILTERS,
+        ..Prune::DEFAULT
+    };
+    assert_eq!(parse("409"), Some((Some(no_filters), false)));
+    assert_eq!(parse("409-8-3"), Some((Some(no_filters), false)));
+    assert_eq!(parse("scalar:409"), Some((Some(no_filters), true)));
+    // `COMPREFS` and `FILTERS` off, the default bounds otherwise.
     let comprefs_off = Prune {
-        rules: Prune::DEFAULT.rules & !Prune::COMPREFS,
+        rules: Prune::DEFAULT.rules & !(Prune::COMPREFS | Prune::FILTERS),
         ..Prune::DEFAULT
     };
     assert_eq!(parse("153"), Some((Some(comprefs_off), false)));
@@ -1073,18 +1081,12 @@ fn prune_spec_parses() {
         ..Prune::DEFAULT
     };
     assert_eq!(parse("256"), Some((Some(comp_refs), false)));
-    // The tool bit of docs/inter-encoder.md step 10: switchable filters, alone and with the
-    // default rules.
+    // The tool bit of docs/inter-encoder.md step 10: switchable filters, alone.
     let filters = Prune {
         rules: Prune::FILTERS,
         ..Prune::DEFAULT
     };
     assert_eq!(parse("2048"), Some((Some(filters), false)));
-    let filters = Prune {
-        rules: Prune::DEFAULT.rules | Prune::FILTERS,
-        ..Prune::DEFAULT
-    };
-    assert_eq!(parse("2457"), Some((Some(filters), false)));
     let all = Prune {
         rules: Prune::ALL,
         intra_margin: 8,
@@ -1636,18 +1638,22 @@ mod video {
 
     /// At `Slow` no rule of step 5b applies, whatever the hooks set: the same units with
     /// `None`, every rule and none (K P P of the pan at 64x48). The tool bit `FILTERS` of step
-    /// 10 is not a rule and applies at `Slow` too, so it is left out.
+    /// 10 is not a rule and applies at `Slow` too (`None` has it), so it is on in each.
     #[test]
     fn video_prune_off_at_slow() {
         let fmt = (64, 48, 8, Layout::Yuv420);
         let at = |prune| pruned(fmt, Speed::Slow, MOVING[5].1, 3, prune);
         let none = at(None);
         let all = Prune {
-            rules: Prune::ALL & !Prune::FILTERS,
+            rules: Prune::ALL,
+            ..Prune::DEFAULT
+        };
+        let no_rule = Prune {
+            rules: Prune::FILTERS,
             ..Prune::DEFAULT
         };
         assert_eq!(at(Some(all)), none, "every rule");
-        assert_eq!(at(Some(Prune::OFF)), none, "no rule");
+        assert_eq!(at(Some(no_rule)), none, "no rule");
     }
 
     /// Each measured rule alone at its most pruning bound round trips on every moving content
@@ -1779,10 +1785,11 @@ mod video {
         )
     }
 
-    /// `Prune::DEFAULT` without `NEWREFS` and `COMPREFS`: both read `new_refs`.
+    /// `Prune::DEFAULT` without `NEWREFS` and `COMPREFS`: both read `new_refs`; and without
+    /// `FILTERS`, which the counts of steps 6 and 7 are taken without.
     fn refs_off() -> Prune {
         Prune {
-            rules: Prune::DEFAULT.rules & !(Prune::NEWREFS | Prune::COMPREFS),
+            rules: Prune::DEFAULT.rules & !(Prune::NEWREFS | Prune::COMPREFS | Prune::FILTERS),
             ..Prune::DEFAULT
         }
     }
@@ -1870,10 +1877,11 @@ mod video {
         }
     }
 
-    /// The units of 6 frames of `frac_noise` in `fmt` at `speed` with the rules `prune`, the
-    /// tile layout `tiles` and `threads` threads, and the blocks coded with each interpolation
-    /// filter (`DebugHooks::filter_counts`).
+    /// The units of 6 frames of `f` in `fmt` at `speed` with the rules `prune`, the tile layout
+    /// `tiles` and `threads` threads, and the blocks coded with each interpolation filter
+    /// (`DebugHooks::filter_counts`).
     fn filtered(
+        f: Moving,
         fmt: (u32, u32, u8, Layout),
         speed: Speed,
         prune: Prune,
@@ -1892,16 +1900,18 @@ mod video {
             ..Limits::default()
         }];
         let units = encode_frames(fmt, (speed, 0), &hooks, &limits, 6, |t| {
-            moving_frame(frac_noise, t, fmt)
+            moving_frame(f, t, fmt)
         });
         (units, counts.map(AtomicU64::into_inner))
     }
 
-    /// docs/inter-encoder.md step 10, switchable filters (`Prune::FILTERS`), on 6 frames of
-    /// `frac_noise`, each stream round tripping:
-    /// - at 128x96 4:2:0 8-bit `Default`, the rules of `Prune::DEFAULT` (409) code no
-    ///   `interp_filter`; with the bit (2457) some blocks code `EIGHTTAP_SMOOTH` and some
-    ///   `EIGHTTAP_SHARP`;
+    /// docs/inter-encoder.md step 10, switchable filters (`Prune::FILTERS`), each stream round
+    /// tripping:
+    /// - on 6 frames of `frac_noise` at 128x96 4:2:0 8-bit `Default`, the rules of
+    ///   `Prune::DEFAULT` without the bit (409) code no `interp_filter`; with the bit (2457, the
+    ///   default) some blocks code `EIGHTTAP_SMOOTH`;
+    /// - on 6 frames of each of `MOVING` there, with the bit, some block codes `EIGHTTAP_SHARP`
+    ///   (the new noise of `frac_noise` never picks it);
     /// - at `Slow`, where no prune rule applies, the bit still codes `interp_filter` (64x48);
     /// - in two tile columns (256x192) with the bit, the same units and counts at 1 and 2
     ///   threads.
@@ -1912,27 +1922,38 @@ mod video {
             rules: Prune::DEFAULT.rules | Prune::FILTERS,
             ..Prune::DEFAULT
         };
+        let off = Prune {
+            rules: Prune::DEFAULT.rules & !Prune::FILTERS,
+            ..Prune::DEFAULT
+        };
         let fmt = (128, 96, 8, Layout::Yuv420);
-        let (units, n) = filtered(fmt, Speed::Default, Prune::DEFAULT, None, 1);
+        let (units, n) = filtered(frac_noise, fmt, Speed::Default, off, None, 1);
         check(&units, &keys, "409");
         assert_eq!(n, [0; 3], "409");
-        let (units, n) = filtered(fmt, Speed::Default, on, None, 1);
+        let (units, n) = filtered(frac_noise, fmt, Speed::Default, on, None, 1);
         check(&units, &keys, "2457");
-        assert!(n[1] > 0 && n[2] > 0, "2457: {n:?}");
+        assert!(n[1] > 0, "2457: {n:?}");
+        let mut sharp = [0; 6];
+        for (i, (name, f)) in MOVING.into_iter().enumerate() {
+            let (units, n) = filtered(f, fmt, Speed::Default, on, None, 1);
+            check(&units, &keys, name);
+            sharp[i] = n[2];
+        }
+        assert!(sharp.iter().sum::<u64>() > 0, "2457 SHARP: {sharp:?}");
         let fmt = (64, 48, 8, Layout::Yuv420);
-        let (units, n) = filtered(fmt, Speed::Slow, on, None, 1);
+        let (units, n) = filtered(frac_noise, fmt, Speed::Slow, on, None, 1);
         check(&units, &keys, "2457 Slow");
         assert!(n.iter().sum::<u64>() > 0, "2457 Slow: {n:?}");
         let fmt = (256, 192, 8, Layout::Yuv420);
         let tiles = Some((1, 0));
-        let one = filtered(fmt, Speed::Default, on, tiles, 1);
+        let one = filtered(frac_noise, fmt, Speed::Default, on, tiles, 1);
         check(&one.0, &keys, "2457 two tile columns");
         assert!(
             one.1.iter().sum::<u64>() > 0,
             "2457 two tile columns: {:?}",
             one.1
         );
-        let two = filtered(fmt, Speed::Default, on, tiles, 2);
+        let two = filtered(frac_noise, fmt, Speed::Default, on, tiles, 2);
         assert_eq!(two, one, "2457 two tile columns, 2 threads");
     }
 

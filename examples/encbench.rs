@@ -38,10 +38,11 @@
 //! `video` with prune specs (feature `fuzzing` too; the ablation of docs/inter-encoder.md step
 //! 5b): each spec is `default`, `<rules>`, `<rules>-<intra_margin>` or
 //! `<rules>-<intra_margin>-<new_refs>` (`av1::fuzzing::prune_spec`; `default` is
-//! `Prune::DEFAULT`, `409-8-3`, whose bounds a spec of rules alone takes, so `25` is `NEWREFS`
-//! and `COMPREFS` off), the pruning rules of one variant (`DebugHooks::prune`); the prefix
-//! `scalar:` also puts the variant's inter frames on the scalar motion compensation and SATD
-//! (`DebugHooks::scalar_inter`; step 5c, the same bytes as the spec without it). Every variant
+//! `Prune::DEFAULT`, `2457-8-3`, or `409-8-3` without the filters, whose bounds a spec of rules
+//! alone takes, so `25` is `NEWREFS`, `COMPREFS` and `FILTERS` off), the pruning rules of one
+//! variant (`DebugHooks::prune`); the prefix `scalar:` also puts the variant's inter frames on
+//! the scalar motion compensation and SATD (`DebugHooks::scalar_inter`; step 5c, the same bytes
+//! as the spec without it). Every variant
 //! has its own `VideoEncoder` with the options above; each frame is read once and coded by
 //! every variant in argument order, so all variants run in one process on one runner. The time
 //! is that of each `encode_video_debug` call (which also copies out the reconstruction). It prints

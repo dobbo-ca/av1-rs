@@ -302,8 +302,14 @@ impl Prune {
     /// The rules that passed their review: no split prune did (`SPLIT` in step 5b, the one of
     /// step 5c); `NEWREFS` passed its gate at `new_refs` 3 (docs/inter-encoder.md step 6b);
     /// `COMPREFS` bounds the compound pairs of step 7 from the start, at the same `new_refs`.
+    /// `FILTERS` (step 10) is kept, so the mask is 2457; 409 is the same without it.
     pub const DEFAULT: Prune = Prune {
-        rules: Prune::INTRA | Prune::CHROMA | Prune::REUSE | Prune::NEWREFS | Prune::COMPREFS,
+        rules: Prune::INTRA
+            | Prune::CHROMA
+            | Prune::REUSE
+            | Prune::NEWREFS
+            | Prune::COMPREFS
+            | Prune::FILTERS,
         intra_margin: 8,
         new_refs: 3,
     };

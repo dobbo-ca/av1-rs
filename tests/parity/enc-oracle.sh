@@ -7,7 +7,7 @@
 # MIN image files or MIN_V video streams (`v-` files, every frame of the stream decoded and
 # compared) compared, or encx failing (it fails when no image has a nonzero loop filter level,
 # `cdef_bits` above 0 or more than one tile, when a `Slow` inter transform count is 0, or when no
-# block of the `_filters` streams codes `EIGHTTAP_SMOOTH` or `EIGHTTAP_SHARP`).
+# block of the `v-` streams codes `EIGHTTAP_SMOOTH` or `EIGHTTAP_SHARP`).
 set -u
 ENCX=$1
 REP=$2

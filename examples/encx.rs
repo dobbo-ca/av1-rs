@@ -29,7 +29,7 @@
 //! in order) and prints the number of streams and frames after the counts above, then the luma
 //! transform blocks the `Slow` streams code at `txfm_split` depth 1 and 2, with a FLIPADST type
 //! and with `IDTX` at a side of 32 (`DebugHooks::inter_tx_counts`, docs/inter-encoder.md step
-//! 9), then the blocks the `_filters` streams code with each interpolation filter
+//! 9), then the blocks all `v-` streams code with each interpolation filter
 //! (`DebugHooks::filter_counts`, step 10); exits with status 1 if any of the four transform
 //! counts is 0 or no block codes `EIGHTTAP_SMOOTH` or `EIGHTTAP_SHARP`.
 
@@ -247,7 +247,7 @@ fn main() {
             "Slow inter transforms: depth 1 {d1}, depth 2 {d2}, FLIPADST {flip}, IDTX 32 {idtx32}"
         );
         let [regular, smooth, sharp] = filters;
-        println!("_filters blocks: EIGHTTAP {regular}, SMOOTH {smooth}, SHARP {sharp}");
+        println!("v- blocks: EIGHTTAP {regular}, SMOOTH {smooth}, SHARP {sharp}");
         if tx.contains(&0) {
             eprintln!("encx: a Slow inter transform count is 0: {tx:?}");
             std::process::exit(1);
@@ -287,7 +287,7 @@ fn main() {
 /// (a searched multi-tile stream). Each is `v-<name>.obu`, its temporal units one after
 /// another, and `v-<name>.recon.yuv`, the reconstruction of every frame in order. Returns the
 /// number of streams and of frames written, `DebugHooks::inter_tx_counts` summed over every
-/// `Slow` stream and `DebugHooks::filter_counts` over every `_filters` stream.
+/// `Slow` stream and `DebugHooks::filter_counts` over every stream.
 #[cfg(feature = "unstable-video")]
 fn videos(dir: &std::path::Path) -> (usize, usize, [u64; 4], [u64; 3]) {
     /// A moving content: `f(t, plane, x, y)` is sample `(x, y)` of frame `t` at 8 bit, with
@@ -456,7 +456,7 @@ fn videos(dir: &std::path::Path) -> (usize, usize, [u64; 4], [u64; 3]) {
     let cancel = AtomicBool::new(false);
     // `DebugHooks::inter_tx_counts` over every `Slow` stream.
     let tx_counts: [AtomicU64; 4] = Default::default();
-    // `DebugHooks::filter_counts` over every `_filters` stream.
+    // `DebugHooks::filter_counts` over every stream (every one switches filters).
     let filter_counts: [AtomicU64; 3] = Default::default();
     for (name, (w, h, bit_depth, layout), key_interval, tiles, n, speed, content) in streams {
         let format = VideoFormat {
@@ -491,7 +491,7 @@ fn videos(dir: &std::path::Path) -> (usize, usize, [u64; 4], [u64; 3]) {
                 rules,
                 ..Prune::DEFAULT
             }),
-            filter_counts: filters.then_some(&filter_counts),
+            filter_counts: Some(&filter_counts),
             ..DebugHooks::default()
         };
         let mut e = VideoEncoder::new(&format, &opts, &Limits::default())
