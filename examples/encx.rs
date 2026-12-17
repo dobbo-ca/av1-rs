@@ -31,7 +31,7 @@
 //! and with `IDTX` at a side of 32 (`DebugHooks::inter_tx_counts`, docs/inter-encoder.md step
 //! 9), then the blocks all `v-` streams code with each interpolation filter
 //! (`DebugHooks::filter_counts`, step 10); exits with status 1 if any of the four transform
-//! counts is 0 or no block codes `EIGHTTAP_SMOOTH` or `EIGHTTAP_SHARP`.
+//! counts is 0 or `EIGHTTAP_SMOOTH` or `EIGHTTAP_SHARP` is never coded.
 
 use av1::fuzzing::{DebugHooks, encode_debug};
 use av1::{ColorInfo, EncodeOptions, Image, Layout, Limits, Metadata, Speed, encode_with_metadata};
@@ -478,7 +478,15 @@ fn videos(dir: &std::path::Path) -> (usize, usize, [u64; 4], [u64; 3]) {
             rate_cap: None,
         };
         let filters = name.ends_with("_filters");
-        let rules = Prune::DEFAULT.rules | Prune::FILTERS;
+        // The still stream keeps the rules of 409, under which it is coded as skip mode: with
+        // switchable filters its first inter frame can differ from the key frame, and skip mode
+        // then loses (docs/inter-encoder.md step 10, still content).
+        let still = name.starts_with("still_");
+        let rules = if still {
+            Prune::DEFAULT.rules & !Prune::FILTERS
+        } else {
+            Prune::DEFAULT.rules | Prune::FILTERS
+        };
         let hooks = DebugHooks {
             inter_skip: content.is_none(),
             tile_layout_log2: tiles,
@@ -487,7 +495,7 @@ fn videos(dir: &std::path::Path) -> (usize, usize, [u64; 4], [u64; 3]) {
             } else {
                 None
             },
-            prune: filters.then_some(Prune {
+            prune: (filters || still).then_some(Prune {
                 rules,
                 ..Prune::DEFAULT
             }),

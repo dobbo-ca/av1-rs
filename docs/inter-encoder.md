@@ -1824,7 +1824,7 @@ the CDFs of the bit-off path, so only the bytes can change.
 - Tests: `inter_headers_parse` (`is_filter_switchable` 0 and 1),
   `inter_mode_info_round_trips_through_the_decoder` (a `SWITCHABLE` frame, each filter where
   coded, the refusals), `video_switchable_filters` (409 codes no symbol; 2457, the default,
-  codes `EIGHTTAP_SMOOTH` and `EIGHTTAP_SHARP`; `Slow`; two tile columns the same at 1 and 2
+  codes `EIGHTTAP_SMOOTH`; `Slow`; two tile columns the same at 1 and 2
   threads), `prune_spec_parses` (2048 and 2457, which is `Prune::DEFAULT`; 409 is the default
   without the bit; refuses 512, 1024, 4096), `video_prune_exact_rules` (`REUSE` stays exact
   with the bit, which is in `Prune::ALL`). `video_newrefs_rule` and `video_comprefs_rule` take
