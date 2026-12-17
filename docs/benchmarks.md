@@ -936,7 +936,9 @@ runs `quantize` with `vdivq_f32` for scan lengths that are a multiple of 4; anyt
 the scalar code. Both are bit-identical to it (`ftx::tests::every_size_type_and_depth`,
 `random_blocks_match_scalar` and `vector_finish_matches_scalar`;
 `quant::tests::quantize_matches_scalar`, `dead_zone_edges_and_eob`), so the streams do not
-change. No measurements yet.
+change. Bench clip (enc-bench run 50180668339 against run 50154821899, both after part 1 of
+the exact speed fixes): 3,765,374 bytes and stream hash 9f76f081e865ae85 as before; Neoverse-N2
+1 thread 395.02 to 348.06 min per min (-11.9%), 4 threads 110.73 to 98.07 (-11.4%).
 
 ## Earlier runs
 
