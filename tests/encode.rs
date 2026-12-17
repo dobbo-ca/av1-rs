@@ -1119,8 +1119,10 @@ fn prune_spec_parses() {
 
 /// With `video`, every frame of a stream gets the same sequence header OBU and `av1C`, at the
 /// level of the rate: 640x360 at 30 fps (`timescale` 600, gaps of 20 ticks) is 2.1, at 60 fps
-/// 3.0. One frame with no gap is the level of the size, so the bytes equal those without
-/// `video`. Frames 2 ticks apart fit no level, and `video` with `still_picture` is refused.
+/// 3.0. One frame with no gap is the level of the size, so the sequence header and `av1C`
+/// equal those without `video` (the frame header does not: a video frame saves its frame-end
+/// CDFs, `Prune::CDFS`). Frames 2 ticks apart fit no level, and `video` with `still_picture` is
+/// refused.
 /// `Speed::Fast`, to keep the test time down.
 #[test]
 fn video_level_same_sequence_header() {
@@ -1164,7 +1166,8 @@ fn video_level_same_sequence_header() {
     let img = image(w, h, 8, Layout::Yuv420, &planes);
     let plain = encode(&img, &opts(None), &limits, &cancel).unwrap();
     let one = encode(&img, &opts(Some(timing(None, 1))), &limits, &cancel).unwrap();
-    assert_eq!(one, plain);
+    assert_eq!(one.sequence_header, plain.sequence_header);
+    assert_eq!(one.av1c, plain.av1c);
     let r = encode(&img, &opts(Some(timing(Some(2), 2))), &limits, &cancel);
     assert_eq!(r, Err(Error::LevelLimit));
     let still = EncodeOptions {
