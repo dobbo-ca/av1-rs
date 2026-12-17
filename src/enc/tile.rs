@@ -35,7 +35,7 @@ use super::inter::{
 };
 use super::mode::{self, PlaneMode};
 use super::partition::{self, BlockDec, MAX_STEPS, Step};
-use super::rdo::{lambda, rd_cost, satd_cost};
+use super::rdo::{lambda, rd_cost, satd_cost, satd_mult};
 use super::symbol::SymbolEncoder;
 use super::txfm::{self, DCT_TX, InterTx, MAX_TX_BLOCKS};
 use super::{Image, Speed};
@@ -181,6 +181,8 @@ pub(crate) struct TileEncoder<'a> {
 
     /// The multiplier of the RD search (`crate::enc::rdo::lambda`).
     pub lambda: u64,
+    /// `rdo::satd_mult( lambda )`, the rate multiplier of `rdo::satd_cost`.
+    pub satd_mult: u64,
     /// `DebugHooks::fixed_modes`: the search tries `DC_PRED` only, with the largest transform
     /// size and `DCT_DCT`.
     pub fixed_modes: bool,
@@ -356,6 +358,7 @@ impl<'a> TileEncoder<'a> {
             max_luma_h: 0,
             trial_ctx: [[0; 16]; 4],
             lambda: lambda(fh.base_q_idx, seq.bit_depth),
+            satd_mult: satd_mult(lambda(fh.base_q_idx, seq.bit_depth)),
             fixed_modes: false,
             fixed_partition: false,
             speed: Speed::Default,
@@ -884,7 +887,7 @@ impl<'a> TileEncoder<'a> {
     /// `floor((16 + intra_margin) * score / 16) + 1 - r` (always when that is not positive).
     fn intra_stop(&self, score: u64) -> u64 {
         let t = u128::from(score) * (16 + u128::from(self.prune.intra_margin)) / 16;
-        let r = satd_cost(0, self.not_inter_rate(), self.lambda);
+        let r = satd_cost(0, self.not_inter_rate(), self.satd_mult);
         u64::try_from(t)
             .unwrap_or(u64::MAX)
             .saturating_add(1)
