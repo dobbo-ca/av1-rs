@@ -1094,8 +1094,9 @@ fn prune_spec_parses() {
     assert_eq!(parse("scalar:2457-8-4"), Some((Some(all), true)));
     for bad in [
         "", "2", "4", "31", "32", "57", "64", "89", "89-8-24", "57-8-8", "27-8-2", "1-4-48",
-        "153-8-0", "153-8-5", "409-8-0", "409-8-5", "512", "665", "1024", "4096", "1-4-1-2", "1-4-",
-        "1-", "x", "x:25", "1-65536", "-1", "4-0", "scalar:", "scalar:2", "scalar25", "Scalar:1",
+        "153-8-0", "153-8-5", "409-8-0", "409-8-5", "512", "665", "1024", "4096", "1-4-1-2",
+        "1-4-", "1-", "x", "x:25", "1-65536", "-1", "4-0", "scalar:", "scalar:2", "scalar25",
+        "Scalar:1",
     ] {
         assert_eq!(parse(bad), None, "{bad}");
     }
@@ -1926,7 +1927,11 @@ mod video {
         let tiles = Some((1, 0));
         let one = filtered(fmt, Speed::Default, on, tiles, 1);
         check(&one.0, &keys, "2457 two tile columns");
-        assert!(one.1.iter().sum::<u64>() > 0, "2457 two tile columns: {:?}", one.1);
+        assert!(
+            one.1.iter().sum::<u64>() > 0,
+            "2457 two tile columns: {:?}",
+            one.1
+        );
         let two = filtered(fmt, Speed::Default, on, tiles, 2);
         assert_eq!(two, one, "2457 two tile columns, 2 threads");
     }
