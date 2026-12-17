@@ -489,10 +489,10 @@ impl VideoEncoder {
             fs.cdef_idx.hash(&mut h);
             self.decisions = (rd_cost, fp.cdef_bits, h.finish());
         }
-        // What a later frame inherits: with `Prune::CDFS` the frame-end CDFs, else nothing.
+        // What a later frame inherits: the frame-end CDFs (`Prune::CDFS`), the MV field (`MFMV`).
         let saved = std::mem::take(&mut fs.saved);
-        // The frame's ledger lives on in the planes (and the saved CDFs); what it pooled goes
-        // now.
+        // The frame's ledger lives on in the planes (and the saved CDFs and MV field); what it
+        // pooled goes now.
         let ledger = Arc::clone(&fs.ledger);
         drop(fs);
         ledger.evict();

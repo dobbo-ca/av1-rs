@@ -1817,8 +1817,8 @@ and pass 2 replaces them, so the frame saves those of the final pass, picked by 
 after the team: the same at every thread count. The slots keep `Saved` at commit. Memory: the
 in-flight copies are on the frame ledger; the saved sets the slots hold, 1 `CdfContext` (about
 16 KB) per distinct frame, at most `HELD_FRAMES`, are added to the next frame's preload
-(`saved_cdf_bytes` in `src/enc/video.rs`), so `stream_charge` and the ledger pins do not change
-with the bit off.
+(`saved_cdf_bytes` in `src/enc/video.rs`, now `saved_bytes`), so `stream_charge` and the ledger
+pins do not change with the bit off.
 In a frame that loads LAST's CDFs, the tiles start from a second frame set, the defaults for
 `base_q_idx` (`init_frame_cdfs` with no reference, as with the bit off): `TileEncoder::cdf` is
 that set, which every rate, cost table and RDOQ reads (the switchable filter screen of (c)
@@ -1976,7 +1976,7 @@ their counts and bytes need; `video_same_bytes_every_cpu` uses `Prune::OFF` and 
     (slide -2.55, zoom -1.70, pan -1.08, cut +0.12, noise +0.91).
   - At matched bytes against main, min/p1 per set: the worst -0.15/-0.08 (10-bit noise), all
     -0.13/-0.21 at 10-bit, 8-bit slide p1 -0.20; all within the gates. At quality 85: 8-bit
-    min/p1 76.74/77.26 (main 76.63/77.34); 10-bit 77.74/78.09 (main 77.90/78.25). The 10-bit
+    min/p1 76.74/77.26 (main 76.63/77.34); 10-bit 77.74/78.00 (main 77.90/78.25). The 10-bit
     drop past step 5c stays above 1.0, as on main; at matched bytes no set is more than 0.21
     below main.
   - Bench clip 3,927,684 to 3,765,374 bytes (-4.13%). Time per inter frame is down on every
