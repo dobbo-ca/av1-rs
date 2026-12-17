@@ -1687,9 +1687,15 @@ thread 346.31 to 383.14, x86 4 threads 146.02 to 159.59, arm 1 thread 434.14 to 
 threads 122.40 to 135.30; enc-bench 49974213532).
 Decision: the search is on only at `Slow` (`txfm::searches_inter_tx`, the one place that says
 which speeds search). `Default`, `Quick` and `Fast` keep depth 0 with `DCT_DCT` and give the
-bytes of step 8; do not turn the search on at another speed without new evidence. Next: one
-measured variant, C1: the split only for 64-wide inter blocks at `Default`, types off, with the
-gates of the gated rules and matched bytes against step 8 not worse than -0.1 on any set.
+bytes of step 8; do not turn the search on at another speed without new evidence.
+One measured variant, C1: the depth search with `DCT_DCT` only, at `Default`, for an inter block
+whose largest transform has a side of 64, as a rule bit off by default (ci 50004512593, enc-bench
+50004518933, rule off against on). It passed, negligible: every motion set's minimum and 1st
+percentile unchanged at 8 and 10 bit (the even half's 1st percentile -0.11 at 10 bit, +0.02 at
+8 bit), set bytes -0.36% to +0.33%, so at matched bytes no set loses more than about 0.01;
+bench clip bytes -0.14% (4,037,091 to 4,031,577) for +0.1 to +0.4% time on the four reference
+cells. The depth search seldom picks a split at `Default`, so the +19% of the full search did not
+come from the 64-sided case. A rule that pays nothing is not kept: C1's code was not merged.
 
 As built (step 9), where it differs from the above or adds to it (the numbers go in the PR):
 - Forward kernels: identity 32 (`wrapping_mul( 4 )`, the transpose of the decoder's) in the
