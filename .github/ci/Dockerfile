@@ -385,6 +385,53 @@ RUN --mount=type=cache,id=av1-rs-data,target=/data,sharing=locked \
 FROM scratch AS enc-bench-report
 COPY --from=enc-bench /report /
 
+# External encoders for the baseline table (enc-bench.yml speed `baseline`, docs/benchmarks.md;
+# CI only, never linked into the crate): SVT-AV1 v4.3.1, libaom v3.15.3 (aomenc) and rav1e
+# v0.8.1, each a git tag checked against its full commit. Installed under /opt/ext/bin, so
+# bookworm's aomenc 3.6.0 (the photograph bench) is untouched; /opt/ext/pins lists the pins.
+# Nothing of the crate is copied here, so a crate change does not rebuild it.
+FROM toolchain AS ext-encoders
+RUN apt-get update && apt-get install -y --no-install-recommends cmake nasm \
+    && rm -rf /var/lib/apt/lists/*
+RUN git clone -q --depth 1 --branch v4.3.1 https://github.com/AOMediaCodec/SVT-AV1.git /svt \
+    && test "$(git -C /svt rev-parse HEAD)" = 462771f87694e959cc1d3f9addde23d7015662e3 \
+    && git clone -q --depth 1 --branch v3.15.3 https://aomedia.googlesource.com/aom /aom \
+    && test "$(git -C /aom rev-parse HEAD)" = b141d9c45db236335351c8a4b2a14b3ade27c937 \
+    && git clone -q --depth 1 --branch v0.8.1 https://github.com/xiph/rav1e.git /rav1e \
+    && test "$(git -C /rav1e rev-parse HEAD)" = 1fe82de02510767539e89b2ee6fa846920ae2686 \
+    && mkdir -p /opt/ext/bin \
+    && { echo "svt-av1 v4.3.1 462771f87694e959cc1d3f9addde23d7015662e3"; \
+         echo "aomenc v3.15.3 b141d9c45db236335351c8a4b2a14b3ade27c937"; \
+         echo "rav1e v0.8.1 1fe82de02510767539e89b2ee6fa846920ae2686"; } > /opt/ext/pins
+RUN --network=none cmake -S /svt -B /b/svt -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF -DBUILD_TESTING=OFF \
+    && cmake --build /b/svt --target SvtAv1EncApp -j"$(nproc)" \
+    && cmake -S /aom -B /b/aom -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=0 -DENABLE_TESTS=0 -DENABLE_DOCS=0 \
+       -DENABLE_EXAMPLES=0 -DENABLE_TOOLS=0 \
+    && cmake --build /b/aom --target aomenc -j"$(nproc)" \
+    && cp /svt/Bin/Release/SvtAv1EncApp /b/aom/aomenc /opt/ext/bin/
+RUN cd /rav1e && cargo build --locked --release --bin rav1e && cp target/release/rav1e /opt/ext/bin/
+
+# The baseline table (tests/parity/ext-baseline.sh): the video bench clip of the `video` speed
+# coded by av1-rs (encbench, encq) and by the encoders above, scored with dav1d and ssimulacra2.
+FROM oracles AS ext-baseline
+COPY --from=ssimulacra2 /usr/local/bin/ssimulacra2 /usr/local/bin/ssimulacra2
+COPY --from=ext-encoders /opt/ext /opt/ext
+COPY . .
+RUN --mount=type=cache,id=av1-rs-target-bench,sharing=locked,target=/src/target \
+    find src examples tests -name '*.rs' -exec touch {} + \
+    && cargo build --locked --release --features unstable-video --example encbench --example encq \
+    && cp target/release/examples/encbench /usr/local/bin/av1-encbench-video && cp target/release/examples/encq /usr/local/bin/av1-encq
+ARG BENCH_RUN=0
+ARG ENC_THREADS=1
+RUN --mount=type=cache,id=av1-rs-data,target=/data,sharing=locked \
+    echo "run $BENCH_RUN" \
+    && grep -m 1 ' enc/16/' tests/parity/enc-corpus.txt > /enc-list.txt \
+    && sh tests/parity/fetch.sh /enc-list.txt /data \
+    && mkdir -p /report && { sh tests/parity/ext-baseline.sh /report "$ENC_THREADS"; echo $? > /report/status; }
+
+FROM scratch AS ext-baseline-report
+COPY --from=ext-baseline /report /
+
 # Profile (profile.yml): the oracle and examples/encbench.rs with line tables and frame pointers
 # (encbench also with `--features fuzzing,unstable-video`, as av1-encbench-video-prof, for the
 # video encoder), perf and valgrind (from bench-bin), and the bench classes, the encoder bench's

@@ -9,7 +9,7 @@ on:
         description: 'The speed of the base build in an A/B (for example default, to time quick against it); empty = the same speed'
         default: ''
       speeds:
-        description: 'Speeds to run, comma separated (default,quick,fast,slow, or video: the 1080p 10-bit video clip, which ignores base); empty = default, fast, slow and video'
+        description: 'Speeds to run, comma separated (default,quick,fast,slow, video: the 1080p 10-bit video clip, which ignores base, or baseline: SVT-AV1, aomenc and rav1e against av1-rs on the video clip, docs/benchmarks.md External encoders, which ignores base and masks); empty = default, fast, slow and video'
         default: ''
       masks:
         description: 'Video bench only: prune specs to time in one process (the ablation, examples/encbench.rs), comma separated, for example 409,408,401,393,281,153,0,scalar:409 (scalar: = scalar MC and SATD in inter frames); empty = no ablation'
@@ -50,7 +50,8 @@ jobs:
   # runner CPU is in the summary; `masks` times every listed prune spec of step 5b in each video
   # job, in one process, so the variants share the runner). No cache export: the repository's
   # Actions cache is full, so the jobs only read the layers that bench.yml's `bench` and ci.yml's
-  # `quality` (ssimulacra2) export.
+  # `quality` (ssimulacra2) export. `baseline` (dispatch only) is the table of docs/benchmarks.md,
+  # External encoders (Dockerfile stages ext-baseline and ext-baseline-report).
   enc:
     strategy:
       fail-fast: false
@@ -78,7 +79,7 @@ jobs:
         with:
           context: .
           file: .github/ci/Dockerfile
-          target: enc-bench-report
+          target: ${{ matrix.speed == 'baseline' && 'ext-baseline-report' || 'enc-bench-report' }}
           push: false
           outputs: type=local,dest=bench-out
           build-args: |

@@ -617,6 +617,78 @@ on the Xeon 6975P-C and 110 on the Neoverse-N2; the sixth adds about a fifth, st
 355-minute limit; `scalar:153` adds one slower variant, not timed yet. The eight specs of step 7,
 with compound and skip mode in every variant, are not timed yet either.
 
+### External encoders (baseline)
+
+The speed value `baseline` (dispatch only: `gh workflow run enc-bench.yml -f speeds=baseline`;
+`base` and `masks` do not apply) runs `tests/parity/ext-baseline.sh` in the Dockerfile stage
+`ext-baseline` instead of `bench.sh`: 4 jobs (both architectures, 1 and 4 threads), artifacts
+`enc-<arch>-baseline-<threads>` with `summary.md` (the table), `results.txt` (machine readable:
+`cpu`, `clip` and `pin` lines, and `enc <encoder> <setting> <rate control> <threads> <s>
+<min per min> <bytes> <mean> <min> <av1-rs bytes at the mean>` lines), `frames.txt` (one
+SSIMULACRA2 score per frame and stream), `encbench.txt` and `failures.txt`. The summary starts
+with the CPU line of the video bench (`x86_64, <model>, N vCPU (nproc)`, and whether it is a
+reference CPU).
+
+The clip is the one of the `video` speed (`encq vy4m pan-noise`, 60 frames of 1920x1080 10-bit
+4:2:0 at 30 fps, its hash printed). The encoders are built in the image (stage `ext-encoders`,
+never linked into the crate), each a git tag checked against its full commit, installed under
+`/opt/ext/bin` (bookworm's aomenc 3.6.0 of the photograph bench is untouched):
+
+| tool | tag | commit | source |
+|---|---|---|---|
+| SVT-AV1 | v4.3.1 | `462771f87694e959cc1d3f9addde23d7015662e3` | `github.com/AOMediaCodec/SVT-AV1` |
+| libaom (aomenc) | v3.15.3 | `b141d9c45db236335351c8a4b2a14b3ade27c937` | `aomedia.googlesource.com/aom` |
+| rav1e | v0.8.1 | `1fe82de02510767539e89b2ee6fa846920ae2686` | `github.com/xiph/rav1e` |
+
+Each timed encode runs alone on the first `min(threads, nproc)` CPUs (`taskset`), at most 3600 s (`timeout`):
+
+- av1-rs: `av1-encbench-video video clip.y4m <threads>`, as the video bench (`Speed::Default`,
+  default quality, `key_interval` 60).
+- SVT-AV1 presets 4, 6, 8, 10 at `--crf 20` and `30`: `SvtAv1EncApp -i clip.y4m --preset <p>
+  --crf <c> --keyint 60 --input-depth 10 -n 60 --progress 0`, plus `--lp 1` at 1 thread (it
+  sizes its threads from the online CPUs, not the affinity).
+- aomenc `cpu-used` 4 and 6 (good mode) and 8 (`--rt`: good mode stops at 6) at `--cq-level` 16
+  and 24: `aomenc --good|--rt --cpu-used=<s> --passes=1 --end-usage=q --cq-level=<c> --profile=0
+  --bit-depth=10 --input-bit-depth=10 --threads=<threads> --kf-min-dist=60 --kf-max-dist=60
+  --limit=60 --ivf`.
+- rav1e speed 6 and 10 at `--quantizer` 64 and 96: `rav1e clip.y4m --speed <s> --quantizer <q>
+  --threads <threads> --tile-cols 2 --tile-rows 2 --keyint 60 --min-keyint 60 --limit 60`
+  (its default is one tile at 1080p, which barely scales with threads, so it gets our 2x2).
+
+Our curve: `encq vclip` codes the same clip at qualities default, 60, 65, 70, 75, 80, 90 and 95
+(one thread, untimed, one per CPU). Every stream is decoded by dav1d (IVF or Section 5),
+converted by `encq torgbn` and scored frame by frame with ssimulacra2 against the frames of
+`vclip`, as `enc-quality.sh` scores video; the table gives the mean and minimum over the 60
+frames. The last columns give our bytes at the mean score of each external point, interpolated
+linearly in log bytes between neighbouring points of our curve (never extrapolated: "outside our
+curve" when the score is above or below it), and our bytes against it. The quantizer points
+are first guesses: when a run shows both points of a setting outside our curve, move them in
+the script header. Checks that fail the job: the clip hash of `vclip` and of `vy4m` must be
+equal, the bytes of the default-quality `vclip` must equal those of the timed encode, and each
+stream must have 60 scores.
+
+Differences from our encoder, so the table is not like for like:
+
+- Key frames: one per 60 frames in every tool. For aomenc and rav1e the minimum interval blocks
+  scene-cut key frames; SVT-AV1's scene change detection is off by default.
+- Prediction structure: SVT-AV1 random access (mini-GOP 32, temporally filtered alt-refs);
+  aomenc good mode lag 35 with alt-refs; rav1e RDO lookahead (20 frames at speed 6, 10 at
+  speed 10); av1-rs forward references only; aomenc `--rt` low delay. Each tool at its default.
+- aomenc runs one pass (good mode defaults to two), as our single pass and `enc-quality.sh`.
+- Tiles: ours 2x2 at 1080p and rav1e set to 2x2 (`--tile-cols 2 --tile-rows 2`; its default is
+  one tile); SVT-AV1 and aomenc at their default, one tile column. SVT-AV1 `--tune` stays at its default; colour range and matrix are not signalled
+  for the external streams (`torgbn` reads the raw planes the same way for every stream).
+- Time: the wall time of the process for every tool, with the Y4M read, encoder setup and
+  output (av1-rs: `av1-encbench-video`, built without `fuzzing`). Bytes: the IVF file; for av1-rs the OBU units.
+- Rate control: fixed quantizer points per setting, not matched to a score; the table compares
+  at equal score through the interpolation.
+
+Time, estimated and not measured yet: about 2 to 3 hours at 1 thread (the arm64 job is the
+slowest: av1-rs alone takes 12 to 15 minutes per encode at 1 thread, and the sweep runs 8 of
+them) and about 1.5 hours at 4 threads, inside the 355-minute limit. The first dispatch is the
+measurement; if a 1-thread job nears 300 minutes, drop to one point per setting. The jobs need
+about 5 GB of disk at the peak (reference frames and decoded streams as PPM files).
+
 ### First run
 
 Bench run 47413733369 and profile run 47413738212 (dispatch, branch of plan Task 11 step 1,

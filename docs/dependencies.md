@@ -12,6 +12,10 @@ photographs of `tests/parity/enc-corpus.txt`; the library never links it.
 - libjxl v0.11.2 (BSD-3-Clause, Copyright (c) the JPEG XL Project Authors): its `ssimulacra2`
   tool scores the quality job (`.github/ci/Dockerfile`, stage `ssimulacra2`, built from the
   tag at commit `332feb17d173` with the highway, brotli and skcms submodules it pins).
+- SVT-AV1 v4.3.1 (BSD-3-Clause-Clear), libaom v3.15.3 (BSD-2-Clause) and rav1e v0.8.1
+  (BSD-2-Clause): the encoders of the baseline table (`.github/ci/Dockerfile`, stage
+  `ext-encoders`, each a git tag checked against its commit; `docs/benchmarks.md`, External
+  encoders). Timed and scored in CI only, never a dependency of the crate.
 - dav1d, aomdec, aomenc (bookworm packages), libavif and libheif: the decoder and encoder
   oracles, in the stages named in `docs/parity.md`.
 
