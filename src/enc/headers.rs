@@ -63,6 +63,9 @@ pub(crate) struct FrameParams {
     /// `skip_mode_present`, coded only where `skipModeAllowed` is 1
     /// ([`crate::header::skip_mode_frames`], which the caller computes): `None` where it is not.
     pub skip_mode_present: Option<bool>,
+    /// An inter frame's `is_filter_switchable` (`interpolation_filter` `SWITCHABLE`); without
+    /// it the frame codes `EIGHTTAP`.
+    pub switchable: bool,
 }
 
 /// The colour rules of `color_config()` (spec 5.5.2): the identity matrix needs 4:4:4,
@@ -522,14 +525,14 @@ fn tile_info(w: &mut BitWriter, width: u32, height: u32, t: TileLayout) {
 
 /// `uncompressed_header()` (spec 5.9.2) of a shown KEY_FRAME, or of a shown INTER_FRAME
 /// (`f.inter`) with `primary_ref_frame` `PRIMARY_REF_NONE`, no error resilience, the sequence's
-/// frame size, `EIGHTTAP`, no high precision MVs, no switchable motion mode, the
-/// `reference_select` and `skip_mode_present` of `f` and identity global motion; without
-/// trailing bits.
+/// frame size, `EIGHTTAP` or with `f.switchable` `SWITCHABLE`, no high precision MVs, no
+/// switchable motion mode, the `reference_select` and `skip_mode_present` of `f` and identity
+/// global motion; without trailing bits.
 ///
 /// Fails with `InvalidInput` when `s` fails [`check_seq`], a field is out of its coded range,
 /// `f.tiles` fails [`tile_layout_valid`], an inter frame has a reduced sequence header, or
-/// `reference_select` is set in a key frame or `skip_mode_present` without `reference_select`
-/// and order hints.
+/// `reference_select` or `switchable` is set in a key frame or `skip_mode_present` without
+/// `reference_select` and order hints.
 pub(crate) fn frame_header(w: &mut BitWriter, s: &SeqParams, f: &FrameParams) -> Result<(), Error> {
     check_seq(s)?;
     let in_range = |d: i8| (-64..=63).contains(&d);
@@ -563,6 +566,9 @@ pub(crate) fn frame_header(w: &mut BitWriter, s: &SeqParams, f: &FrameParams) ->
     }
     if f.reference_select && f.inter.is_none() {
         return Err(Error::InvalidInput("reference_select in a key frame"));
+    }
+    if f.switchable && f.inter.is_none() {
+        return Err(Error::InvalidInput("switchable filters in a key frame"));
     }
     if f.skip_mode_present.is_some() && !(f.reference_select && s.order_hints) {
         return Err(Error::InvalidInput(
@@ -607,8 +613,10 @@ pub(crate) fn frame_header(w: &mut BitWriter, s: &SeqParams, f: &FrameParams) ->
         // frame_size( ) codes nothing without frame_size_override_flag and superres.
         w.f(1, 0); // render_and_frame_size_different
         w.f(1, 0); // allow_high_precision_mv
-        w.f(1, 0); // is_filter_switchable
-        w.f(2, u64::from(EIGHTTAP)); // interpolation_filter
+        w.f(1, u64::from(f.switchable)); // is_filter_switchable
+        if !f.switchable {
+            w.f(2, u64::from(EIGHTTAP)); // interpolation_filter
+        }
         // use_ref_frame_mvs is not coded: enable_ref_frame_mvs is 0.
         w.f(1, 0); // is_motion_mode_switchable
     } else {
@@ -810,6 +818,7 @@ mod tests {
                         inter: None,
                         reference_select: false,
                         skip_mode_present: None,
+                        switchable: false,
                     };
                     v.push((s, f));
                 }
@@ -953,8 +962,9 @@ mod tests {
 
     /// The headers of a video stream (`order_hints`), and inter frames without order hints:
     /// the sequence header has `enable_order_hint` with 7 bits and no other inter tool; a key
-    /// frame, then inter frames parsed against the slots the key frame left, field for field,
-    /// every bit read, the slots unchanged by the parse.
+    /// frame, then inter frames parsed against the slots the key frame left, field for field
+    /// (`is_filter_switchable` 0 with `EIGHTTAP` and 1), every bit read, the slots unchanged by
+    /// the parse.
     #[test]
     fn inter_headers_parse() {
         for (p, f) in frame_cases() {
@@ -983,9 +993,11 @@ mod tests {
                     (16, 0xf9, [0, 2, 1, 3, 3, 3, 3]),
                     (127, 0x04, [7, 6, 5, 4, 3, 2, 1]),
                 ] {
+                    // Switchable filters (docs/inter-encoder.md step 10) in the last two.
                     let g = FrameParams {
                         order_hint,
                         inter: Some((refresh, idx)),
+                        switchable: order_hint != 1,
                         ..f
                     };
                     let mut parsed = refs.clone();
@@ -1006,7 +1018,8 @@ mod tests {
                     assert_eq!((h.frame_width, h.frame_height), (p.width, p.height));
                     assert_eq!((h.render_width, h.render_height), (p.width, p.height));
                     assert!(!h.allow_high_precision_mv && !h.force_integer_mv);
-                    assert_eq!(h.interpolation_filter, EIGHTTAP);
+                    let filter = if g.switchable { SWITCHABLE } else { EIGHTTAP };
+                    assert_eq!(h.interpolation_filter, filter);
                     assert!(!h.is_motion_mode_switchable && !h.use_ref_frame_mvs);
                     assert!(h.disable_frame_end_update_cdf);
                     assert!(!h.reference_select && !h.skip_mode_present);
@@ -1069,7 +1082,8 @@ mod tests {
                 ..f
             },
         );
-        // skip_mode_present without reference_select, reference_select in a key frame.
+        // skip_mode_present without reference_select, reference_select and switchable filters
+        // in a key frame.
         bad(
             &video,
             FrameParams {
@@ -1081,6 +1095,13 @@ mod tests {
             &video,
             FrameParams {
                 reference_select: true,
+                ..f
+            },
+        );
+        bad(
+            &video,
+            FrameParams {
+                switchable: true,
                 ..f
             },
         );

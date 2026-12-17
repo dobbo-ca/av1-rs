@@ -12,7 +12,7 @@
 use crate::consts::*;
 use crate::ctx::{self, RefNeighbours};
 use crate::error::Error;
-use crate::header::get_relative_dist;
+use crate::header::{FrameHeader, get_relative_dist};
 use crate::mvpred::{
     MvStack, find_mv_stack, find_warp_samples, has_overlappable_candidates, narrow_mv,
 };
@@ -57,6 +57,29 @@ pub(crate) fn has_nearmv(y_mode: usize) -> bool {
 /// A reference frame of `RefFrame` as an index (`NONE` reads as `INTRA_FRAME`).
 fn ref_index(r: i8) -> usize {
     usize::try_from(r).map_or(INTRA_FRAME, |r| r.min(ALTREF_FRAME))
+}
+
+/// `needs_interp_filter( )` (spec 5.11.23) of a block of `MiSize` `size` with `skip_mode`,
+/// `motion_mode`, `YMode` `y_mode` and `RefFrame` `ref_frame` in the frame `fh`; the encoder
+/// (`crate::enc::inter`) codes `interp_filter` where this says.
+pub(crate) fn needs_interp_filter(
+    fh: &FrameHeader,
+    (size, skip_mode, motion_mode): (usize, bool, usize),
+    y_mode: usize,
+    ref_frame: [i8; 2],
+) -> bool {
+    let side = |t: &[usize]| t.get(size).copied().unwrap_or(0);
+    let large = side(&BLOCK_WIDTH).min(side(&BLOCK_HEIGHT)) >= 8;
+    let gm = |r: i8| fh.gm_type.get(ref_index(r)) == Some(&TRANSLATION);
+    if skip_mode || motion_mode == LOCALWARP {
+        false
+    } else if large && y_mode == GLOBALMV {
+        gm(ref_frame[0])
+    } else if large && y_mode == GLOBAL_GLOBALMV {
+        gm(ref_frame[0]) || gm(ref_frame[1])
+    } else {
+        true
+    }
 }
 
 impl TileDecoder<'_> {
@@ -555,8 +578,10 @@ impl TileDecoder<'_> {
             return;
         }
         let dirs = if self.seq.enable_dual_filter { 2 } else { 1 };
+        let block = (self.mi_size, self.skip_mode, self.motion_mode);
+        let needs = needs_interp_filter(self.fh, block, self.y_mode, self.ref_frame);
         for dir in 0..dirs {
-            self.interp_filter[dir] = if self.needs_interp_filter() {
+            self.interp_filter[dir] = if needs {
                 let (r, c) = (self.mi_row, self.mi_col);
                 let ctx = ctx::interp_filter_ctx(self.fs, n, r, c, self.ref_frame, dir);
                 self.sd.read_cdf(&mut self.cdf.interp_filter_cdf[ctx]) as u8
@@ -566,21 +591,6 @@ impl TileDecoder<'_> {
         }
         if !self.seq.enable_dual_filter {
             self.interp_filter[1] = self.interp_filter[0];
-        }
-    }
-
-    /// `needs_interp_filter( )` (spec 5.11.23).
-    fn needs_interp_filter(&self) -> bool {
-        let large = BLOCK_WIDTH[self.mi_size].min(BLOCK_HEIGHT[self.mi_size]) >= 8;
-        let gm = |r: i8| self.fh.gm_type[ref_index(r)];
-        if self.skip_mode || self.motion_mode == LOCALWARP {
-            false
-        } else if large && self.y_mode == GLOBALMV {
-            gm(self.ref_frame[0]) == TRANSLATION
-        } else if large && self.y_mode == GLOBAL_GLOBALMV {
-            gm(self.ref_frame[0]) == TRANSLATION || gm(self.ref_frame[1]) == TRANSLATION
-        } else {
-            true
         }
     }
 
@@ -608,7 +618,7 @@ mod tests {
     use super::*;
     use crate::cdf::CdfContext;
     use crate::frame::{Booked, FrameState};
-    use crate::header::{FrameHeader, Starts, TileInfo};
+    use crate::header::{Starts, TileInfo};
     use crate::ledger::Ledger;
     use crate::seq::SequenceHeader;
     use std::sync::Arc;

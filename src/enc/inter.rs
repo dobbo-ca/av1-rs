@@ -31,7 +31,7 @@ use crate::consts::*;
 use crate::ctx::{self, RefNeighbours};
 use crate::error::Error;
 use crate::header::{FrameHeader, get_relative_dist};
-use crate::inter::{get_mode, has_nearmv};
+use crate::inter::{get_mode, has_nearmv, needs_interp_filter};
 use crate::mc::PRED_LEN;
 use crate::mvpred::{MvStack, narrow_mv};
 use std::ops::RangeInclusive;
@@ -62,6 +62,10 @@ pub(crate) struct InterDec {
     /// ([`skip_settled`], not at `Slow`), the prediction's error worth less than the rate any
     /// residual adds.
     pub settled: bool,
+    /// `interp_filter[ 0 ]` and `[ 1 ]` (`enable_dual_filter` is 0): `EIGHTTAP`, or with
+    /// switchable filters (docs/inter-encoder.md step 10) `EIGHTTAP_SMOOTH` or `EIGHTTAP_SHARP`
+    /// where the block codes `interp_filter` ([`codes_interp_filter`]).
+    pub filter: u8,
 }
 
 impl InterDec {
@@ -239,16 +243,27 @@ pub(crate) fn write_mv(
     Ok(put_mv(enc, write, cdf, fh, comps))
 }
 
+/// Whether the inter block of `MiSize` `size` with the decision `d` codes `interp_filter`
+/// (`read_interp_filters( )` of spec 5.11.23): in a frame with switchable filters, where the
+/// decoder's `needs_interp_filter( )` says (`motion_mode` is `SIMPLE`; never for skip mode).
+pub(crate) fn codes_interp_filter(fh: &FrameHeader, size: usize, d: &InterDec) -> bool {
+    let block = (size, d.skip_mode, SIMPLE);
+    fh.interpolation_filter == SWITCHABLE
+        && needs_interp_filter(fh, block, usize::from(d.mode), d.ref_frame)
+}
+
 /// The symbols of spec 5.11.23 `inter_block_mode_info( )` after `is_inter` for the decision
 /// `d` (not skip mode, which codes none), in a frame with segmentation, interintra, switchable
-/// motion modes, switchable filters, `enable_jnt_comp` and `enable_masked_compound` off:
+/// motion modes, `enable_dual_filter`, `enable_jnt_comp` and `enable_masked_compound` off:
 /// `read_ref_frames( )` (`comp_mode` where [`codes_comp_mode`]; then for one reference the
 /// single reference bits, any of `LAST_FRAME` to `ALTREF_FRAME`, and `new_mv`, `zero_mv` and
 /// `ref_mv`; for a compound pair `comp_ref_type` `UNIDIR_COMP_REFERENCE`, the `uni_comp_ref`
-/// bits and `compound_mode`), the `drl_mode` symbols, and [`write_mv`] of the difference
-/// `Mv[ i ] - PredMv[ i ]` of each list `i` whose mode is `NEWMV`, list 0 first. No
-/// `comp_group_idx` or `compound_idx` is coded: the compound type is `COMPOUND_AVERAGE`. The
-/// block is `n`, its neighbours, `st`, the stack of `find_mv_stack::<true>` for `RefFrame`
+/// bits and `compound_mode`), the `drl_mode` symbols, [`write_mv`] of the difference
+/// `Mv[ i ] - PredMv[ i ]` of each list `i` whose mode is `NEWMV`, list 0 first, and
+/// `interp_filter[ 0 ]` `d.filter` where [`codes_interp_filter`], with the context
+/// `filter_ctx` (`crate::ctx::interp_filter_ctx` of the block for `d.ref_frame`, direction 0).
+/// No `comp_group_idx` or `compound_idx` is coded: the compound type is `COMPOUND_AVERAGE`.
+/// The block is `n`, its neighbours, `st`, the stack of `find_mv_stack::<true>` for `RefFrame`
 /// `d.ref_frame`, and `size`, its `MiSize`. Returns the cost; codes the symbols when `write`.
 ///
 /// # Errors
@@ -257,7 +272,10 @@ pub(crate) fn write_mv(
 /// `GOLDEN_FRAME`, or `BWDREF_FRAME` with `ALTREF_FRAME`, in a block that codes `comp_mode`),
 /// a mode of the other kind, a `RefMvIdx` outside [`ref_mv_idxs`], a nonzero `Mv[ 1 ]` with one
 /// reference, a vector the decoder refuses (`narrow_mv`), a vector other than `PredMv[ i ]` for
-/// a list whose mode is not `NEWMV`, or a difference [`write_mv`] refuses.
+/// a list whose mode is not `NEWMV`, a difference [`write_mv`] refuses, a filter above
+/// `EIGHTTAP_SHARP` or a `filter_ctx` out of range where `interp_filter` is coded, or a filter
+/// other than the one the decoder takes where it is not (the frame's, `EIGHTTAP` with
+/// switchable filters).
 pub(crate) fn write_inter_block_mode_info(
     enc: &mut SymbolEncoder,
     write: bool,
@@ -265,6 +283,7 @@ pub(crate) fn write_inter_block_mode_info(
     fh: &FrameHeader,
     (n, st, size): (&RefNeighbours, &MvStack, usize),
     d: &InterDec,
+    filter_ctx: usize,
 ) -> Result<u32, Error> {
     let bad = Error::Invalid("inter decision the syntax cannot code");
     let r = usize::try_from(d.ref_frame[0]).map_err(|_| bad)?;
@@ -290,7 +309,17 @@ pub(crate) fn write_inter_block_mode_info(
     } else {
         NEARESTMV..=NEWMV
     };
+    // `interp_filter`: coded, or the filter the decoder takes.
+    let coded_filter = codes_interp_filter(fh, size, d);
+    let filter_ok = if coded_filter {
+        d.filter <= EIGHTTAP_SHARP && filter_ctx < INTERP_FILTER_CONTEXTS
+    } else if fh.interpolation_filter == SWITCHABLE {
+        d.filter == EIGHTTAP
+    } else {
+        d.filter == fh.interpolation_filter
+    };
     if d.skip_mode
+        || !filter_ok
         || !refs_ok
         || !modes.contains(&mode)
         || !ref_mv_idxs(st, mode).contains(&ref_mv_idx)
@@ -388,6 +417,11 @@ pub(crate) fn write_inter_block_mode_info(
 
     for diff in diffs.into_iter().flatten() {
         rate += write_mv(enc, write, cdf, fh, diff)?;
+    }
+
+    // read_interp_filters( ): one symbol, `enable_dual_filter` being 0.
+    if coded_filter && let Some(row) = cdf.interp_filter_cdf.get_mut(filter_ctx) {
+        rate += put(enc, write, usize::from(d.filter), row);
     }
     Ok(rate)
 }
@@ -600,7 +634,11 @@ fn with_search<T>(
             w: plane.width,
             h: plane.height,
         },
-        filter: te.fh.interpolation_filter,
+        // With switchable filters the search scores `EIGHTTAP`, every candidate's start.
+        filter: match te.fh.interpolation_filter {
+            SWITCHABLE => EIGHTTAP,
+            f => f,
+        },
         bit_depth: te.seq.bit_depth,
         cost: &te.mv_cost,
         pred,
@@ -741,7 +779,8 @@ pub(crate) struct InterBest {
     /// rule.
     pub score: u64,
     /// `Prune::REUSE`: the slot of `TileEncoder::inter_saved` that holds the prediction of
-    /// `dec` (the index of the candidate whose trial made it).
+    /// `dec` (the index of the candidate whose trial made it); none for a candidate whose
+    /// filter the filter step of [`search_inter`] changed.
     pub slot: Option<usize>,
     /// The transforms of `dec` (`txfm::search_inter_tx`), `txfm::DCT_TX` where none was
     /// searched or `dec` is `skip`.
@@ -770,8 +809,12 @@ pub(crate) struct InterBest {
 /// `skip`, `is_inter` 1, the mode info with the reference bits, `txfm_split`, the
 /// coefficients; skip mode only `skip_mode` 1). Candidates with the same references and vectors
 /// share one prediction and one trial, so the compound predictions are the only new ones and
-/// no motion search runs for them. The least `D + lambda * R` wins, ties to the earlier
-/// candidate and to `skip`. Before that, at `Slow` ([`txfm::searches_inter_tx`]), the
+/// no motion search runs for them. Every candidate starts with `EIGHTTAP` (and its
+/// `interp_filter` rate in a frame with switchable filters). The least `D + lambda * R` wins,
+/// ties to the earlier candidate and to `skip`. Before that, with switchable filters
+/// (docs/inter-encoder.md step 10), the candidate of least cost so far, where it codes
+/// `interp_filter`, takes the filter of [`screen_filter`] when one trial with it costs less;
+/// then, at `Slow` ([`txfm::searches_inter_tx`]), the
 /// candidate whose residual costs least (the first of them) gets the transform search of
 /// docs/inter-encoder.md step 9 ([`txfm::search_inter_tx`], from its prediction) unless its
 /// residual cannot win even with no error and no coefficient bits (`rd_cost` of its rates with
@@ -833,6 +876,7 @@ pub(crate) fn search_inter(te: &mut TileEncoder<'_>) -> Result<Option<InterBest>
         skip: false,
         skip_mode: false,
         settled: false,
+        filter: EIGHTTAP,
     };
     let (refs, nr) = distinct_refs(te);
     let refs = refs.get(..nr).unwrap_or_default();
@@ -944,11 +988,11 @@ pub(crate) fn search_inter(te: &mut TileEncoder<'_>) -> Result<Option<InterBest>
             k += 1;
         }
     }
-    let cands = cands.get(..k).unwrap_or_default();
+    let cands = cands.get_mut(..k).unwrap_or_default();
     if let Some(counts) = te.cand_counts {
         // Single reference, compound (not skip mode), skip mode, blocks.
         let mut add = [0u64, 0, 0, 1];
-        for (d, _) in cands {
+        for (d, _) in cands.iter() {
             let kind = if d.skip_mode {
                 2
             } else {
@@ -980,7 +1024,30 @@ pub(crate) fn search_inter(te: &mut TileEncoder<'_>) -> Result<Option<InterBest>
     // prediction in the slot of its candidate. A trial whose candidates are all skip mode runs
     // no residual.
     let reuse = te.rule(Prune::REUSE);
+    // The (skip, residual) cost, whether skip is settled and the score of the candidate `e`
+    // whose mode info costs `rate`, from the trial `t` of its prediction.
+    let cost_of = |te: &TileEncoder<'_>, e: &InterDec, rate: u32, t: Trial| {
+        let (skip_sse, coded, satd) = t;
+        if e.skip_mode {
+            let settled = skip_settled(te, skip_sse, skip_rate, split_floor);
+            let skip = rd_cost(skip_sse, rate, lambda);
+            return (skip, u64::MAX, settled, satd_cost(satd, rate, lambda));
+        }
+        let base = inter_rate.saturating_add(rate);
+        // A settled skip (`skip_settled`) beats the residual, which is not tried.
+        let res = coded.map_or(u64::MAX, |(sse, coef_rate)| {
+            let res = base
+                .saturating_add(skip_rate[0])
+                .saturating_add(split_rate)
+                .saturating_add(coef_rate);
+            rd_cost(sse, res, lambda)
+        });
+        let skip = rd_cost(skip_sse, base.saturating_add(skip_rate[1]), lambda);
+        (skip, res, coded.is_none(), satd_cost(satd, base, lambda))
+    };
     let mut costs = [(u64::MAX, u64::MAX, false, u64::MAX); MAX_CANDS];
+    // The luma SATD of each candidate's trial (`u64::MAX` without `INTRA`).
+    let mut satds = [u64::MAX; MAX_CANDS];
     let mut done = [false; MAX_CANDS];
     for (i, &(d, _)) in cands.iter().enumerate() {
         if done.get(i).is_none_or(|&f| f) {
@@ -989,7 +1056,7 @@ pub(crate) fn search_inter(te: &mut TileEncoder<'_>) -> Result<Option<InterBest>
         let shared = |e: &InterDec| key(e) == key(&d);
         let residual = cands.iter().skip(i).any(|(e, _)| shared(e) && !e.skip_mode);
         let save = reuse.then_some(i);
-        let (skip_sse, coded, satd) = trial(te, &d, skip_rate, split_floor, save, residual)?;
+        let t = trial(te, &d, skip_rate, split_floor, save, residual)?;
         for (j, &(e, rate)) in cands.iter().enumerate().skip(i) {
             if !shared(&e) {
                 continue;
@@ -998,23 +1065,42 @@ pub(crate) fn search_inter(te: &mut TileEncoder<'_>) -> Result<Option<InterBest>
                 continue;
             };
             *f = true;
-            if e.skip_mode {
-                let settled = skip_settled(te, skip_sse, skip_rate, split_floor);
-                let skip = rd_cost(skip_sse, rate, lambda);
-                *cost = (skip, u64::MAX, settled, satd_cost(satd, rate, lambda));
-                continue;
+            *cost = cost_of(te, &e, rate, t);
+            if let Some(s) = satds.get_mut(j) {
+                *s = t.2;
             }
-            let base = inter_rate.saturating_add(rate);
-            // A settled skip (`skip_settled`) beats the residual, which is not tried.
-            let res = coded.map_or(u64::MAX, |(sse, coef_rate)| {
-                let res = base
-                    .saturating_add(skip_rate[0])
-                    .saturating_add(split_rate)
-                    .saturating_add(coef_rate);
-                rd_cost(sse, res, lambda)
-            });
-            let skip = rd_cost(skip_sse, base.saturating_add(skip_rate[1]), lambda);
-            *cost = (skip, res, coded.is_none(), satd_cost(satd, base, lambda));
+        }
+    }
+    // docs/inter-encoder.md step 10 (`Prune::FILTERS`, a frame with switchable filters): the
+    // interpolation filter of the provisional winner (the least cost, as the choice below takes
+    // it), before the transform search so that it searches the final prediction. A filter the
+    // screen picks ([`screen_filter`]) is tried; when its cost is lower the candidate takes it,
+    // with its rate and costs, and its prediction is in no slot (it is made again).
+    let mut refiltered = None;
+    let provisional = costs
+        .get(..cands.len())
+        .unwrap_or_default()
+        .iter()
+        .map(|c| c.0.min(c.1))
+        .enumerate()
+        .min_by_key(|&(_, v)| v);
+    if let Some((j, _)) = provisional
+        && let Some(&(d, rate)) = cands.get(j)
+        && codes_interp_filter(te.fh, size, &d)
+        && let Some((filter, rates)) = screen_filter(te, &n, &d, satds.get(j).copied())?
+    {
+        let e = InterDec { filter, ..d };
+        // The rate of `d` with this filter's symbol for `EIGHTTAP`'s.
+        let symbol = rates.get(usize::from(filter)).copied().unwrap_or(u32::MAX);
+        let rate = rate.saturating_sub(rates[0]).saturating_add(symbol);
+        let t = trial(te, &e, skip_rate, split_floor, None, true)?;
+        let c = cost_of(te, &e, rate, t);
+        if let (Some(old), Some(cand)) = (costs.get_mut(j), cands.get_mut(j))
+            && c.0.min(c.1) < old.0.min(old.1)
+        {
+            *old = c;
+            *cand = (e, rate);
+            refiltered = Some(j);
         }
     }
     // docs/inter-encoder.md step 9, at the speeds of `txfm::searches_inter_tx`: the transform
@@ -1039,7 +1125,7 @@ pub(crate) fn search_inter(te: &mut TileEncoder<'_>) -> Result<Option<InterBest>
         let rate = inter_rate.saturating_add(rate).saturating_add(skip_rate[0]);
         if rd_cost(0, rate.saturating_add(split_floor), lambda) < skip_best {
             te.set_inter_arrays(&d);
-            match first.get(j).filter(|_| reuse) {
+            match first.get(j).filter(|_| reuse && refiltered != Some(j)) {
                 Some(&k) => te.pred_slot(k, true),
                 None => te.predict_inter_block()?,
             }
@@ -1056,11 +1142,12 @@ pub(crate) fn search_inter(te: &mut TileEncoder<'_>) -> Result<Option<InterBest>
     for (j, (&(d, _), &(skip_cost, res_cost, settled, score))) in
         cands.iter().zip(&costs).enumerate()
     {
-        // The trial of the candidate's vectors ran, so its prediction is in that slot.
+        // The trial of the candidate's vectors ran, so its prediction is in that slot (not
+        // for a candidate whose filter the step above changed).
         let slot = first
             .get(j)
             .copied()
-            .filter(|_| reuse && done.get(j) == Some(&true));
+            .filter(|_| reuse && refiltered != Some(j) && done.get(j) == Some(&true));
         // Skip mode has no residual.
         let tries = if d.skip_mode { 1 } else { 2 };
         for (cost, skip) in [(skip_cost, true), (res_cost, false)]
@@ -1094,7 +1181,75 @@ fn mode_rate(
     d: &InterDec,
 ) -> Option<u32> {
     let (fh, size) = (te.fh, te.mi_size);
-    write_inter_block_mode_info(&mut te.enc, false, &mut te.cdf, fh, (n, st, size), d).ok()
+    let k = filter_ctx(te, n, d.ref_frame);
+    let b = (n, st, size);
+    write_inter_block_mode_info(&mut te.enc, false, &mut te.cdf, fh, b, d, k).ok()
+}
+
+/// The context of `interp_filter[ 0 ]` (`crate::ctx::interp_filter_ctx`) of the current block
+/// of `te`, whose neighbours are `n`, with the references `ref_frame`.
+pub(crate) fn filter_ctx(te: &TileEncoder<'_>, n: &RefNeighbours, ref_frame: [i8; 2]) -> usize {
+    ctx::interp_filter_ctx(te.fs, n, te.mi_row, te.mi_col, ref_frame, 0)
+}
+
+/// docs/inter-encoder.md step 10: the filter the screen picks for the candidate `d` (coded
+/// with `EIGHTTAP`; `satd`, the luma SATD of its trial where `Prune::INTRA` measured it) of the
+/// current block of `te`, whose neighbours are `n`: the least `satd_cost` of the luma SATD of
+/// the prediction with each filter and the rate of its `interp_filter` symbol, ties to
+/// `EIGHTTAP`, then `EIGHTTAP_SMOOTH`. `EIGHTTAP_SHARP` is not tried on a 4x4 block, where
+/// `mc::filter_index` gives it the 4-tap filter of `EIGHTTAP`. Vectors on whole samples in every
+/// plane predict the same with each filter, so they take the cheapest symbol with no
+/// prediction. Returns the filter and the rate of each symbol, `None` for `EIGHTTAP`. Leaves
+/// the block's arrays and luma samples changed, as a trial does.
+///
+/// # Errors
+/// As [`search_inter`].
+fn screen_filter(
+    te: &mut TileEncoder<'_>,
+    n: &RefNeighbours,
+    d: &InterDec,
+    satd: Option<u64>,
+) -> Result<Option<(u8, [u32; 3])>, Error> {
+    let k = filter_ctx(te, n, d.ref_frame);
+    let Some(row) = te.cdf.interp_filter_cdf.get(k) else {
+        return Ok(None);
+    };
+    // The symbol value is the filter.
+    let rates = [0, 1, 2].map(|f| symbol_cost(row, f));
+    // A whole chroma sample is 16 eighths of a luma sample in 4:2:0.
+    let sub = if te.fs.num_planes > 1 {
+        te.fs.subsampling_x.max(te.fs.subsampling_y)
+    } else {
+        0
+    };
+    let on_grid = |v: &i16| v.unsigned_abs().is_multiple_of(8u16 << sub);
+    let whole = d.mv.iter().flatten().all(on_grid);
+    let (w, h) = block_dims(te);
+    let mut best = (u64::MAX, EIGHTTAP);
+    for f in [EIGHTTAP, EIGHTTAP_SMOOTH, EIGHTTAP_SHARP] {
+        if f == EIGHTTAP_SHARP && w.max(h) <= 4 {
+            continue;
+        }
+        let s = match satd.filter(|&s| f == EIGHTTAP && s < u64::MAX) {
+            _ if whole => 0,
+            Some(s) => s,
+            None => {
+                te.set_inter_arrays(&InterDec { filter: f, ..*d });
+                te.predict_inter(true)?;
+                te.luma_satd()?
+            }
+        };
+        let rate = rates.get(usize::from(f)).copied().unwrap_or(u32::MAX);
+        let cost = satd_cost(s, rate, te.lambda);
+        if cost < best.0 {
+            best = (cost, f);
+        }
+    }
+    if best.1 == EIGHTTAP {
+        Ok(None)
+    } else {
+        Ok(Some((best.1, rates)))
+    }
 }
 
 /// What [`trial`] gives: the skip squared error, the coded squared error and rate, the SATD.
@@ -1316,7 +1471,7 @@ mod tests {
     /// of its own, an inter mode and `skip` from `rng`, or intra (`INTRA_FRAME`, `DC_PRED`) at a
     /// fixed pattern of places. At another pattern a `LAST_FRAME` block is a compound block (a
     /// second reference and vector, a compound mode), and at a third an inter block has
-    /// `skip_mode`.
+    /// `skip_mode`. The `InterpFilters` take each of the three filters at a fourth pattern.
     fn neighbours(fs: &mut FrameState, rng: &mut Rng) {
         // The second references of the compound blocks, in turn.
         let second = [LAST2_FRAME, LAST3_FRAME, GOLDEN_FRAME, ALTREF_FRAME];
@@ -1355,6 +1510,8 @@ mod tests {
                 fill_rows(&mut fs.y_modes, cols, r, c, 2, 2, y as u8);
                 fill_rows(&mut fs.skips, cols, r, c, 2, 2, skip);
                 fill_rows(&mut fs.skip_modes, cols, r, c, 2, 2, skip_mode);
+                let filter = ((r2 * 5 + c2) % 3) as u8;
+                fill_rows(&mut fs.interp_filters, cols, r, c, 2, 2, [filter; 2]);
             }
         }
     }
@@ -1372,16 +1529,18 @@ mod tests {
 
     /// The mode info of inter blocks written (`skip_mode`, `skip`, `is_inter` 1 and
     /// `write_inter_block_mode_info`) and read back by the decoder's `inter_frame_mode_info`,
-    /// in a frame with `reference_select` and `skip_mode_present`: for every reference, every
-    /// unidirectional pair where the block codes `comp_mode`, every mode and `RefMvIdx`, and
-    /// skip mode where the block codes it, with neighbours deep enough for every DRL index and
-    /// compound and skip mode neighbours; and the decisions the writer refuses.
+    /// in a frame with `reference_select`, `skip_mode_present` and switchable filters: for
+    /// every reference, every unidirectional pair where the block codes `comp_mode`, every mode
+    /// and `RefMvIdx`, each filter in turn where the block codes `interp_filter`, and skip mode
+    /// where the block codes it, with neighbours deep enough for every DRL index, compound and
+    /// skip mode neighbours and neighbours of each filter; and the decisions the writer refuses.
     #[test]
     fn inter_mode_info_round_trips_through_the_decoder() {
         let (mut h, seq, mut fs) = frame((false, false));
         h.reference_select = true;
         h.skip_mode_present = true;
         h.skip_mode_frame = [LAST_FRAME, LAST2_FRAME];
+        h.interpolation_filter = SWITCHABLE;
         neighbours(&mut fs, &mut Rng(7));
         let frame_cdf = CdfContext::new_boxed();
         let mut cdf = frame_cdf.init_symbol_cdfs();
@@ -1446,7 +1605,7 @@ mod tests {
                             let (Some(mv0), Some(mv1)) = (list(0), second) else {
                                 continue;
                             };
-                            let d = InterDec {
+                            let mut d = InterDec {
                                 ref_frame: rfs,
                                 mode: mode as u8,
                                 ref_mv_idx: idx as u8,
@@ -1454,10 +1613,15 @@ mod tests {
                                 skip: blocks.len().is_multiple_of(3),
                                 skip_mode: false,
                                 settled: false,
+                                filter: EIGHTTAP,
                             };
+                            if codes_interp_filter(&h, size, &d) {
+                                d.filter = (blocks.len() % 3) as u8;
+                            }
                             let b = (&n, &st, size);
+                            let k = ctx::interp_filter_ctx(&fs, &n, r, c, rfs, 0);
                             let cost =
-                                write_inter_block_mode_info(&mut e, false, &mut cdf, &h, b, &d);
+                                write_inter_block_mode_info(&mut e, false, &mut cdf, &h, b, &d, k);
                             // A block below 8x8 codes no `comp_mode`, so no pair.
                             assert_eq!(cost.is_ok(), codes_sm || !compound, "{d:?}");
                             if cost.is_err() {
@@ -1469,7 +1633,8 @@ mod tests {
                             let skip = usize::from(d.skip);
                             put(&mut e, true, skip, &mut cdf.skip_cdf[skip_ctx]);
                             put(&mut e, true, 1, &mut cdf.is_inter_cdf[inter_ctx]);
-                            write_inter_block_mode_info(&mut e, true, &mut cdf, &h, b, &d).unwrap();
+                            write_inter_block_mode_info(&mut e, true, &mut cdf, &h, b, &d, k)
+                                .unwrap();
                             blocks.push((r, c, size, d));
                             if mode == NEWMV {
                                 deepest[0] = deepest[0].max(idx);
@@ -1492,6 +1657,7 @@ mod tests {
                 skip: true,
                 skip_mode: true,
                 settled: false,
+                filter: EIGHTTAP,
             };
             if codes_sm {
                 put(&mut e, true, 1, &mut cdf.skip_mode_cdf[sm_ctx]);
@@ -1515,6 +1681,7 @@ mod tests {
                 skip: false,
                 skip_mode: false,
                 settled: false,
+                filter: EIGHTTAP,
             };
             let new = InterDec {
                 mode: NEWMV as u8,
@@ -1525,14 +1692,32 @@ mod tests {
                 skip_mode: false,
                 ..skip_mode
             };
+            let global = InterDec {
+                mode: GLOBALMV as u8,
+                mv: [narrow_mv(st.global_mvs[0]).unwrap(), [0; 2]],
+                ..good
+            };
             let mut ok = |d: InterDec| {
                 let s = if d.ref_frame[1] > 0 { &st2 } else { &st };
                 let b = (&n, s, size);
-                write_inter_block_mode_info(&mut e, false, &mut cdf, &h, b, &d).is_ok()
+                let k = ctx::interp_filter_ctx(&fs, &n, r, c, d.ref_frame, 0);
+                write_inter_block_mode_info(&mut e, false, &mut cdf, &h, b, &d, k).is_ok()
             };
             assert!(ok(good));
             assert!(ok(new));
             assert!(ok(good2));
+            assert!(ok(global));
+            // `interp_filter`: any of the three where it is coded, only `EIGHTTAP` where not
+            // (`GLOBALMV` on a 16x16 block with identity global motion).
+            assert!(ok(InterDec {
+                filter: EIGHTTAP_SHARP,
+                ..good
+            }));
+            assert!(!ok(InterDec { filter: 3, ..good }));
+            assert!(!ok(InterDec {
+                filter: EIGHTTAP_SMOOTH,
+                ..global
+            }));
             assert!(!ok(InterDec {
                 mv: [[pred[0] + 2, pred[1]], [0; 2]],
                 ..good
@@ -1594,6 +1779,7 @@ mod tests {
         assert!(blocks.iter().any(|b| b.3.mode == NEW_NEWMV as u8));
         let data = e.finish().unwrap();
         let mut td = TileDecoder::new(&data, 0, 0, &frame_cdf, &mut fs, &h, &seq).unwrap();
+        let mut filters = [0; 3];
         for &(r, c, size, d) in &blocks {
             (td.mi_row, td.mi_col, td.mi_size) = (r, c, size);
             (td.avail_u, td.avail_l) = (r > 0, c > 0);
@@ -1602,8 +1788,18 @@ mod tests {
             let got = (td.skip_mode, td.skip, td.ref_frame, td.y_mode, td.mv);
             let want = (d.skip_mode, d.skip, d.ref_frame, mode, d.mv);
             assert_eq!(got, want, "{r} {c} {size} {d:?}");
+            assert_eq!(td.interp_filter, [d.filter; 2], "{r} {c} {size} {d:?}");
             assert!(td.is_inter, "{r} {c} {size} {d:?}");
+            filters[usize::from(d.filter)] += 1;
         }
+        // Each filter coded (`SWITCHABLE`).
+        assert!(filters.iter().all(|&n| n > 0), "{filters:?}");
+    }
+
+    /// `InterDec` stays 16 bytes with the filter, so the block records do not grow.
+    #[test]
+    fn inter_dec_is_16_bytes() {
+        assert_eq!(size_of::<InterDec>(), 16);
     }
 
     /// `txfm_split_ctx` is the decoder's, on random neighbours and random `InterTxSizes` inside

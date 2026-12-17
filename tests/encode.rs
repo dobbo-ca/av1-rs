@@ -1030,20 +1030,29 @@ fn same_bytes_every_cpu() {
 }
 
 /// `prune_spec`: `default`, a mask alone, a mask with one or both bounds, the prefix `scalar:`,
-/// and what it refuses (bits 2, 4, 32, 64 and 512, which no rule has, a `new_refs` outside 1 to
-/// 4, a spec of four fields, an overflow and an unknown prefix, among them).
+/// the tool bit `FILTERS` (2048) of docs/inter-encoder.md step 10, and what it refuses (bits 2,
+/// 4, 32, 64, 512, 1024 and 4096, which no rule has, a `new_refs` outside 1 to 4, a spec of four
+/// fields, an overflow and an unknown prefix, among them).
 #[test]
 fn prune_spec_parses() {
     let parse = |s: &str| prune_spec(s).map(|h| (h.prune, h.scalar_inter));
     assert_eq!(parse("default"), Some((None, false)));
     assert_eq!(parse("0"), Some((Some(Prune::OFF), false)));
-    assert_eq!(parse("409"), Some((Some(Prune::DEFAULT), false)));
-    assert_eq!(parse("409-8-3"), Some((Some(Prune::DEFAULT), false)));
-    assert_eq!(parse("scalar:409"), Some((Some(Prune::DEFAULT), true)));
+    assert_eq!(parse("2457"), Some((Some(Prune::DEFAULT), false)));
+    assert_eq!(parse("2457-8-3"), Some((Some(Prune::DEFAULT), false)));
+    assert_eq!(parse("scalar:2457"), Some((Some(Prune::DEFAULT), true)));
     assert_eq!(parse("scalar:default"), Some((None, true)));
-    // `COMPREFS` off, the default bounds otherwise.
+    // 409 is the default without `FILTERS`.
+    let no_filters = Prune {
+        rules: Prune::DEFAULT.rules & !Prune::FILTERS,
+        ..Prune::DEFAULT
+    };
+    assert_eq!(parse("409"), Some((Some(no_filters), false)));
+    assert_eq!(parse("409-8-3"), Some((Some(no_filters), false)));
+    assert_eq!(parse("scalar:409"), Some((Some(no_filters), true)));
+    // `COMPREFS` and `FILTERS` off, the default bounds otherwise.
     let comprefs_off = Prune {
-        rules: Prune::DEFAULT.rules & !Prune::COMPREFS,
+        rules: Prune::DEFAULT.rules & !(Prune::COMPREFS | Prune::FILTERS),
         ..Prune::DEFAULT
     };
     assert_eq!(parse("153"), Some((Some(comprefs_off), false)));
@@ -1072,17 +1081,24 @@ fn prune_spec_parses() {
         ..Prune::DEFAULT
     };
     assert_eq!(parse("256"), Some((Some(comp_refs), false)));
+    // The tool bit of docs/inter-encoder.md step 10: switchable filters, alone.
+    let filters = Prune {
+        rules: Prune::FILTERS,
+        ..Prune::DEFAULT
+    };
+    assert_eq!(parse("2048"), Some((Some(filters), false)));
     let all = Prune {
         rules: Prune::ALL,
         intra_margin: 8,
         new_refs: 4,
     };
-    assert_eq!(parse("409-8-4"), Some((Some(all), false)));
-    assert_eq!(parse("scalar:409-8-4"), Some((Some(all), true)));
+    assert_eq!(parse("2457-8-4"), Some((Some(all), false)));
+    assert_eq!(parse("scalar:2457-8-4"), Some((Some(all), true)));
     for bad in [
         "", "2", "4", "31", "32", "57", "64", "89", "89-8-24", "57-8-8", "27-8-2", "1-4-48",
-        "153-8-0", "153-8-5", "409-8-0", "409-8-5", "512", "665", "1-4-1-2", "1-4-", "1-", "x",
-        "x:25", "1-65536", "-1", "4-0", "scalar:", "scalar:2", "scalar25", "Scalar:1",
+        "153-8-0", "153-8-5", "409-8-0", "409-8-5", "512", "665", "1024", "4096", "1-4-1-2",
+        "1-4-", "1-", "x", "x:25", "1-65536", "-1", "4-0", "scalar:", "scalar:2", "scalar25",
+        "Scalar:1",
     ] {
         assert_eq!(parse(bad), None, "{bad}");
     }
@@ -1621,7 +1637,8 @@ mod video {
     }
 
     /// At `Slow` no rule of step 5b applies, whatever the hooks set: the same units with
-    /// `None`, every rule and none (K P P of the pan at 64x48).
+    /// `None`, every rule and none (K P P of the pan at 64x48). The tool bit `FILTERS` of step
+    /// 10 is not a rule and applies at `Slow` too (`None` has it), so it is on in each.
     #[test]
     fn video_prune_off_at_slow() {
         let fmt = (64, 48, 8, Layout::Yuv420);
@@ -1631,8 +1648,12 @@ mod video {
             rules: Prune::ALL,
             ..Prune::DEFAULT
         };
+        let no_rule = Prune {
+            rules: Prune::FILTERS,
+            ..Prune::DEFAULT
+        };
         assert_eq!(at(Some(all)), none, "every rule");
-        assert_eq!(at(Some(Prune::OFF)), none, "no rule");
+        assert_eq!(at(Some(no_rule)), none, "no rule");
     }
 
     /// Each measured rule alone at its most pruning bound round trips on every moving content
@@ -1764,10 +1785,11 @@ mod video {
         )
     }
 
-    /// `Prune::DEFAULT` without `NEWREFS` and `COMPREFS`: both read `new_refs`.
+    /// `Prune::DEFAULT` without `NEWREFS` and `COMPREFS`: both read `new_refs`; and without
+    /// `FILTERS`, which the counts of steps 6 and 7 are taken without.
     fn refs_off() -> Prune {
         Prune {
-            rules: Prune::DEFAULT.rules & !(Prune::NEWREFS | Prune::COMPREFS),
+            rules: Prune::DEFAULT.rules & !(Prune::NEWREFS | Prune::COMPREFS | Prune::FILTERS),
             ..Prune::DEFAULT
         }
     }
@@ -1853,6 +1875,77 @@ mod video {
                 _ => assert!(n[1] <= c[1], "{what}"),
             }
         }
+    }
+
+    /// The units of 6 frames of `frac_noise` in `fmt` at `speed` with the rules `prune`, the
+    /// tile layout `tiles` and `threads` threads, and the blocks coded with each interpolation
+    /// filter (`DebugHooks::filter_counts`).
+    fn filtered(
+        fmt: (u32, u32, u8, Layout),
+        speed: Speed,
+        prune: Prune,
+        tiles: Option<(u8, u8)>,
+        threads: usize,
+    ) -> (Units, [u64; 3]) {
+        let counts: [AtomicU64; 3] = Default::default();
+        let hooks = DebugHooks {
+            prune: Some(prune),
+            tile_layout_log2: tiles,
+            filter_counts: Some(&counts),
+            ..DebugHooks::default()
+        };
+        let limits = [Limits {
+            max_threads: threads,
+            ..Limits::default()
+        }];
+        let units = encode_frames(fmt, (speed, 0), &hooks, &limits, 6, |t| {
+            moving_frame(frac_noise, t, fmt)
+        });
+        (units, counts.map(AtomicU64::into_inner))
+    }
+
+    /// docs/inter-encoder.md step 10, switchable filters (`Prune::FILTERS`), on 6 frames of
+    /// `frac_noise`, each stream round tripping:
+    /// - at 128x96 4:2:0 8-bit `Default`, the rules of `Prune::DEFAULT` without the bit (409)
+    ///   code no `interp_filter`; with the bit (2457, the default) some blocks code
+    ///   `EIGHTTAP_SMOOTH` (none of this content or of `MOVING` picks `EIGHTTAP_SHARP` there;
+    ///   `examples/encx.rs` fails when no block of its `v-` streams codes it);
+    /// - at `Slow`, where no prune rule applies, the bit still codes `interp_filter` (64x48);
+    /// - in two tile columns (256x192) with the bit, the same units and counts at 1 and 2
+    ///   threads.
+    #[test]
+    fn video_switchable_filters() {
+        let keys: Vec<bool> = (0..6).map(|t| t == 0).collect();
+        let on = Prune {
+            rules: Prune::DEFAULT.rules | Prune::FILTERS,
+            ..Prune::DEFAULT
+        };
+        let off = Prune {
+            rules: Prune::DEFAULT.rules & !Prune::FILTERS,
+            ..Prune::DEFAULT
+        };
+        let fmt = (128, 96, 8, Layout::Yuv420);
+        let (units, n) = filtered(fmt, Speed::Default, off, None, 1);
+        check(&units, &keys, "409");
+        assert_eq!(n, [0; 3], "409");
+        let (units, n) = filtered(fmt, Speed::Default, on, None, 1);
+        check(&units, &keys, "2457");
+        assert!(n[1] > 0, "2457: {n:?}");
+        let fmt = (64, 48, 8, Layout::Yuv420);
+        let (units, n) = filtered(fmt, Speed::Slow, on, None, 1);
+        check(&units, &keys, "2457 Slow");
+        assert!(n.iter().sum::<u64>() > 0, "2457 Slow: {n:?}");
+        let fmt = (256, 192, 8, Layout::Yuv420);
+        let tiles = Some((1, 0));
+        let one = filtered(fmt, Speed::Default, on, tiles, 1);
+        check(&one.0, &keys, "2457 two tile columns");
+        assert!(
+            one.1.iter().sum::<u64>() > 0,
+            "2457 two tile columns: {:?}",
+            one.1
+        );
+        let two = filtered(fmt, Speed::Default, on, tiles, 2);
+        assert_eq!(two, one, "2457 two tile columns, 2 threads");
     }
 
     /// The contents of the compound tests: a still texture under grain new in each frame,

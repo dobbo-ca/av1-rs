@@ -6,12 +6,13 @@
 # difference, <report-dir>/enc.diff. Exit status 1 on a difference, a failed decode, fewer than
 # MIN image files or MIN_V video streams (`v-` files, every frame of the stream decoded and
 # compared) compared, or encx failing (it fails when no image has a nonzero loop filter level,
-# `cdef_bits` above 0 or more than one tile, or when a `Slow` inter transform count is 0).
+# `cdef_bits` above 0 or more than one tile, when a `Slow` inter transform count is 0, or when
+# the `v-` streams never code `EIGHTTAP_SMOOTH` or never code `EIGHTTAP_SHARP`).
 set -u
 ENCX=$1
 REP=$2
 MIN=433
-MIN_V=66
+MIN_V=69
 W=/work-enc
 rm -rf "$W"; mkdir -p "$W" "$REP"
 : > "$W/diff"

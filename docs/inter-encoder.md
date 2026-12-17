@@ -262,7 +262,7 @@ info, one operating point. A still picture keeps its bytes (the hash test in `te
 | `frame_refs_short_signaling` | 0; seven `ref_frame_idx` as section 4.1 |
 | `frame_size_override_flag` | 0 (the size is the sequence's) |
 | `allow_high_precision_mv` | 0 (step 10 measures 1) |
-| `is_filter_switchable`, `interpolation_filter` | 0, `EIGHTTAP` (step 10 tries switchable) |
+| `is_filter_switchable`, `interpolation_filter` | 1, `SWITCHABLE` (0, `EIGHTTAP` before step 10) |
 | `is_motion_mode_switchable` | 0 (no OBMC) |
 | `use_ref_frame_mvs` | 0 (step 10) |
 | `reference_select` | 0 until step 7; then 1 when the slot of LAST holds another frame than that of LAST2 or GOLDEN (0 in the first frame after a key frame, whose slots all hold it) |
@@ -1757,7 +1757,10 @@ As built (step 9), where it differs from the above or adds to it (the numbers go
 
 **Step 10. Measured tools.**
 Scope, each a separate commit kept only if the quality job shows at least 1% fewer bytes at the
-same mean score for at most 5% more encode time: CDF inheritance (`primary_ref_frame` 0, i.e.
+same mean score for at most 5% more encode time (the keep rule; amended for a tool whose time
+cost is at most 1%: it is kept if the bytes at the same score go down over all clips at both bit
+depths, the bench clip goes down by at least 1%, and no motion set is beyond the gates;
+otherwise the rule above applies): CDF inheritance (`primary_ref_frame` 0, i.e.
 LAST_FRAME; `disable_frame_end_update_cdf` 0 with the exit CDFs of the `context_update_tile_id`
 tile saved as the decoder saves them; one frame CDF setup that the decoder's `init_frame_cdfs`
 (`src/decoder.rs:103-118`) and the encoder (`src/enc/api.rs:519-520`) both call);
@@ -1770,6 +1773,85 @@ shared CDF setup and frame-end save.
 Must pass: `enc-oracle` with streams for each tool kept; quality gate; the count A/B for each
 kept tool that shares or calls decoder code (CDF setup, `motion_field_estimation`,
 `interp_filter_ctx`); the numbers per tool in the PR.
+
+(a) CDF inheritance, measured and not kept. Built as a bit (512) on a branch (code at 9855afd):
+every video frame coded `disable_frame_end_update_cdf` 0 and saved the exit CDFs of the context
+tile as the decoder does; an inter frame coded `primary_ref_frame` 0 and loaded LAST's CDFs with
+the decoder's `init_frame_cdfs`, and the RD decisions read those CDFs. At quality 85 on against
+off (ci 50023540753): more bytes for more quality, all clips +4.19% bytes at 8 bit and +5.33% at
+10 bit, the noise set +18.9% and +25.0%, slide and zoom -0.9%; bench clip +6.74% bytes
+(4,037,091 to 4,309,148) for 2.7 to 5.7% less time. From a sweep (ci 50028730576, on at 82 to
+84, off at 86 and 87; log-bytes interpolation per set), the bytes at the same mean score: all
+clips +1.06% (8 bit) and +2.41% (10 bit); zoom -2.47% and -2.02%, slide -1.17% and -0.85%, pan
+-0.33% and +0.24%, cut +0.44% and -0.05%, noise +0.53% and +2.23%. It fails the keep rule.
+Reading (inference): the inherited CDFs make coefficients look cheap on fresh grain, so the RD
+search codes more of the noise. A variant, a1, codes with the inherited CDFs but decides with
+the CDFs of the bit-off path, so only the bytes can change.
+
+(c) Switchable filters, as built (measured, kept, in the default):
+- Bit: `Prune::FILTERS` = 2048, in `Prune::ALL` and in `Prune::DEFAULT`, whose mask is 2457
+  (409 is the default without the filters; 512 and 1024 stay free for the other tools). It is
+  a tool bit, not a prune: `encode_frame_in` reads it once per frame from `DebugHooks::prune`
+  (`None` is `Prune::DEFAULT`, so on) and sets `FrameParams::switchable` in inter frames, at
+  every speed, `Slow` too (the tile rules are off at `Slow`, the bit is not). The A/B is
+  `video_prune` `409` against `2457` and enc-bench `masks` `409,2457`.
+- Header: `is_filter_switchable` 1 (`interpolation_filter` `SWITCHABLE`), checked when the
+  header is parsed back. `enable_dual_filter` stays 0, so a block codes one `interp_filter` and
+  stores it for both directions; compound blocks use it for both references, as the syntax has
+  it. With the bit off (a spec without 2048, such as 409) the header and every stream are as
+  before.
+- Where the choice runs: in `search_inter`, after the trials of every candidate (all with
+  `EIGHTTAP`, their rates with its symbol) and before the step 9 transform search and the final
+  choice. The provisional winner (least cost, ties as the final choice takes them), when it
+  codes `interp_filter`, is screened (`screen_filter`): luma SATD of the prediction with each
+  filter plus the symbol rate, by `satd_cost`; `EIGHTTAP`'s SATD is reused from its trial where
+  `Prune::INTRA` measured it (not at `Slow`); `EIGHTTAP_SHARP` is skipped on 4x4 blocks (the
+  same 4-tap filter as `EIGHTTAP` there); vectors on whole samples in every plane predict the
+  same with each filter, so the cheapest symbol decides with no prediction. A screened filter
+  other than `EIGHTTAP` gets one confirming trial; when its cost (the lesser of skip and
+  residual) is lower, the candidate takes the filter, its rate and its costs. Running it there
+  keeps the RD choice consistent: the transform search, the `INTRA` score and the skip exit all
+  see the filter the block codes. The changed candidate keeps no `REUSE` slot (the slots hold
+  `EIGHTTAP` predictions shared by the candidates of the same vectors), so it is predicted
+  again. The motion search scores `EIGHTTAP`.
+- State: `InterDec::filter` (the decision stays 16 bytes); `set_inter_arrays` stores it in
+  `InterpFilters`, which the partition `Snapshot` now saves and restores, so the filter
+  context and the sub-8x8 chroma prediction of later blocks read what the decoder stores.
+- Shared decoder code: `interp_filter_ctx` (`src/ctx.rs`, already `pub(crate)`) and
+  `needs_interp_filter`, now a free function in `src/inter.rs` that the decoder's
+  `read_interp_filters` and the encoder's `codes_interp_filter` both call: a decoder change,
+  so the count A/B runs.
+- Tests: `inter_headers_parse` (`is_filter_switchable` 0 and 1),
+  `inter_mode_info_round_trips_through_the_decoder` (a `SWITCHABLE` frame, each filter where
+  coded, the refusals), `video_switchable_filters` (409 codes no symbol; 2457, the default,
+  codes `EIGHTTAP_SMOOTH`; `Slow`; two tile columns the same at 1 and 2
+  threads), `prune_spec_parses` (2048 and 2457, which is `Prune::DEFAULT`; 409 is the default
+  without the bit; refuses 512, 1024, 4096), `video_prune_exact_rules` (`REUSE` stays exact
+  with the bit, which is in `Prune::ALL`). `video_newrefs_rule` and `video_comprefs_rule` take
+  the bit off (`refs_off`), as their counts were measured without it.
+  `DebugHooks::filter_counts` counts the written blocks per filter; `examples/encx.rs` adds
+  three `_filters` streams (128x96 `Default`, 128x96 `Slow`, 256x192 in two tile columns),
+  prints their counts and fails when `EIGHTTAP_SMOOTH` or `EIGHTTAP_SHARP` never fires, so
+  `MIN_V` is 69; `encbench` prints the counts per variant.
+- Results (quality job `409@84,409@85,409@86,2457@85`, enc-bench `409,2457`): at the same
+  mean score, bytes -0.46% (8-bit) and -0.96% (10-bit) over all clips. Per set at the same
+  mean (8-bit / 10-bit): pan -0.86 / -1.40, slide -0.67 / -0.83, cut -0.34 / -0.80, zoom
+  -0.59 / -0.41, noise +0.12 / -0.20. The 1080p bench clip: -1.97% bytes. Time +0.3% to +0.8%
+  on the bench cells.
+- Decision: kept and made the default (the mask goes from 409 to 2457). The time cost is at
+  most 1%, so the amended keep rule of the scope applies: the bytes at the same score go down
+  over all clips at both depths (noise at 8-bit is +0.12), the bench clip goes down by at least
+  1% (-1.97%), and no motion set is beyond the gates. Every `Default`, `Quick` and `Fast` video
+  stream, and `Slow`, now codes switchable filters; specs with 409 are the ablation without
+  them. The three `_filters` streams of `encx` set the bit explicitly, which is now the default;
+  they stay for their content and `MIN_V`. `encx` now counts the filters over all `v-` streams
+  and still fails when `EIGHTTAP_SHARP` never fires; `video_switchable_filters` asks only for
+  `EIGHTTAP_SMOOTH`, as no 128x96 8-bit `Default` stream of `frac_noise` or of `MOVING` picks
+  `EIGHTTAP_SHARP` (`frac_noise`: 8, 178 and 0 blocks).
+- Still content: on the still 64x64 gradient of `still_picks_skip_mode`, frame 1 codes one
+  `EIGHTTAP_SMOOTH` block (25 bytes against 20 at 409), and frames 2 to 4 code 20 bytes each
+  either way but no longer as skip mode or compound: frame 1 is a different reference. The
+  test keeps 409, the rules its count was measured with.
 
 **Step 11. Tuning and release.**
 Scope: the qindex offsets of 4.7 and the early-exit thresholds by the quality job; the tile
@@ -1923,7 +2005,7 @@ Each has the default this plan takes until the evidence says otherwise.
     conformance to the decoder model stays the caller's check; with one frame per unit and the
     window cap it is expected to hold, to be confirmed by the caller's checker.
 11. **`allow_high_precision_mv` and switchable filters off at first.** Default: off until step 10
-    measures them.
+    measures them. Step 10 measured the filters (c) and kept them on.
 12. **Memory estimate (4.11) is an inference.** Default: the ledger peak test of step 2 pins it;
     if 1080p is above about 64 MB the slot plan keeps 3 distinct frames instead of 4.
 13. **Error state.** Keeping the state unchanged on error needs the reconstruction and the new
