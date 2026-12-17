@@ -1877,11 +1877,10 @@ mod video {
         }
     }
 
-    /// The units of 6 frames of `f` in `fmt` at `speed` with the rules `prune`, the tile layout
-    /// `tiles` and `threads` threads, and the blocks coded with each interpolation filter
-    /// (`DebugHooks::filter_counts`).
+    /// The units of 6 frames of `frac_noise` in `fmt` at `speed` with the rules `prune`, the
+    /// tile layout `tiles` and `threads` threads, and the blocks coded with each interpolation
+    /// filter (`DebugHooks::filter_counts`).
     fn filtered(
-        f: Moving,
         fmt: (u32, u32, u8, Layout),
         speed: Speed,
         prune: Prune,
@@ -1900,18 +1899,17 @@ mod video {
             ..Limits::default()
         }];
         let units = encode_frames(fmt, (speed, 0), &hooks, &limits, 6, |t| {
-            moving_frame(f, t, fmt)
+            moving_frame(frac_noise, t, fmt)
         });
         (units, counts.map(AtomicU64::into_inner))
     }
 
-    /// docs/inter-encoder.md step 10, switchable filters (`Prune::FILTERS`), each stream round
-    /// tripping:
-    /// - on 6 frames of `frac_noise` at 128x96 4:2:0 8-bit `Default`, the rules of
-    ///   `Prune::DEFAULT` without the bit (409) code no `interp_filter`; with the bit (2457, the
-    ///   default) some blocks code `EIGHTTAP_SMOOTH`;
-    /// - on 6 frames of each of `MOVING` there, with the bit, some block codes `EIGHTTAP_SHARP`
-    ///   (the new noise of `frac_noise` never picks it);
+    /// docs/inter-encoder.md step 10, switchable filters (`Prune::FILTERS`), on 6 frames of
+    /// `frac_noise`, each stream round tripping:
+    /// - at 128x96 4:2:0 8-bit `Default`, the rules of `Prune::DEFAULT` without the bit (409)
+    ///   code no `interp_filter`; with the bit (2457, the default) some blocks code
+    ///   `EIGHTTAP_SMOOTH` (none of this content or of `MOVING` picks `EIGHTTAP_SHARP` there;
+    ///   `examples/encx.rs` fails when no block of its `v-` streams codes it);
     /// - at `Slow`, where no prune rule applies, the bit still codes `interp_filter` (64x48);
     /// - in two tile columns (256x192) with the bit, the same units and counts at 1 and 2
     ///   threads.
@@ -1927,68 +1925,27 @@ mod video {
             ..Prune::DEFAULT
         };
         let fmt = (128, 96, 8, Layout::Yuv420);
-        let (units, n) = filtered(frac_noise, fmt, Speed::Default, off, None, 1);
+        let (units, n) = filtered(fmt, Speed::Default, off, None, 1);
         check(&units, &keys, "409");
         assert_eq!(n, [0; 3], "409");
-        let (units, n) = filtered(frac_noise, fmt, Speed::Default, on, None, 1);
+        let (units, n) = filtered(fmt, Speed::Default, on, None, 1);
         check(&units, &keys, "2457");
         assert!(n[1] > 0, "2457: {n:?}");
-        let mut sharp = [0; 6];
-        for (i, (name, f)) in MOVING.into_iter().enumerate() {
-            let (units, n) = filtered(f, fmt, Speed::Default, on, None, 1);
-            check(&units, &keys, name);
-            sharp[i] = n[2];
-        }
-        assert!(sharp.iter().sum::<u64>() > 0, "2457 SHARP: {sharp:?}");
         let fmt = (64, 48, 8, Layout::Yuv420);
-        let (units, n) = filtered(frac_noise, fmt, Speed::Slow, on, None, 1);
+        let (units, n) = filtered(fmt, Speed::Slow, on, None, 1);
         check(&units, &keys, "2457 Slow");
         assert!(n.iter().sum::<u64>() > 0, "2457 Slow: {n:?}");
         let fmt = (256, 192, 8, Layout::Yuv420);
         let tiles = Some((1, 0));
-        let one = filtered(frac_noise, fmt, Speed::Default, on, tiles, 1);
+        let one = filtered(fmt, Speed::Default, on, tiles, 1);
         check(&one.0, &keys, "2457 two tile columns");
         assert!(
             one.1.iter().sum::<u64>() > 0,
             "2457 two tile columns: {:?}",
             one.1
         );
-        let two = filtered(frac_noise, fmt, Speed::Default, on, tiles, 2);
+        let two = filtered(fmt, Speed::Default, on, tiles, 2);
         assert_eq!(two, one, "2457 two tile columns, 2 threads");
-    }
-
-    /// Diagnostic, to be removed: the bytes of each frame and the filter counts of a still
-    /// gradient at 64x64 with and without switchable filters, after 2, 3 and 5 frames.
-    #[test]
-    fn video_still_filters_diagnostic() {
-        let fmt = (64, 64, 8, Layout::Yuv420);
-        let still: Moving = |_, p, x, y| {
-            let s = usize::from(p > 0);
-            (((x >> s) * 3 + (y >> s) * 2 + p * 40) % 256) as u16
-        };
-        let off = Prune {
-            rules: Prune::DEFAULT.rules & !Prune::FILTERS,
-            ..Prune::DEFAULT
-        };
-        let mut out = Vec::new();
-        for (name, prune) in [("409", off), ("2457", Prune::DEFAULT)] {
-            for n in [2, 3, 5] {
-                let counts: [AtomicU64; 3] = Default::default();
-                let hooks = DebugHooks {
-                    prune: Some(prune),
-                    filter_counts: Some(&counts),
-                    ..DebugHooks::default()
-                };
-                let (limits, opts) = ([Limits::default()], (Speed::Default, 0));
-                let units = encode_frames(fmt, opts, &hooks, &limits, n, |t| {
-                    moving_frame(still, t, fmt)
-                });
-                let bytes: Vec<usize> = units.iter().map(|(u, _)| u.obus.len()).collect();
-                let n_f = counts.map(AtomicU64::into_inner);
-                out.push(format!("{name} n{n}: bytes {bytes:?} filters {n_f:?}"));
-            }
-        }
-        panic!("{}", out.join("; "));
     }
 
     /// The contents of the compound tests: a still texture under grain new in each frame,

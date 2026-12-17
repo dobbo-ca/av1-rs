@@ -1844,9 +1844,14 @@ the CDFs of the bit-off path, so only the bytes can change.
   1% (-1.97%), and no motion set is beyond the gates. Every `Default`, `Quick` and `Fast` video
   stream, and `Slow`, now codes switchable filters; specs with 409 are the ablation without
   them. The three `_filters` streams of `encx` set the bit explicitly, which is now the default;
-  they stay for their content and `MIN_V`. `encx` now counts the filters over all `v-` streams,
-  and `video_switchable_filters` looks for `EIGHTTAP_SHARP` over each of `MOVING`: the first
-  CI run of the test found no `EIGHTTAP_SHARP` on `frac_noise` (8, 178, 0 blocks).
+  they stay for their content and `MIN_V`. `encx` now counts the filters over all `v-` streams
+  and still fails when `EIGHTTAP_SHARP` never fires; `video_switchable_filters` asks only for
+  `EIGHTTAP_SMOOTH`, as no 128x96 8-bit `Default` stream of `frac_noise` or of `MOVING` picks
+  `EIGHTTAP_SHARP` (`frac_noise`: 8, 178 and 0 blocks).
+- Still content: on the still 64x64 gradient of `still_picks_skip_mode`, frame 1 codes one
+  `EIGHTTAP_SMOOTH` block (25 bytes against 20 at 409), and frames 2 to 4 code 20 bytes each
+  either way but no longer as skip mode or compound: frame 1 is a different reference. The
+  test keeps 409, the rules its count was measured with.
 
 **Step 11. Tuning and release.**
 Scope: the qindex offsets of 4.7 and the early-exit thresholds by the quality job; the tile
