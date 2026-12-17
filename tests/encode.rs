@@ -1169,7 +1169,7 @@ fn video_level_same_sequence_header() {
 mod video {
     use super::*;
     use av1::fuzzing::encode_video_debug;
-    use av1::{Unit, VideoEncoder, VideoFormat, VideoFrame, VideoOptions};
+    use av1::{RateCap, Unit, VideoEncoder, VideoFormat, VideoFrame, VideoOptions};
     use std::sync::atomic::AtomicU64;
 
     /// The units of the frames `planes_at(t)`, `t` in `0..n`, of `w` x `h` at `speed` with
@@ -1867,5 +1867,120 @@ mod video {
             let units = moving((65, 33, 8, Layout::Yuv420), (Speed::Slow, 0), f, 6);
             check(&units, &keys, &what);
         }
+    }
+
+    /// The noise of `MOVING` at 64x48 4:2:0 8-bit, `Default`, timescale 30, at `quality` with
+    /// `rate_cap`: frame `t` at `pts` for each `(t, pts)` of `frames`, the result of each call.
+    /// A call that fails leaves the stream as it was, so the next frame follows the one before.
+    fn capped(
+        quality: u8,
+        rate_cap: Option<RateCap>,
+        frames: &[(u64, u64)],
+    ) -> Vec<Result<Unit, Error>> {
+        let fmt = (64, 48, 8, Layout::Yuv420);
+        let format = VideoFormat {
+            width: 64,
+            height: 48,
+            bit_depth: 8,
+            layout: Layout::Yuv420,
+            color: unspecified(),
+        };
+        let opts = VideoOptions {
+            quality,
+            speed: Speed::Default,
+            timing: VideoTiming {
+                timescale: 30,
+                min_gap: Some(1),
+                max_frames_per_second: 30,
+            },
+            key_interval: 0,
+            rate_cap,
+        };
+        let mut e = VideoEncoder::new(&format, &opts, &Limits::default()).unwrap();
+        let cancel = AtomicBool::new(false);
+        let noise = MOVING[2].1;
+        frames
+            .iter()
+            .map(|&(t, pts)| {
+                let planes = moving_frame(noise, t, fmt);
+                let frame = VideoFrame {
+                    image: image(64, 48, 8, Layout::Yuv420, &planes),
+                    pts,
+                    force_key: false,
+                    metadata: &[],
+                };
+                e.encode(&frame, &Limits::default(), &cancel)
+            })
+            .collect()
+    }
+
+    /// The window check of docs/inter-encoder.md step 8 from the units alone: for each `Ok`
+    /// unit of `got` (call `i` at `pts` `frames[i].1`), the units whose `pts` `p` has
+    /// `p <= pts < p + window` hold at most `max_bytes` bytes; and the units decode, one frame
+    /// each.
+    fn check_cap(got: &[Result<Unit, Error>], frames: &[(u64, u64)], cap: RateCap) {
+        let units: Vec<(u64, &Unit)> = frames
+            .iter()
+            .zip(got)
+            .filter_map(|(f, r)| r.as_ref().ok().map(|u| (f.1, u)))
+            .collect();
+        for &(pts, _) in &units {
+            let within = |p: u64| p <= pts && p.saturating_add(cap.window) > pts;
+            let held = units.iter().filter(|(p, _)| within(*p));
+            let bytes: u64 = held.map(|(_, u)| u.obus.len() as u64).sum();
+            assert!(bytes <= cap.max_bytes, "pts {pts}: {bytes}, {cap:?}");
+        }
+        let data: Vec<u8> = units.iter().flat_map(|(_, u)| u.obus.clone()).collect();
+        let decoded = av1::decode(
+            &data,
+            Format::Section5,
+            &Options::default(),
+            &Limits::default(),
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert_eq!(decoded.len(), units.len(), "{cap:?}");
+    }
+
+    /// docs/inter-encoder.md step 8 on the noise of `MOVING` at quality 100, K and 5 P at `pts`
+    /// 0 to 5, each capped stream checked by `check_cap`:
+    /// - a cap never reached gives the units of no cap;
+    /// - a cap 1 byte below the first two units within 2 ticks codes frame 1 again at a lower
+    ///   quality (a higher `base_q_idx`) and returns it;
+    /// - a cap of the key frame's bytes within 2 ticks refuses frame 1 at every quality (the key
+    ///   frame is in its window); frame 2, whose window leaves the key frame out, is coded, and
+    ///   every call after the refusal gives the result of a stream that never had frame 1.
+    #[test]
+    fn video_rate_cap() {
+        let frames: Vec<(u64, u64)> = (0..6).map(|t| (t, t)).collect();
+        let free = capped(100, None, &frames);
+        let never = RateCap {
+            max_bytes: u64::MAX,
+            window: 30,
+        };
+        assert_eq!(capped(100, Some(never), &frames), free);
+        let free: Vec<Unit> = free.into_iter().map(Result::unwrap).collect();
+        let len = |u: &Unit| u.obus.len() as u64;
+        let tight = RateCap {
+            max_bytes: len(&free[0]) + len(&free[1]) - 1,
+            window: 2,
+        };
+        let got = capped(100, Some(tight), &frames);
+        check_cap(&got, &frames, tight);
+        assert_eq!(got[0].as_ref(), Ok(&free[0]));
+        // Quality 85 (qindex about 45 against 1) fits well under the 1 byte cut.
+        let u = got[1].as_ref().unwrap();
+        assert!(u.base_q_idx > free[1].base_q_idx, "{u:?}");
+        let key = RateCap {
+            max_bytes: len(&free[0]),
+            window: 2,
+        };
+        let a = capped(100, Some(key), &frames);
+        check_cap(&a, &frames, key);
+        assert_eq!(a[1], Err(Error::RateCap));
+        assert!(a[2].is_ok(), "{:?}", a[2]);
+        let skipped: Vec<(u64, u64)> = frames.iter().copied().filter(|f| f.0 != 1).collect();
+        let b = capped(100, Some(key), &skipped);
+        assert_eq!([&a[..1], &a[2..]].concat(), b);
     }
 }

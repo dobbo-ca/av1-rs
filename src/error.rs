@@ -43,12 +43,16 @@ pub enum Error {
     /// The encoder was given input it cannot encode (a size, a plane, a sample or a colour
     /// description that the format cannot carry).
     InvalidInput(&'static str),
+    /// A frame of a video stream breaks the byte cap of its `VideoOptions::rate_cap` at every
+    /// quality tried (feature `unstable-video`); the encoder is as it was before the call.
+    RateCap,
 }
 
 impl Error {
     /// A short stable token for the kind of error, for logs and test oracles: `"truncated"`,
     /// `"invalid"`, `"unsupported"`, `"inter"`, `"alloc"`, `"oom"`, `"width"`, `"height"`,
-    /// `"pixels"`, `"metadata"`, `"level"`, `"cancelled"`, `"container"` or `"invalid_input"`.
+    /// `"pixels"`, `"metadata"`, `"level"`, `"cancelled"`, `"container"`, `"invalid_input"` or
+    /// `"rate_cap"`.
     pub fn class(&self) -> &'static str {
         match self {
             Error::Truncated => "truncated",
@@ -65,6 +69,7 @@ impl Error {
             Error::Cancelled => "cancelled",
             Error::Container(_) => "container",
             Error::InvalidInput(_) => "invalid_input",
+            Error::RateCap => "rate_cap",
         }
     }
 }
@@ -86,6 +91,7 @@ impl fmt::Display for Error {
             Error::Cancelled => f.write_str("cancelled"),
             Error::Container(class) => write!(f, "container: {class}"),
             Error::InvalidInput(why) => write!(f, "invalid input: {why}"),
+            Error::RateCap => f.write_str("rate cap exceeded"),
         }
     }
 }
@@ -101,5 +107,7 @@ mod tests {
         assert_eq!(Error::InterFrame.class(), "inter");
         assert_eq!(Error::Invalid("x").class(), "invalid");
         assert_eq!(Error::Invalid("bad").to_string(), "invalid stream: bad");
+        assert_eq!(Error::RateCap.class(), "rate_cap");
+        assert_eq!(Error::RateCap.to_string(), "rate cap exceeded");
     }
 }
