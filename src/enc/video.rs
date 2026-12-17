@@ -1143,14 +1143,31 @@ mod tests {
     }
 
     /// A still sequence is coded mostly as skip mode from frame 2 on, the first frame with
-    /// `skip_mode_present` (two distinct forward references).
+    /// `skip_mode_present` (two distinct forward references); without switchable filters (409),
+    /// as the count was measured without them.
     #[test]
     fn still_picks_skip_mode() {
+        use crate::enc::api::Prune;
         let f = format(64, 64, 8, Layout::Yuv420);
         let mut e = VideoEncoder::new(&f, &options(0), &Limits::default()).unwrap();
         let pl = planes(&f, 0);
+        let hooks = DebugHooks {
+            prune: Some(Prune {
+                rules: Prune::DEFAULT.rules & !Prune::FILTERS,
+                ..Prune::DEFAULT
+            }),
+            ..DebugHooks::default()
+        };
+        let cancel = AtomicBool::new(false);
         for t in 0..5u64 {
-            put_planes(&mut e, &pl, t);
+            let frame = VideoFrame {
+                image: image(&f, &pl),
+                pts: t * 20,
+                force_key: false,
+                metadata: &[],
+            };
+            e.encode_with(&frame, &Limits::default(), &cancel, &hooks)
+                .unwrap();
             if t >= 2 {
                 let units = (e.comp_units, e.skip_mode_units);
                 assert!(e.skip_mode_units * 2 > 256, "frame {t}: {units:?}");

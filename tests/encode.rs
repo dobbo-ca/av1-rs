@@ -1957,6 +1957,40 @@ mod video {
         assert_eq!(two, one, "2457 two tile columns, 2 threads");
     }
 
+    /// Diagnostic, to be removed: the bytes of each frame and the filter counts of a still
+    /// gradient at 64x64 with and without switchable filters, after 2, 3 and 5 frames.
+    #[test]
+    fn video_still_filters_diagnostic() {
+        let fmt = (64, 64, 8, Layout::Yuv420);
+        let still: Moving = |_, p, x, y| {
+            let s = usize::from(p > 0);
+            (((x >> s) * 3 + (y >> s) * 2 + p * 40) % 256) as u16
+        };
+        let off = Prune {
+            rules: Prune::DEFAULT.rules & !Prune::FILTERS,
+            ..Prune::DEFAULT
+        };
+        let mut out = Vec::new();
+        for (name, prune) in [("409", off), ("2457", Prune::DEFAULT)] {
+            for n in [2, 3, 5] {
+                let counts: [AtomicU64; 3] = Default::default();
+                let hooks = DebugHooks {
+                    prune: Some(prune),
+                    filter_counts: Some(&counts),
+                    ..DebugHooks::default()
+                };
+                let (limits, opts) = ([Limits::default()], (Speed::Default, 0));
+                let units = encode_frames(fmt, opts, &hooks, &limits, n, |t| {
+                    moving_frame(still, t, fmt)
+                });
+                let bytes: Vec<usize> = units.iter().map(|(u, _)| u.obus.len()).collect();
+                let n_f = counts.map(AtomicU64::into_inner);
+                out.push(format!("{name} n{n}: bytes {bytes:?} filters {n_f:?}"));
+            }
+        }
+        panic!("{}", out.join("; "));
+    }
+
     /// The contents of the compound tests: a still texture under grain new in each frame,
     /// which the average of two references predicts better than either, and the still texture,
     /// which skip mode codes.
