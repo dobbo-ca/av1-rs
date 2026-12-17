@@ -175,19 +175,17 @@ while read -r cl kind src <&3; do
     timed rav1e "speed$p" "q$q" "$o" "$X/rav1e" "$y" -o "$o" -y -q --speed "$p" --quantizer "$q" \
       --threads "$T" --tile-cols 2 --tile-rows 2 --keyint 60 --min-keyint 60 --limit $N
   done; done
-  # On the pan-noise clip: what the temporal filter and the lookahead do to the score.
-  if [ "$cl" = pan-noise ]; then
-    aom 6 24 "+tf=0" --enable-keyframe-filtering=0 --arnr-strength=0
-    aom 6 24 "+lag-in-frames=0" --lag-in-frames=0
-    svt 8 30 "+enable-tf=0" --enable-tf 0
-  fi
+  # On every clip: what the temporal filter and the lookahead do to the score.
+  aom 6 24 "+tf=0" --enable-keyframe-filtering=0 --arnr-strength=0
+  aom 6 24 "+lag-in-frames=0" --lag-in-frames=0
+  svt 8 30 "+enable-tf=0" --enable-tf 0
 
-  # 2. Untimed: our quality sweep and (pan-noise) the inter qindex offsets, one clip per CPU,
+  # 2. Untimed: our quality sweep and the inter qindex offsets, one clip per CPU,
   # then every stream decoded and scored, one per CPU. A natural clip is swept on its converted
-  # Y4M (`vclip y4m:<path>`), and has no offsets.
+  # Y4M (`vclip y4m:<path>`).
   sw=$src mo=; [ "$kind" = natural ] && sw=$y mo=y4m:$y
   { for s in $OURS; do echo "vclip $cl ${s%%:*} ${s#*:} 0 ${s%%:*}.${s#*:} $sw${mo:+ $mo}"; done
-    [ "$kind" = noise ] && for o in $QOFFS; do echo "vclip $cl default 85 $o default.85+$o $sw"; done; } \
+    for o in $QOFFS; do echo "vclip $cl default 85 $o default.85+$o $sw${mo:+ $mo}"; done; } \
     | xargs -r -P "$NT" -L 1 sh "$0" job >> "$REP/failures.txt"
   { for f in "$E/$cl"/v.*.obu; do
       [ -s "$f" ] || continue

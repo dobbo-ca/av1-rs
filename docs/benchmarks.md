@@ -691,7 +691,7 @@ Each timed encode runs alone on the first `min(threads, nproc)` CPUs (`taskset`)
 - rav1e speed 6 and 10 at `--quantizer` 64 and 96: `rav1e clip.y4m --speed <s> --quantizer <q>
   --threads <threads> --tile-cols 2 --tile-rows 2 --keyint 60 --min-keyint 60 --limit 60`
   (its default is one tile at 1080p, which barely scales with threads, so it gets our 2x2).
-- On the `pan-noise` clip only, three more rows to see what the temporal filter and the
+- On every clip, three more rows to see what the temporal filter and the
   lookahead do to the score (settings marked with `+`): aomenc `cpu-used` 6 at `--cq-level` 24
   with `--enable-keyframe-filtering=0 --arnr-strength=0` (no key frame or ALTREF filtering) and
   with `--lag-in-frames=0`, and SVT-AV1 preset 8 at `--crf 30` with `--enable-tf 0`.
