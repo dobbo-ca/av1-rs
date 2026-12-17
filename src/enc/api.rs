@@ -224,8 +224,8 @@ pub struct DebugHooks<'a> {
     pub inter_skip: bool,
     /// The pruning rules of the inter mode decision (docs/inter-encoder.md step 5b); `None` is
     /// the speed's default, `Prune::DEFAULT`. `Speed::Slow` takes no rule, whatever is set,
-    /// except the tool bits of step 10 (`Prune::CDFS`, `Prune::FILTERS`), which every speed reads
-    /// per frame.
+    /// except the tool bits of step 10 (`Prune::CDFS`, `Prune::CDFS_SPLIT` and
+    /// `Prune::FILTERS`), which every speed reads per frame.
     pub prune: Option<Prune>,
     /// The motion compensation and the SATD of an inter frame on the scalar tier, not
     /// `simd::best()` (the ablation of docs/inter-encoder.md step 5c). The output is the same.
@@ -258,11 +258,11 @@ pub struct DebugHooks<'a> {
 
 /// The pruning rules of the inter mode decision (docs/inter-encoder.md steps 5b, 5c, 6b and 7)
 /// and the tool bits of step 10: a mask of rules and the bounds of the measured ones. No rule
-/// but `CDFS` applies to an intra frame.
+/// but `CDFS` (and `CDFS_SPLIT`) applies to an intra frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Prune {
-    /// The rules on, a sum of `INTRA`, `CHROMA`, `REUSE`, `NEWREFS`, `COMPREFS`, `CDFS` and
-    /// `FILTERS`.
+    /// The rules on, a sum of `INTRA`, `CHROMA`, `REUSE`, `NEWREFS`, `COMPREFS`, `CDFS`,
+    /// `CDFS_SPLIT` and `FILTERS`.
     pub rules: u16,
     /// `INTRA`: the margin in 1/16 by which the best intra score must lose to the inter one.
     pub intra_margin: u16,
@@ -291,6 +291,11 @@ impl Prune {
     /// LAST's (`primary_ref_frame` 0). Decided per frame from `DebugHooks::prune`, so it
     /// applies at `Speed::Slow` too; no effect on a lone image.
     pub const CDFS: u16 = 512;
+    /// Only together with `CDFS` (variant a1 of docs/inter-encoder.md step 10 (a)): a frame that
+    /// loads LAST's CDFs codes with them, but every rate and decision reads a second set that
+    /// starts from the defaults, as without `CDFS`, and adapts over the same symbols, so the
+    /// decisions and the reconstruction are those without `CDFS`; only the bytes change.
+    pub const CDFS_SPLIT: u16 = 1024;
     /// A tool of docs/inter-encoder.md step 10, not a prune: switchable interpolation filters
     /// in every inter frame (`is_filter_switchable` 1), each inter block that codes
     /// `interp_filter` choosing `EIGHTTAP`, `EIGHTTAP_SMOOTH` or `EIGHTTAP_SHARP` (measured).
@@ -305,6 +310,7 @@ impl Prune {
         | Prune::NEWREFS
         | Prune::COMPREFS
         | Prune::CDFS
+        | Prune::CDFS_SPLIT
         | Prune::FILTERS;
     /// The rules that passed their review: no split prune did (`SPLIT` in step 5b, the one of
     /// step 5c); `NEWREFS` passed its gate at `new_refs` 3 (docs/inter-encoder.md step 6b);
@@ -807,6 +813,18 @@ pub(crate) fn encode_frame_in(
     if cdfs {
         fs.prepare_saved_cdfs(&frame_cdf)?;
     }
+    // `Prune::CDFS_SPLIT` where the frame loads LAST's CDFs: the tiles decide on the defaults
+    // for `base_q_idx`, as without `Prune::CDFS`, and code with `frame_cdf`
+    // (`TileEncoder::code_with`). Elsewhere both sets would be the same, so there is one.
+    let split = if fp.load_last_cdfs && rules & Prune::CDFS_SPLIT != 0 {
+        ledger.reserve(size_of::<CdfContext>())?;
+        let mut defaults = CdfContext::new_boxed();
+        init_frame_cdfs(&mut defaults, &fh, None)?;
+        Some(defaults)
+    } else {
+        None
+    };
+    let decide_cdf = split.as_deref().unwrap_or(&frame_cdf);
     // The pre-pass of the motion search, over the whole frame before the tiles, so that its
     // vectors depend on neither the tiles nor the thread count.
     let mut vectors_charged = Charged::new(&ledger);
@@ -827,7 +845,10 @@ pub(crate) fn encode_frame_in(
     let (live, peak) = (AtomicUsize::new(0), AtomicUsize::new(0));
     // Tile `t` of the frame on the state `tfs` (tile `(row, col)` of it) with the source `src`.
     let tile = |tfs: &mut FrameState, src: &Image<'_>, (row, col)| -> Result<TileOut, Error> {
-        let mut te = TileEncoder::new(row, col, &frame_cdf, tfs, &fh, &seq, src)?;
+        let mut te = TileEncoder::new(row, col, decide_cdf, tfs, &fh, &seq, src)?;
+        if split.is_some() {
+            te.code_with(&frame_cdf)?;
+        }
         te.fixed_modes = hooks.fixed_modes;
         te.fixed_partition = hooks.fixed_partition || inter_skip;
         te.speed = opts.speed;
@@ -900,7 +921,10 @@ pub(crate) fn encode_frame_in(
             .get_mut(t)
             .and_then(Option::as_mut)
             .map(|o| std::mem::take(&mut o.3.list));
-        let mut te = TileEncoder::new(0, 0, &frame_cdf, tfs, fh, &seq, &src)?;
+        let mut te = TileEncoder::new(0, 0, decide_cdf, tfs, fh, &seq, &src)?;
+        if split.is_some() {
+            te.code_with(&frame_cdf)?;
+        }
         te.steps = steps.ok_or(Error::Invalid("pass 2 without the records"))?;
         te.replay = Some(0);
         // As in pass 1, so whatever the write path reads of the speed matches.

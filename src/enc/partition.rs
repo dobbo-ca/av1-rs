@@ -323,18 +323,15 @@ fn partition_symbol(
     let avail_u = te.is_inside(r as isize - 1, c as isize);
     let avail_l = te.is_inside(r as isize, c as isize - 1);
     let ctx = ctx::partition_ctx(te.fs, r, c, b_size, avail_u, avail_l);
-    let row = ctx::partition_cdf(&mut te.cdf, b_size, ctx);
-    if has_rows && has_cols {
-        put(&mut te.enc, write, p, row)
-    } else {
-        let mut tmp = ctx::split_or_cdf(row, b_size, has_cols);
-        put(
-            &mut te.enc,
-            write,
-            usize::from(p == PARTITION_SPLIT),
-            &mut tmp,
-        )
-    }
+    te.twin(write, |enc, cdf| {
+        let row = ctx::partition_cdf(cdf, b_size, ctx);
+        if has_rows && has_cols {
+            put(enc, write, p, row)
+        } else {
+            let mut tmp = ctx::split_or_cdf(row, b_size, has_cols);
+            put(enc, write, usize::from(p == PARTITION_SPLIT), &mut tmp)
+        }
+    })
 }
 
 /// The partitions tried for a block of size `b_size` (a square) at `speed`, in order, and

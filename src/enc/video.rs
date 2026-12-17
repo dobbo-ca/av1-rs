@@ -157,6 +157,10 @@ pub struct VideoEncoder {
     /// `DCT_DCT`.
     #[cfg(test)]
     typed_units: usize,
+    /// The last frame's RD cost (`FrameOut::rd_cost`), `cdef_bits` (pass 2 ran above 0) and a
+    /// hash of the block decisions its frame state stores.
+    #[cfg(test)]
+    decisions: (u64, u8, u64),
 }
 
 impl VideoEncoder {
@@ -253,6 +257,8 @@ impl VideoEncoder {
             split_units: 0,
             #[cfg(test)]
             typed_units: 0,
+            #[cfg(test)]
+            decisions: (0, 0, 0),
         })
     }
 
@@ -383,6 +389,8 @@ impl VideoEncoder {
         let (encoded, out, bytes) = coded.ok_or(Error::RateCap)?;
 
         // Commit: nothing above changed the encoder.
+        #[cfg(test)]
+        let rd_cost = out.rd_cost;
         let FrameOut { mut fs, fh, fp, .. } = out;
         // The slots keep the reconstruction at the decoder's `LrFrame` size, with the padding
         // of `CurrFrame` left in the row stride.
@@ -408,6 +416,7 @@ impl VideoEncoder {
         }
         #[cfg(test)]
         {
+            use std::hash::{Hash, Hasher};
             self.peak = fs.ledger.peak();
             self.ref_units = [0; NUM_REF_FRAMES];
             for (&r, &inter) in fs.ref_frames0.iter().zip(&fs.is_inters) {
@@ -434,6 +443,21 @@ impl VideoEncoder {
             let units = 0..fs.is_inters.len();
             self.split_units = units.clone().filter(|&i| split(i)).count();
             self.typed_units = units.filter(|&i| typed(i)).count();
+            let mut h = std::hash::DefaultHasher::new();
+            fs.mi_sizes.hash(&mut h);
+            fs.skips.hash(&mut h);
+            fs.skip_modes.hash(&mut h);
+            fs.is_inters.hash(&mut h);
+            fs.y_modes.hash(&mut h);
+            fs.uv_modes.hash(&mut h);
+            fs.ref_frames0.hash(&mut h);
+            fs.ref_frames1.hash(&mut h);
+            fs.mvs.hash(&mut h);
+            fs.tx_sizes.hash(&mut h);
+            fs.inter_tx_sizes.hash(&mut h);
+            fs.tx_types.hash(&mut h);
+            fs.cdef_idx.hash(&mut h);
+            self.decisions = (rd_cost, fp.cdef_bits, h.finish());
         }
         // What a later frame inherits: with `Prune::CDFS` the frame-end CDFs, else nothing.
         let saved = std::mem::take(&mut fs.saved);
@@ -1016,6 +1040,129 @@ mod tests {
                 assert_eq!(&got, r);
             }
         }
+    }
+
+    /// A coded frame: its unit, its reconstruction and `VideoEncoder::decisions`.
+    type Coded = (Unit, Vec<Vec<u16>>, (u64, u8, u64));
+
+    /// Frames `0..n` of `content(t)` (`pts` `t * 20`) through a new stream of `f` and `o`
+    /// under `limits`, with the rules `rules` and the tile layout `tiles`.
+    fn encode_rules(
+        (f, o): (&VideoFormat, &VideoOptions),
+        limits: &Limits,
+        tiles: Option<(u8, u8)>,
+        n: u64,
+        content: &dyn Fn(u64) -> Vec<Vec<u16>>,
+        rules: u16,
+    ) -> Vec<Coded> {
+        let hooks = DebugHooks {
+            prune: Some(Prune {
+                rules,
+                ..Prune::DEFAULT
+            }),
+            tile_layout_log2: tiles,
+            ..DebugHooks::default()
+        };
+        let mut e = VideoEncoder::new(f, o, limits).unwrap();
+        let cancel = AtomicBool::new(false);
+        let mut out = Vec::new();
+        for t in 0..n {
+            let pl = content(t);
+            let frame = VideoFrame {
+                image: image(f, &pl),
+                pts: t * 20,
+                force_key: false,
+                metadata: &[],
+            };
+            let (u, _) = e.encode_with(&frame, limits, &cancel, &hooks).unwrap();
+            out.push((u, recon(&e), e.decisions));
+        }
+        out
+    }
+
+    /// `a1` against `off`, frame by frame: the same reconstruction, RD cost, `cdef_bits` and
+    /// block decisions, other units in the inter frames, and `a1` decodes to its
+    /// reconstructions.
+    fn same_decisions(off: &[Coded], a1: &[Coded], what: &str) {
+        assert_eq!(off.len(), a1.len(), "{what}");
+        for (t, (o, a)) in off.iter().zip(a1).enumerate() {
+            assert!(o.1 == a.1, "{what} frame {t}: reconstruction");
+            assert_eq!(o.2, a.2, "{what} frame {t}: decisions");
+            assert!(t == 0 || o.0 != a.0, "{what} frame {t}: same unit");
+        }
+        let units: Vec<Unit> = a1.iter().map(|c| c.0.clone()).collect();
+        let frames = decode_all(&units);
+        assert_eq!(frames.len(), a1.len(), "{what}");
+        for (t, (fr, c)) in frames.iter().zip(a1).enumerate() {
+            let got: Vec<Vec<u16>> = fr.planes.iter().map(samples).collect();
+            assert!(got == c.1, "{what} frame {t}: decoded");
+        }
+    }
+
+    /// Frame `t` of 8-bit 4:2:0 `f` with regions that want different CDEF strengths (as the
+    /// `quads` image of `tests/encode.rs`: a gradient, noise, hard edges, a fine texture),
+    /// moving 2 samples across per frame.
+    fn quads(f: &VideoFormat, t: u64) -> Vec<Vec<u16>> {
+        let (w, h) = (f.width as usize, f.height as usize);
+        let plane = |p: usize| -> Vec<u16> {
+            let s = usize::from(p > 0);
+            let (pw, ph) = ((w + s) >> s, (h + s) >> s);
+            let px = |i: usize| {
+                let (x, y) = (((i % pw) << s) + 2 * t as usize, (i / pw) << s);
+                let n = ((x * 31 + y * 17 + p * 3) % 23) as u16;
+                match (x < w / 2, y < h / 2) {
+                    (true, true) => (40 + x / 3 + y / 3) as u16,
+                    (false, true) => 60 + n * 6,
+                    (true, false) if (x + y) % 16 < 8 => 50,
+                    (true, false) => 200,
+                    (false, false) => (100 + (x % 9) * 10 + y % 5) as u16,
+                }
+            };
+            (0..pw * ph).map(px).collect()
+        };
+        (0..3).map(plane).collect()
+    }
+
+    /// docs/inter-encoder.md step 10 (a1): `Prune::CDFS_SPLIT` with `CDFS` on the default rules
+    /// (3993) codes each inter frame with LAST's CDFs but decides on the defaults, as the
+    /// default rules alone (2457): [`same_decisions`] for K and 7 P of moving gradients under
+    /// grain at 128x96 4:2:0 8-bit and monochrome 10-bit, and for K and 3 P of `quads` at
+    /// 256x192 in 2x2 tiles at qualities 10, 40 and 70, at 1 and 2 threads, where pass 2 runs
+    /// (`cdef_bits` above 0) in some P frame.
+    #[test]
+    fn cdfs_split_decides_as_without() {
+        let off = Prune::DEFAULT.rules;
+        let a1 = off | Prune::CDFS | Prune::CDFS_SPLIT;
+        let one = Limits::default();
+        for (bit_depth, layout) in [(8, Layout::Yuv420), (10, Layout::Mono)] {
+            let f = format(128, 96, bit_depth, layout);
+            let content = |t: u64| grain(&f, &planes(&f, t as usize), t + 1);
+            let at = |rules| encode_rules((&f, &options(0)), &one, None, 8, &content, rules);
+            let what = format!("128x96 {bit_depth}-bit");
+            same_decisions(&at(off), &at(a1), &what);
+        }
+        let f = format(256, 192, 8, Layout::Yuv420);
+        let content = |t: u64| quads(&f, t);
+        let mut bits = Vec::new();
+        for quality in [10, 40, 70] {
+            let o = VideoOptions {
+                quality,
+                ..options(0)
+            };
+            for max_threads in [1, 2] {
+                let limits = Limits {
+                    max_threads,
+                    ..Limits::default()
+                };
+                let tiles = Some((1, 1));
+                let at = |rules| encode_rules((&f, &o), &limits, tiles, 4, &content, rules);
+                let a = at(a1);
+                let what = format!("2x2 tiles, quality {quality}, {max_threads} threads");
+                same_decisions(&at(off), &a, &what);
+                bits.extend(a.iter().skip(1).map(|c| c.2.1));
+            }
+        }
+        assert!(bits.iter().any(|&b| b > 0), "{bits:?}");
     }
 
     /// The order hint of the golden frame that inter frame `n` refers to: the last frame at a
