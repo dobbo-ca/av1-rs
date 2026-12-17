@@ -41,7 +41,8 @@
 # (25 clips each), and the pin is checked only when its clip is in the run. The summary gives
 # the sets `even` and `odd` beside `all` (a half run: only its half). ENCQ_PRUNE (encq reads
 # it; default `default`) sets the pruning rules of the inter mode decision
-# (docs/inter-encoder.md step 5b).
+# (docs/inter-encoder.md step 5b); `<spec>@<quality>` also sets the quality of the clips
+# (0 to 100; default the default quality), for a comparison at matched bytes.
 # ENCQ_SHARD (video mode only; default empty: all clips here) splits the clip run over jobs.
 # ENCQ_SHARD=<i>/<n> runs only the clips on the 0-based lines r of the run list (the clips
 # after ENCQ_HALF) with r mod n = i, writes <report-dir>/shard.txt (`shard <i> <n> <clip
@@ -65,6 +66,10 @@ W=/work-q
 export ENCQ_CROP=$CROP
 SPEED=${ENCQ_SPEED:-default}
 HALF=${ENCQ_HALF:-all}
+VQUAL=${VQUAL:-default}
+case ${ENCQ_PRUNE:-} in
+  *@*) VQUAL=${ENCQ_PRUNE#*@} ENCQ_PRUNE=${ENCQ_PRUNE%@*}; export VQUAL ENCQ_PRUNE ;;
+esac
 SHARD=${ENCQ_SHARD:-}
 SI=${SHARD%/*} SN=${SHARD#*/}
 
@@ -127,7 +132,7 @@ if [ "${1:-}" = job ]; then
       o=$W/v.$c.k$ki
       # The clips read whole photographs.
       unset ENCQ_CROP
-      "$ENCQ" vclip "$m" "$w" "$h" $VFRAMES "$a" "$b" default "$ki" "$o" > "$o.txt" \
+      "$ENCQ" vclip "$m" "$w" "$h" $VFRAMES "$a" "$b" "$VQUAL" "$ki" "$o" > "$o.txt" \
         || { echo "FAIL video $c $ki: vclip"; rm -f "$o".*; exit 0; }
       dav1d -q --threads 1 --demuxer section5 -i "$o.obu" -o "$o.yuv" 2>/dev/null \
         || { echo "FAIL video $c $ki: dav1d"; rm -f "$o".*; exit 0; }
@@ -304,7 +309,7 @@ if [ -n "${ENCQ_VIDEO:-}" ]; then
     echo "## Encoder video quality, $bd-bit (tests/parity/enc-quality.sh, ENCQ_VIDEO=$bd)"
     echo
     echo "$(wc -l < "$W/jobs.run") of $(wc -l < "$W/jobs.video") clips (ENCQ_HALF=$HALF: the clips of $HALF index, docs/inter-encoder.md 6.1) of $VFRAMES frames at 30 fps (pan, zoom, noise, cut, slide): $VN720 photographs at 1280x720 and $VN360 at 640x360, from $(awk '{ print $8 }' "$W/jobs.video" | sort -u | tr '\n' ' ')."
-    echo "VideoEncoder at speed \`$SPEED\`, quality ${vq:-none} (the default), key_interval 60, one thread per clip, pruning rules ENCQ_PRUNE=${ENCQ_PRUNE:-default} (docs/inter-encoder.md step 5b); dav1d, the inverse BT.601 matrix, then ssimulacra2 per frame against the source frame."
+    echo "VideoEncoder at speed \`$SPEED\`, quality ${vq:-none}, key_interval 60, one thread per clip, pruning rules ENCQ_PRUNE=${ENCQ_PRUNE:-default} (docs/inter-encoder.md step 5b); dav1d, the inverse BT.601 matrix, then ssimulacra2 per frame against the source frame."
     echo "Hash of the first clip's frames ($first): ${hash:-none} ($hnote)."
     echo "Time on $J CPUs: selection $((t1 - t0)) s, clips $ct ($(wc -l < "$W/jobs.run") jobs), key_interval 1 rerun $((t3 - t2)) s ($(wc -l < "$W/jobs.rerun") jobs)."
     echo

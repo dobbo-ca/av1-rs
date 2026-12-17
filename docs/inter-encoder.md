@@ -1613,7 +1613,7 @@ As built (step 7), where it differs from the above or adds to it (the numbers go
   `COMPREFS` in `video_prune_gated_rules`; `video_newrefs_rule` takes `COMPREFS` off with
   `NEWREFS`, as both read `new_refs`.
 - Pins: `video_same_bytes_every_cpu` codes at `Prune::OFF`, which now has compound and skip
-  mode, so its `WANT` is `[0, 0]` until CI prints the new hashes. enc-oracle has 3 more
+  mode, so its `WANT` changes (the same on x86_64 and arm64). enc-oracle has 3 more
   streams (`grain_128x96_420_8b`, `grain_128x96_400_10b`, `still_128x96_420_10b`), `MIN_V` 65.
 
 **Step 8. Rate cap.**
