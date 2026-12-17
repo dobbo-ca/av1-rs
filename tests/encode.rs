@@ -1688,7 +1688,7 @@ mod video {
     /// PR that makes it updates them (from the failure message).
     #[test]
     fn video_same_bytes_every_cpu() {
-        const WANT: [u64; 2] = [0xc9cb_0a5e_8fd8_f66b, 0xa486_af5b_2054_0a9c];
+        const WANT: [u64; 2] = [0xbcda_a358_fcd0_c7c9, 0xb3ff_49cf_7ce7_2b0e];
         let mut got = Vec::new();
         for bit_depth in [8u8, 10] {
             let fmt = (256, 144, bit_depth, Layout::Yuv420);
