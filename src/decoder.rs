@@ -22,7 +22,7 @@ use crate::obu::{Obu, ObuIter, parse_metadata};
 use crate::parallel::{Team, run_parallel, with_team};
 use crate::seq::SequenceHeader;
 use crate::superres::{upscale, upscale_rows};
-use crate::tile::{TileDecoder, TileScratch};
+use crate::tile::TileDecoder;
 use crate::{ColorInfo, Format, Frame, FrameInfo, Metadata, Options, Plane, PlaneData};
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -99,8 +99,9 @@ impl RefSnapshot {
 }
 
 /// The CDFs the frame of header `h` starts with (spec 5.9.2): those `prev`, the slot
-/// `primary_ref_frame` names, saved (`load_cdfs( )`), or the defaults for `base_q_idx`.
-fn init_frame_cdfs(
+/// `primary_ref_frame` names, saved (`load_cdfs( )`), or the defaults for `base_q_idx`. The
+/// encoder sets up its frame CDFs with it too.
+pub(crate) fn init_frame_cdfs(
     cdf: &mut CdfContext,
     h: &FrameHeader,
     prev: Option<&Saved>,
@@ -132,19 +133,19 @@ fn load_previous_segment_ids(
 }
 
 /// The frame end update CDF process (spec 7.7) and the copy of 8.2.4 it uses: when tile
-/// `tile_num`, which left its exit CDFs in `scratch`, is the `context_update_tile_id` tile of a
-/// frame with the frame end update, `saved` takes them.
-fn save_end_cdfs(
+/// `tile_num`, whose exit CDFs are `exit`, is the `context_update_tile_id` tile of a frame with
+/// the frame end update, `saved` takes them. The encoder saves its tiles' CDFs with it too.
+pub(crate) fn save_end_cdfs(
     saved: &mut Saved,
-    scratch: Option<&TileScratch>,
+    exit: Option<&CdfContext>,
     h: &FrameHeader,
     tile_num: usize,
 ) {
     if !h.disable_frame_end_update_cdf
         && tile_num == h.tile_info.context_update_tile_id
-        && let (Some(end), Some(s)) = (&mut saved.cdfs, scratch)
+        && let (Some(end), Some(s)) = (&mut saved.cdfs, exit)
     {
-        end.v.clone_from(&s.cdf);
+        end.v.as_mut().clone_from(s);
     }
 }
 
@@ -1907,7 +1908,8 @@ fn decode_tile(
         .get(t.start..t.end)
         .ok_or(Error::Invalid("tile data outside the temporal unit"))?;
     TileDecoder::new(bytes, row, col, frame_cdf, fs, h, seq)?.decode_tile(cancel)?;
-    save_end_cdfs(&mut fs.saved, fs.tile_scratch.as_ref(), h, t.tile_num);
+    let exit = fs.tile_scratch.as_ref().map(|s| &*s.cdf);
+    save_end_cdfs(&mut fs.saved, exit, h, t.tile_num);
     Ok(())
 }
 
@@ -2103,7 +2105,8 @@ impl Wrap<'_> {
         let sb_size = if seq.use_128x128_superblock { 128 } else { 64 };
         if let Some(fs) = lock(&self.tiles_fs).as_mut() {
             fs.merge_tile(&local, sb_size);
-            save_end_cdfs(&mut fs.saved, local.tile_scratch.as_ref(), h, t.tile_num);
+            let exit = local.tile_scratch.as_ref().map(|s| &*s.cdf);
+            save_end_cdfs(&mut fs.saved, exit, h, t.tile_num);
         }
         Ok(())
     }

@@ -25,6 +25,8 @@ pub(crate) struct SymbolEncoder {
     /// which charges the ledger.
     pre: Vec<u16>,
     disable_cdf_update: bool,
+    /// Codes nothing and only adapts the CDFs (the adapt-only encoder).
+    adapt_only: bool,
 }
 
 impl SymbolEncoder {
@@ -35,6 +37,17 @@ impl SymbolEncoder {
             cnt: -9,
             pre: Vec::new(),
             disable_cdf_update,
+            adapt_only: false,
+        }
+    }
+
+    /// An encoder that adapts the CDFs it is given as [`SymbolEncoder::new`] does but codes
+    /// nothing, so its output stays empty: the decision CDFs of `Prune::CDFS`
+    /// (`crate::enc::tile::twin`).
+    pub(crate) fn adapt_only(disable_cdf_update: bool) -> Self {
+        SymbolEncoder {
+            adapt_only: true,
+            ..SymbolEncoder::new(disable_cdf_update)
         }
     }
 
@@ -48,7 +61,9 @@ impl SymbolEncoder {
         if n < 2 || s >= n {
             return;
         }
-        self.code(s, &cdf[..n]);
+        if !self.adapt_only {
+            self.code(s, &cdf[..n]);
+        }
         if !self.disable_cdf_update {
             adapt_cdf(cdf, s);
         }
@@ -86,7 +101,9 @@ impl SymbolEncoder {
 
     /// The inverse of `SymbolDecoder::read_bool`: symbol `b` of the fixed CDF {16384, 32768}.
     pub(crate) fn bool(&mut self, b: bool) {
-        self.code(usize::from(b), &[1 << 14, 1 << 15]);
+        if !self.adapt_only {
+            self.code(usize::from(b), &[1 << 14, 1 << 15]);
+        }
     }
 
     /// The inverse of `SymbolDecoder::read_literal`: the low `n` bits of `v`, most significant
@@ -306,6 +323,26 @@ mod tests {
         let mut d = DEFAULT_MV_JOINT_CDF;
         adapt_cdf(&mut d, 3);
         assert_eq!(cdf, d);
+    }
+
+    /// An adapt-only encoder adapts as the real one and codes nothing.
+    #[test]
+    fn adapt_only_adapts_and_codes_nothing() {
+        let (mut a, mut b) = (DEFAULT_MV_JOINT_CDF, DEFAULT_MV_JOINT_CDF);
+        let mut enc = SymbolEncoder::new(false);
+        let mut shadow = SymbolEncoder::adapt_only(false);
+        for s in [3, 0, 1, 3, 2] {
+            enc.symbol(s, &mut a);
+            shadow.symbol(s, &mut b);
+            shadow.bool(true);
+            shadow.literal(7, 100);
+        }
+        assert_eq!(a, b);
+        assert_eq!(shadow.pending(), 0);
+        assert_eq!(
+            shadow.finish().unwrap(),
+            SymbolEncoder::new(false).finish().unwrap()
+        );
     }
 
     /// Out-of-range calls code nothing: the output equals that of an empty stream.

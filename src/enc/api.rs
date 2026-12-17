@@ -3,7 +3,6 @@
 
 use super::Layout;
 use super::bitwriter::{BitWriter, obu_head, write_obu};
-use super::blocks::Records;
 use super::filters::{self, Filters};
 use super::headers::{
     FrameParams, SeqParams, TileLayout, av1c, check_seq, frame_header, level_for_rate,
@@ -11,15 +10,15 @@ use super::headers::{
 };
 use super::motion::{self, Luma};
 use super::rdo::lambda;
-use super::tile::TileEncoder;
+use super::tile::{TileEncoder, TileOut};
 use crate::bits::BitReader;
 use crate::cdf::CdfContext;
 use crate::consts::{
     EIGHTTAP, GOLDEN_FRAME, LAST_FRAME, LAST2_FRAME, METADATA_TYPE_HDR_CLL, METADATA_TYPE_HDR_MDCV,
     METADATA_TYPE_ITUT_T35, MI_SIZE, NUM_REF_FRAMES, OBU_FRAME, OBU_METADATA, OBU_SEQUENCE_HEADER,
-    REFS_PER_FRAME, SWITCHABLE, TOTAL_REFS_PER_FRAME,
+    PRIMARY_REF_NONE, REFS_PER_FRAME, SWITCHABLE, TOTAL_REFS_PER_FRAME,
 };
-use crate::decoder::check_cancel;
+use crate::decoder::{check_cancel, init_frame_cdfs, save_end_cdfs};
 use crate::error::Error;
 use crate::frame::{Charged, FrameState, RefFrame};
 use crate::header::{FrameHeader, RefState, skip_mode_frames};
@@ -225,7 +224,8 @@ pub struct DebugHooks<'a> {
     pub inter_skip: bool,
     /// The pruning rules of the inter mode decision (docs/inter-encoder.md step 5b); `None` is
     /// the speed's default, `Prune::DEFAULT`. `Speed::Slow` takes no rule, whatever is set,
-    /// except the tool bits of step 10 (`Prune::FILTERS`), which every speed reads per frame.
+    /// except the tool bits of step 10 (`Prune::CDFS` and `Prune::FILTERS`), which every speed
+    /// reads per frame.
     pub prune: Option<Prune>,
     /// The motion compensation and the SATD of an inter frame on the scalar tier, not
     /// `simd::best()` (the ablation of docs/inter-encoder.md step 5c). The output is the same.
@@ -258,10 +258,11 @@ pub struct DebugHooks<'a> {
 
 /// The pruning rules of the inter mode decision (docs/inter-encoder.md steps 5b, 5c, 6b and 7)
 /// and the tool bits of step 10: a mask of rules and the bounds of the measured ones. No rule
-/// applies to an intra frame.
+/// but `CDFS` applies to an intra frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Prune {
-    /// The rules on, a sum of `INTRA`, `CHROMA`, `REUSE`, `NEWREFS`, `COMPREFS` and `FILTERS`.
+    /// The rules on, a sum of `INTRA`, `CHROMA`, `REUSE`, `NEWREFS`, `COMPREFS`, `CDFS`
+    /// and `FILTERS`.
     pub rules: u16,
     /// `INTRA`: the margin in 1/16 by which the best intra score must lose to the inter one.
     pub intra_margin: u16,
@@ -285,30 +286,40 @@ impl Prune {
     /// A compound pair (docs/inter-encoder.md step 7) only when both its references are among
     /// the `new_refs` of least integer search cost; skip mode is not bounded (gated).
     pub const COMPREFS: u16 = 256;
+    /// Not a prune but a frame tool of docs/inter-encoder.md step 10 (a1), measured as a rule:
+    /// every frame of a video stream saves its frame-end CDFs and an inter frame codes with
+    /// LAST's (`primary_ref_frame` 0), but every rate and decision reads a second set that
+    /// starts from the defaults and adapts over the same symbols, so the decisions and the
+    /// reconstruction are those without `CDFS`; only the bytes change. Decided per frame from
+    /// `DebugHooks::prune`, so it applies at `Speed::Slow` too; no effect without `video`.
+    pub const CDFS: u16 = 512;
     /// A tool of docs/inter-encoder.md step 10, not a prune: switchable interpolation filters
     /// in every inter frame (`is_filter_switchable` 1), each inter block that codes
     /// `interp_filter` choosing `EIGHTTAP`, `EIGHTTAP_SMOOTH` or `EIGHTTAP_SHARP` (measured).
     /// Read once per frame, so at every speed, `Slow` too.
     pub const FILTERS: u16 = 2048;
     /// Every rule (2, 4, 32 and 64 are free: `SPLIT` of step 5b, `KEEP`, `FLOOR` of step 5c
-    /// and `REFS` of step 6; 512 and 1024 are kept for other tools of step 10).
+    /// and `REFS` of step 6).
     #[cfg_attr(not(feature = "fuzzing"), allow(dead_code))]
     pub const ALL: u16 = Prune::INTRA
         | Prune::CHROMA
         | Prune::REUSE
         | Prune::NEWREFS
         | Prune::COMPREFS
+        | Prune::CDFS
         | Prune::FILTERS;
     /// The rules that passed their review: no split prune did (`SPLIT` in step 5b, the one of
     /// step 5c); `NEWREFS` passed its gate at `new_refs` 3 (docs/inter-encoder.md step 6b);
     /// `COMPREFS` bounds the compound pairs of step 7 from the start, at the same `new_refs`.
-    /// `FILTERS` (step 10) is kept, so the mask is 2457; 409 is the same without it.
+    /// `FILTERS` and `CDFS` (step 10) are kept, so the mask is 2969, `ALL`; 2457 is the same
+    /// without `CDFS` and 409 without both.
     pub const DEFAULT: Prune = Prune {
         rules: Prune::INTRA
             | Prune::CHROMA
             | Prune::REUSE
             | Prune::NEWREFS
             | Prune::COMPREFS
+            | Prune::CDFS
             | Prune::FILTERS,
         intra_margin: 8,
         new_refs: 3,
@@ -511,9 +522,6 @@ pub(crate) struct FrameCtx<'a> {
     pub last_quarter: &'a [u16],
 }
 
-/// The bytes of one tile, the ledger bytes charged for them, its RD cost and its block records.
-type TileOut = (Vec<u8>, usize, u64, Records);
-
 /// A stage of a frame on its team ([`encode_frame_in`]): item `i` is tile `i` of pass 1
 /// (`Tile`) or of pass 2 (`Replay`), or item `i` of a stage of the filters (`Filter`).
 #[derive(Debug, Clone, Copy)]
@@ -546,6 +554,14 @@ fn frame_header_bytes(
     let filter = if fp.switchable { SWITCHABLE } else { EIGHTTAP };
     if !fh.frame_is_intra && fh.interpolation_filter != filter {
         return Err(Error::Invalid("interpolation filter parsed back otherwise"));
+    }
+    let prf = if fp.load_last_cdfs {
+        0
+    } else {
+        PRIMARY_REF_NONE
+    };
+    if fh.primary_ref_frame != prf || fh.disable_frame_end_update_cdf == fp.end_update_cdf {
+        return Err(Error::Invalid("CDF flags parsed back otherwise"));
     }
     Ok((header, fh))
 }
@@ -706,6 +722,16 @@ pub(crate) fn encode_frame_in(
             tiles,
         )?);
     }
+    // docs/inter-encoder.md step 10 (a), `Prune::CDFS`, decided here for the frame (at every
+    // speed): every frame of a video stream saves its frame-end CDFs, and an inter frame loads
+    // LAST's where LAST's slot saved some.
+    let rules = hooks.prune.unwrap_or(Prune::DEFAULT).rules;
+    let cdfs = opts.video.is_some() && rules & Prune::CDFS != 0;
+    let last_idx = ctx.inter.and_then(|(_, idx)| idx.first().copied());
+    let last = last_idx.and_then(|i| ctx.store.get(usize::from(i)));
+    let last_saved = last
+        .and_then(Option::as_ref)
+        .is_some_and(|f| f.saved.cdfs.is_some());
     let mut fp = FrameParams {
         base_q_idx: base_q_idx(opts.quality, img.bit_depth, img.layout),
         delta_q_u_dc: 0,
@@ -724,8 +750,9 @@ pub(crate) fn encode_frame_in(
         skip_mode_present: None,
         // docs/inter-encoder.md step 10: a tool bit, read here for the frame (so at every
         // speed), not from the rules of the tiles, which are off at `Slow`.
-        switchable: ctx.inter.is_some()
-            && hooks.prune.unwrap_or(Prune::DEFAULT).rules & Prune::FILTERS != 0,
+        switchable: ctx.inter.is_some() && rules & Prune::FILTERS != 0,
+        load_last_cdfs: cdfs && last_saved,
+        end_update_cdf: cdfs,
     };
     let seq_payload = sequence_header(&sp)?;
     let seq = SequenceHeader::parse(&seq_payload, 0)?;
@@ -774,8 +801,27 @@ pub(crate) fn encode_frame_in(
     fs.refs = refs.clone();
     ledger.reserve(size_of::<CdfContext>())?;
     let mut frame_cdf = CdfContext::new_boxed();
-    frame_cdf.init_non_coeff_cdfs();
-    frame_cdf.init_coeff_cdfs(fh.base_q_idx);
+    // As the decoder sets them up: the CDFs LAST saved with `primary_ref_frame` 0, else the
+    // defaults for `base_q_idx` (`PRIMARY_REF_NONE` is past the references). With
+    // `Prune::CDFS` the frame saves them, and after the tiles the exit CDFs of tile
+    // `context_update_tile_id` replace them (spec 7.4).
+    let prev = refs.get(fh.primary_ref_frame).and_then(Option::as_ref);
+    init_frame_cdfs(&mut frame_cdf, &fh, prev.map(|f| &f.saved))?;
+    if cdfs {
+        fs.prepare_saved_cdfs(&frame_cdf)?;
+    }
+    // `Prune::CDFS` where the frame loads LAST's CDFs: the tiles decide on the defaults
+    // for `base_q_idx`, as without `Prune::CDFS`, and code with `frame_cdf`
+    // (`TileEncoder::code_with`). Elsewhere both sets would be the same, so there is one.
+    let split = if fp.load_last_cdfs {
+        ledger.reserve(size_of::<CdfContext>())?;
+        let mut defaults = CdfContext::new_boxed();
+        init_frame_cdfs(&mut defaults, &fh, None)?;
+        Some(defaults)
+    } else {
+        None
+    };
+    let decide_cdf = split.as_deref().unwrap_or(&frame_cdf);
     // The pre-pass of the motion search, over the whole frame before the tiles, so that its
     // vectors depend on neither the tiles nor the thread count.
     let mut vectors_charged = Charged::new(&ledger);
@@ -796,7 +842,10 @@ pub(crate) fn encode_frame_in(
     let (live, peak) = (AtomicUsize::new(0), AtomicUsize::new(0));
     // Tile `t` of the frame on the state `tfs` (tile `(row, col)` of it) with the source `src`.
     let tile = |tfs: &mut FrameState, src: &Image<'_>, (row, col)| -> Result<TileOut, Error> {
-        let mut te = TileEncoder::new(row, col, &frame_cdf, tfs, &fh, &seq, src)?;
+        let mut te = TileEncoder::new(row, col, decide_cdf, tfs, &fh, &seq, src)?;
+        if split.is_some() {
+            te.code_with(&frame_cdf)?;
+        }
         te.fixed_modes = hooks.fixed_modes;
         te.fixed_partition = hooks.fixed_partition || inter_skip;
         te.speed = opts.speed;
@@ -813,6 +862,7 @@ pub(crate) fn encode_frame_in(
         te.cand_counts = hooks.cand_counts;
         te.inter_tx_counts = hooks.inter_tx_counts;
         te.filter_counts = hooks.filter_counts;
+        te.keep_cdf = cdfs;
         if inter {
             te.start_inter(inter_skip)?;
         }
@@ -868,7 +918,10 @@ pub(crate) fn encode_frame_in(
             .get_mut(t)
             .and_then(Option::as_mut)
             .map(|o| std::mem::take(&mut o.3.list));
-        let mut te = TileEncoder::new(0, 0, &frame_cdf, tfs, fh, &seq, &src)?;
+        let mut te = TileEncoder::new(0, 0, decide_cdf, tfs, fh, &seq, &src)?;
+        if split.is_some() {
+            te.code_with(&frame_cdf)?;
+        }
         te.steps = steps.ok_or(Error::Invalid("pass 2 without the records"))?;
         te.replay = Some(0);
         // As in pass 1, so whatever the write path reads of the speed matches.
@@ -876,17 +929,19 @@ pub(crate) fn encode_frame_in(
         if hooks.scalar_inter && inter {
             te.simd = Simd::scalar();
         }
+        // The exit CDFs of the final pass are those the frame saves.
+        te.keep_cdf = cdfs;
         if inter {
             te.start_inter(inter_skip)?;
         }
-        let (bytes, charged, _, _) = te.encode_tile(cancel, None, None, &sb_rows)?;
+        let (bytes, charged, _, _, cdf) = te.encode_tile(cancel, None, None, &sb_rows)?;
         let mut g = lock(&outs);
         let out = g
             .get_mut(t)
             .and_then(Option::as_mut)
             .ok_or(Error::Invalid("pass 2 without the records"))?;
         ledger.release(out.1);
-        (out.0, out.1) = (bytes, charged);
+        (out.0, out.1, out.4) = (bytes, charged, cdf);
         Ok(())
     };
     // Pass 2 of tile `t` on its own tile state, which starts with the frame's `cdef_idx` of the
@@ -953,7 +1008,7 @@ pub(crate) fn encode_frame_in(
         check_cancel(cancel)?;
         Ok((header, rd_cost))
     })?;
-    let fs = fs.into_inner().unwrap_or_else(|e| e.into_inner());
+    let mut fs = fs.into_inner().unwrap_or_else(|e| e.into_inner());
     let fh = fh2
         .into_inner()
         .ok_or(Error::Invalid("frame without its header"))?;
@@ -963,6 +1018,18 @@ pub(crate) fn encode_frame_in(
         .into_iter()
         .collect::<Option<_>>()
         .ok_or(Error::Invalid("work item skipped"))?;
+    // The frame end update (spec 7.4) as the decoder makes it, from the exit CDFs of the final
+    // pass of tile `context_update_tile_id`, picked by index: the same for every thread count.
+    if cdfs {
+        let t = fh.tile_info.context_update_tile_id;
+        let exit = outs.get(t).and_then(|o| o.4.as_deref());
+        // The header says the frame end update is on: without the exit CDFs the saved set would
+        // be the frame's start, which the decoder does not save.
+        if exit.is_none() {
+            return Err(Error::Invalid("tile without its exit CDFs"));
+        }
+        save_end_cdfs(&mut fs.saved, exit, &fh, t);
+    }
 
     // frame_obu( ): the header, then tile_group_obu( ). With more than one tile:
     // tile_start_and_end_present_flag 0 and byte_alignment( ) (one zero byte), then

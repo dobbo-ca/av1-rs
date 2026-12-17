@@ -103,6 +103,10 @@ struct ResidScratch {
     tab: CostTab,
 }
 
+/// What [`TileEncoder::encode_tile`] returns: the bytes of one tile, the ledger bytes charged
+/// for them, its RD cost, its block records and the exit CDFs it kept.
+pub(crate) type TileOut = (Vec<u8>, usize, u64, Records, Option<Box<CdfContext>>);
+
 /// The state of the encode of one tile.
 /// The (squared error, rate) of a plane pass that a search already ran, so the caller does not
 /// code it again; `None` when it has to.
@@ -110,8 +114,13 @@ pub(crate) type Done = Option<(u64, u32)>;
 
 pub(crate) struct TileEncoder<'a> {
     pub enc: SymbolEncoder,
-    /// The tile's working copy of the CDFs.
+    /// The tile's working copy of the CDFs, which every rate and decision reads.
     pub cdf: Box<CdfContext>,
+    /// `Prune::CDFS` ([`TileEncoder::code_with`]): the CDFs `enc` codes with, when they
+    /// are not `cdf`; [`twin`] adapts both.
+    coded: Option<Box<CdfContext>>,
+    /// The adapt-only encoder that [`twin`] adapts `cdf` with while `enc` codes with `coded`.
+    shadow: SymbolEncoder,
     pub seq: &'a SequenceHeader,
     pub fh: &'a FrameHeader,
     /// The frame-level arrays and planes, which the decisions and the reconstruction go to.
@@ -230,8 +239,12 @@ pub(crate) struct TileEncoder<'a> {
     /// `DebugHooks::filter_counts`: the inter blocks that code `interp_filter`, per filter,
     /// added to when written.
     pub filter_counts: Option<&'a [AtomicU64; 3]>,
+    /// [`TileEncoder::encode_tile`] returns the exit CDFs, still booked, for the frame end
+    /// update (`Prune::CDFS`, docs/inter-encoder.md step 10).
+    pub keep_cdf: bool,
 
-    /// Ledger bytes of the symbol encoder's buffer, of the reconstruction scratch and of `cdf`.
+    /// Ledger bytes of the symbol encoder's buffer, of the reconstruction scratch, of `cdf` and
+    /// of `coded`.
     out_charged: usize,
     _charged: Charged,
 }
@@ -298,6 +311,8 @@ impl<'a> TileEncoder<'a> {
         Ok(TileEncoder {
             enc: SymbolEncoder::new(fh.disable_cdf_update),
             cdf,
+            coded: None,
+            shadow: SymbolEncoder::adapt_only(fh.disable_cdf_update),
             seq,
             fh,
             fs,
@@ -358,6 +373,7 @@ impl<'a> TileEncoder<'a> {
             cand_counts: None,
             inter_tx_counts: None,
             filter_counts: None,
+            keep_cdf: false,
             out_charged: itx_bytes,
             _charged: charged,
         })
@@ -384,10 +400,44 @@ impl<'a> TileEncoder<'a> {
         self.prune.rules & bit != 0
     }
 
+    /// `Prune::CDFS` (docs/inter-encoder.md step 10 (a1)): the tile codes its symbols
+    /// with its copy of `frame_cdf` (spec 8.2.2), booked here, while `cdf`, the copy of the
+    /// frame CDFs [`TileEncoder::new`] took, stays the set every rate and decision reads;
+    /// [`twin`] adapts both over the symbols the write pass writes. The exit CDFs
+    /// (`keep_cdf`) are the coded ones. `mv_cost` stays built from `cdf`.
+    ///
+    /// # Errors
+    /// `AllocLimit` from the ledger.
+    pub(crate) fn code_with(&mut self, frame_cdf: &CdfContext) -> Result<(), Error> {
+        let bytes = size_of::<CdfContext>();
+        self.fs.ledger.reserve(bytes)?;
+        self.out_charged = self.out_charged.saturating_add(bytes);
+        self.coded = Some(frame_cdf.init_symbol_cdfs());
+        Ok(())
+    }
+
+    /// [`twin`] on this tile's encoders and CDFs.
+    pub(crate) fn twin<R>(
+        &mut self,
+        write: bool,
+        f: impl FnMut(&mut SymbolEncoder, &mut CdfContext) -> R,
+    ) -> R {
+        let coded = self.coded.as_deref_mut();
+        twin(
+            &mut self.enc,
+            &mut self.shadow,
+            &mut self.cdf,
+            coded,
+            write,
+            f,
+        )
+    }
+
     /// Spec 5.11.2 `decode_tile( )` written: the superblocks in raster order, then the symbol
     /// encoder's flush. Returns the tile's bytes (`tileSize` bytes of `tile_group_obu`), which
     /// stay charged to the ledger, with the bytes charged for them, the sum of the RD cost of
-    /// its blocks and its block records (empty in pass 2).
+    /// its blocks, its block records (empty in pass 2) and with `keep_cdf` its exit CDFs (spec
+    /// 8.2.4), charged with the bytes.
     ///
     /// `cancel` is checked once per superblock row. `sb_rows` counts the superblock rows done
     /// in all tiles of the frame; when it reaches `cancel_after_sb_rows` the encoder sets
@@ -402,7 +452,7 @@ impl<'a> TileEncoder<'a> {
         cancel_after_sb_rows: Option<u32>,
         rows_after_cancel: Option<&AtomicU32>,
         sb_rows: &AtomicU32,
-    ) -> Result<(Vec<u8>, usize, u64, Records), Error> {
+    ) -> Result<TileOut, Error> {
         let ledger = std::sync::Arc::clone(&self.fs.ledger);
         let hook = |done: u32| {
             if cancel_after_sb_rows.is_some_and(|n| done >= n) {
@@ -468,8 +518,16 @@ impl<'a> TileEncoder<'a> {
         let (out_charged, rd) = (self.out_charged, self.rd_cost);
         let records = std::mem::replace(&mut self.records, Records::new(&ledger));
         let bytes = self.enc.finish()?;
-        ledger.release(out_charged);
-        Ok((bytes, out_bytes, rd, records))
+        // Kept exit CDFs stay booked with the output bytes: the coded ones, which the decoder
+        // has.
+        let (cdf, cdf_bytes) = if self.keep_cdf {
+            let exit = self.coded.unwrap_or(self.cdf);
+            (Some(exit), size_of::<CdfContext>())
+        } else {
+            (None, 0)
+        };
+        ledger.release(out_charged.saturating_sub(cdf_bytes));
+        Ok((bytes, out_bytes.saturating_add(cdf_bytes), rd, records, cdf))
     }
 
     /// `is_inside( candidateR, candidateC )` (spec 5.11.51).
@@ -671,66 +729,80 @@ impl<'a> TileEncoder<'a> {
         // the y mode CDF of the block size, after `skip_mode` 0 where the frame codes it). This
         // frame has no segmentation, delta q / lf, intra block copy, palette or filter intra,
         // and cdef_idx is a literal. `rate` sums the costs of the symbols
-        // (EncodeStats::rd_cost).
-        let mut rate = match self.skip_mode_ctx() {
-            Some(k) => put(&mut self.enc, write, 0, &mut self.cdf.skip_mode_cdf[k]),
-            None => 0,
-        };
+        // (EncodeStats::rd_cost). The contexts are taken first, as [`twin`] runs each writer on
+        // the encoder and the CDFs alone.
+        let skip_mode = self.skip_mode_ctx();
         let ctx = ctx::skip_ctx(self.fs, r, c, self.avail_u, self.avail_l);
-        rate += put(&mut self.enc, write, 0, &mut self.cdf.skip_cdf[ctx]);
+        let mut rate = self.twin(write, |enc, cdf| {
+            let rate = match skip_mode {
+                Some(k) => put(enc, write, 0, &mut cdf.skip_mode_cdf[k]),
+                None => 0,
+            };
+            rate + put(enc, write, 0, &mut cdf.skip_cdf[ctx])
+        });
         self.write_cdef(false, write);
-        let enc = &mut self.enc;
-        let cdf = &mut *self.cdf;
-        if inter_frame {
-            let n = ctx::RefNeighbours::new(self.fs, r, c, self.avail_u, self.avail_l);
-            let row = &mut cdf.is_inter_cdf[ctx::is_inter_ctx(&n)];
-            rate += put(enc, write, 0, row);
-            let row = &mut cdf.y_mode_cdf[ctx::y_mode_ctx(sub_size)];
-            rate += put(enc, write, y.mode, row);
+        let (avail_u, avail_l, has_chroma) = (self.avail_u, self.avail_l, self.has_chroma);
+        // (`is_inter` ctx, `y_mode` ctx) in an inter frame, else (above ctx, left ctx).
+        let y_ctx = if inter_frame {
+            let n = ctx::RefNeighbours::new(self.fs, r, c, avail_u, avail_l);
+            (ctx::is_inter_ctx(&n), ctx::y_mode_ctx(sub_size))
         } else {
-            let (above_ctx, left_ctx) =
-                ctx::intra_y_mode_ctx(self.fs, r, c, self.avail_u, self.avail_l);
-            rate += put(
-                enc,
-                write,
-                y.mode,
-                &mut cdf.intra_frame_y_mode_cdf[above_ctx][left_ctx],
-            );
-        }
-        if let Some((row, s)) = mode::angle_symbol(sub_size, y) {
-            rate += put(enc, write, s, &mut cdf.angle_delta_cdf[row]);
-        }
-        if self.has_chroma {
-            let u = uv[0];
-            rate += if ctx::cfl_allowed(false, sub_size, ssx, ssy) {
-                put(enc, write, u.mode, &mut cdf.uv_mode_cfl_allowed_cdf[y.mode])
+            ctx::intra_y_mode_ctx(self.fs, r, c, avail_u, avail_l)
+        };
+        rate += self.twin(write, |enc, cdf| {
+            let mut rate = 0;
+            if inter_frame {
+                let row = &mut cdf.is_inter_cdf[y_ctx.0];
+                rate += put(enc, write, 0, row);
+                let row = &mut cdf.y_mode_cdf[y_ctx.1];
+                rate += put(enc, write, y.mode, row);
             } else {
-                put(
+                let (above_ctx, left_ctx) = y_ctx;
+                rate += put(
                     enc,
                     write,
-                    u.mode,
-                    &mut cdf.uv_mode_cfl_not_allowed_cdf[y.mode],
-                )
-            };
-            if u.mode == UV_CFL_PRED {
-                let (signs, alphas) = mode::cfl_symbols(u.cfl_alpha, uv[1].cfl_alpha);
-                rate += put(enc, write, signs, &mut cdf.cfl_sign_cdf);
-                for (row, s) in alphas.into_iter().flatten() {
-                    rate += put(enc, write, s, &mut cdf.cfl_alpha_cdf[row]);
-                }
+                    y.mode,
+                    &mut cdf.intra_frame_y_mode_cdf[above_ctx][left_ctx],
+                );
             }
-            if let Some((row, s)) = mode::angle_symbol(sub_size, u) {
+            if let Some((row, s)) = mode::angle_symbol(sub_size, y) {
                 rate += put(enc, write, s, &mut cdf.angle_delta_cdf[row]);
             }
-        }
+            if has_chroma {
+                let u = uv[0];
+                rate += if ctx::cfl_allowed(false, sub_size, ssx, ssy) {
+                    put(enc, write, u.mode, &mut cdf.uv_mode_cfl_allowed_cdf[y.mode])
+                } else {
+                    put(
+                        enc,
+                        write,
+                        u.mode,
+                        &mut cdf.uv_mode_cfl_not_allowed_cdf[y.mode],
+                    )
+                };
+                if u.mode == UV_CFL_PRED {
+                    let (signs, alphas) = mode::cfl_symbols(u.cfl_alpha, uv[1].cfl_alpha);
+                    rate += put(enc, write, signs, &mut cdf.cfl_sign_cdf);
+                    for (row, s) in alphas.into_iter().flatten() {
+                        rate += put(enc, write, s, &mut cdf.cfl_alpha_cdf[row]);
+                    }
+                }
+                if let Some((row, s)) = mode::angle_symbol(sub_size, u) {
+                    rate += put(enc, write, s, &mut cdf.angle_delta_cdf[row]);
+                }
+            }
+            rate
+        });
 
         // read_block_tx_size( ) of an intra block: read_tx_size( 1 ).
         if sub_size > BLOCK_4X4 && self.fh.tx_mode == TX_MODE_SELECT {
             let max_rect_tx_size = MAX_TX_SIZE_RECT[sub_size];
             let ctx =
                 ctx::tx_depth_ctx(self.fs, r, c, self.avail_u, self.avail_l, max_rect_tx_size);
-            let row = ctx::tx_depth_cdf(&mut self.cdf, MAX_TX_DEPTH[sub_size], ctx);
-            rate += put(&mut self.enc, write, dec.tx_depth, row);
+            let (depth, max_depth) = (dec.tx_depth, MAX_TX_DEPTH[sub_size]);
+            rate += self.twin(write, |enc, cdf| {
+                put(enc, write, depth, ctx::tx_depth_cdf(cdf, max_depth, ctx))
+            });
         }
 
         let mi_cols = self.fs.mi_cols;
@@ -898,8 +970,10 @@ impl<'a> TileEncoder<'a> {
         // read_skip_mode( ).
         let mut rate = match self.skip_mode_ctx() {
             Some(k) => {
-                let row = &mut self.cdf.skip_mode_cdf[k];
-                put(&mut self.enc, write, usize::from(d.skip_mode), row)
+                let s = usize::from(d.skip_mode);
+                self.twin(write, |enc, cdf| {
+                    put(enc, write, s, &mut cdf.skip_mode_cdf[k])
+                })
             }
             None if d.skip_mode => return Err(bad),
             None => 0,
@@ -920,15 +994,18 @@ impl<'a> TileEncoder<'a> {
                 return Err(bad);
             }
         } else {
-            let (enc, cdf) = (&mut self.enc, &mut *self.cdf);
             let skip = usize::from(d.skip);
-            rate += put(enc, write, skip, &mut cdf.skip_cdf[skip_ctx]);
+            rate += self.twin(write, |enc, cdf| {
+                put(enc, write, skip, &mut cdf.skip_cdf[skip_ctx])
+            });
             self.write_cdef(d.skip, write);
             let k = filter_ctx(self, &n, d.ref_frame);
-            let (enc, cdf) = (&mut self.enc, &mut *self.cdf);
-            rate += put(enc, write, 1, &mut cdf.is_inter_cdf[is_inter_ctx]);
-            let b = (&n, &st, size);
-            rate += write_inter_block_mode_info(enc, write, cdf, self.fh, b, &d, k)?;
+            let (fh, b) = (self.fh, (&n, &st, size));
+            rate += self.twin(write, |enc, cdf| {
+                let rate = put(enc, write, 1, &mut cdf.is_inter_cdf[is_inter_ctx]);
+                let mode_info = write_inter_block_mode_info(enc, write, cdf, fh, b, &d, k);
+                mode_info.map(|r| rate + r)
+            })?;
             let f = usize::from(d.filter);
             if write
                 && codes_interp_filter(self.fh, size, &d)
@@ -1035,10 +1112,11 @@ impl<'a> TileEncoder<'a> {
         let blk = (self.mi_row, self.mi_col, self.mi_size);
         let (au, al) = (self.avail_u, self.avail_l);
         let k = txfm_split_ctx(self.fs, blk, (row, col, tx_sz), au, al);
-        let mut rate = 0u32;
-        if let Some(cdf) = self.cdf.txfm_split_cdf.get_mut(k) {
-            rate = put(&mut self.enc, write, usize::from(split), cdf);
-        }
+        let s = usize::from(split);
+        let mut rate = self.twin(write, |enc, cdf| {
+            let row = cdf.txfm_split_cdf.get_mut(k);
+            row.map_or(0, |row| put(enc, write, s, row))
+        });
         if split {
             let sub = SPLIT_TX_SIZE[tx_sz];
             let (sw, sh) = (TX_WIDTH[sub] >> 2, TX_HEIGHT[sub] >> 2);
@@ -1973,17 +2051,13 @@ impl<'a> TileEncoder<'a> {
             self.out_charged = self
                 .out_charged
                 .saturating_add(self.enc.reserve(2 * n, &ledger)?);
-            word = write_coeffs(
-                &mut self.enc,
-                &mut self.cdf,
-                &cc,
-                quant,
-                eob,
-                tx_sz,
-                tx_type,
-                plane,
-                levels,
-            )?;
+            // [`twin`] on the fields, as `rd` holds `quant` and `levels`.
+            let coeffs = |enc: &mut SymbolEncoder, cdf: &mut CdfContext| {
+                write_coeffs(enc, cdf, &cc, quant, eob, tx_sz, tx_type, plane, levels)
+            };
+            let (enc, shadow) = (&mut self.enc, &mut self.shadow);
+            let coded = self.coded.as_deref_mut();
+            word = twin(enc, shadow, &mut self.cdf, coded, true, coeffs)?;
         }
         let (cul_level, dc_category) = (word & 63, word >> 6);
         set_ctx(&mut self.above_level_context[plane], x4, w4, cul_level);
@@ -2099,6 +2173,30 @@ fn count_inter_tx(counts: &[AtomicU64; 4], mi_size: usize, tx_sz: usize, t: usiz
         if hit {
             n.fetch_add(1, Ordering::Relaxed);
         }
+    }
+}
+
+/// Runs the writer `f` of a block's symbols: in the write pass (`write`) with the coded CDFs
+/// `coded` of `Prune::CDFS` (docs/inter-encoder.md step 10 (a1)), first on them with the
+/// real encoder `enc`, then on the decision CDFs `cdf` with the adapt-only `shadow`, and returns
+/// what the second run returns: the rate the decisions read, counted once. The symbols a writer
+/// codes depend on the decisions and the contexts, not on the CDF values, so both runs code the
+/// same symbols (and fail alike) and both sets adapt over them. Otherwise `f` runs once, on
+/// `enc` and `cdf`.
+fn twin<R>(
+    enc: &mut SymbolEncoder,
+    shadow: &mut SymbolEncoder,
+    cdf: &mut CdfContext,
+    coded: Option<&mut CdfContext>,
+    write: bool,
+    mut f: impl FnMut(&mut SymbolEncoder, &mut CdfContext) -> R,
+) -> R {
+    match coded {
+        Some(a) if write => {
+            let _ = f(enc, a);
+            f(shadow, cdf)
+        }
+        _ => f(enc, cdf),
     }
 }
 

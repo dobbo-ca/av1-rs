@@ -66,6 +66,12 @@ pub(crate) struct FrameParams {
     /// An inter frame's `is_filter_switchable` (`interpolation_filter` `SWITCHABLE`); without
     /// it the frame codes `EIGHTTAP`.
     pub switchable: bool,
+    /// An inter frame's `primary_ref_frame` is 0 (`LAST_FRAME`: its CDFs are those LAST
+    /// saved), not `PRIMARY_REF_NONE`.
+    pub load_last_cdfs: bool,
+    /// `disable_frame_end_update_cdf` is 0 (full sequence header only): the frame saves the
+    /// exit CDFs of tile `context_update_tile_id`.
+    pub end_update_cdf: bool,
 }
 
 /// The colour rules of `color_config()` (spec 5.5.2): the identity matrix needs 4:4:4,
@@ -524,15 +530,17 @@ fn tile_info(w: &mut BitWriter, width: u32, height: u32, t: TileLayout) {
 }
 
 /// `uncompressed_header()` (spec 5.9.2) of a shown KEY_FRAME, or of a shown INTER_FRAME
-/// (`f.inter`) with `primary_ref_frame` `PRIMARY_REF_NONE`, no error resilience, the sequence's
-/// frame size, `EIGHTTAP` or with `f.switchable` `SWITCHABLE`, no high precision MVs, no
-/// switchable motion mode, the `reference_select` and `skip_mode_present` of `f` and identity
-/// global motion; without trailing bits.
+/// (`f.inter`) with `primary_ref_frame` 0 or `PRIMARY_REF_NONE` (`f.load_last_cdfs`), no
+/// error resilience, the sequence's frame size, `EIGHTTAP` or with `f.switchable`
+/// `SWITCHABLE`, no high precision MVs, no switchable motion mode, the `reference_select` and
+/// `skip_mode_present` of `f` and identity global motion; `disable_frame_end_update_cdf` is 0
+/// with `f.end_update_cdf`, else 1 (not coded in a reduced header); without trailing bits.
 ///
 /// Fails with `InvalidInput` when `s` fails [`check_seq`], a field is out of its coded range,
 /// `f.tiles` fails [`tile_layout_valid`], an inter frame has a reduced sequence header, or
-/// `reference_select` or `switchable` is set in a key frame or `skip_mode_present` without
-/// `reference_select` and order hints.
+/// `reference_select`, `switchable` or `load_last_cdfs` is set in a key frame,
+/// `skip_mode_present` without `reference_select` and order hints, or `end_update_cdf` with a
+/// reduced header.
 pub(crate) fn frame_header(w: &mut BitWriter, s: &SeqParams, f: &FrameParams) -> Result<(), Error> {
     check_seq(s)?;
     let in_range = |d: i8| (-64..=63).contains(&d);
@@ -570,6 +578,14 @@ pub(crate) fn frame_header(w: &mut BitWriter, s: &SeqParams, f: &FrameParams) ->
     if f.switchable && f.inter.is_none() {
         return Err(Error::InvalidInput("switchable filters in a key frame"));
     }
+    if f.load_last_cdfs && f.inter.is_none() {
+        return Err(Error::InvalidInput("primary_ref_frame in a key frame"));
+    }
+    if f.end_update_cdf && s.still_picture {
+        return Err(Error::InvalidInput(
+            "disable_frame_end_update_cdf in a reduced header",
+        ));
+    }
     if f.skip_mode_present.is_some() && !(f.reference_select && s.order_hints) {
         return Err(Error::InvalidInput(
             "skip_mode_present needs reference_select and order hints",
@@ -602,7 +618,12 @@ pub(crate) fn frame_header(w: &mut BitWriter, s: &SeqParams, f: &FrameParams) ->
         w.f(ORDER_HINT_BITS, u64::from(f.order_hint));
     }
     if let Some((refresh_frame_flags, ref_frame_idx)) = f.inter {
-        w.f(3, PRIMARY_REF_NONE as u64); // primary_ref_frame
+        let prf = if f.load_last_cdfs {
+            0
+        } else {
+            PRIMARY_REF_NONE as u64
+        };
+        w.f(3, prf); // primary_ref_frame
         w.f(8, u64::from(refresh_frame_flags));
         if s.order_hints {
             w.f(1, 0); // frame_refs_short_signaling
@@ -623,7 +644,7 @@ pub(crate) fn frame_header(w: &mut BitWriter, s: &SeqParams, f: &FrameParams) ->
         w.f(1, 0); // render_and_frame_size_different
     }
     if !reduced {
-        w.f(1, 1); // disable_frame_end_update_cdf
+        w.f(1, u64::from(!f.end_update_cdf)); // disable_frame_end_update_cdf
     }
     tile_info(w, s.width, s.height, f.tiles);
     // quantization_params() (spec 5.9.12)
@@ -819,6 +840,8 @@ mod tests {
                         reference_select: false,
                         skip_mode_present: None,
                         switchable: false,
+                        load_last_cdfs: false,
+                        end_update_cdf: false,
                     };
                     v.push((s, f));
                 }
@@ -987,17 +1010,29 @@ mod tests {
                 let key = parse_with(&p, &f, &seq, &mut refs);
                 assert_eq!((key.frame_type, key.order_hint), (KEY_FRAME, 0));
                 assert_eq!(key.refresh_frame_flags, 0xff);
+                // A key frame with the frame end update (docs/inter-encoder.md step 10 (a)).
+                let end = FrameParams {
+                    end_update_cdf: true,
+                    ..f
+                };
+                let k = parse_with(&p, &end, &seq, &mut RefState::default());
+                assert!(key.disable_frame_end_update_cdf && !k.disable_frame_end_update_cdf);
+                assert_eq!(k.primary_ref_frame, PRIMARY_REF_NONE);
                 refs.update(&key, &seq);
-                for (order_hint, refresh, idx) in [
-                    (1u8, 0x01u8, [2u8, 1, 0, 3, 3, 3, 3]),
-                    (16, 0xf9, [0, 2, 1, 3, 3, 3, 3]),
-                    (127, 0x04, [7, 6, 5, 4, 3, 2, 1]),
+                // Each combination of `load_last_cdfs` and `end_update_cdf` once.
+                for (order_hint, refresh, idx, load_last_cdfs, end_update_cdf) in [
+                    (1u8, 0x01u8, [2u8, 1, 0, 3, 3, 3, 3], false, false),
+                    (16, 0xf9, [0, 2, 1, 3, 3, 3, 3], true, false),
+                    (127, 0x04, [7, 6, 5, 4, 3, 2, 1], false, true),
+                    (2, 0x02, [0, 2, 1, 3, 3, 3, 3], true, true),
                 ] {
-                    // Switchable filters (docs/inter-encoder.md step 10) in the last two.
+                    // Switchable filters (docs/inter-encoder.md step 10) in the last three.
                     let g = FrameParams {
                         order_hint,
                         inter: Some((refresh, idx)),
                         switchable: order_hint != 1,
+                        load_last_cdfs,
+                        end_update_cdf,
                         ..f
                     };
                     let mut parsed = refs.clone();
@@ -1012,7 +1047,8 @@ mod tests {
                     assert!(h.show_frame && h.showable_frame && !h.error_resilient_mode);
                     assert!(!h.frame_is_intra && !h.disable_cdf_update);
                     assert!(!h.frame_size_override_flag && !h.allow_screen_content_tools);
-                    assert_eq!(h.primary_ref_frame, PRIMARY_REF_NONE);
+                    let prf = if load_last_cdfs { 0 } else { PRIMARY_REF_NONE };
+                    assert_eq!(h.primary_ref_frame, prf);
                     assert_eq!(h.refresh_frame_flags, refresh);
                     assert_eq!(h.ref_frame_idx, idx.map(usize::from));
                     assert_eq!((h.frame_width, h.frame_height), (p.width, p.height));
@@ -1021,7 +1057,7 @@ mod tests {
                     let filter = if g.switchable { SWITCHABLE } else { EIGHTTAP };
                     assert_eq!(h.interpolation_filter, filter);
                     assert!(!h.is_motion_mode_switchable && !h.use_ref_frame_mvs);
-                    assert!(h.disable_frame_end_update_cdf);
+                    assert_eq!(h.disable_frame_end_update_cdf, !end_update_cdf);
                     assert!(!h.reference_select && !h.skip_mode_present);
                     assert!(!h.allow_warped_motion && !h.reduced_tx_set);
                     assert_eq!(h.gm_type, [IDENTITY; TOTAL_REFS_PER_FRAME]);
@@ -1105,6 +1141,20 @@ mod tests {
                 ..f
             },
         );
+        // primary_ref_frame 0 in a key frame, the frame end update in a reduced header.
+        bad(
+            &video,
+            FrameParams {
+                load_last_cdfs: true,
+                ..f
+            },
+        );
+        let end = FrameParams {
+            end_update_cdf: true,
+            ..f
+        };
+        bad(&p, end);
+        assert!(frame_header(&mut BitWriter::new(), &video, &end).is_ok());
         let still = SeqParams {
             order_hints: true,
             ..p

@@ -11,9 +11,10 @@ use super::api::{
 use super::bitwriter::write_obu;
 use super::headers::{ORDER_HINT_BITS, SeqParams, av1c, sequence_header};
 use super::motion::{Luma, quarter_size, reduce4};
+use crate::cdf::CdfContext;
 use crate::consts::{NUM_REF_FRAMES, OBU_SEQUENCE_HEADER, REFS_PER_FRAME};
 use crate::error::Error;
-use crate::frame::{RefFrame, Saved};
+use crate::frame::RefFrame;
 use crate::header::RefState;
 use crate::ledger::Ledger;
 use crate::seq::SequenceHeader;
@@ -156,6 +157,10 @@ pub struct VideoEncoder {
     /// `DCT_DCT`.
     #[cfg(test)]
     typed_units: usize,
+    /// The last frame's RD cost (`FrameOut::rd_cost`), `cdef_bits` (pass 2 ran above 0) and a
+    /// hash of the block decisions its frame state stores.
+    #[cfg(test)]
+    decisions: (u64, u8, u64),
 }
 
 impl VideoEncoder {
@@ -252,6 +257,8 @@ impl VideoEncoder {
             split_units: 0,
             #[cfg(test)]
             typed_units: 0,
+            #[cfg(test)]
+            decisions: (0, 0, 0),
         })
     }
 
@@ -341,13 +348,18 @@ impl VideoEncoder {
             still_picture: false,
             video: Some(timing),
         };
+        // The stream's buffers, and the saved CDFs the slots hold (`Prune::CDFS`; none
+        // without it), which stay booked on the ledgers of their frames as the planes do.
+        let preload = saved_cdf_bytes(&self.store)
+            .checked_add(self.stream_bytes)
+            .ok_or(Error::AllocLimit)?;
         let ctx = FrameCtx {
             order_hints: true,
             order_hint,
             inter,
             refs: &self.refs,
             store: &self.store,
-            preload: self.stream_bytes,
+            preload,
             last_quarter: &self.last_quarter,
         };
         // The rate cap (docs/inter-encoder.md 4.10): the units in (pts - window, pts], this one
@@ -377,6 +389,8 @@ impl VideoEncoder {
         let (encoded, out, bytes) = coded.ok_or(Error::RateCap)?;
 
         // Commit: nothing above changed the encoder.
+        #[cfg(test)]
+        let rd_cost = out.rd_cost;
         let FrameOut { mut fs, fh, fp, .. } = out;
         // The slots keep the reconstruction at the decoder's `LrFrame` size, with the padding
         // of `CurrFrame` left in the row stride.
@@ -402,6 +416,7 @@ impl VideoEncoder {
         }
         #[cfg(test)]
         {
+            use std::hash::{Hash, Hasher};
             self.peak = fs.ledger.peak();
             self.ref_units = [0; NUM_REF_FRAMES];
             for (&r, &inter) in fs.ref_frames0.iter().zip(&fs.is_inters) {
@@ -428,15 +443,30 @@ impl VideoEncoder {
             let units = 0..fs.is_inters.len();
             self.split_units = units.clone().filter(|&i| split(i)).count();
             self.typed_units = units.filter(|&i| typed(i)).count();
+            let mut h = std::hash::DefaultHasher::new();
+            fs.mi_sizes.hash(&mut h);
+            fs.skips.hash(&mut h);
+            fs.skip_modes.hash(&mut h);
+            fs.is_inters.hash(&mut h);
+            fs.y_modes.hash(&mut h);
+            fs.uv_modes.hash(&mut h);
+            fs.ref_frames0.hash(&mut h);
+            fs.ref_frames1.hash(&mut h);
+            fs.mvs.hash(&mut h);
+            fs.tx_sizes.hash(&mut h);
+            fs.inter_tx_sizes.hash(&mut h);
+            fs.tx_types.hash(&mut h);
+            fs.cdef_idx.hash(&mut h);
+            self.decisions = (rd_cost, fp.cdef_bits, h.finish());
         }
-        // The frame's ledger lives on in the planes; what it pooled goes now.
+        // What a later frame inherits: with `Prune::CDFS` the frame-end CDFs, else nothing.
+        let saved = std::mem::take(&mut fs.saved);
+        // The frame's ledger lives on in the planes (and the saved CDFs); what it pooled goes
+        // now.
         let ledger = Arc::clone(&fs.ledger);
         drop(fs);
         ledger.evict();
-        let frame_ref = Arc::new(RefFrame {
-            planes,
-            saved: Saved::default(),
-        });
+        let frame_ref = Arc::new(RefFrame { planes, saved });
         for (i, slot) in self.store.iter_mut().enumerate() {
             if (fh.refresh_frame_flags >> i) & 1 != 0 {
                 *slot = Some(Arc::clone(&frame_ref));
@@ -524,6 +554,22 @@ fn stream_charge(format: &VideoFormat, opts: &VideoOptions) -> Option<usize> {
     refs.checked_add(quarter)?.checked_add(rings)
 }
 
+/// Bytes of the CDFs the slots `store` saved (`Prune::CDFS`, docs/inter-encoder.md step 10):
+/// one `CdfContext` per distinct frame, since the slots that took the same frame share it, as
+/// the decoder books them; 0 without the rule.
+fn saved_cdf_bytes(store: &[Option<Arc<RefFrame>>]) -> usize {
+    let mut n = 0usize;
+    for (i, f) in store.iter().enumerate() {
+        let Some(f) = f.as_ref().filter(|f| f.saved.cdfs.is_some()) else {
+            continue;
+        };
+        if !store.iter().take(i).flatten().any(|g| Arc::ptr_eq(f, g)) {
+            n = n.saturating_add(size_of::<CdfContext>());
+        }
+    }
+    n
+}
+
 /// Entries of the cap ring (docs/inter-encoder.md 4.11): the frame rate times the window in
 /// whole seconds, `ceil(window / timescale)`, the most frames in a window under the frame rate
 /// check of [`VideoEncoder::encode`]; 0 without a rate cap; `None` on overflow.
@@ -538,6 +584,7 @@ fn cap_entries(opts: &VideoOptions) -> Option<usize> {
 mod tests {
     use super::*;
     use crate::consts::{GOLDEN_FRAME, LAST_FRAME};
+    use crate::enc::api::Prune;
     use crate::ledger::SMALL;
 
     fn format(width: u32, height: u32, bit_depth: u8, layout: Layout) -> VideoFormat {
@@ -950,6 +997,175 @@ mod tests {
         assert!(VideoEncoder::new(&f, &o, &at(held)).is_ok());
     }
 
+    /// docs/inter-encoder.md step 10 (a1): with `Prune::CDFS` every frame keeps its frame-end
+    /// CDFs and each inter frame codes with LAST's. K P P P P P through the decoder gives each
+    /// reconstruction, and after it the slots hold 4 saved sets (the three latest frames and the
+    /// key frame), which the next frame's ledger preloads. Without the rule (2457) nothing is
+    /// saved; the default rules (2969) have it.
+    #[test]
+    fn cdfs_saved_with_rule() {
+        let f = format(64, 64, 8, Layout::Yuv420);
+        let no_cdfs = Prune {
+            rules: Prune::DEFAULT.rules & !Prune::CDFS,
+            ..Prune::DEFAULT
+        };
+        for (prune, on) in [(Some(no_cdfs), false), (None, true)] {
+            let hooks = DebugHooks {
+                prune,
+                ..DebugHooks::default()
+            };
+            let mut e = VideoEncoder::new(&f, &options(0), &Limits::default()).unwrap();
+            let (mut units, mut recons) = (Vec::new(), Vec::new());
+            for t in 0..6 {
+                let pl = planes(&f, t);
+                let frame = VideoFrame {
+                    image: image(&f, &pl),
+                    pts: t as u64 * 20,
+                    force_key: false,
+                    metadata: &[],
+                };
+                let cancel = AtomicBool::new(false);
+                let (u, r) = e
+                    .encode_with(&frame, &Limits::default(), &cancel, &hooks)
+                    .unwrap();
+                assert_eq!(r.saved.cdfs.is_some(), on, "frame {t}");
+                units.push(u);
+                recons.push(recon(&e));
+            }
+            let sets = if on { 4 } else { 0 };
+            assert_eq!(saved_cdf_bytes(&e.store), sets * size_of::<CdfContext>());
+            let frames = decode_all(&units);
+            assert_eq!(frames.len(), 6);
+            for (fr, r) in frames.iter().zip(&recons) {
+                let got: Vec<Vec<u16>> = fr.planes.iter().map(samples).collect();
+                assert_eq!(&got, r);
+            }
+        }
+    }
+
+    /// A coded frame: its unit, its reconstruction and `VideoEncoder::decisions`.
+    type Coded = (Unit, Vec<Vec<u16>>, (u64, u8, u64));
+
+    /// Frames `0..n` of `content(t)` (`pts` `t * 20`) through a new stream of `f` and `o`
+    /// under `limits`, with the rules `rules` and the tile layout `tiles`.
+    fn encode_rules(
+        (f, o): (&VideoFormat, &VideoOptions),
+        limits: &Limits,
+        tiles: Option<(u8, u8)>,
+        n: u64,
+        content: &dyn Fn(u64) -> Vec<Vec<u16>>,
+        rules: u16,
+    ) -> Vec<Coded> {
+        let hooks = DebugHooks {
+            prune: Some(Prune {
+                rules,
+                ..Prune::DEFAULT
+            }),
+            tile_layout_log2: tiles,
+            ..DebugHooks::default()
+        };
+        let mut e = VideoEncoder::new(f, o, limits).unwrap();
+        let cancel = AtomicBool::new(false);
+        let mut out = Vec::new();
+        for t in 0..n {
+            let pl = content(t);
+            let frame = VideoFrame {
+                image: image(f, &pl),
+                pts: t * 20,
+                force_key: false,
+                metadata: &[],
+            };
+            let (u, _) = e.encode_with(&frame, limits, &cancel, &hooks).unwrap();
+            out.push((u, recon(&e), e.decisions));
+        }
+        out
+    }
+
+    /// `a1` against `off`, frame by frame: the same reconstruction, RD cost, `cdef_bits` and
+    /// block decisions, other units in the inter frames, and `a1` decodes to its
+    /// reconstructions.
+    fn same_decisions(off: &[Coded], a1: &[Coded], what: &str) {
+        assert_eq!(off.len(), a1.len(), "{what}");
+        for (t, (o, a)) in off.iter().zip(a1).enumerate() {
+            assert!(o.1 == a.1, "{what} frame {t}: reconstruction");
+            assert_eq!(o.2, a.2, "{what} frame {t}: decisions");
+            assert!(t == 0 || o.0 != a.0, "{what} frame {t}: same unit");
+        }
+        let units: Vec<Unit> = a1.iter().map(|c| c.0.clone()).collect();
+        let frames = decode_all(&units);
+        assert_eq!(frames.len(), a1.len(), "{what}");
+        for (t, (fr, c)) in frames.iter().zip(a1).enumerate() {
+            let got: Vec<Vec<u16>> = fr.planes.iter().map(samples).collect();
+            assert!(got == c.1, "{what} frame {t}: decoded");
+        }
+    }
+
+    /// Frame `t` of 8-bit 4:2:0 `f` with regions that want different CDEF strengths (as the
+    /// `quads` image of `tests/encode.rs`: a gradient, noise, hard edges, a fine texture),
+    /// moving 2 samples across per frame.
+    fn quads(f: &VideoFormat, t: u64) -> Vec<Vec<u16>> {
+        let (w, h) = (f.width as usize, f.height as usize);
+        let plane = |p: usize| -> Vec<u16> {
+            let s = usize::from(p > 0);
+            let (pw, ph) = ((w + s) >> s, (h + s) >> s);
+            let px = |i: usize| {
+                let (x, y) = (((i % pw) << s) + 2 * t as usize, (i / pw) << s);
+                let n = ((x * 31 + y * 17 + p * 3) % 23) as u16;
+                match (x < w / 2, y < h / 2) {
+                    (true, true) => (40 + x / 3 + y / 3) as u16,
+                    (false, true) => 60 + n * 6,
+                    (true, false) if (x + y) % 16 < 8 => 50,
+                    (true, false) => 200,
+                    (false, false) => (100 + (x % 9) * 10 + y % 5) as u16,
+                }
+            };
+            (0..pw * ph).map(px).collect()
+        };
+        (0..3).map(plane).collect()
+    }
+
+    /// docs/inter-encoder.md step 10 (a1): `Prune::CDFS` on the default rules (2969) codes each
+    /// inter frame with LAST's CDFs but decides on the defaults, as the default rules alone
+    /// (2457, the default without `CDFS`): [`same_decisions`] for K and 7 P of moving gradients
+    /// under grain at 128x96 4:2:0 8-bit and monochrome 10-bit, and for K and 3 P of `quads` at
+    /// 256x192 in 2x2 tiles at qualities 10, 40 and 70, at 1 and 2 threads, where pass 2 runs
+    /// (`cdef_bits` above 0) in some P frame.
+    #[test]
+    fn cdfs_decides_as_without() {
+        let off = Prune::DEFAULT.rules & !Prune::CDFS;
+        let a1 = Prune::DEFAULT.rules;
+        let one = Limits::default();
+        for (bit_depth, layout) in [(8, Layout::Yuv420), (10, Layout::Mono)] {
+            let f = format(128, 96, bit_depth, layout);
+            let content = |t: u64| grain(&f, &planes(&f, t as usize), t + 1);
+            let at = |rules| encode_rules((&f, &options(0)), &one, None, 8, &content, rules);
+            let what = format!("128x96 {bit_depth}-bit");
+            same_decisions(&at(off), &at(a1), &what);
+        }
+        let f = format(256, 192, 8, Layout::Yuv420);
+        let content = |t: u64| quads(&f, t);
+        let mut bits = Vec::new();
+        for quality in [10, 40, 70] {
+            let o = VideoOptions {
+                quality,
+                ..options(0)
+            };
+            for max_threads in [1, 2] {
+                let limits = Limits {
+                    max_threads,
+                    ..Limits::default()
+                };
+                let tiles = Some((1, 1));
+                let at = |rules| encode_rules((&f, &o), &limits, tiles, 4, &content, rules);
+                let a = at(a1);
+                let what = format!("2x2 tiles, quality {quality}, {max_threads} threads");
+                same_decisions(&at(off), &a, &what);
+                bits.extend(a.iter().skip(1).map(|c| c.2.1));
+            }
+        }
+        assert!(bits.iter().any(|&b| b > 0), "{bits:?}");
+    }
+
     /// The order hint of the golden frame that inter frame `n` refers to: the last frame at a
     /// multiple of `GOLDEN_INTERVAL` before it, the key frame (0) first.
     fn golden_before(n: u64) -> u64 {
@@ -1143,7 +1359,7 @@ mod tests {
     }
 
     /// A still sequence is coded mostly as skip mode from frame 2 on, the first frame with
-    /// `skip_mode_present` (two distinct forward references); without switchable filters (409),
+    /// `skip_mode_present` (two distinct forward references); without switchable filters,
     /// as the count was measured without them.
     #[test]
     fn still_picks_skip_mode() {

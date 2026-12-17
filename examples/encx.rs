@@ -284,10 +284,16 @@ fn main() {
 /// 10-bit); for the switchable filters of docs/inter-encoder.md step 10 (`Prune::FILTERS` on,
 /// suffix `_filters`), 6 frames of the fractional shift under noise new in each frame at 128x96
 /// 4:2:0 8-bit `Default`, 10-bit `Slow`, and at 256x192 8-bit `Default` in two tile columns
-/// (a searched multi-tile stream). Each is `v-<name>.obu`, its temporal units one after
-/// another, and `v-<name>.recon.yuv`, the reconstruction of every frame in order. Returns the
-/// number of streams and of frames written, `DebugHooks::inter_tx_counts` summed over every
-/// `Slow` stream and `DebugHooks::filter_counts` over every stream.
+/// (a searched multi-tile stream); for the CDF inheritance of docs/inter-encoder.md step 10
+/// (a1), with `Prune::CDFS` set explicitly (suffix `_cdfs`; it is in the default now), 8 frames
+/// of the fractional shift at 128x96 4:2:0 8-bit `Default`, 6 of it at 128x96 monochrome 10-bit
+/// `Slow` and 6 of
+/// regions that want different CDEF strengths (the `quads` image of `tests/encode.rs`, moving)
+/// in 2x2 tiles at 256x192 4:2:0 8-bit `Default`, quality 40. Each is `v-<name>.obu`, its
+/// temporal units one after another, and `v-<name>.recon.yuv`, the reconstruction of every
+/// frame in order. Returns the number of streams and of frames written,
+/// `DebugHooks::inter_tx_counts` summed over every `Slow` stream and
+/// `DebugHooks::filter_counts` over every stream.
 #[cfg(feature = "unstable-video")]
 fn videos(dir: &std::path::Path) -> (usize, usize, [u64; 4], [u64; 3]) {
     /// A moving content: `f(t, plane, x, y)` is sample `(x, y)` of frame `t` at 8 bit, with
@@ -452,6 +458,33 @@ fn videos(dir: &std::path::Path) -> (usize, usize, [u64; 4], [u64; 3]) {
         let fmt = (w, h, bit_depth, Layout::Yuv420);
         streams.push((name, fmt, 0, tiles, 6, speed, Some(frac_noise)));
     }
+    // docs/inter-encoder.md step 10 (a1): the streams named `..._cdfs` are coded with
+    // `Prune::CDFS` on the default rules (frame-end CDFs saved, inter frames code with LAST's
+    // and decide on the defaults): 8-bit, 10-bit at `Slow`, and one in 2x2 tiles at quality 40
+    // (`_q40`) of regions that want different CDEF strengths, for pass 2. The bit is now in
+    // `Prune::DEFAULT` and every stream has it; these set it explicitly and are kept.
+    let name = "frac_128x96_420_8b_cdfs".to_string();
+    let fmt = (128, 96, 8, Layout::Yuv420);
+    streams.push((name, fmt, 0, None, 8, Speed::Default, Some(moving[1].1)));
+    let name = "frac_128x96_400_10b_slow_cdfs".to_string();
+    let fmt = (128, 96, 10, Layout::Mono);
+    streams.push((name, fmt, 0, None, 6, Speed::Slow, Some(moving[1].1)));
+    // The `quads` image of `tests/encode.rs` at 256x192, moving 2 samples across per frame.
+    let quads: Moving = |t, p, x, y| {
+        let x = x + 2 * t;
+        let n = ((x * 31 + y * 17 + p * 3) % 23) as u16;
+        match (x < 128, y < 96) {
+            (true, true) => (40 + x / 3 + y / 3) as u16,
+            (false, true) => 60 + n * 6,
+            (true, false) if (x + y) % 16 < 8 => 50,
+            (true, false) => 200,
+            (false, false) => (100 + (x % 9) * 10 + y % 5) as u16,
+        }
+    };
+    let name = "quads_256x192_420_8b_tiles11_q40_cdfs".to_string();
+    let fmt = (256, 192, 8, Layout::Yuv420);
+    let content = Some(quads);
+    streams.push((name, fmt, 0, Some((1, 1)), 6, Speed::Default, content));
     let (count, mut frames) = (streams.len(), 0);
     let cancel = AtomicBool::new(false);
     // `DebugHooks::inter_tx_counts` over every `Slow` stream.
@@ -467,7 +500,7 @@ fn videos(dir: &std::path::Path) -> (usize, usize, [u64; 4], [u64; 3]) {
             color: UNSPECIFIED,
         };
         let opts = VideoOptions {
-            quality: 85,
+            quality: if name.contains("_q40") { 40 } else { 85 },
             speed,
             timing: VideoTiming {
                 timescale: 30,
@@ -478,15 +511,20 @@ fn videos(dir: &std::path::Path) -> (usize, usize, [u64; 4], [u64; 3]) {
             rate_cap: None,
         };
         let filters = name.ends_with("_filters");
-        // The still stream keeps the rules of 409, under which it is coded as skip mode: with
-        // switchable filters its first inter frame can differ from the key frame, and skip mode
-        // then loses (docs/inter-encoder.md step 10, still content).
+        let cdfs = name.ends_with("_cdfs");
+        // The still stream takes the filters off (`Prune::DEFAULT.rules & !Prune::FILTERS`, 921:
+        // the CDF inheritance stays on, which decides as without it), under which it is coded as
+        // skip mode: with switchable filters its first inter frame can differ from the key
+        // frame, and skip mode then loses (docs/inter-encoder.md step 10, still content).
         let still = name.starts_with("still_");
-        let rules = if still {
+        let mut rules = if still {
             Prune::DEFAULT.rules & !Prune::FILTERS
         } else {
             Prune::DEFAULT.rules | Prune::FILTERS
         };
+        if cdfs {
+            rules |= Prune::CDFS;
+        }
         let hooks = DebugHooks {
             inter_skip: content.is_none(),
             tile_layout_log2: tiles,
@@ -495,7 +533,7 @@ fn videos(dir: &std::path::Path) -> (usize, usize, [u64; 4], [u64; 3]) {
             } else {
                 None
             },
-            prune: (filters || still).then_some(Prune {
+            prune: (filters || cdfs || still).then_some(Prune {
                 rules,
                 ..Prune::DEFAULT
             }),

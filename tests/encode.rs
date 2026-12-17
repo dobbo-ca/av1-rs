@@ -1030,29 +1030,35 @@ fn same_bytes_every_cpu() {
 }
 
 /// `prune_spec`: `default`, a mask alone, a mask with one or both bounds, the prefix `scalar:`,
-/// the tool bit `FILTERS` (2048) of docs/inter-encoder.md step 10, and what it refuses (bits 2,
-/// 4, 32, 64, 512, 1024 and 4096, which no rule has, a `new_refs` outside 1 to 4, a spec of four
-/// fields, an overflow and an unknown prefix, among them).
+/// the tool bits `CDFS` (512) and `FILTERS` (2048) of docs/inter-encoder.md step 10, and what it
+/// refuses (bits 2, 4, 32, 64, 1024 and 4096, which no rule has, a `new_refs` outside 1 to 4, a
+/// spec of four fields, an overflow and an unknown prefix, among them).
 #[test]
 fn prune_spec_parses() {
     let parse = |s: &str| prune_spec(s).map(|h| (h.prune, h.scalar_inter));
     assert_eq!(parse("default"), Some((None, false)));
     assert_eq!(parse("0"), Some((Some(Prune::OFF), false)));
-    assert_eq!(parse("2457"), Some((Some(Prune::DEFAULT), false)));
-    assert_eq!(parse("2457-8-3"), Some((Some(Prune::DEFAULT), false)));
-    assert_eq!(parse("scalar:2457"), Some((Some(Prune::DEFAULT), true)));
+    assert_eq!(parse("2969"), Some((Some(Prune::DEFAULT), false)));
+    assert_eq!(parse("2969-8-3"), Some((Some(Prune::DEFAULT), false)));
+    assert_eq!(parse("scalar:2969"), Some((Some(Prune::DEFAULT), true)));
     assert_eq!(parse("scalar:default"), Some((None, true)));
-    // 409 is the default without `FILTERS`.
+    // 2457 is the default without `CDFS`.
+    let no_cdfs = Prune {
+        rules: Prune::DEFAULT.rules & !Prune::CDFS,
+        ..Prune::DEFAULT
+    };
+    assert_eq!(parse("2457"), Some((Some(no_cdfs), false)));
+    // 409 is the default without `FILTERS` and `CDFS`.
     let no_filters = Prune {
-        rules: Prune::DEFAULT.rules & !Prune::FILTERS,
+        rules: Prune::DEFAULT.rules & !(Prune::FILTERS | Prune::CDFS),
         ..Prune::DEFAULT
     };
     assert_eq!(parse("409"), Some((Some(no_filters), false)));
     assert_eq!(parse("409-8-3"), Some((Some(no_filters), false)));
     assert_eq!(parse("scalar:409"), Some((Some(no_filters), true)));
-    // `COMPREFS` and `FILTERS` off, the default bounds otherwise.
+    // `COMPREFS`, `FILTERS` and `CDFS` off, the default bounds otherwise.
     let comprefs_off = Prune {
-        rules: Prune::DEFAULT.rules & !(Prune::COMPREFS | Prune::FILTERS),
+        rules: Prune::DEFAULT.rules & !(Prune::COMPREFS | Prune::FILTERS | Prune::CDFS),
         ..Prune::DEFAULT
     };
     assert_eq!(parse("153"), Some((Some(comprefs_off), false)));
@@ -1081,22 +1087,28 @@ fn prune_spec_parses() {
         ..Prune::DEFAULT
     };
     assert_eq!(parse("256"), Some((Some(comp_refs), false)));
-    // The tool bit of docs/inter-encoder.md step 10: switchable filters, alone.
+    // The tool bits of docs/inter-encoder.md step 10: switchable filters and (a1) the CDF
+    // inheritance, each alone.
     let filters = Prune {
         rules: Prune::FILTERS,
         ..Prune::DEFAULT
     };
     assert_eq!(parse("2048"), Some((Some(filters), false)));
+    let cdfs = Prune {
+        rules: Prune::CDFS,
+        ..Prune::DEFAULT
+    };
+    assert_eq!(parse("512"), Some((Some(cdfs), false)));
     let all = Prune {
         rules: Prune::ALL,
         intra_margin: 8,
         new_refs: 4,
     };
-    assert_eq!(parse("2457-8-4"), Some((Some(all), false)));
-    assert_eq!(parse("scalar:2457-8-4"), Some((Some(all), true)));
+    assert_eq!(parse("2969-8-4"), Some((Some(all), false)));
+    assert_eq!(parse("scalar:2969-8-4"), Some((Some(all), true)));
     for bad in [
         "", "2", "4", "31", "32", "57", "64", "89", "89-8-24", "57-8-8", "27-8-2", "1-4-48",
-        "153-8-0", "153-8-5", "409-8-0", "409-8-5", "512", "665", "1024", "4096", "1-4-1-2",
+        "153-8-0", "153-8-5", "409-8-0", "409-8-5", "1024", "3993", "3993-8-4", "4096", "1-4-1-2",
         "1-4-", "1-", "x", "x:25", "1-65536", "-1", "4-0", "scalar:", "scalar:2", "scalar25",
         "Scalar:1",
     ] {
@@ -1107,8 +1119,10 @@ fn prune_spec_parses() {
 
 /// With `video`, every frame of a stream gets the same sequence header OBU and `av1C`, at the
 /// level of the rate: 640x360 at 30 fps (`timescale` 600, gaps of 20 ticks) is 2.1, at 60 fps
-/// 3.0. One frame with no gap is the level of the size, so the bytes equal those without
-/// `video`. Frames 2 ticks apart fit no level, and `video` with `still_picture` is refused.
+/// 3.0. One frame with no gap is the level of the size, so the sequence header and `av1C`
+/// equal those without `video` (the frame header does not: a video frame saves its frame-end
+/// CDFs, `Prune::CDFS`). Frames 2 ticks apart fit no level, and `video` with `still_picture` is
+/// refused.
 /// `Speed::Fast`, to keep the test time down.
 #[test]
 fn video_level_same_sequence_header() {
@@ -1152,7 +1166,8 @@ fn video_level_same_sequence_header() {
     let img = image(w, h, 8, Layout::Yuv420, &planes);
     let plain = encode(&img, &opts(None), &limits, &cancel).unwrap();
     let one = encode(&img, &opts(Some(timing(None, 1))), &limits, &cancel).unwrap();
-    assert_eq!(one, plain);
+    assert_eq!(one.sequence_header, plain.sequence_header);
+    assert_eq!(one.av1c, plain.av1c);
     let r = encode(&img, &opts(Some(timing(Some(2), 2))), &limits, &cancel);
     assert_eq!(r, Err(Error::LevelLimit));
     let still = EncodeOptions {
@@ -1637,8 +1652,9 @@ mod video {
     }
 
     /// At `Slow` no rule of step 5b applies, whatever the hooks set: the same units with
-    /// `None`, every rule and none (K P P of the pan at 64x48). The tool bit `FILTERS` of step
-    /// 10 is not a rule and applies at `Slow` too (`None` has it), so it is on in each.
+    /// `None`, every rule and none (K P P of the pan at 64x48). The tool bits `FILTERS` and
+    /// `CDFS` of step 10 are not rules and apply at `Slow` too (`None` has them), so they are
+    /// on in each; without `CDFS` the units are others, which decode to the reconstructions.
     #[test]
     fn video_prune_off_at_slow() {
         let fmt = (64, 48, 8, Layout::Yuv420);
@@ -1649,11 +1665,101 @@ mod video {
             ..Prune::DEFAULT
         };
         let no_rule = Prune {
-            rules: Prune::FILTERS,
+            rules: Prune::CDFS | Prune::FILTERS,
             ..Prune::DEFAULT
         };
         assert_eq!(at(Some(all)), none, "every rule");
         assert_eq!(at(Some(no_rule)), none, "no rule");
+        let no_cdfs = at(Some(Prune {
+            rules: Prune::DEFAULT.rules & !Prune::CDFS,
+            ..Prune::DEFAULT
+        }));
+        assert_ne!(no_cdfs, none, "no cdfs");
+        check(&no_cdfs, &[true, false, false], "no cdfs at Slow");
+        check(&none, &[true, false, false], "cdfs at Slow");
+    }
+
+    /// docs/inter-encoder.md step 10 (a1), `Prune::CDFS` with the default rules: every frame
+    /// saves its frame-end CDFs and each inter frame codes with LAST's. K and 7 P of the
+    /// fractional shift (8 bit) and the pan (10 bit) at 128x96 decode to the reconstructions,
+    /// and so do K and 5 P of the pan in two tile columns at 256x192, with the same units at 1
+    /// and 2 threads (the frame saves the CDFs of tile 0, whichever tile ends first).
+    #[test]
+    fn video_cdfs_round_trip() {
+        let cdfs = Some(Prune {
+            rules: Prune::DEFAULT.rules | Prune::CDFS,
+            ..Prune::DEFAULT
+        });
+        for (bit_depth, (name, f)) in [(8, MOVING[1]), (10, MOVING[5])] {
+            let fmt = (128, 96, bit_depth, Layout::Yuv420);
+            let s = pruned(fmt, Speed::Default, f, 8, cdfs);
+            let keys = [true, false, false, false, false, false, false, false];
+            check(&s, &keys, &format!("{name} {bit_depth}-bit"));
+        }
+        let fmt = (256, 192, 8, Layout::Yuv420);
+        let hooks = DebugHooks {
+            prune: cdfs,
+            tile_layout_log2: Some((1, 0)),
+            ..DebugHooks::default()
+        };
+        let at = |max_threads| {
+            let limits = [Limits {
+                max_threads,
+                ..Limits::default()
+            }];
+            encode_frames(fmt, (Speed::Default, 0), &hooks, &limits, 6, |t| {
+                moving_frame(MOVING[5].1, t, fmt)
+            })
+        };
+        let one = at(1);
+        let keys = [true, false, false, false, false, false];
+        check(&one, &keys, "two tile columns");
+        assert_eq!(at(2), one, "two tile columns, 2 threads");
+    }
+
+    /// docs/inter-encoder.md step 10 (a1): `Prune::CDFS` on the default rules (2969) codes with
+    /// LAST's CDFs but decides as the default rules without it (2457). K and 7 P of
+    /// the fractional shift (8 bit) and the pan (10 bit) at 128x96 give the same reconstruction
+    /// in every frame and the same sub-pixel searches and candidates (`DebugHooks::subpel_counts`,
+    /// `cand_counts`), other inter units, and decode to the reconstructions. The RD costs and
+    /// block decisions, and tiles with pass 2, are compared in `src/enc/video.rs`
+    /// (`cdfs_decides_as_without`).
+    #[test]
+    fn video_cdfs_decides_as_without() {
+        let at = |rules: u16, fmt: (u32, u32, u8, Layout), f: Moving| {
+            let subpel: [AtomicU64; 4] = Default::default();
+            let cands: [AtomicU64; 4] = Default::default();
+            let hooks = DebugHooks {
+                prune: Some(Prune {
+                    rules,
+                    ..Prune::DEFAULT
+                }),
+                subpel_counts: Some(&subpel),
+                cand_counts: Some(&cands),
+                ..DebugHooks::default()
+            };
+            let limits = [Limits::default()];
+            let units = encode_frames(fmt, (Speed::Default, 0), &hooks, &limits, 8, |t| {
+                moving_frame(f, t, fmt)
+            });
+            let subpel = subpel.map(AtomicU64::into_inner);
+            (units, (subpel, cands.map(AtomicU64::into_inner)))
+        };
+        let a1_rules = Prune::DEFAULT.rules;
+        let off_rules = Prune::DEFAULT.rules & !Prune::CDFS;
+        for (bit_depth, (name, f)) in [(8, MOVING[1]), (10, MOVING[5])] {
+            let fmt = (128, 96, bit_depth, Layout::Yuv420);
+            let what = format!("{name} {bit_depth}-bit");
+            let (off, off_counts) = at(off_rules, fmt, f);
+            let (a1, counts) = at(a1_rules, fmt, f);
+            assert_eq!(counts, off_counts, "{what}");
+            for (t, (o, a)) in off.iter().zip(&a1).enumerate() {
+                assert!(o.1 == a.1, "{what} frame {t}: reconstruction");
+                assert!(t == 0 || o.0 != a.0, "{what} frame {t}: same unit");
+            }
+            let keys = [true, false, false, false, false, false, false, false];
+            check(&a1, &keys, &what);
+        }
     }
 
     /// Each measured rule alone at its most pruning bound round trips on every moving content
@@ -1906,8 +2012,8 @@ mod video {
 
     /// docs/inter-encoder.md step 10, switchable filters (`Prune::FILTERS`), on 6 frames of
     /// `frac_noise`, each stream round tripping:
-    /// - at 128x96 4:2:0 8-bit `Default`, the rules of `Prune::DEFAULT` without the bit (409)
-    ///   code no `interp_filter`; with the bit (2457, the default) some blocks code
+    /// - at 128x96 4:2:0 8-bit `Default`, the rules of `Prune::DEFAULT` without the bit (921)
+    ///   code no `interp_filter`; with the bit (2969, the default) some blocks code
     ///   `EIGHTTAP_SMOOTH` (none of this content or of `MOVING` picks `EIGHTTAP_SHARP` there;
     ///   `examples/encx.rs` fails when no block of its `v-` streams codes it);
     /// - at `Slow`, where no prune rule applies, the bit still codes `interp_filter` (64x48);
@@ -1926,26 +2032,26 @@ mod video {
         };
         let fmt = (128, 96, 8, Layout::Yuv420);
         let (units, n) = filtered(fmt, Speed::Default, off, None, 1);
-        check(&units, &keys, "409");
-        assert_eq!(n, [0; 3], "409");
+        check(&units, &keys, "921");
+        assert_eq!(n, [0; 3], "921");
         let (units, n) = filtered(fmt, Speed::Default, on, None, 1);
-        check(&units, &keys, "2457");
-        assert!(n[1] > 0, "2457: {n:?}");
+        check(&units, &keys, "2969");
+        assert!(n[1] > 0, "2969: {n:?}");
         let fmt = (64, 48, 8, Layout::Yuv420);
         let (units, n) = filtered(fmt, Speed::Slow, on, None, 1);
-        check(&units, &keys, "2457 Slow");
-        assert!(n.iter().sum::<u64>() > 0, "2457 Slow: {n:?}");
+        check(&units, &keys, "2969 Slow");
+        assert!(n.iter().sum::<u64>() > 0, "2969 Slow: {n:?}");
         let fmt = (256, 192, 8, Layout::Yuv420);
         let tiles = Some((1, 0));
         let one = filtered(fmt, Speed::Default, on, tiles, 1);
-        check(&one.0, &keys, "2457 two tile columns");
+        check(&one.0, &keys, "2969 two tile columns");
         assert!(
             one.1.iter().sum::<u64>() > 0,
-            "2457 two tile columns: {:?}",
+            "2969 two tile columns: {:?}",
             one.1
         );
         let two = filtered(fmt, Speed::Default, on, tiles, 2);
-        assert_eq!(two, one, "2457 two tile columns, 2 threads");
+        assert_eq!(two, one, "2969 two tile columns, 2 threads");
     }
 
     /// The contents of the compound tests: a still texture under grain new in each frame,
