@@ -1030,9 +1030,9 @@ fn same_bytes_every_cpu() {
 }
 
 /// `prune_spec`: `default`, a mask alone, a mask with one or both bounds, the prefix `scalar:`,
-/// the tool bits `CDFS` (512) and `FILTERS` (2048) of docs/inter-encoder.md step 10, and what it
-/// refuses (bits 2, 4, 32, 64, 1024 and 4096, which no rule has, a `new_refs` outside 1 to 4, a
-/// spec of four fields, an overflow and an unknown prefix, among them).
+/// the tool bits `CDFS` (512), `FILTERS` (2048) and `MFMV` (4096) of docs/inter-encoder.md step
+/// 10, and what it refuses (bits 2, 4, 32, 64, 1024 and 8192, which no rule has, a `new_refs`
+/// outside 1 to 4, a spec of four fields, an overflow and an unknown prefix, among them).
 #[test]
 fn prune_spec_parses() {
     let parse = |s: &str| prune_spec(s).map(|h| (h.prune, h.scalar_inter));
@@ -1099,16 +1099,28 @@ fn prune_spec_parses() {
         ..Prune::DEFAULT
     };
     assert_eq!(parse("512"), Some((Some(cdfs), false)));
+    let mfmv = Prune {
+        rules: Prune::MFMV,
+        ..Prune::DEFAULT
+    };
+    assert_eq!(parse("4096"), Some((Some(mfmv), false)));
+    let default4 = Prune {
+        new_refs: 4,
+        ..Prune::DEFAULT
+    };
+    assert_eq!(parse("2969-8-4"), Some((Some(default4), false)));
+    // `ALL` is the default and `MFMV`.
     let all = Prune {
         rules: Prune::ALL,
         intra_margin: 8,
         new_refs: 4,
     };
-    assert_eq!(parse("2969-8-4"), Some((Some(all), false)));
-    assert_eq!(parse("scalar:2969-8-4"), Some((Some(all), true)));
+    assert_eq!(Prune::ALL, Prune::DEFAULT.rules | Prune::MFMV);
+    assert_eq!(parse("7065-8-4"), Some((Some(all), false)));
+    assert_eq!(parse("scalar:7065-8-4"), Some((Some(all), true)));
     for bad in [
         "", "2", "4", "31", "32", "57", "64", "89", "89-8-24", "57-8-8", "27-8-2", "1-4-48",
-        "153-8-0", "153-8-5", "409-8-0", "409-8-5", "1024", "3993", "3993-8-4", "4096", "1-4-1-2",
+        "153-8-0", "153-8-5", "409-8-0", "409-8-5", "1024", "3993", "3993-8-4", "8192", "1-4-1-2",
         "1-4-", "1-", "x", "x:25", "1-65536", "-1", "4-0", "scalar:", "scalar:2", "scalar25",
         "Scalar:1",
     ] {
@@ -1199,7 +1211,7 @@ fn video_level_same_sequence_header() {
 #[cfg(feature = "unstable-video")]
 mod video {
     use super::*;
-    use av1::fuzzing::encode_video_debug;
+    use av1::fuzzing::{encode_video_debug, video_encoder_debug};
     use av1::{RateCap, Unit, VideoEncoder, VideoFormat, VideoFrame, VideoOptions};
     use std::sync::atomic::AtomicU64;
 
@@ -1232,7 +1244,7 @@ mod video {
             key_interval,
             rate_cap: None,
         };
-        let mut e = VideoEncoder::new(&format, &opts, &limits[0]).unwrap();
+        let mut e = video_encoder_debug(&format, &opts, &limits[0], hooks).unwrap();
         let cancel = AtomicBool::new(false);
         (0..n)
             .map(|t| {
@@ -1655,13 +1667,15 @@ mod video {
     /// `None`, every rule and none (K P P of the pan at 64x48). The tool bits `FILTERS` and
     /// `CDFS` of step 10 are not rules and apply at `Slow` too (`None` has them), so they are
     /// on in each; without `CDFS` the units are others, which decode to the reconstructions.
+    /// `MFMV` is a tool of the stream too, which `None` has off, so every rule here is `ALL`
+    /// without it.
     #[test]
     fn video_prune_off_at_slow() {
         let fmt = (64, 48, 8, Layout::Yuv420);
         let at = |prune| pruned(fmt, Speed::Slow, MOVING[5].1, 3, prune);
         let none = at(None);
         let all = Prune {
-            rules: Prune::ALL,
+            rules: Prune::ALL & !Prune::MFMV,
             ..Prune::DEFAULT
         };
         let no_rule = Prune {
@@ -1713,6 +1727,58 @@ mod video {
         };
         let one = at(1);
         let keys = [true, false, false, false, false, false];
+        check(&one, &keys, "two tile columns");
+        assert_eq!(at(2), one, "two tile columns, 2 threads");
+    }
+
+    /// docs/inter-encoder.md step 10 (b), `Prune::MFMV` on the default rules (7065): the stream
+    /// has `enable_ref_frame_mvs` and every inter frame codes `use_ref_frame_mvs` 1. K and 17 P
+    /// (frame 17 is where LAST first projects) of the fractional shift (8 bit) and the pan (10
+    /// bit) at 128x96 decode to the reconstructions, 17 frames code the tool, and the
+    /// projection changes the stack of some blocks (`DebugHooks::mfmv_counts`, no rate cap); K
+    /// and 17 P of the fractional shift in two tile columns at 256x192 give the same units at 1
+    /// and 2 threads.
+    #[test]
+    fn video_mfmv_round_trip() {
+        let mfmv = Some(Prune {
+            rules: Prune::DEFAULT.rules | Prune::MFMV,
+            ..Prune::DEFAULT
+        });
+        let keys: Vec<bool> = (0..18).map(|t| t == 0).collect();
+        for (bit_depth, (name, f)) in [(8, MOVING[1]), (10, MOVING[5])] {
+            let counts: [AtomicU64; 2] = Default::default();
+            let hooks = DebugHooks {
+                prune: mfmv,
+                mfmv_counts: Some(&counts),
+                ..DebugHooks::default()
+            };
+            let fmt = (128, 96, bit_depth, Layout::Yuv420);
+            let limits = [Limits::default()];
+            let s = encode_frames(fmt, (Speed::Default, 0), &hooks, &limits, 18, |t| {
+                moving_frame(f, t, fmt)
+            });
+            let what = format!("{name} {bit_depth}-bit");
+            check(&s, &keys, &what);
+            let [frames, blocks] = counts.map(AtomicU64::into_inner);
+            assert_eq!(frames, 17, "{what}");
+            assert!(blocks > 0, "{what}");
+        }
+        let fmt = (256, 192, 8, Layout::Yuv420);
+        let hooks = DebugHooks {
+            prune: mfmv,
+            tile_layout_log2: Some((1, 0)),
+            ..DebugHooks::default()
+        };
+        let at = |max_threads| {
+            let limits = [Limits {
+                max_threads,
+                ..Limits::default()
+            }];
+            encode_frames(fmt, (Speed::Default, 0), &hooks, &limits, 18, |t| {
+                moving_frame(MOVING[1].1, t, fmt)
+            })
+        };
+        let one = at(1);
         check(&one, &keys, "two tile columns");
         assert_eq!(at(2), one, "two tile columns, 2 threads");
     }

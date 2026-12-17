@@ -30,17 +30,20 @@
 //! transform blocks the `Slow` streams code at `txfm_split` depth 1 and 2, with a FLIPADST type
 //! and with `IDTX` at a side of 32 (`DebugHooks::inter_tx_counts`, docs/inter-encoder.md step
 //! 9), then the blocks all `v-` streams code with each interpolation filter
-//! (`DebugHooks::filter_counts`, step 10); exits with status 1 if any of the four transform
-//! counts is 0 or `EIGHTTAP_SMOOTH` or `EIGHTTAP_SHARP` is never coded.
+//! (`DebugHooks::filter_counts`, step 10), then the frames of the `_mfmv` streams coded with
+//! `use_ref_frame_mvs` and the blocks whose stack the projection changed
+//! (`DebugHooks::mfmv_counts`, step 10 (b)); exits with status 1 if any of the four transform
+//! counts is 0, `EIGHTTAP_SMOOTH` or `EIGHTTAP_SHARP` is never coded, or either `mfmv_counts`
+//! total is 0.
 
 use av1::fuzzing::{DebugHooks, encode_debug};
 use av1::{ColorInfo, EncodeOptions, Image, Layout, Limits, Metadata, Speed, encode_with_metadata};
 use std::sync::atomic::AtomicBool;
 
 #[cfg(feature = "unstable-video")]
-use av1::fuzzing::{Prune, encode_video_debug};
+use av1::fuzzing::{Prune, encode_video_debug, video_encoder_debug};
 #[cfg(feature = "unstable-video")]
-use av1::{VideoEncoder, VideoFormat, VideoFrame, VideoOptions, VideoTiming};
+use av1::{VideoFormat, VideoFrame, VideoOptions, VideoTiming};
 #[cfg(feature = "unstable-video")]
 use std::sync::atomic::AtomicU64;
 
@@ -240,7 +243,7 @@ fn main() {
     println!("loop filter on: {lf}, cdef_bits above 0: {cdef}, more than one tile: {tiles}");
     #[cfg(feature = "unstable-video")]
     {
-        let (streams, frames, tx, filters) = videos(&out.0);
+        let (streams, frames, tx, filters, mfmv) = videos(&out.0);
         println!("v- streams: {streams}, frames: {frames}");
         let [d1, d2, flip, idtx32] = tx;
         println!(
@@ -248,12 +251,18 @@ fn main() {
         );
         let [regular, smooth, sharp] = filters;
         println!("v- blocks: EIGHTTAP {regular}, SMOOTH {smooth}, SHARP {sharp}");
+        let [mfmv_frames, mfmv_blocks] = mfmv;
+        println!("_mfmv frames: {mfmv_frames}, blocks changed: {mfmv_blocks}");
         if tx.contains(&0) {
             eprintln!("encx: a Slow inter transform count is 0: {tx:?}");
             std::process::exit(1);
         }
         if smooth == 0 || sharp == 0 {
             eprintln!("encx: a switchable filter count is 0: {filters:?}");
+            std::process::exit(1);
+        }
+        if mfmv.contains(&0) {
+            eprintln!("encx: a use_ref_frame_mvs count is 0: {mfmv:?}");
             std::process::exit(1);
         }
     }
@@ -293,9 +302,10 @@ fn main() {
 /// temporal units one after another, and `v-<name>.recon.yuv`, the reconstruction of every
 /// frame in order. Returns the number of streams and of frames written,
 /// `DebugHooks::inter_tx_counts` summed over every `Slow` stream and
-/// `DebugHooks::filter_counts` over every stream.
+/// `DebugHooks::filter_counts` over every stream and `DebugHooks::mfmv_counts` over the
+/// `_mfmv` ones.
 #[cfg(feature = "unstable-video")]
-fn videos(dir: &std::path::Path) -> (usize, usize, [u64; 4], [u64; 3]) {
+fn videos(dir: &std::path::Path) -> (usize, usize, [u64; 4], [u64; 3], [u64; 2]) {
     /// A moving content: `f(t, plane, x, y)` is sample `(x, y)` of frame `t` at 8 bit, with
     /// `(x, y)` in luma samples on every plane. As in `tests/encode.rs`.
     type Moving = fn(usize, usize, usize, usize) -> u16;
@@ -485,12 +495,25 @@ fn videos(dir: &std::path::Path) -> (usize, usize, [u64; 4], [u64; 3]) {
     let fmt = (256, 192, 8, Layout::Yuv420);
     let content = Some(quads);
     streams.push((name, fmt, 0, Some((1, 1)), 6, Speed::Default, content));
+    // docs/inter-encoder.md step 10 (b), `Prune::MFMV` set explicitly (suffix `_mfmv`; the stream
+    // has `enable_ref_frame_mvs` and every inter frame `use_ref_frame_mvs`), 18 frames so that
+    // frame 17, where LAST first projects, is coded: the fractional shift at 128x96 4:2:0
+    // 10-bit, and under noise at 256x192 8-bit in two tile columns (a searched multi-tile
+    // stream, whose tiles read the shared motion field).
+    let name = "frac_128x96_420_10b_mfmv".to_string();
+    let fmt = (128, 96, 10, Layout::Yuv420);
+    streams.push((name, fmt, 0, None, 18, Speed::Default, Some(moving[1].1)));
+    let name = "fracnoise_256x192_420_8b_tiles10_mfmv".to_string();
+    let fmt = (256, 192, 8, Layout::Yuv420);
+    streams.push((name, fmt, 0, tiled, 18, Speed::Default, Some(frac_noise)));
     let (count, mut frames) = (streams.len(), 0);
     let cancel = AtomicBool::new(false);
     // `DebugHooks::inter_tx_counts` over every `Slow` stream.
     let tx_counts: [AtomicU64; 4] = Default::default();
     // `DebugHooks::filter_counts` over every stream (every one switches filters).
     let filter_counts: [AtomicU64; 3] = Default::default();
+    // `DebugHooks::mfmv_counts` over the `_mfmv` streams, the only ones with the bit.
+    let mfmv_counts: [AtomicU64; 2] = Default::default();
     for (name, (w, h, bit_depth, layout), key_interval, tiles, n, speed, content) in streams {
         let format = VideoFormat {
             width: w,
@@ -512,6 +535,7 @@ fn videos(dir: &std::path::Path) -> (usize, usize, [u64; 4], [u64; 3]) {
         };
         let filters = name.ends_with("_filters");
         let cdfs = name.ends_with("_cdfs");
+        let mfmv = name.ends_with("_mfmv");
         // The still stream takes the filters off (`Prune::DEFAULT.rules & !Prune::FILTERS`, 921:
         // the CDF inheritance stays on, which decides as without it), under which it is coded as
         // skip mode: with switchable filters its first inter frame can differ from the key
@@ -525,6 +549,9 @@ fn videos(dir: &std::path::Path) -> (usize, usize, [u64; 4], [u64; 3]) {
         if cdfs {
             rules |= Prune::CDFS;
         }
+        if mfmv {
+            rules |= Prune::MFMV;
+        }
         let hooks = DebugHooks {
             inter_skip: content.is_none(),
             tile_layout_log2: tiles,
@@ -533,14 +560,15 @@ fn videos(dir: &std::path::Path) -> (usize, usize, [u64; 4], [u64; 3]) {
             } else {
                 None
             },
-            prune: (filters || cdfs || still).then_some(Prune {
+            prune: (filters || cdfs || still || mfmv).then_some(Prune {
                 rules,
                 ..Prune::DEFAULT
             }),
             filter_counts: Some(&filter_counts),
+            mfmv_counts: Some(&mfmv_counts),
             ..DebugHooks::default()
         };
-        let mut e = VideoEncoder::new(&format, &opts, &Limits::default())
+        let mut e = video_encoder_debug(&format, &opts, &Limits::default(), &hooks)
             .unwrap_or_else(|e| panic!("v-{name}: {e:?}"));
         let (mut obus, mut yuv) = (Vec::new(), Vec::new());
         // Plane samples to luma samples, for the moving contents.
@@ -574,7 +602,9 @@ fn videos(dir: &std::path::Path) -> (usize, usize, [u64; 4], [u64; 3]) {
         std::fs::write(dir.join(format!("v-{name}.recon.yuv")), yuv).expect("write .recon.yuv");
     }
     let tx = tx_counts.map(AtomicU64::into_inner);
-    (count, frames, tx, filter_counts.map(AtomicU64::into_inner))
+    let filters = filter_counts.map(AtomicU64::into_inner);
+    let mfmv = mfmv_counts.map(AtomicU64::into_inner);
+    (count, frames, tx, filters, mfmv)
 }
 
 /// Writes every image once, at the speed of `out`.

@@ -50,14 +50,18 @@
 //! `vframe <spec> <t> <key|inter> <seconds> <bytes>` per frame and variant, then per variant
 //! in argument order `variant <spec> <frames> <seconds> <key frames> <seconds per key frame>
 //! <inter frames> <seconds per inter frame> <bytes> <minutes per minute> <hash> <last> <last2>
-//! <last3> <golden> <single> <compound> <skip_mode> <blocks> <eighttap> <smooth> <sharp>` (the
+//! <last3> <golden> <single> <compound> <skip_mode> <blocks> <eighttap> <smooth> <sharp>
+//! <mfmv_frames> <mfmv_blocks>` (the
 //! hash as above, so that variants and SIMD tiers compare across jobs; then the sub-pixel
 //! motion searches per reference, LAST, LAST2, LAST3 and GOLDEN, of `DebugHooks::subpel_counts`;
 //! then the candidates of the inter search, single reference, compound and skip mode, and the
 //! blocks searched, of `DebugHooks::cand_counts`, step 7; then the blocks coded with each
 //! interpolation filter, `DebugHooks::filter_counts`, step 10, all 0 without `Prune::FILTERS`;
-//! `tests/parity/bench.sh` does not show the last three); no one-tile encode. A bad spec, or a
-//! build without `fuzzing`, is an error (exit status 1).
+//! then the frames coded with `use_ref_frame_mvs` and the blocks whose stack the projection
+//! changed, `DebugHooks::mfmv_counts`, step 10 (b), both 0 without `Prune::MFMV`;
+//! `tests/parity/bench.sh` does not show the last five); no one-tile encode. A bad spec, or a
+//! build without `fuzzing`, is an error (exit status 1). The `Prune::MFMV` bit (4096) of a spec
+//! is that of the variant's stream, which is built from the spec's hooks.
 
 use av1::{ColorInfo, EncodeOptions, Image, Layout, Limits, Speed, encode};
 use std::path::Path;
@@ -287,7 +291,7 @@ mod video {
     use std::time::Instant;
 
     #[cfg(feature = "fuzzing")]
-    use av1::fuzzing::{DebugHooks, encode_video_debug, prune_spec};
+    use av1::fuzzing::{DebugHooks, encode_video_debug, prune_spec, video_encoder_debug};
     #[cfg(feature = "fuzzing")]
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -535,20 +539,25 @@ mod video {
         let cands: Vec<[AtomicU64; 4]> = specs.iter().map(|_| Default::default()).collect();
         // The blocks of each variant per interpolation filter (`DebugHooks::filter_counts`).
         let filters: Vec<[AtomicU64; 3]> = specs.iter().map(|_| Default::default()).collect();
+        // The frames with `use_ref_frame_mvs` and the blocks it changed of each variant
+        // (`DebugHooks::mfmv_counts`).
+        let mfmvs: Vec<[AtomicU64; 2]> = specs.iter().map(|_| Default::default()).collect();
         let mut hooks = Vec::with_capacity(specs.len());
-        for (((s, c), k), f) in specs.iter().zip(&counts).zip(&cands).zip(&filters) {
+        let all = specs.iter().zip(&counts).zip(&cands);
+        for ((((s, c), k), f), m) in all.zip(&filters).zip(&mfmvs) {
             let h = prune_spec(s).ok_or_else(|| format!("prune spec '{s}'"))?;
             hooks.push(DebugHooks {
                 subpel_counts: Some(c),
                 cand_counts: Some(k),
                 filter_counts: Some(f),
+                mfmv_counts: Some(m),
                 ..h
             });
         }
         let mut clip = Clip::open(path)?;
         let mut encs = Vec::with_capacity(specs.len());
-        for _ in specs {
-            let e = VideoEncoder::new(&clip.fmt, &options(), &limits)
+        for h in &hooks {
+            let e = video_encoder_debug(&clip.fmt, &options(), &limits, h)
                 .map_err(|err| format!("VideoEncoder::new: {err:?}"))?;
             encs.push(e);
         }
@@ -592,7 +601,7 @@ mod video {
         }
         let mean = |(s, n): (f64, usize)| if n > 0 { s / n as f64 } else { 0.0 };
         let tallies = specs.iter().zip(&tally).zip(&counts);
-        for ((((spec, sum), c), k), f) in tallies.zip(&cands).zip(&filters) {
+        for (((((spec, sum), c), k), f), m) in tallies.zip(&cands).zip(&filters).zip(&mfmvs) {
             let total = sum.key.0 + sum.inter.0;
             let per_min = total / (t as f64 / f64::from(FPS));
             print!(
@@ -609,7 +618,9 @@ mod video {
             let [one, comp, skip, n] = k.each_ref().map(|a| a.load(Ordering::Relaxed));
             print!(" {one} {comp} {skip} {n}");
             let [regular, smooth, sharp] = f.each_ref().map(|a| a.load(Ordering::Relaxed));
-            println!(" {regular} {smooth} {sharp}");
+            print!(" {regular} {smooth} {sharp}");
+            let [frames, blocks] = m.each_ref().map(|a| a.load(Ordering::Relaxed));
+            println!(" {frames} {blocks}");
         }
         Ok(())
     }

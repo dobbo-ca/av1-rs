@@ -62,7 +62,7 @@ struct QueuedFrame {
 /// its decode reads this and never the slots. It keeps the references alive until the frame is
 /// done.
 #[derive(Debug)]
-struct RefSnapshot {
+pub(crate) struct RefSnapshot {
     info: [RefInfo; REFS_PER_FRAME],
     frames: [Arc<RefFrame>; REFS_PER_FRAME],
 }
@@ -73,7 +73,7 @@ impl RefSnapshot {
     ///
     /// # Errors
     /// `Invalid` for a reference to a slot without a frame.
-    fn take(
+    pub(crate) fn take(
         h: &FrameHeader,
         refs: &RefState,
         store: &[Option<Arc<RefFrame>>; NUM_REF_FRAMES],
@@ -1818,7 +1818,7 @@ fn share_refs(fs: &mut FrameState, refs: Option<&RefSnapshot>) {
 /// # Errors
 /// `Cancelled`, `AllocLimit`, `OutOfMemory`, and `Invalid` from
 /// [`crate::mfmv::motion_field_estimation`].
-fn motion_field(
+pub(crate) fn motion_field(
     fs: &mut FrameState,
     h: &FrameHeader,
     seq: &SequenceHeader,

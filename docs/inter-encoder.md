@@ -240,8 +240,9 @@ LAST3 and GOLDEN; the three aliases of GOLDEN are never chosen.
 
 `sequence_header` (`src/enc/headers.rs:254`) for a video stream writes: `still_picture` 0
 (`SeqParams::still_picture` false, so the full header, not the reduced one), `enable_order_hint` 1
-with `order_hint_bits_minus_1` 6, `enable_jnt_comp` 0, `enable_ref_frame_mvs` 0 (1 from step 10
-if it pays), and as today 0 for `enable_interintra_compound`, `enable_masked_compound`,
+with `order_hint_bits_minus_1` 6, `enable_jnt_comp` 0, `enable_ref_frame_mvs` as the stream's
+`Prune::MFMV` bit says (step 10 (b); decided once, when the encoder is built, and 0 in the
+default rules), and as today 0 for `enable_interintra_compound`, `enable_masked_compound`,
 `enable_warped_motion`, `enable_dual_filter`, `enable_restoration`, `use_128x128_superblock`,
 `enable_filter_intra`, screen content tools, superres and film grain. No timing or decoder model
 info, one operating point. A still picture keeps its bytes (the hash test in `tests/encode.rs`).
@@ -264,7 +265,7 @@ info, one operating point. A still picture keeps its bytes (the hash test in `te
 | `allow_high_precision_mv` | 0 (step 10 measures 1) |
 | `is_filter_switchable`, `interpolation_filter` | 1, `SWITCHABLE` (0, `EIGHTTAP` before step 10) |
 | `is_motion_mode_switchable` | 0 (no OBMC) |
-| `use_ref_frame_mvs` | 0 (step 10) |
+| `use_ref_frame_mvs` | not coded without `enable_ref_frame_mvs`; 1 in every inter frame of a stream with `Prune::MFMV` (step 10 (b)) |
 | `reference_select` | 0 until step 7; then 1 when the slot of LAST holds another frame than that of LAST2 or GOLDEN (0 in the first frame after a key frame, whose slots all hold it) |
 | `skip_mode_present` | 0 until step 7; then 1 wherever it is coded (`skipModeAllowed`, which needs `reference_select`: from the second inter frame after a key frame, with `SkipModeFrame` LAST and LAST2) |
 | `allow_warped_motion` | not coded (sequence flag 0) |
@@ -1770,7 +1771,8 @@ LAST_FRAME; `disable_frame_end_update_cdf` 0 with the exit CDFs of the `context_
 tile saved as the decoder saves them; one frame CDF setup that the decoder's `init_frame_cdfs`
 (`src/decoder.rs:103-118`) and the encoder (`src/enc/api.rs:519-520`) both call);
 `use_ref_frame_mvs` with `motion_field_estimation` (`src/mfmv.rs:86`) and `motion_field_storage`
-(`:46`) and the saved MV fields charged per slot; switchable `EIGHTTAP`, `EIGHTTAP_SMOOTH`,
+(`:46`) and the saved MV fields charged per distinct frame, in the next frame's preload;
+switchable `EIGHTTAP`, `EIGHTTAP_SMOOTH`,
 `EIGHTTAP_SHARP` tried at the final sub-pixel vector (`interp_filter_ctx`, `src/ctx.rs:1179`);
 `allow_high_precision_mv` below a qindex.
 Files: `src/enc/{video,headers,inter,motion,tile}.rs`; `src/decoder.rs` and `src/cdf.rs` for the
@@ -1893,7 +1895,8 @@ their counts and bytes need; `video_same_bytes_every_cpu` uses `Prune::OFF` and 
   coded, the refusals), `video_switchable_filters` (921, the default without the bit, codes no
   symbol; 2969, the default, codes `EIGHTTAP_SMOOTH`; `Slow`; two tile columns the same at 1 and 2
   threads), `prune_spec_parses` (2048 and 2457, now the default without `CDFS`; 409 is the default
-  without the bit and `CDFS`; 2969 is `Prune::ALL`; refuses 4096), `video_prune_exact_rules` (`REUSE` stays
+  without the bit and `CDFS`; 2969 is `Prune::DEFAULT`, and `Prune::ALL` since (b) is 7065; refuses
+  8192), `video_prune_exact_rules` (`REUSE` stays
   exact with the bit, which is in `Prune::ALL`). `video_newrefs_rule` and `video_comprefs_rule` take
   the bit off (`refs_off`), as their counts were measured without it.
   `DebugHooks::filter_counts` counts the written blocks per filter; `examples/encx.rs` adds
@@ -1919,6 +1922,53 @@ their counts and bytes need; `video_same_bytes_every_cpu` uses `Prune::OFF` and 
   `EIGHTTAP_SMOOTH` block (25 bytes against 20 at 409), and frames 2 to 4 code 20 bytes each
   either way but no longer as skip mode or compound: frame 1 is a different reference. The
   test keeps 409, the rules its count was measured with.
+
+(b) `use_ref_frame_mvs`, as built (measured; the plain tool, off in the default):
+- Bit: `Prune::MFMV` = 4096, in `Prune::ALL` (7065) and not in `Prune::DEFAULT` (2969). Unlike
+  `FILTERS` and `CDFS` it is decided once per stream, not per frame, because the sequence header
+  carries `enable_ref_frame_mvs`: `VideoEncoder::new_with` (crate-internal; the examples and
+  tests call it through `video_encoder_debug` of `av1::fuzzing`) reads the bit of
+  `DebugHooks::prune` (`Prune::DEFAULT`'s without one), and `new` is `new_with` with default
+  hooks. Every frame
+  follows the stream through `FrameCtx::ref_frame_mvs`; `encode_with` returns `InvalidInput`
+  when the hooks' bit is not the stream's, so a spec with 4096 on an encoder built without it
+  fails at once instead of measuring nothing. With the bit off every header bit, every
+  `FrameParams`, the preload and the ledger numbers are those of main before (b) (the default
+  2969: (a1) and (c)).
+- Frames: every inter frame of the stream codes `use_ref_frame_mvs` 1 (after
+  `is_motion_mode_switchable`); a key frame codes none. An inter frame first books its own MV
+  field (`Booked::mv_field`, `n8 * 5` bytes with `n8` the 8x8 units), and projects those of its
+  references with the decoder's `motion_field` (`RefSnapshot::take` and `motion_field`, now
+  `pub(crate)`, called only when `use_ref_frame_mvs` is 1, so nothing runs with the bit off).
+  The field is shared with every tile state (pass 1 and pass 2), so `TileEncoder::mv_stack`
+  gives `find_mv_stack` the same `MotionFieldMvs` as the decoder; after the tiles
+  `motion_field_storage` fills the saved field (spec 7.19). An all-invalid field is legal: the
+  frames 1 and 2 after a key frame project nothing and only set `zero_mv_context`.
+- Memory: the saved MV fields go in the next frame's preload with the saved CDFs, per distinct
+  frame (`saved_bytes`, `Arc::ptr_eq` as `saved_cdf_bytes` was), so `stream_charge` and the
+  `ledger_peak` pin do not change with the bit on or off. The transient `MotionFieldMvs` is
+  `7 * n8 * 4` bytes on the frame's ledger.
+- Counters: `DebugHooks::mfmv_counts`, `[0]` the frames committed with `use_ref_frame_mvs` 1,
+  `[1]` the written inter blocks whose stack differs from the one without the motion field
+  (counted in pass 1; a rate cap's retries count again).
+- Tests: `inter_headers_parse` (the sequence flag and `use_ref_frame_mvs` 0 and 1, parsed
+  back; the flag without order hints is refused), `inter_header_rejects` (the bit in a key
+  frame or without the flag), `mfmv_saved_with_bit` in `src/enc/video.rs` (fields saved and
+  preloaded with the bit, none without, the key unit starts with `sequence_header()`, the
+  mismatch is `InvalidInput`), `video_mfmv_round_trip` (18 frames of `frac` 8-bit and `pan`
+  10-bit at 128x96 decode exactly, 17 frames code the tool and some blocks change their stack;
+  256x192 in two tile columns gives the same units at 1 and 2 threads), `prune_spec_parses`
+  (4096 and 7065-8-4 parse; 8192 is refused), `video_prune_off_at_slow` (`ALL` without
+  `MFMV`), `video_prune_exact_rules` (now with `MFMV` on under `ALL`); two `_mfmv` streams in
+  `encx` (`frac` 128x96 10-bit and `fracnoise` 256x192 8-bit in two tile columns, 18 frames
+  each; fails when either counter total is 0), so `MIN_V` is 74.
+- A/B: quality `video_prune=2969@84,2969@85,2969@86,7065@85`; enc-bench `masks=2969,7065`; count A/B
+  with `base` the commit before (b), because `RefSnapshot` and `motion_field` are decoder code.
+- Results: TBD (bytes at the same mean score over all clips and per set at 8 and 10 bit; the
+  1080p bench clip; time on the EPYC 7763 `Default` cells at 1 and 4 threads; counters).
+- Decision: TBD.
+- If kept, the guard turns the other way: tests and examples that build with `new` and pass a
+  spec without 4096 (2457, 409, the `refs_off` masks) need `new_with`.
 
 **Step 11. Tuning and release.**
 Scope: the qindex offsets of 4.7 and the early-exit thresholds by the quality job; the tile

@@ -25,7 +25,9 @@
 //! samples of every frame. With `ENCQ_PRUNE=<spec>` in the environment `vclip` codes with those
 //! pruning rules of the inter mode decision (`av1::fuzzing::prune_spec`, `DebugHooks::prune`;
 //! docs/inter-encoder.md step 5b); unset or `default` is the speed's default, and any other spec
-//! needs the feature `fuzzing` (else `vclip` panics). `vy4m` writes the same frames as 4:2:0 Y4M
+//! needs the feature `fuzzing` (else `vclip` panics). The spec is parsed before the stream is
+//! built, since its `Prune::MFMV` bit (4096) sets `enable_ref_frame_mvs` for the whole stream.
+//! `vy4m` writes the same frames as 4:2:0 Y4M
 //! and prints the hash.
 //! `torgbn` is `torgb` (4:2:0) on each of the `<frames>` frames of a decode, to
 //! `<prefix>.<t>.ppm`.
@@ -557,6 +559,23 @@ impl Clip {
     }
 }
 
+/// The encoder of `vclip` built with the pruning rules of `ENCQ_PRUNE`, a spec of
+/// `av1::fuzzing::prune_spec` (`default` when unset): its `Prune::MFMV` bit is the stream's.
+#[cfg(all(feature = "unstable-video", feature = "fuzzing"))]
+fn new_encoder(format: &VideoFormat, opts: &VideoOptions, limits: &Limits) -> VideoEncoder {
+    use av1::fuzzing::{prune_spec, video_encoder_debug};
+    let spec = std::env::var("ENCQ_PRUNE").unwrap_or_else(|_| "default".to_string());
+    let hooks = prune_spec(&spec).expect("ENCQ_PRUNE: a prune spec");
+    video_encoder_debug(format, opts, limits, &hooks).expect("new")
+}
+
+/// The encoder of `vclip`; an `ENCQ_PRUNE` other than `default` needs the feature `fuzzing`
+/// (`encode_frame` panics for it).
+#[cfg(all(feature = "unstable-video", not(feature = "fuzzing")))]
+fn new_encoder(format: &VideoFormat, opts: &VideoOptions, limits: &Limits) -> VideoEncoder {
+    VideoEncoder::new(format, opts, limits).expect("new")
+}
+
 /// `e.encode` of one frame of `vclip` with the pruning rules of `ENCQ_PRUNE`, a spec of
 /// `av1::fuzzing::prune_spec` (`default` when unset).
 #[cfg(all(feature = "unstable-video", feature = "fuzzing"))]
@@ -615,7 +634,7 @@ fn vclip(clip: &Clip, quality: u8, key_interval: u32, prefix: &str) {
         max_threads: 1,
         ..Limits::default()
     };
-    let mut e = VideoEncoder::new(&format, &opts, &limits).expect("new");
+    let mut e = new_encoder(&format, &opts, &limits);
     let cancel = AtomicBool::new(false);
     let (mut obus, mut hash) = (Vec::new(), FNV_START);
     println!("quality {quality}");
