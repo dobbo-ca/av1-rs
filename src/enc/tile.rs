@@ -239,6 +239,9 @@ pub(crate) struct TileEncoder<'a> {
     /// `DebugHooks::filter_counts`: the inter blocks that code `interp_filter`, per filter,
     /// added to when written.
     pub filter_counts: Option<&'a [AtomicU64; 3]>,
+    /// `DebugHooks::mfmv_counts`: `[1]` is added to for each inter block written whose stack
+    /// differs from the one without the motion field.
+    pub mfmv_counts: Option<&'a [AtomicU64; 2]>,
     /// [`TileEncoder::encode_tile`] returns the exit CDFs, still booked, for the frame end
     /// update (`Prune::CDFS`, docs/inter-encoder.md step 10).
     pub keep_cdf: bool,
@@ -373,6 +376,7 @@ impl<'a> TileEncoder<'a> {
             cand_counts: None,
             inter_tx_counts: None,
             filter_counts: None,
+            mfmv_counts: None,
             keep_cdf: false,
             out_charged: itx_bytes,
             _charged: charged,
@@ -966,6 +970,15 @@ impl<'a> TileEncoder<'a> {
         let skip_ctx = ctx::skip_ctx(self.fs, r, c, avail_u, avail_l);
         let is_inter_ctx = ctx::is_inter_ctx(&n);
         let st = self.mv_stack(d.ref_frame);
+        if write
+            && self.fh.use_ref_frame_mvs
+            && let Some(a) = self.mfmv_counts.and_then(|c| c.get(1))
+        {
+            let bare = self.stack_in(d.ref_frame, &[]);
+            if st.mv[..st.num] != bare.mv[..bare.num] {
+                a.fetch_add(1, Ordering::Relaxed);
+            }
+        }
         let bad = Error::Invalid("skip mode decision the frame cannot code");
         // read_skip_mode( ).
         let mut rate = match self.skip_mode_ctx() {
@@ -1162,6 +1175,12 @@ impl<'a> TileEncoder<'a> {
     /// The stack of `find_mv_stack( isCompound )` (spec 7.10.2) of the current block with
     /// `RefFrame` `ref_frame` (`[ 1 ]` `NONE` for one reference), from the frame state as it is.
     pub(crate) fn mv_stack(&self, ref_frame: [i8; 2]) -> MvStack {
+        let field = self.fs.motion_field.as_ref();
+        self.stack_in(ref_frame, field.map_or(&[][..], |m| m.v.as_slice()))
+    }
+
+    /// [`TileEncoder::mv_stack`] with the motion field `motion_field` (empty: no entry).
+    fn stack_in(&self, ref_frame: [i8; 2], motion_field: &[[i16; 2]]) -> MvStack {
         let fs = &*self.fs;
         let block = Block {
             fs,
@@ -1172,8 +1191,7 @@ impl<'a> TileEncoder<'a> {
             mi_col: self.mi_col,
             mi_size: self.mi_size,
             ref_frame,
-            // Read only with `use_ref_frame_mvs`, which is 0.
-            motion_field: &[],
+            motion_field,
         };
         find_mv_stack::<true>(&block)
     }

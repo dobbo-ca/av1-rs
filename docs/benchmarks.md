@@ -570,10 +570,12 @@ The dispatch input `masks` (comma-separated prune specs: `default`, `<rules>`,
 `<rules>-<intra_margin>` or `<rules>-<intra_margin>-<new_refs>`, `av1::fuzzing::prune_spec`;
 rules 1 intra, 8 chroma, 16 reuse, 128 newrefs, 256 comprefs, 512 cdfs (a tool of step 10, not a
 prune: code with LAST's CDFs, decide on the default ones, in the default), 2048 filters (the
-switchable filters of docs/inter-encoder.md step 10, a tool bit, in the default); `default` is `Prune::DEFAULT`,
-`2969-8-3`, whose bounds a spec of rules alone takes (`2457` is the default without the cdfs,
-`409` the default without the cdfs and the filters), so `25` is newrefs, comprefs, cdfs and
-filters off and `153` comprefs, cdfs and filters off; a `scalar:` prefix also runs
+switchable filters of docs/inter-encoder.md step 10, a tool bit, in the default), 4096 mfmv (the
+temporal motion vector projection of step 10 (b), a tool bit, in the default); `default` is
+`Prune::DEFAULT`, `7065-8-3`, whose bounds a spec of rules alone takes (`2969` is the default
+without mfmv, `2457` without mfmv and the cdfs, `409` without those and the filters), so `25`
+is newrefs, comprefs, cdfs, filters and mfmv off and `153` comprefs, cdfs, filters and mfmv
+off; a `scalar:` prefix also runs
 the motion compensation and SATD of the inter frames on the scalar tier, step 5c, and must
 print the stream hash of the spec without it) turns the video jobs into the ablation of
 docs/inter-encoder.md step 5b (build-arg `ENC_MASKS`). `encbench video <clip> <threads>
@@ -591,7 +593,7 @@ coded with each interpolation filter (`DebugHooks::filter_counts`, step 10), whi
 does not show. No one-tile encode in this mode. The key frame is the same in every variant, so the
 spread of its time is the noise of the run. The standard list is
 `409,408,401,393,281,153,0,scalar:409` (all on, each rule off in turn, all off, all on with the
-scalar tier; all without the filters and the cdfs, which `2969` adds). Before step 6b the five specs `25,24,17,9,0` took at most about 80 minutes at 1 thread
+scalar tier; all without the filters, the cdfs and mfmv, which `7065` adds). Before step 6b the five specs `25,24,17,9,0` took at most about 80 minutes at 1 thread
 on the Xeon 6975P-C and 110 on the Neoverse-N2; the sixth adds about a fifth, still inside the
 355-minute limit; `scalar:153` adds one slower variant, not timed yet. The eight specs of step 7,
 with compound and skip mode in every variant, are not timed yet either.

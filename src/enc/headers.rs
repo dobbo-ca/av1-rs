@@ -23,6 +23,8 @@ pub(crate) struct SeqParams {
     /// `enable_order_hint` with `OrderHintBits` [`ORDER_HINT_BITS`] (a video stream); needs
     /// `still_picture` false.
     pub order_hints: bool,
+    /// `enable_ref_frame_mvs`; needs [`SeqParams::order_hints`].
+    pub ref_frame_mvs: bool,
 }
 
 /// `OrderHintBits` of a sequence with [`SeqParams::order_hints`].
@@ -72,6 +74,8 @@ pub(crate) struct FrameParams {
     /// `disable_frame_end_update_cdf` is 0 (full sequence header only): the frame saves the
     /// exit CDFs of tile `context_update_tile_id`.
     pub end_update_cdf: bool,
+    /// An inter frame's `use_ref_frame_mvs` (coded only with [`SeqParams::ref_frame_mvs`]).
+    pub use_ref_frame_mvs: bool,
 }
 
 /// The colour rules of `color_config()` (spec 5.5.2): the identity matrix needs 4:4:4,
@@ -227,6 +231,9 @@ pub(crate) fn check_seq(p: &SeqParams) -> Result<(), Error> {
     if p.order_hints && p.still_picture {
         return Err(Error::InvalidInput("order hints need still_picture false"));
     }
+    if p.ref_frame_mvs && !p.order_hints {
+        return Err(Error::InvalidInput("ref_frame_mvs needs order hints"));
+    }
     check_color(p.layout, &p.color)
 }
 
@@ -320,7 +327,7 @@ pub(crate) fn sequence_header(p: &SeqParams) -> Result<Vec<u8>, Error> {
         w.f(1, u64::from(p.order_hints)); // enable_order_hint
         if p.order_hints {
             w.f(1, 0); // enable_jnt_comp
-            w.f(1, 0); // enable_ref_frame_mvs
+            w.f(1, u64::from(p.ref_frame_mvs)); // enable_ref_frame_mvs
         }
         w.f(1, 0); // seq_choose_screen_content_tools
         w.f(1, 0); // seq_force_screen_content_tools
@@ -532,15 +539,16 @@ fn tile_info(w: &mut BitWriter, width: u32, height: u32, t: TileLayout) {
 /// `uncompressed_header()` (spec 5.9.2) of a shown KEY_FRAME, or of a shown INTER_FRAME
 /// (`f.inter`) with `primary_ref_frame` 0 or `PRIMARY_REF_NONE` (`f.load_last_cdfs`), no
 /// error resilience, the sequence's frame size, `EIGHTTAP` or with `f.switchable`
-/// `SWITCHABLE`, no high precision MVs, no switchable motion mode, the `reference_select` and
-/// `skip_mode_present` of `f` and identity global motion; `disable_frame_end_update_cdf` is 0
-/// with `f.end_update_cdf`, else 1 (not coded in a reduced header); without trailing bits.
+/// `SWITCHABLE`, no high precision MVs, no switchable motion mode, `use_ref_frame_mvs` as
+/// `f` says (coded with `s.ref_frame_mvs`), the `reference_select` and `skip_mode_present` of
+/// `f` and identity global motion; `disable_frame_end_update_cdf` is 0 with
+/// `f.end_update_cdf`, else 1 (not coded in a reduced header); without trailing bits.
 ///
 /// Fails with `InvalidInput` when `s` fails [`check_seq`], a field is out of its coded range,
 /// `f.tiles` fails [`tile_layout_valid`], an inter frame has a reduced sequence header, or
-/// `reference_select`, `switchable` or `load_last_cdfs` is set in a key frame,
-/// `skip_mode_present` without `reference_select` and order hints, or `end_update_cdf` with a
-/// reduced header.
+/// `reference_select`, `switchable`, `load_last_cdfs` or `use_ref_frame_mvs` is set in a key
+/// frame, `use_ref_frame_mvs` without `s.ref_frame_mvs`, `skip_mode_present` without
+/// `reference_select` and order hints, or `end_update_cdf` with a reduced header.
 pub(crate) fn frame_header(w: &mut BitWriter, s: &SeqParams, f: &FrameParams) -> Result<(), Error> {
     check_seq(s)?;
     let in_range = |d: i8| (-64..=63).contains(&d);
@@ -580,6 +588,11 @@ pub(crate) fn frame_header(w: &mut BitWriter, s: &SeqParams, f: &FrameParams) ->
     }
     if f.load_last_cdfs && f.inter.is_none() {
         return Err(Error::InvalidInput("primary_ref_frame in a key frame"));
+    }
+    if f.use_ref_frame_mvs && (f.inter.is_none() || !s.ref_frame_mvs) {
+        return Err(Error::InvalidInput(
+            "use_ref_frame_mvs in a key frame or without enable_ref_frame_mvs",
+        ));
     }
     if f.end_update_cdf && s.still_picture {
         return Err(Error::InvalidInput(
@@ -638,8 +651,10 @@ pub(crate) fn frame_header(w: &mut BitWriter, s: &SeqParams, f: &FrameParams) ->
         if !f.switchable {
             w.f(2, u64::from(EIGHTTAP)); // interpolation_filter
         }
-        // use_ref_frame_mvs is not coded: enable_ref_frame_mvs is 0.
         w.f(1, 0); // is_motion_mode_switchable
+        if s.ref_frame_mvs {
+            w.f(1, u64::from(f.use_ref_frame_mvs));
+        }
     } else {
         w.f(1, 0); // render_and_frame_size_different
     }
@@ -747,6 +762,7 @@ mod tests {
                                 still_picture,
                                 level: None,
                                 order_hints: false,
+                                ref_frame_mvs: false,
                             });
                         }
                     }
@@ -820,6 +836,7 @@ mod tests {
                         still_picture,
                         level: None,
                         order_hints: false,
+                        ref_frame_mvs: false,
                     };
                     let f = FrameParams {
                         base_q_idx: 100,
@@ -842,6 +859,7 @@ mod tests {
                         switchable: false,
                         load_last_cdfs: false,
                         end_update_cdf: false,
+                        use_ref_frame_mvs: false,
                     };
                     v.push((s, f));
                 }
@@ -984,26 +1002,35 @@ mod tests {
     }
 
     /// The headers of a video stream (`order_hints`), and inter frames without order hints:
-    /// the sequence header has `enable_order_hint` with 7 bits and no other inter tool; a key
-    /// frame, then inter frames parsed against the slots the key frame left, field for field
-    /// (`is_filter_switchable` 0 with `EIGHTTAP` and 1), every bit read, the slots unchanged by
-    /// the parse.
+    /// the sequence header has `enable_order_hint` with 7 bits and, with `ref_frame_mvs`,
+    /// `enable_ref_frame_mvs` (never without order hints), no other inter tool; a key frame,
+    /// then inter frames parsed against the slots the key frame left, field for field
+    /// (`is_filter_switchable` 0 with `EIGHTTAP` and 1, `use_ref_frame_mvs` 0 and 1), every bit
+    /// read, the slots unchanged by the parse.
     #[test]
     fn inter_headers_parse() {
         for (p, f) in frame_cases() {
             if p.still_picture {
                 continue;
             }
-            for (order_hints, bit_depth) in [(true, 8u8), (true, 10), (false, 8)] {
+            for (order_hints, ref_frame_mvs, bit_depth) in [
+                (true, false, 8u8),
+                (true, false, 10),
+                (true, true, 8),
+                (true, true, 10),
+                (false, false, 8),
+            ] {
                 let p = SeqParams {
                     order_hints,
+                    ref_frame_mvs,
                     bit_depth,
                     ..p
                 };
                 let seq = SequenceHeader::parse(&sequence_header(&p).unwrap(), 0).unwrap();
                 assert_eq!(seq.enable_order_hint, order_hints);
                 assert_eq!(seq.order_hint_bits, if order_hints { 7 } else { 0 });
-                assert!(!seq.enable_jnt_comp && !seq.enable_ref_frame_mvs);
+                assert!(!seq.enable_jnt_comp);
+                assert_eq!(seq.enable_ref_frame_mvs, ref_frame_mvs);
                 assert!(!seq.enable_warped_motion && !seq.enable_dual_filter);
                 assert!(!seq.enable_interintra_compound && !seq.enable_masked_compound);
                 let mut refs = RefState::default();
@@ -1033,6 +1060,7 @@ mod tests {
                         switchable: order_hint != 1,
                         load_last_cdfs,
                         end_update_cdf,
+                        use_ref_frame_mvs: ref_frame_mvs && order_hint != 16,
                         ..f
                     };
                     let mut parsed = refs.clone();
@@ -1056,7 +1084,8 @@ mod tests {
                     assert!(!h.allow_high_precision_mv && !h.force_integer_mv);
                     let filter = if g.switchable { SWITCHABLE } else { EIGHTTAP };
                     assert_eq!(h.interpolation_filter, filter);
-                    assert!(!h.is_motion_mode_switchable && !h.use_ref_frame_mvs);
+                    assert!(!h.is_motion_mode_switchable);
+                    assert_eq!(h.use_ref_frame_mvs, g.use_ref_frame_mvs);
                     assert_eq!(h.disable_frame_end_update_cdf, !end_update_cdf);
                     assert!(!h.reference_select && !h.skip_mode_present);
                     assert!(!h.allow_warped_motion && !h.reduced_tx_set);
@@ -1155,6 +1184,34 @@ mod tests {
         };
         bad(&p, end);
         assert!(frame_header(&mut BitWriter::new(), &video, &end).is_ok());
+        // use_ref_frame_mvs in a key frame or without enable_ref_frame_mvs, and the sequence
+        // flag without order hints.
+        let mvs = SeqParams {
+            ref_frame_mvs: true,
+            ..video
+        };
+        let use_mvs = FrameParams {
+            use_ref_frame_mvs: true,
+            ..inter
+        };
+        assert!(frame_header(&mut BitWriter::new(), &mvs, &use_mvs).is_ok());
+        bad(&video, use_mvs);
+        bad(
+            &mvs,
+            FrameParams {
+                use_ref_frame_mvs: true,
+                ..f
+            },
+        );
+        let no_hints = SeqParams {
+            order_hints: false,
+            ..mvs
+        };
+        bad(&no_hints, inter);
+        assert!(matches!(
+            sequence_header(&no_hints),
+            Err(Error::InvalidInput(_))
+        ));
         let still = SeqParams {
             order_hints: true,
             ..p

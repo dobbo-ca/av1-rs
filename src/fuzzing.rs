@@ -429,7 +429,9 @@ pub use crate::enc::{DebugHooks, Prune};
 /// `<rules>` is that mask with the bounds of `Prune::DEFAULT`; `<rules>-<intra_margin>` sets
 /// `intra_margin` too and `<rules>-<intra_margin>-<new_refs>` both bounds; all decimal. The
 /// prefix `scalar:` also sets `DebugHooks::scalar_inter`. Any other string, a rule not in
-/// `Prune::ALL` or a `new_refs` outside 1 to 4 gives `None`.
+/// `Prune::ALL` or a `new_refs` outside 1 to 4 gives `None`. A spec's `Prune::MFMV` bit (4096)
+/// is the stream's: a stream for a spec is built from the same hooks (`video_encoder_debug`);
+/// `VideoEncoder::new` has the bit, so a spec without 4096 is refused on it.
 pub fn prune_spec(s: &str) -> Option<DebugHooks<'static>> {
     let (scalar_inter, s) = match s.strip_prefix("scalar:") {
         Some(rest) => (true, rest),
@@ -526,11 +528,32 @@ pub fn encode_debug(
     Ok((encoded, recon, stats))
 }
 
+/// [`crate::VideoEncoder::new`] for a stream measured with test `hooks` (feature
+/// `unstable-video`): the `Prune::MFMV` bit of `hooks.prune` (`Prune::DEFAULT`'s without one)
+/// sets `enable_ref_frame_mvs` for the stream, and [`encode_video_debug`] refuses hooks with
+/// another bit.
+///
+/// # Errors
+/// As [`crate::VideoEncoder::new`].
+#[cfg(feature = "unstable-video")]
+pub fn video_encoder_debug(
+    format: &crate::VideoFormat,
+    opts: &crate::VideoOptions,
+    limits: &crate::Limits,
+    hooks: &DebugHooks,
+) -> Result<crate::VideoEncoder, crate::Error> {
+    crate::VideoEncoder::new_with(format, opts, limits, hooks)
+}
+
 /// [`crate::VideoEncoder::encode`] of the next frame with test `hooks` (feature
 /// `unstable-video`): with [`DebugHooks::inter_skip`] the blocks of the inter frames are all
 /// `skip` with `GLOBALMV` on `LAST_FRAME`. Also returns the
 /// encoder's reconstruction after the in-loop filters, one `Vec` per plane cropped to the image
 /// (rows packed), which a decode of the stream must give for this frame.
+///
+/// # Errors
+/// As [`crate::VideoEncoder::encode`]; `InvalidInput` when the `Prune::MFMV` bit of `hooks` is
+/// not the stream's (see [`video_encoder_debug`]).
 #[cfg(feature = "unstable-video")]
 pub fn encode_video_debug(
     e: &mut crate::VideoEncoder,

@@ -821,6 +821,7 @@ mod tests {
             still_picture: true,
             level: None,
             order_hints: false,
+            ref_frame_mvs: false,
         };
         let payload = sequence_header(&sp).unwrap();
         let seq = SequenceHeader::parse(&payload, 0).unwrap();

@@ -5,7 +5,7 @@
 
 use super::Layout;
 use super::api::{
-    DebugHooks, EncodeOptions, FrameCtx, FrameOut, Image, Speed, VideoTiming, choose_level,
+    DebugHooks, EncodeOptions, FrameCtx, FrameOut, Image, Prune, Speed, VideoTiming, choose_level,
     encode_frame_in,
 };
 use super::bitwriter::write_obu;
@@ -21,7 +21,7 @@ use crate::seq::SequenceHeader;
 use crate::{ColorInfo, Limits, Metadata};
 use std::collections::VecDeque;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Distinct frames the reference slots hold at most (docs/inter-encoder.md 4.1): the three
 /// latest and the golden frame.
@@ -182,6 +182,22 @@ impl VideoEncoder {
         opts: &VideoOptions,
         limits: &Limits,
     ) -> Result<VideoEncoder, Error> {
+        Self::new_with(format, opts, limits, &DebugHooks::default())
+    }
+
+    /// [`VideoEncoder::new`] with test `hooks`, of which only `prune` is read: its `MFMV` bit
+    /// (docs/inter-encoder.md step 10 (b); `Prune::DEFAULT`'s without a `prune`) decides
+    /// `enable_ref_frame_mvs` for the whole stream, which [`VideoEncoder::encode_with`] holds
+    /// every frame's hooks to.
+    ///
+    /// # Errors
+    /// As [`VideoEncoder::new`].
+    pub(crate) fn new_with(
+        format: &VideoFormat,
+        opts: &VideoOptions,
+        limits: &Limits,
+        hooks: &DebugHooks,
+    ) -> Result<VideoEncoder, Error> {
         let timing = &opts.timing;
         let level = choose_level(format.width, format.height, timing, None, limits)?;
         if timing.min_gap.is_none() {
@@ -207,6 +223,7 @@ impl VideoEncoder {
             still_picture: false,
             level: Some(level),
             order_hints: true,
+            ref_frame_mvs: mfmv(hooks),
         };
         let payload = sequence_header(&sp)?;
         let seq = SequenceHeader::parse(&payload, 0)?;
@@ -300,7 +317,8 @@ impl VideoEncoder {
     /// reconstruction).
     ///
     /// # Errors
-    /// As [`VideoEncoder::encode`].
+    /// As [`VideoEncoder::encode`]; `InvalidInput` when the `Prune::MFMV` bit of `hooks` is not
+    /// the stream's (see `VideoEncoder::new_with` / `video_encoder_debug`).
     pub(crate) fn encode_with(
         &mut self,
         frame: &VideoFrame<'_>,
@@ -308,6 +326,11 @@ impl VideoEncoder {
         cancel: &AtomicBool,
         hooks: &DebugHooks,
     ) -> Result<(Unit, Arc<RefFrame>), Error> {
+        // The stream's `enable_ref_frame_mvs` was decided at `new_with`; a spec that says
+        // otherwise would measure nothing.
+        if mfmv(hooks) != self.seq.enable_ref_frame_mvs {
+            return Err(Error::InvalidInput("Prune::MFMV not the stream's"));
+        }
         let (f, img) = (&self.format, &frame.image);
         if (img.width, img.height, img.bit_depth, img.layout, img.color)
             != (f.width, f.height, f.bit_depth, f.layout, f.color)
@@ -348,9 +371,10 @@ impl VideoEncoder {
             still_picture: false,
             video: Some(timing),
         };
-        // The stream's buffers, and the saved CDFs the slots hold (`Prune::CDFS`; none
-        // without it), which stay booked on the ledgers of their frames as the planes do.
-        let preload = saved_cdf_bytes(&self.store)
+        // The stream's buffers, and the saved CDFs and MV fields the slots hold (`Prune::CDFS`
+        // and `Prune::MFMV`; none without them), which stay booked on the ledgers of their
+        // frames as the planes do.
+        let preload = saved_bytes(&self.store)
             .checked_add(self.stream_bytes)
             .ok_or(Error::AllocLimit)?;
         let ctx = FrameCtx {
@@ -361,6 +385,7 @@ impl VideoEncoder {
             store: &self.store,
             preload,
             last_quarter: &self.last_quarter,
+            ref_frame_mvs: self.seq.enable_ref_frame_mvs,
         };
         // The rate cap (docs/inter-encoder.md 4.10): the units in (pts - window, pts], this one
         // included, hold at most `max_bytes`. A frame over it is coded again at `quality` minus
@@ -392,6 +417,11 @@ impl VideoEncoder {
         #[cfg(test)]
         let rd_cost = out.rd_cost;
         let FrameOut { mut fs, fh, fp, .. } = out;
+        if fh.use_ref_frame_mvs
+            && let Some(a) = hooks.mfmv_counts.and_then(|c| c.first())
+        {
+            a.fetch_add(1, Ordering::Relaxed);
+        }
         // The slots keep the reconstruction at the decoder's `LrFrame` size, with the padding
         // of `CurrFrame` left in the row stride.
         let mut planes = std::mem::take(&mut fs.curr_frame);
@@ -459,10 +489,10 @@ impl VideoEncoder {
             fs.cdef_idx.hash(&mut h);
             self.decisions = (rd_cost, fp.cdef_bits, h.finish());
         }
-        // What a later frame inherits: with `Prune::CDFS` the frame-end CDFs, else nothing.
+        // What a later frame inherits: the frame-end CDFs (`Prune::CDFS`), the MV field (`MFMV`).
         let saved = std::mem::take(&mut fs.saved);
-        // The frame's ledger lives on in the planes (and the saved CDFs); what it pooled goes
-        // now.
+        // The frame's ledger lives on in the planes (and the saved CDFs and MV field); what it
+        // pooled goes now.
         let ledger = Arc::clone(&fs.ledger);
         drop(fs);
         ledger.evict();
@@ -554,17 +584,28 @@ fn stream_charge(format: &VideoFormat, opts: &VideoOptions) -> Option<usize> {
     refs.checked_add(quarter)?.checked_add(rings)
 }
 
-/// Bytes of the CDFs the slots `store` saved (`Prune::CDFS`, docs/inter-encoder.md step 10):
-/// one `CdfContext` per distinct frame, since the slots that took the same frame share it, as
-/// the decoder books them; 0 without the rule.
-fn saved_cdf_bytes(store: &[Option<Arc<RefFrame>>]) -> usize {
+/// The stream's `enable_ref_frame_mvs`: the `MFMV` bit of the `prune` of `hooks`
+/// (`Prune::DEFAULT` without one).
+fn mfmv(hooks: &DebugHooks) -> bool {
+    hooks.prune.unwrap_or(Prune::DEFAULT).rules & Prune::MFMV != 0
+}
+
+/// Bytes of the CDFs and MV fields the slots `store` saved (`Prune::CDFS` and `Prune::MFMV`,
+/// docs/inter-encoder.md step 10): per distinct frame, since the slots that took the same
+/// frame share it, as the decoder books them, one `CdfContext` and 5 bytes per 8x8 unit of
+/// its MV field (`Booked::mv_field`); 0 without the rules.
+fn saved_bytes(store: &[Option<Arc<RefFrame>>]) -> usize {
     let mut n = 0usize;
     for (i, f) in store.iter().enumerate() {
-        let Some(f) = f.as_ref().filter(|f| f.saved.cdfs.is_some()) else {
+        let Some(f) = f else { continue };
+        if store.iter().take(i).flatten().any(|g| Arc::ptr_eq(f, g)) {
             continue;
-        };
-        if !store.iter().take(i).flatten().any(|g| Arc::ptr_eq(f, g)) {
+        }
+        if f.saved.cdfs.is_some() {
             n = n.saturating_add(size_of::<CdfContext>());
+        }
+        if let Some(m) = &f.saved.mv_field {
+            n = n.saturating_add(m.v.mvs.len().saturating_mul(5));
         }
     }
     n
@@ -584,7 +625,6 @@ fn cap_entries(opts: &VideoOptions) -> Option<usize> {
 mod tests {
     use super::*;
     use crate::consts::{GOLDEN_FRAME, LAST_FRAME};
-    use crate::enc::api::Prune;
     use crate::ledger::SMALL;
 
     fn format(width: u32, height: u32, bit_depth: u8, layout: Layout) -> VideoFormat {
@@ -1001,20 +1041,23 @@ mod tests {
     /// CDFs and each inter frame codes with LAST's. K P P P P P through the decoder gives each
     /// reconstruction, and after it the slots hold 4 saved sets (the three latest frames and the
     /// key frame), which the next frame's ledger preloads. Without the rule (2457) nothing is
-    /// saved; the default rules (2969) have it.
+    /// saved; the default rules without `MFMV` (2969; the default, 7065, also saves MV fields)
+    /// have it. The stream is built from the same hooks, so `MFMV` is off in both.
     #[test]
     fn cdfs_saved_with_rule() {
         let f = format(64, 64, 8, Layout::Yuv420);
-        let no_cdfs = Prune {
-            rules: Prune::DEFAULT.rules & !Prune::CDFS,
-            ..Prune::DEFAULT
-        };
-        for (prune, on) in [(Some(no_cdfs), false), (None, true)] {
+        let no_mfmv = Prune::DEFAULT.rules & !Prune::MFMV;
+        let cases = [(no_mfmv & !Prune::CDFS, false), (no_mfmv, true)];
+        for (rules, on) in cases {
             let hooks = DebugHooks {
-                prune,
+                prune: Some(Prune {
+                    rules,
+                    ..Prune::DEFAULT
+                }),
                 ..DebugHooks::default()
             };
-            let mut e = VideoEncoder::new(&f, &options(0), &Limits::default()).unwrap();
+            let limits = Limits::default();
+            let mut e = VideoEncoder::new_with(&f, &options(0), &limits, &hooks).unwrap();
             let (mut units, mut recons) = (Vec::new(), Vec::new());
             for t in 0..6 {
                 let pl = planes(&f, t);
@@ -1033,7 +1076,7 @@ mod tests {
                 recons.push(recon(&e));
             }
             let sets = if on { 4 } else { 0 };
-            assert_eq!(saved_cdf_bytes(&e.store), sets * size_of::<CdfContext>());
+            assert_eq!(saved_bytes(&e.store), sets * size_of::<CdfContext>());
             let frames = decode_all(&units);
             assert_eq!(frames.len(), 6);
             for (fr, r) in frames.iter().zip(&recons) {
@@ -1041,6 +1084,76 @@ mod tests {
                 assert_eq!(&got, r);
             }
         }
+    }
+
+    /// docs/inter-encoder.md step 10 (b): with `Prune::MFMV` the stream has
+    /// `enable_ref_frame_mvs` and every inter frame saves its MV field and codes
+    /// `use_ref_frame_mvs` 1. K P P P P P through the decoder gives each reconstruction, the key
+    /// frame's unit starts with `sequence_header()`, and after it the slots hold 4 distinct
+    /// frames, 3 of them with a field (the key frame has none), which the next frame's ledger
+    /// preloads with their CDFs. Without the bit (2969) nothing is saved, and a spec whose bit
+    /// is not the stream's is `InvalidInput` (`VideoEncoder::new` has the bit, as the default).
+    #[test]
+    fn mfmv_saved_with_bit() {
+        let f = format(64, 64, 8, Layout::Yuv420);
+        let n8 = (64 / 8) * (64 / 8);
+        let limits = Limits::default();
+        let cancel = AtomicBool::new(false);
+        let rules = |on: bool| Prune {
+            rules: if on {
+                Prune::DEFAULT.rules
+            } else {
+                Prune::DEFAULT.rules & !Prune::MFMV
+            },
+            ..Prune::DEFAULT
+        };
+        let hooks = |on| DebugHooks {
+            prune: Some(rules(on)),
+            ..DebugHooks::default()
+        };
+        for on in [false, true] {
+            let mut e = VideoEncoder::new_with(&f, &options(0), &limits, &hooks(on)).unwrap();
+            assert_eq!(e.seq.enable_ref_frame_mvs, on);
+            let (mut units, mut recons) = (Vec::new(), Vec::new());
+            for t in 0..6 {
+                let pl = planes(&f, t);
+                let frame = VideoFrame {
+                    image: image(&f, &pl),
+                    pts: t as u64 * 20,
+                    force_key: false,
+                    metadata: &[],
+                };
+                let r = e.encode_with(&frame, &limits, &cancel, &hooks(on));
+                let (u, r) = r.unwrap();
+                assert_eq!(r.saved.mv_field.is_some(), on && t > 0, "frame {t}");
+                assert_eq!(u.sample().starts_with(e.sequence_header()), t == 0);
+                units.push(u);
+                recons.push(recon(&e));
+            }
+            let fields = if on { 3 * n8 * 5 } else { 0 };
+            assert_eq!(
+                saved_bytes(&e.store),
+                4 * size_of::<CdfContext>() + fields,
+                "{on}"
+            );
+            let frames = decode_all(&units);
+            assert_eq!(frames.len(), 6);
+            for (fr, r) in frames.iter().zip(&recons) {
+                let got: Vec<Vec<u16>> = fr.planes.iter().map(samples).collect();
+                assert_eq!(&got, r, "{on}");
+            }
+        }
+        let mut plain = VideoEncoder::new(&f, &options(0), &limits).unwrap();
+        assert!(plain.seq.enable_ref_frame_mvs);
+        let pl = planes(&f, 0);
+        let frame = VideoFrame {
+            image: image(&f, &pl),
+            pts: 0,
+            force_key: false,
+            metadata: &[],
+        };
+        let r = plain.encode_with(&frame, &limits, &cancel, &hooks(false));
+        assert!(matches!(r, Err(Error::InvalidInput(_))));
     }
 
     /// A coded frame: its unit, its reconstruction and `VideoEncoder::decisions`.
@@ -1064,7 +1177,7 @@ mod tests {
             tile_layout_log2: tiles,
             ..DebugHooks::default()
         };
-        let mut e = VideoEncoder::new(f, o, limits).unwrap();
+        let mut e = VideoEncoder::new_with(f, o, limits, &hooks).unwrap();
         let cancel = AtomicBool::new(false);
         let mut out = Vec::new();
         for t in 0..n {
@@ -1124,16 +1237,16 @@ mod tests {
         (0..3).map(plane).collect()
     }
 
-    /// docs/inter-encoder.md step 10 (a1): `Prune::CDFS` on the default rules (2969) codes each
-    /// inter frame with LAST's CDFs but decides on the defaults, as the default rules alone
-    /// (2457, the default without `CDFS`): [`same_decisions`] for K and 7 P of moving gradients
+    /// docs/inter-encoder.md step 10 (a1): `Prune::CDFS` on the default rules without `MFMV`
+    /// (2969) codes each inter frame with LAST's CDFs but decides on the defaults, as the rules
+    /// without it (2457): [`same_decisions`] for K and 7 P of moving gradients
     /// under grain at 128x96 4:2:0 8-bit and monochrome 10-bit, and for K and 3 P of `quads` at
     /// 256x192 in 2x2 tiles at qualities 10, 40 and 70, at 1 and 2 threads, where pass 2 runs
     /// (`cdef_bits` above 0) in some P frame.
     #[test]
     fn cdfs_decides_as_without() {
-        let off = Prune::DEFAULT.rules & !Prune::CDFS;
-        let a1 = Prune::DEFAULT.rules;
+        let off = Prune::DEFAULT.rules & !(Prune::CDFS | Prune::MFMV);
+        let a1 = Prune::DEFAULT.rules & !Prune::MFMV;
         let one = Limits::default();
         for (bit_depth, layout) in [(8, Layout::Yuv420), (10, Layout::Mono)] {
             let f = format(128, 96, bit_depth, layout);
@@ -1360,20 +1473,20 @@ mod tests {
 
     /// A still sequence is coded mostly as skip mode from frame 2 on, the first frame with
     /// `skip_mode_present` (two distinct forward references); without switchable filters,
-    /// as the count was measured without them.
+    /// as the count was measured without them and without `MFMV` (921).
     #[test]
     fn still_picks_skip_mode() {
         use crate::enc::api::Prune;
         let f = format(64, 64, 8, Layout::Yuv420);
-        let mut e = VideoEncoder::new(&f, &options(0), &Limits::default()).unwrap();
         let pl = planes(&f, 0);
         let hooks = DebugHooks {
             prune: Some(Prune {
-                rules: Prune::DEFAULT.rules & !Prune::FILTERS,
+                rules: Prune::DEFAULT.rules & !(Prune::FILTERS | Prune::MFMV),
                 ..Prune::DEFAULT
             }),
             ..DebugHooks::default()
         };
+        let mut e = VideoEncoder::new_with(&f, &options(0), &Limits::default(), &hooks).unwrap();
         let cancel = AtomicBool::new(false);
         for t in 0..5u64 {
             let frame = VideoFrame {

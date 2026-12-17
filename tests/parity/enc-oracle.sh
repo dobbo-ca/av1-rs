@@ -7,12 +7,13 @@
 # MIN image files or MIN_V video streams (`v-` files, every frame of the stream decoded and
 # compared) compared, or encx failing (it fails when no image has a nonzero loop filter level,
 # `cdef_bits` above 0 or more than one tile, when a `Slow` inter transform count is 0, or when
-# the `v-` streams never code `EIGHTTAP_SMOOTH` or never code `EIGHTTAP_SHARP`).
+# the `v-` streams never code `EIGHTTAP_SMOOTH` or never code `EIGHTTAP_SHARP`, or when the
+# `_mfmv` streams code no frame with `use_ref_frame_mvs` or no block the projection changed).
 set -u
 ENCX=$1
 REP=$2
 MIN=433
-MIN_V=72
+MIN_V=74
 W=/work-enc
 rm -rf "$W"; mkdir -p "$W" "$REP"
 : > "$W/diff"

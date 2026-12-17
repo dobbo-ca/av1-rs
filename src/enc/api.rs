@@ -18,9 +18,9 @@ use crate::consts::{
     METADATA_TYPE_ITUT_T35, MI_SIZE, NUM_REF_FRAMES, OBU_FRAME, OBU_METADATA, OBU_SEQUENCE_HEADER,
     PRIMARY_REF_NONE, REFS_PER_FRAME, SWITCHABLE, TOTAL_REFS_PER_FRAME,
 };
-use crate::decoder::{check_cancel, init_frame_cdfs, save_end_cdfs};
+use crate::decoder::{self, RefSnapshot, check_cancel, init_frame_cdfs, save_end_cdfs};
 use crate::error::Error;
-use crate::frame::{Charged, FrameState, RefFrame};
+use crate::frame::{Booked, Charged, FrameState, RefFrame};
 use crate::header::{FrameHeader, RefState, skip_mode_frames};
 use crate::ledger::Ledger;
 use crate::parallel::{lock, read_lock, with_team, write_lock};
@@ -225,7 +225,8 @@ pub struct DebugHooks<'a> {
     /// The pruning rules of the inter mode decision (docs/inter-encoder.md step 5b); `None` is
     /// the speed's default, `Prune::DEFAULT`. `Speed::Slow` takes no rule, whatever is set,
     /// except the tool bits of step 10 (`Prune::CDFS` and `Prune::FILTERS`), which every speed
-    /// reads per frame.
+    /// reads per frame. `Prune::MFMV` is decided once per stream, when the video encoder is
+    /// built (`VideoEncoder::new_with`), and every frame follows it.
     pub prune: Option<Prune>,
     /// The motion compensation and the SATD of an inter frame on the scalar tier, not
     /// `simd::best()` (the ablation of docs/inter-encoder.md step 5c). The output is the same.
@@ -254,6 +255,12 @@ pub struct DebugHooks<'a> {
     /// `EIGHTTAP_SMOOTH`, `EIGHTTAP_SHARP`. All stay 0 in a frame without switchable filters.
     /// The output is the same.
     pub filter_counts: Option<&'a [AtomicU64; 3]>,
+    /// Counts the temporal motion vector projection (docs/inter-encoder.md step 10,
+    /// `Prune::MFMV`): `[0]` the frames committed with `use_ref_frame_mvs` 1 (the video
+    /// encoder's, once per frame), `[1]` the inter blocks written whose motion vector stack
+    /// differs from the one without the motion field (a rate cap's retries count again). Both
+    /// stay 0 without `Prune::MFMV`. The output is the same.
+    pub mfmv_counts: Option<&'a [AtomicU64; 2]>,
 }
 
 /// The pruning rules of the inter mode decision (docs/inter-encoder.md steps 5b, 5c, 6b and 7)
@@ -261,8 +268,8 @@ pub struct DebugHooks<'a> {
 /// but `CDFS` applies to an intra frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Prune {
-    /// The rules on, a sum of `INTRA`, `CHROMA`, `REUSE`, `NEWREFS`, `COMPREFS`, `CDFS`
-    /// and `FILTERS`.
+    /// The rules on, a sum of `INTRA`, `CHROMA`, `REUSE`, `NEWREFS`, `COMPREFS`, `CDFS`,
+    /// `FILTERS` and `MFMV`.
     pub rules: u16,
     /// `INTRA`: the margin in 1/16 by which the best intra score must lose to the inter one.
     pub intra_margin: u16,
@@ -298,8 +305,15 @@ impl Prune {
     /// `interp_filter` choosing `EIGHTTAP`, `EIGHTTAP_SMOOTH` or `EIGHTTAP_SHARP` (measured).
     /// Read once per frame, so at every speed, `Slow` too.
     pub const FILTERS: u16 = 2048;
-    /// Every rule (2, 4, 32 and 64 are free: `SPLIT` of step 5b, `KEEP`, `FLOOR` of step 5c
-    /// and `REFS` of step 6).
+    /// A tool of docs/inter-encoder.md step 10 (b), not a prune: the temporal motion vector
+    /// projection. The sequence header sets `enable_ref_frame_mvs`, every inter frame saves its
+    /// motion vectors and codes `use_ref_frame_mvs` 1, so the stacks of its blocks hold the
+    /// projected candidates (measured). Decided once per stream, from `DebugHooks::prune` when
+    /// the encoder is built, so it applies at every speed; no effect without `video`.
+    pub const MFMV: u16 = 4096;
+    /// Every rule (2, 4, 32, 64 and 1024 are free: `SPLIT` of step 5b, `KEEP`, `FLOOR` of step
+    /// 5c, `REFS` of step 6 and the split bit of step 10 (a1); 8192 is the first bit no rule
+    /// has).
     #[cfg_attr(not(feature = "fuzzing"), allow(dead_code))]
     pub const ALL: u16 = Prune::INTRA
         | Prune::CHROMA
@@ -307,12 +321,13 @@ impl Prune {
         | Prune::NEWREFS
         | Prune::COMPREFS
         | Prune::CDFS
-        | Prune::FILTERS;
+        | Prune::FILTERS
+        | Prune::MFMV;
     /// The rules that passed their review: no split prune did (`SPLIT` in step 5b, the one of
     /// step 5c); `NEWREFS` passed its gate at `new_refs` 3 (docs/inter-encoder.md step 6b);
     /// `COMPREFS` bounds the compound pairs of step 7 from the start, at the same `new_refs`.
-    /// `FILTERS` and `CDFS` (step 10) are kept, so the mask is 2969, `ALL`; 2457 is the same
-    /// without `CDFS` and 409 without both.
+    /// `FILTERS`, `CDFS` and `MFMV` (step 10) are kept, so the mask is 7065, `ALL`; 2969 is the
+    /// same without `MFMV`, 2457 without `MFMV` and `CDFS`, and 409 without those and `FILTERS`.
     pub const DEFAULT: Prune = Prune {
         rules: Prune::INTRA
             | Prune::CHROMA
@@ -320,7 +335,8 @@ impl Prune {
             | Prune::NEWREFS
             | Prune::COMPREFS
             | Prune::CDFS
-            | Prune::FILTERS,
+            | Prune::FILTERS
+            | Prune::MFMV,
         intra_margin: 8,
         new_refs: 3,
     };
@@ -520,6 +536,8 @@ pub(crate) struct FrameCtx<'a> {
     /// The luma of `LAST_FRAME` reduced by `motion::reduce4` (rows of `width.div_ceil( 4 )`
     /// samples), which the motion search's pre-pass reads; empty for none (no pre-pass).
     pub last_quarter: &'a [u16],
+    /// [`SeqParams::ref_frame_mvs`]: the stream's `Prune::MFMV`, which every inter frame follows.
+    pub ref_frame_mvs: bool,
 }
 
 /// A stage of a frame on its team ([`encode_frame_in`]): item `i` is tile `i` of pass 1
@@ -554,6 +572,9 @@ fn frame_header_bytes(
     let filter = if fp.switchable { SWITCHABLE } else { EIGHTTAP };
     if !fh.frame_is_intra && fh.interpolation_filter != filter {
         return Err(Error::Invalid("interpolation filter parsed back otherwise"));
+    }
+    if fh.use_ref_frame_mvs != fp.use_ref_frame_mvs {
+        return Err(Error::Invalid("use_ref_frame_mvs parsed back otherwise"));
     }
     let prf = if fp.load_last_cdfs {
         0
@@ -623,6 +644,7 @@ pub(crate) fn encode_frame(
         store: &store,
         preload: 0,
         last_quarter: &[],
+        ref_frame_mvs: false,
     };
     encode_frame_in(img, opts, metadata, limits, cancel, hooks, &ctx)
 }
@@ -689,6 +711,7 @@ pub(crate) fn encode_frame_in(
         still_picture: opts.still_picture,
         level: None,
         order_hints: ctx.order_hints,
+        ref_frame_mvs: ctx.ref_frame_mvs,
     };
     check_input(img, opts, &sp)?;
     // Counted as the decoder counts what it keeps, so a stream encoded under `limits` also
@@ -753,6 +776,8 @@ pub(crate) fn encode_frame_in(
         switchable: ctx.inter.is_some() && rules & Prune::FILTERS != 0,
         load_last_cdfs: cdfs && last_saved,
         end_update_cdf: cdfs,
+        // docs/inter-encoder.md step 10 (b): every inter frame of a stream with the tool.
+        use_ref_frame_mvs: ctx.inter.is_some() && ctx.ref_frame_mvs,
     };
     let seq_payload = sequence_header(&sp)?;
     let seq = SequenceHeader::parse(&seq_payload, 0)?;
@@ -799,6 +824,21 @@ pub(crate) fn encode_frame_in(
         fh.ref_frame_idx.map(slot)
     };
     fs.refs = refs.clone();
+    // docs/inter-encoder.md step 10 (b), `Prune::MFMV`: an inter frame of the stream saves its
+    // motion vectors (spec 7.19, filled after the tiles), and one with `use_ref_frame_mvs`
+    // first projects those of its references (spec 7.9), as the decoder does.
+    if ctx.ref_frame_mvs && inter {
+        let n8 = (fs.mi_rows >> 1)
+            .checked_mul(fs.mi_cols >> 1)
+            .ok_or(Error::AllocLimit)?;
+        fs.saved.mv_field = Some(Booked::mv_field(n8, &ledger)?);
+    }
+    if fh.use_ref_frame_mvs
+        && let Some(snap) = RefSnapshot::take(&fh, ctx.refs, ctx.store)?
+    {
+        decoder::motion_field(&mut fs, &fh, &seq, &snap, cancel)?;
+    }
+    let mf = fs.motion_field.clone();
     ledger.reserve(size_of::<CdfContext>())?;
     let mut frame_cdf = CdfContext::new_boxed();
     // As the decoder sets them up: the CDFs LAST saved with `primary_ref_frame` 0, else the
@@ -862,6 +902,7 @@ pub(crate) fn encode_frame_in(
         te.cand_counts = hooks.cand_counts;
         te.inter_tx_counts = hooks.inter_tx_counts;
         te.filter_counts = hooks.filter_counts;
+        te.mfmv_counts = hooks.mfmv_counts;
         te.keep_cdf = cdfs;
         if inter {
             te.start_inter(inter_skip)?;
@@ -895,6 +936,7 @@ pub(crate) fn encode_frame_in(
         let (row, col) = (t / ti.tile_cols, t % ti.tile_cols);
         let r = FrameState::new_tile(&fh, &seq, &ledger, row, col).and_then(|mut tfs| {
             tfs.refs = refs.clone();
+            tfs.motion_field = mf.clone();
             let src = sub_image(img, tfs.mi_col0 * MI_SIZE, tfs.mi_row0 * MI_SIZE)?;
             let out = tile(&mut tfs, &src, (0, 0))?;
             write_lock(&fs).merge_tile(&tfs, 64);
@@ -956,6 +998,7 @@ pub(crate) fn encode_frame_in(
         let (row, col) = (t / ti.tile_cols, t % ti.tile_cols);
         let mut tfs = FrameState::new_tile(fh, &seq, &ledger, row, col)?;
         tfs.refs = refs.clone();
+        tfs.motion_field = mf.clone();
         tfs.cdef_idx_from(&read_lock(&fs));
         replay(t, &mut tfs)?;
         write_lock(&fs).merge_tile(&tfs, 64);
@@ -1012,6 +1055,8 @@ pub(crate) fn encode_frame_in(
     let fh = fh2
         .into_inner()
         .ok_or(Error::Invalid("frame without its header"))?;
+    // Spec 7.19, for the next frames' projections (nothing without the field).
+    crate::mfmv::motion_field_storage(&mut fs, &fh, &seq);
     let mut outs: Vec<TileOut> = outs
         .into_inner()
         .unwrap_or_else(|e| e.into_inner())
