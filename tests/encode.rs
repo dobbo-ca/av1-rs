@@ -1688,7 +1688,7 @@ mod video {
     /// PR that makes it updates them (from the failure message).
     #[test]
     fn video_same_bytes_every_cpu() {
-        const WANT: [u64; 2] = [0xbcda_a358_fcd0_c7c9, 0xb3ff_49cf_7ce7_2b0e];
+        const WANT: [u64; 2] = [0xc9cb_0a5e_8fd8_f66b, 0xa486_af5b_2054_0a9c];
         let mut got = Vec::new();
         for bit_depth in [8u8, 10] {
             let fmt = (256, 144, bit_depth, Layout::Yuv420);
@@ -1736,15 +1736,18 @@ mod video {
     /// `prune`, the sub-pixel searches per reference (`DebugHooks::subpel_counts`) and the
     /// candidates of the inter search (`DebugHooks::cand_counts`: single reference, compound,
     /// skip mode, blocks). The partition is fixed (`DebugHooks::fixed_partition`), so every
-    /// variant searches the same blocks in each frame.
+    /// variant searches the same blocks in each frame. `Default` has no inter transform search
+    /// (docs/inter-encoder.md step 9), so `DebugHooks::inter_tx_counts` must stay all 0.
     fn counted(prune: Prune, n: u64) -> (Units, [u64; 4], [u64; 4]) {
         let fmt = (128, 96, 8, Layout::Yuv420);
         let counts: [AtomicU64; 4] = Default::default();
         let cands: [AtomicU64; 4] = Default::default();
+        let tx: [AtomicU64; 4] = Default::default();
         let hooks = DebugHooks {
             prune: Some(prune),
             subpel_counts: Some(&counts),
             cand_counts: Some(&cands),
+            inter_tx_counts: Some(&tx),
             fixed_partition: true,
             ..DebugHooks::default()
         };
@@ -1752,6 +1755,8 @@ mod video {
         let units = encode_frames(fmt, (Speed::Default, 0), &hooks, &limits, n, |t| {
             moving_frame(frac_noise, t, fmt)
         });
+        let tx = tx.map(AtomicU64::into_inner);
+        assert_eq!(tx, [0; 4], "inter transform counts at Default");
         (
             units,
             counts.map(AtomicU64::into_inner),

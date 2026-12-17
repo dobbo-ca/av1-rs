@@ -1086,9 +1086,9 @@ mod tests {
     }
 
     /// The inter transform search (docs/inter-encoder.md step 9) on a still texture under
-    /// grain, at `Slow` and `Default`: frames 1 and 2 code non-skip inter blocks with split
-    /// transforms and with luma types other than `DCT_DCT`, and the decoder gives back each
-    /// frame's reconstruction.
+    /// grain: at `Slow` frames 1 and 2 code non-skip inter blocks with split transforms and
+    /// with luma types other than `DCT_DCT`; at `Default`, which does not search, none; at both
+    /// the decoder gives back each frame's reconstruction.
     #[test]
     fn grain_uses_inter_transforms() {
         let f = format(64, 64, 8, Layout::Yuv420);
@@ -1109,7 +1109,11 @@ mod tests {
                     typed += e.typed_units;
                 }
             }
-            assert!(split > 0 && typed > 0, "{speed:?} {split} {typed}");
+            if speed == Speed::Slow {
+                assert!(split > 0 && typed > 0, "{speed:?} {split} {typed}");
+            } else {
+                assert_eq!((split, typed), (0, 0), "{speed:?}");
+            }
             let frames = decode_all(&units);
             assert_eq!(frames.len(), 3, "{speed:?}");
             for (t, (fr, r)) in frames.iter().zip(&recons).enumerate() {

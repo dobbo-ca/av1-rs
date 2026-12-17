@@ -239,6 +239,15 @@ pub struct DebugHooks<'a> {
     /// blocks searched (a block tried in several partitions counts once per try). The output is
     /// the same.
     pub cand_counts: Option<&'a [AtomicU64; 4]>,
+    /// Counts the luma transform blocks of the non-skip inter blocks as the stream codes them
+    /// (docs/inter-encoder.md step 9; not in the searches' trials): `[0]` those of
+    /// `txfm_split` depth 1, `[1]` of depth 2, `[2]` those coded with a FLIPADST type (any of
+    /// the seven: `FLIPADST_DCT`, `DCT_FLIPADST`, `FLIPADST_FLIPADST`, `ADST_FLIPADST`,
+    /// `FLIPADST_ADST`, `V_FLIPADST`, `H_FLIPADST`), `[3]` those coded with `IDTX` on a transform
+    /// with a side of 32. A block with no coefficient (`all_zero`) counts as `DCT_DCT`. All
+    /// stay 0 where the transform search does not run (every speed but `Slow`). The output is
+    /// the same.
+    pub inter_tx_counts: Option<&'a [AtomicU64; 4]>,
 }
 
 /// The pruning rules of the inter mode decision (docs/inter-encoder.md steps 5b, 5c, 6b and 7):
@@ -772,6 +781,7 @@ pub(crate) fn encode_frame_in(
         te.prepass = &vectors;
         te.subpel_counts = hooks.subpel_counts;
         te.cand_counts = hooks.cand_counts;
+        te.inter_tx_counts = hooks.inter_tx_counts;
         if inter {
             te.start_inter(inter_skip)?;
         }

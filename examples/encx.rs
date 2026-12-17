@@ -26,7 +26,10 @@
 //!
 //! With `--features fuzzing,unstable-video` it also writes the video streams of `videos`
 //! (`v-<name>.obu`, the temporal units one after another, and `v-<name>.recon.yuv`, every frame
-//! in order) and prints the number of streams and frames after the counts above.
+//! in order) and prints the number of streams and frames after the counts above, then the luma
+//! transform blocks the `Slow` streams code at `txfm_split` depth 1 and 2, with a FLIPADST type
+//! and with `IDTX` at a side of 32 (`DebugHooks::inter_tx_counts`, docs/inter-encoder.md step
+//! 9); exits with status 1 if any of the four is 0.
 
 use av1::fuzzing::{DebugHooks, encode_debug};
 use av1::{ColorInfo, EncodeOptions, Image, Layout, Limits, Metadata, Speed, encode_with_metadata};
@@ -36,6 +39,8 @@ use std::sync::atomic::AtomicBool;
 use av1::fuzzing::encode_video_debug;
 #[cfg(feature = "unstable-video")]
 use av1::{VideoEncoder, VideoFormat, VideoFrame, VideoOptions, VideoTiming};
+#[cfg(feature = "unstable-video")]
+use std::sync::atomic::AtomicU64;
 
 const LAYOUTS: [(Layout, &str); 3] = [
     (Layout::Yuv420, "420"),
@@ -233,8 +238,16 @@ fn main() {
     println!("loop filter on: {lf}, cdef_bits above 0: {cdef}, more than one tile: {tiles}");
     #[cfg(feature = "unstable-video")]
     {
-        let (streams, frames) = videos(&out.0);
+        let (streams, frames, tx) = videos(&out.0);
         println!("v- streams: {streams}, frames: {frames}");
+        let [d1, d2, flip, idtx32] = tx;
+        println!(
+            "Slow inter transforms: depth 1 {d1}, depth 2 {d2}, FLIPADST {flip}, IDTX 32 {idtx32}"
+        );
+        if tx.contains(&0) {
+            eprintln!("encx: a Slow inter transform count is 0: {tx:?}");
+            std::process::exit(1);
+        }
     }
     if lf == 0 || cdef == 0 || tiles == 0 {
         eprintln!("encx: a filter or tile count is 0");
@@ -251,17 +264,21 @@ fn main() {
 /// whose vectors point past each frame edge): K P P P at 128x96 of each in 4:2:0 and
 /// monochrome, 8 and 10 bit at `Default`, and of each in one of the four formats at `Slow`,
 /// `Quick` and `Fast` (suffix `_slow`, `_quick`, `_fast`; each speed sees every format); K P P P
-/// at 65x33 4:2:0 8-bit of the fractional shift and the pan at `Slow`; K P K P of the moving
-/// block at 128x96; 40 frames at 128x96 `Default` (suffix `_40f`; every reference slot of
-/// docs/inter-encoder.md 4.1 in use) of noise that comes back every 16 frames in 4:2:0 8-bit,
-/// the fractional shift in 4:2:0 10-bit and the pan in monochrome 8-bit; for the compound and
-/// skip mode of docs/inter-encoder.md step 7, at 128x96 `Default`, a still texture under grain
-/// new in each frame (6 frames, 4:2:0 8-bit and monochrome 10-bit) and the still texture (5
-/// frames, 4:2:0 10-bit). Each is `v-<name>.obu`, its temporal units one after another, and
+/// at 65x33 4:2:0 8-bit of the fractional shift and the pan at `Slow`; for the inter
+/// transforms of docs/inter-encoder.md step 9, K P P P at 128x96 4:2:0 8-bit `Slow` of flat
+/// 32x32 tiles under sharp dots new in each frame, dense in the left half and sparse in the
+/// right (`dots_128x96_420_8b_slow`); K P K P of the moving block at 128x96; 40 frames at
+/// 128x96 `Default` (suffix `_40f`; every reference slot of docs/inter-encoder.md 4.1 in use)
+/// of noise that comes back every 16 frames in 4:2:0 8-bit, the fractional shift in 4:2:0
+/// 10-bit and the pan in monochrome 8-bit; for the compound and skip mode of
+/// docs/inter-encoder.md step 7, at 128x96 `Default`, a still texture under grain new in each
+/// frame (6 frames, 4:2:0 8-bit and monochrome 10-bit) and the still texture (5 frames, 4:2:0
+/// 10-bit). Each is `v-<name>.obu`, its temporal units one after another, and
 /// `v-<name>.recon.yuv`, the reconstruction of every frame in order. Returns the number of
-/// streams and of frames written.
+/// streams and of frames written and `DebugHooks::inter_tx_counts` summed over every `Slow`
+/// stream.
 #[cfg(feature = "unstable-video")]
-fn videos(dir: &std::path::Path) -> (usize, usize) {
+fn videos(dir: &std::path::Path) -> (usize, usize, [u64; 4]) {
     /// A moving content: `f(t, plane, x, y)` is sample `(x, y)` of frame `t` at 8 bit, with
     /// `(x, y)` in luma samples on every plane. As in `tests/encode.rs`.
     type Moving = fn(usize, usize, usize, usize) -> u16;
@@ -358,6 +375,22 @@ fn videos(dir: &std::path::Path) -> (usize, usize) {
         let fmt = (65, 33, 8, Layout::Yuv420);
         streams.push((name, fmt, 0, None, 4, Speed::Slow, Some(f)));
     }
+    // docs/inter-encoder.md step 9 at `Slow`: flat 32x32 tiles under sharp dots new in each
+    // frame, dense on the left (for `IDTX` on 32x32 transforms) and sparse on the right (for
+    // split transforms).
+    let dots: Moving = |t, p, x, y| {
+        let tile = 60 + (hash(0, p, x / 32, y / 32) % 128) as u16;
+        let h = hash(t + 1, p, x, y);
+        let dot = if x < 64 {
+            h.is_multiple_of(24)
+        } else {
+            h.is_multiple_of(400)
+        };
+        tile + 64 * u16::from(dot)
+    };
+    let name = "dots_128x96_420_8b_slow".to_string();
+    let fmt = (128, 96, 8, Layout::Yuv420);
+    streams.push((name, fmt, 0, None, 4, Speed::Slow, Some(dots)));
     let kpkp = "kpkp_block_128x96_420_8b".to_string();
     let fmt = (128, 96, 8, Layout::Yuv420);
     streams.push((kpkp, fmt, 2, None, 4, Speed::Default, Some(moving[4].1)));
@@ -393,6 +426,8 @@ fn videos(dir: &std::path::Path) -> (usize, usize) {
     }
     let (count, mut frames) = (streams.len(), 0);
     let cancel = AtomicBool::new(false);
+    // `DebugHooks::inter_tx_counts` over every `Slow` stream.
+    let tx_counts: [AtomicU64; 4] = Default::default();
     for (name, (w, h, bit_depth, layout), key_interval, tiles, n, speed, content) in streams {
         let format = VideoFormat {
             width: w,
@@ -415,6 +450,11 @@ fn videos(dir: &std::path::Path) -> (usize, usize) {
         let hooks = DebugHooks {
             inter_skip: content.is_none(),
             tile_layout_log2: tiles,
+            inter_tx_counts: if speed == Speed::Slow {
+                Some(&tx_counts)
+            } else {
+                None
+            },
             ..DebugHooks::default()
         };
         let mut e = VideoEncoder::new(&format, &opts, &Limits::default())
@@ -450,7 +490,7 @@ fn videos(dir: &std::path::Path) -> (usize, usize) {
         std::fs::write(dir.join(format!("v-{name}.obu")), obus).expect("write .obu");
         std::fs::write(dir.join(format!("v-{name}.recon.yuv")), yuv).expect("write .recon.yuv");
     }
-    (count, frames)
+    (count, frames, tx_counts.map(AtomicU64::into_inner))
 }
 
 /// Writes every image once, at the speed of `out`.

@@ -222,6 +222,9 @@ pub(crate) struct TileEncoder<'a> {
     /// `DebugHooks::cand_counts`: the single reference, compound and skip mode candidates of
     /// the inter search and the blocks searched, added to by `crate::enc::inter`.
     pub cand_counts: Option<&'a [AtomicU64; 4]>,
+    /// `DebugHooks::inter_tx_counts`: the luma transform blocks of the coded non-skip inter
+    /// blocks by `txfm_split` depth and type (`count_inter_tx`), added to when written.
+    pub inter_tx_counts: Option<&'a [AtomicU64; 4]>,
 
     /// Ledger bytes of the symbol encoder's buffer, of the reconstruction scratch and of `cdf`.
     out_charged: usize,
@@ -348,6 +351,7 @@ impl<'a> TileEncoder<'a> {
             prepass: &[],
             subpel_counts: None,
             cand_counts: None,
+            inter_tx_counts: None,
             out_charged: itx_bytes,
             _charged: charged,
         })
@@ -1977,6 +1981,9 @@ impl<'a> TileEncoder<'a> {
         if plane == 0 && self.is_inter {
             let t = if eob == 0 { DCT_DCT } else { tx_type };
             self.set_tx_types(x4, y4, tx_sz, t as u8);
+            if write && let Some(counts) = self.inter_tx_counts {
+                count_inter_tx(counts, self.mi_size, tx_sz, t);
+            }
         }
         Ok((self.sse(plane, start_x, start_y, w, h), rate))
     }
@@ -2037,6 +2044,34 @@ fn inter_block(d: InterDec, (tx_depth, tx_types): InterTx) -> BlockDec {
         tx_depth,
         tx_types,
         inter: Some(d),
+    }
+}
+
+/// Adds a luma transform block of size `tx_sz` coded with the type `t` (`DCT_DCT` for
+/// `all_zero`) in a non-skip inter block of size `mi_size` to `DebugHooks::inter_tx_counts`:
+/// `[0]` at `txfm_split` depth 1, `[1]` at depth 2, `[2]` a FLIPADST type, `[3]` `IDTX` with a
+/// side of 32.
+fn count_inter_tx(counts: &[AtomicU64; 4], mi_size: usize, tx_sz: usize, t: usize) {
+    const FLIPS: [usize; 7] = [
+        FLIPADST_DCT,
+        DCT_FLIPADST,
+        FLIPADST_FLIPADST,
+        ADST_FLIPADST,
+        FLIPADST_ADST,
+        V_FLIPADST,
+        H_FLIPADST,
+    ];
+    let depth1 = txfm::tx_size_at(mi_size, 1);
+    let hits = [
+        tx_sz != MAX_TX_SIZE_RECT[mi_size] && tx_sz == depth1,
+        tx_sz != depth1 && tx_sz == txfm::tx_size_at(mi_size, 2),
+        FLIPS.contains(&t),
+        t == IDTX && (TX_WIDTH[tx_sz] == 32 || TX_HEIGHT[tx_sz] == 32),
+    ];
+    for (n, hit) in counts.iter().zip(hits) {
+        if hit {
+            n.fetch_add(1, Ordering::Relaxed);
+        }
     }
 }
 

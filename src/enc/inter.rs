@@ -706,8 +706,8 @@ fn new_vectors(te: &mut TileEncoder<'_>, refs: &[usize], stacks: &[MvStack]) -> 
 /// The early exit of docs/inter-encoder.md 4.6, not at `Slow`: whether a candidate of the
 /// current block of `te` whose prediction has the squared error `sse` over the block's planes
 /// is coded as `skip` without the residual trial, from the rates of `skip` (`skip_rate`) and of
-/// the root `txfm_split` (`split_rate`: the lesser of 0 and 1, as the transform search may
-/// split the block). With `R` the rest of the candidate's rate, the residual costs
+/// the root `txfm_split` (`split_rate`: 0, or the lesser of 0 and 1 where the transform search
+/// runs and may split the block). With `R` the rest of the candidate's rate, the residual costs
 /// at least `rd_cost( 0, R + skip_rate[ 0 ] + split_rate )` (no error, no coefficient bits) and
 /// skip costs `rd_cost( sse, R + skip_rate[ 1 ] )`; when skip's cost is at most that bound the
 /// residual cannot win (ties go to `skip`), so the decision is the one the trial would give.
@@ -771,17 +771,17 @@ pub(crate) struct InterBest {
 /// coefficients; skip mode only `skip_mode` 1). Candidates with the same references and vectors
 /// share one prediction and one trial, so the compound predictions are the only new ones and
 /// no motion search runs for them. The least `D + lambda * R` wins, ties to the earlier
-/// candidate and to `skip`. Before that, the candidate whose residual costs least (the first
-/// of them) gets the transform search of docs/inter-encoder.md step 9
-/// ([`txfm::search_inter_tx`], from its prediction) unless its residual cannot win even with
-/// no error and no coefficient bits (`rd_cost` of its rates with the lesser root `txfm_split`
-/// rate at least the least skip cost); the searched cost replaces its residual cost when lower
-/// ([`InterBest::tx`]). Each trial stores the block's `YModes`, `RefFrames`, `Mvs` and
-/// `InterpFilters` and its prediction, and runs its passes as trials, which put the contexts and
-/// `BlockDecoded` back; those arrays, `LoopfilterTxSizes`, `InterTxSizes`, `TxTypes` and the
-/// samples of the block are left changed. Returns the winner; `None` without `LAST_FRAME` or a
-/// candidate the syntax codes. With `DebugHooks::cand_counts` the candidates of each kind are
-/// counted.
+/// candidate and to `skip`. Before that, at `Slow` ([`txfm::searches_inter_tx`]), the
+/// candidate whose residual costs least (the first of them) gets the transform search of
+/// docs/inter-encoder.md step 9 ([`txfm::search_inter_tx`], from its prediction) unless its
+/// residual cannot win even with no error and no coefficient bits (`rd_cost` of its rates with
+/// the lesser root `txfm_split` rate at least the least skip cost); the searched cost replaces
+/// its residual cost when lower ([`InterBest::tx`]). Each trial stores the block's `YModes`,
+/// `RefFrames`, `Mvs` and `InterpFilters` and its prediction, and runs its passes as trials,
+/// which put the contexts and `BlockDecoded` back; those arrays, `LoopfilterTxSizes`,
+/// `InterTxSizes`, `TxTypes` and the samples of the block are left changed. Returns the
+/// winner; `None` without `LAST_FRAME` or a candidate the syntax codes. With
+/// `DebugHooks::cand_counts` the candidates of each kind are counted.
 ///
 /// The rules of docs/inter-encoder.md steps 5b, 6b and 7 that are on in `te.prune`: `INTRA`
 /// scores the winner ([`InterBest::score`]); `REUSE` keeps the prediction of each trial in a
@@ -807,8 +807,9 @@ pub(crate) fn search_inter(te: &mut TileEncoder<'_>) -> Result<Option<InterBest>
     let is_inter = symbol_cost(&te.cdf.is_inter_cdf[ctx::is_inter_ctx(&n)], 1);
     let inter_rate = sm_rate[0].saturating_add(is_inter);
     // The rates of `txfm_split` 0 and 1 at the root (the largest transform at the origin):
-    // the residual trials code 0; the transform search may code 1, so the skip exit
-    // (`skip_settled`) takes the lesser.
+    // the residual trials code 0; where the transform search runs it may code 1, so the bounds
+    // of the skip exit (`skip_settled`) and of the search take the lesser.
+    let search_tx = txfm::searches_inter_tx(te.speed);
     let split_cost = if codes_txfm_split(te.fh, size) {
         let max = crate::tables::MAX_TX_SIZE_RECT.get(size).copied();
         let root = (r, c, max.unwrap_or(TX_4X4));
@@ -818,7 +819,12 @@ pub(crate) fn search_inter(te: &mut TileEncoder<'_>) -> Result<Option<InterBest>
     } else {
         [0; 2]
     };
-    let (split_rate, split_floor) = (split_cost[0], split_cost[0].min(split_cost[1]));
+    let split_rate = split_cost[0];
+    let split_floor = if search_tx {
+        split_rate.min(split_cost[1])
+    } else {
+        split_rate
+    };
     let dec = |ref_frame: [i8; 2], mode: usize, ref_mv_idx: usize, mv: [[i16; 2]; 2]| InterDec {
         ref_frame,
         mode: mode as u8,
@@ -1011,9 +1017,10 @@ pub(crate) fn search_inter(te: &mut TileEncoder<'_>) -> Result<Option<InterBest>
             *cost = (skip, res, coded.is_none(), satd_cost(satd, base, lambda));
         }
     }
-    // docs/inter-encoder.md step 9: the transform search, once per block, on the candidate whose
-    // residual costs least (the first of them), from its prediction; not when that residual
-    // cannot beat the least skip cost even with no error and no coefficient bits.
+    // docs/inter-encoder.md step 9, at the speeds of `txfm::searches_inter_tx`: the transform
+    // search, once per block, on the candidate whose residual costs least (the first of them),
+    // from its prediction; not when that residual cannot beat the least skip cost even with no
+    // error and no coefficient bits.
     let tried = costs.get(..cands.len()).unwrap_or_default();
     let least = tried
         .iter()
@@ -1022,7 +1029,8 @@ pub(crate) fn search_inter(te: &mut TileEncoder<'_>) -> Result<Option<InterBest>
         .min_by_key(|&(_, res)| res);
     let skip_best = tried.iter().map(|c| c.0).min().unwrap_or(u64::MAX);
     let mut tx_won: Option<(usize, InterTx)> = None;
-    if let Some((j, res)) = least
+    if search_tx
+        && let Some((j, res)) = least
         && res < u64::MAX
         && let Some(&(d, rate)) = cands.get(j)
     {

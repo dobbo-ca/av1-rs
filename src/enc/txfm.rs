@@ -9,7 +9,8 @@
 //! An inter block ([`search_inter_tx`], docs/inter-encoder.md step 9) picks one `txfm_split`
 //! depth for the whole block (spec 5.11.17, at most `MAX_VARTX_DEPTH`) with `DCT_DCT`, then at
 //! that depth the type of each luma transform block from the inter set; its chroma takes the
-//! type of the luma block at its position (`compute_tx_type`).
+//! type of the luma block at its position (`compute_tx_type`). Only at `Slow`
+//! ([`searches_inter_tx`]); elsewhere it keeps the largest transform with `DCT_DCT`.
 
 use super::Speed;
 use super::coefw::RDOQ_FINAL_TYPES;
@@ -272,6 +273,13 @@ pub(crate) fn search_type(
         te.set_tx_types(x4, y4, tx_sz, best_tt);
     }
     Ok(Some(best.1))
+}
+
+/// Whether [`search_inter_tx`] runs at `speed`: only at `Slow`. At `Default` it gave about the
+/// quality per byte of none for more bytes and time (docs/inter-encoder.md step 9), so
+/// `Default`, `Quick` and `Fast` code the largest transform with `DCT_DCT`, as before it.
+pub(crate) fn searches_inter_tx(speed: Speed) -> bool {
+    speed == Speed::Slow
 }
 
 /// The transform search of the current inter block of `te` (docs/inter-encoder.md step 9),
