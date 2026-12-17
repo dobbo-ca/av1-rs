@@ -12,6 +12,7 @@
 //! encq toyuv <png> <420|444> <out.y4m>
 //! encq vclip <motion> <w> <h> <frames> <png-a> <png-b> <quality|default> <key_interval> <prefix>
 //! encq vy4m <motion> <w> <h> <frames> <png-a> <png-b> <out.y4m>
+//! encq y4mclip <in.y4m> <out.y4m> <frames>
 //! encq torgbn <dav1d.yuv> <w> <h> <bit_depth> <frames> <prefix>
 //! ```
 //!
@@ -32,6 +33,15 @@
 //! `DebugHooks::inter_q_offset`); the `frame` lines show it.
 //! `vy4m` writes the same frames as 4:2:0 Y4M
 //! and prints the hash.
+//! `vclip y4m:<path> <w> <h> <frames> <png-a> <png-b> ...` codes the first `<frames>` frames of
+//! a 4:2:0 Y4M (`C420p10` or 8-bit) instead of a synthetic clip (`<png-a>` and `<png-b>` are
+//! not read); the reference of a frame is its decoded-style RGB (`torgbn`).
+//! `y4mclip` reads a 4:2:0 Y4M (`C420`, `C420jpeg`, `C420mpeg2`, `C420paldv` or no `C` tag:
+//! 8-bit; `C420p10`: 10-bit), whatever its frame rate and FRAME parameters, and writes its first
+//! `<frames>` frames as `C420p10` at 30 fps (8-bit samples shifted left by 2) with plain `FRAME`
+//! lines. It fails on fewer frames, another chroma format or an odd or zero size, and prints
+//! `y4mclip <frames> <source bits> <share of the luma samples of frame 1 with a low 2 bits
+//! nonzero>` (0 for 8-bit; near 0 for a 10-bit source that is 8-bit in disguise).
 //! `torgbn` is `torgb` (4:2:0) on each of the `<frames>` frames of a decode, to
 //! `<prefix>.<t>.ppm`.
 //!
@@ -49,7 +59,7 @@
 //! for equal planes).
 
 use av1::{ColorInfo, EncodeOptions, Image, Layout, Limits, Speed, encode};
-use std::io::Write;
+use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::sync::atomic::AtomicBool;
 
 #[cfg(feature = "unstable-video")]
@@ -562,6 +572,115 @@ impl Clip {
     }
 }
 
+/// A 4:2:0 Y4M read frame by frame (`y4mclip`, `vclip y4m:<path>`).
+struct Y4m {
+    r: BufReader<std::fs::File>,
+    w: usize,
+    h: usize,
+    /// 8 (`C420`, `C420jpeg`, `C420mpeg2`, `C420paldv` or no `C` tag) or 10 (`C420p10`).
+    bits: u8,
+    /// Samples of a frame (Y, U, V).
+    len: usize,
+}
+
+fn open_y4m(path: &str) -> Result<Y4m, String> {
+    let file = std::fs::File::open(path).map_err(|e| format!("{path}: {e}"))?;
+    let mut r = BufReader::new(file);
+    let mut head = String::new();
+    r.read_line(&mut head).map_err(|e| format!("{path}: {e}"))?;
+    let mut tokens = head.split_whitespace();
+    if tokens.next() != Some("YUV4MPEG2") {
+        return Err(format!("{path}: not a Y4M"));
+    }
+    let (mut w, mut h, mut bits) = (0, 0, 8);
+    for t in tokens {
+        let (key, v) = t.split_at(1);
+        match key {
+            "W" => w = v.parse().map_err(|_| format!("{path}: width {v}"))?,
+            "H" => h = v.parse().map_err(|_| format!("{path}: height {v}"))?,
+            "C" => {
+                bits = match v {
+                    "420" | "420jpeg" | "420mpeg2" | "420paldv" => 8,
+                    "420p10" => 10,
+                    _ => return Err(format!("{path}: chroma format C{v}")),
+                };
+            }
+            _ => {}
+        }
+    }
+    if w == 0 || h == 0 || !w.is_multiple_of(2) || !h.is_multiple_of(2) {
+        return Err(format!("{path}: size {w}x{h}"));
+    }
+    let len = (w / 2)
+        .checked_mul(h / 2)
+        .and_then(|c| c.checked_mul(2))
+        .and_then(|c| c.checked_add(w.checked_mul(h)?))
+        .ok_or_else(|| format!("{path}: size {w}x{h}"))?;
+    Ok(Y4m { r, w, h, bits, len })
+}
+
+impl Y4m {
+    /// The next frame: the samples of Y, U and V one after another. The FRAME line may carry
+    /// parameters up to the newline.
+    fn next_frame(&mut self) -> Result<Vec<u16>, String> {
+        let mut line = Vec::new();
+        let n = self.r.read_until(b'\n', &mut line);
+        let n = n.map_err(|e| e.to_string())?;
+        if n == 0 || !line.starts_with(b"FRAME") {
+            return Err("no more frames".to_string());
+        }
+        let size = if self.bits == 8 { 1 } else { 2 };
+        let mut data = vec![0; self.len * size];
+        let read = self.r.read_exact(&mut data);
+        read.map_err(|e| format!("cut frame: {e}"))?;
+        Ok(if size == 1 {
+            data.iter().map(|&b| u16::from(b)).collect()
+        } else {
+            data.as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&b| u16::from_le_bytes(b))
+                .collect()
+        })
+    }
+}
+
+/// `y4mclip <in.y4m> <out.y4m> <frames>` (see the doc comment at the top).
+fn y4mclip(inp: &str, out: &str, frames: usize) -> Result<(), String> {
+    let mut src = open_y4m(inp)?;
+    let file = std::fs::File::create(out).map_err(|e| format!("{out}: {e}"))?;
+    let mut y4m = BufWriter::new(file);
+    let head = format!("YUV4MPEG2 W{} H{} F30:1 Ip A1:1 C420p10\n", src.w, src.h);
+    y4m.write_all(head.as_bytes()).map_err(|e| e.to_string())?;
+    let mut odd = 0;
+    for t in 0..frames {
+        let mut f = src
+            .next_frame()
+            .map_err(|e| format!("{inp}: frame {t} of {frames}: {e}"))?;
+        if src.bits == 8 {
+            f.iter_mut().for_each(|s| *s <<= 2);
+        } else if t == 0 {
+            let luma = &f[..src.w * src.h];
+            odd = luma.iter().filter(|&&s| s & 3 != 0).count();
+        }
+        y4m.write_all(b"FRAME\n").map_err(|e| e.to_string())?;
+        let bytes = raw_bytes(f.iter(), 10);
+        y4m.write_all(&bytes).map_err(|e| e.to_string())?;
+    }
+    y4m.flush().map_err(|e| e.to_string())?;
+    let share = odd as f64 / (src.w * src.h) as f64;
+    println!("y4mclip {frames} {} {share:.4}", src.bits);
+    Ok(())
+}
+
+/// One frame of `vclip`: its RGB (at most `max`) as the reference, and the planes coded.
+#[cfg(feature = "unstable-video")]
+struct Frame {
+    max: u32,
+    px: Vec<u16>,
+    planes: Vec<Vec<u16>>,
+}
+
 /// The encoder of `vclip` built with the pruning rules of `ENCQ_PRUNE`, a spec of
 /// `av1::fuzzing::prune_spec` (`default` when unset): its `Prune::MFMV` bit is the stream's.
 #[cfg(all(feature = "unstable-video", feature = "fuzzing"))]
@@ -620,8 +739,13 @@ fn encode_frame(
 
 /// `vclip` (see the doc comment at the top).
 #[cfg(feature = "unstable-video")]
-fn vclip(clip: &Clip, quality: u8, key_interval: u32, prefix: &str) {
-    let (w, h, bit_depth) = (clip.w, clip.h, clip.a.bit_depth());
+fn vclip(
+    (w, h, bit_depth): (usize, usize, u8),
+    frames: usize,
+    (quality, key_interval): (u8, u32),
+    prefix: &str,
+    next: &mut dyn FnMut(usize) -> Frame,
+) {
     let format = VideoFormat {
         width: w as u32,
         height: h as u32,
@@ -649,13 +773,12 @@ fn vclip(clip: &Clip, quality: u8, key_interval: u32, prefix: &str) {
     let cancel = AtomicBool::new(false);
     let (mut obus, mut hash) = (Vec::new(), FNV_START);
     println!("quality {quality}");
-    for t in 0..clip.frames {
-        let rgb = clip.frame(t);
-        write_ppm(&format!("{prefix}.{t}.ref.ppm"), w, h, rgb.max, &rgb.px);
-        hash = fnv(hash, &rgb.px);
-        let p = planes(&rgb, bit_depth, Layout::Yuv420);
+    for t in 0..frames {
+        let f = next(t);
+        write_ppm(&format!("{prefix}.{t}.ref.ppm"), w, h, f.max, &f.px);
+        hash = fnv(hash, &f.px);
         let frame = VideoFrame {
-            image: image((w, h, bit_depth, Layout::Yuv420), &p),
+            image: image((w, h, bit_depth, Layout::Yuv420), &f.planes),
             pts: t as u64,
             force_key: false,
             metadata: &[],
@@ -715,9 +838,33 @@ fn main() {
         }
         #[cfg(feature = "unstable-video")]
         ["vclip", m, w, h, n, pa, pb, q, ki, prefix] => {
-            let clip = load_clip(m, (num(w), num(h), num(n)), pa, pb);
             let ki = ki.parse().expect("key interval");
-            vclip(&clip, quality(q), ki, prefix);
+            if let Some(path) = m.strip_prefix("y4m:") {
+                let mut src = open_y4m(path).expect("y4m");
+                assert!((src.w, src.h) == (num(w), num(h)), "{path}: not {w}x{h}");
+                let dims = (src.w, src.h, src.bits);
+                let (cw, ch) = plane_dims(src.w, src.h, Layout::Yuv420, 1);
+                let mut next = |_: usize| {
+                    let yuv = src.next_frame().expect("y4m frame");
+                    let (max, px) = to_rgb(&yuv, (dims.0, dims.1, dims.2, Layout::Yuv420));
+                    let (y, c) = yuv.split_at(dims.0 * dims.1);
+                    let (u, v) = c.split_at(cw * ch);
+                    let planes = vec![y.to_vec(), u.to_vec(), v.to_vec()];
+                    Frame { max, px, planes }
+                };
+                vclip(dims, num(n), (quality(q), ki), prefix, &mut next);
+            } else {
+                let clip = load_clip(m, (num(w), num(h), num(n)), pa, pb);
+                let bd = clip.a.bit_depth();
+                let mut next = |t: usize| {
+                    let rgb = clip.frame(t);
+                    let planes = planes(&rgb, bd, Layout::Yuv420);
+                    let (max, px) = (rgb.max, rgb.px);
+                    Frame { max, px, planes }
+                };
+                let dims = (clip.w, clip.h, bd);
+                vclip(dims, clip.frames, (quality(q), ki), prefix, &mut next);
+            }
         }
         ["vy4m", m, w, h, n, pa, pb, out] => {
             let clip = load_clip(m, (num(w), num(h), num(n)), pa, pb);
@@ -738,6 +885,12 @@ fn main() {
             }
             y4m.flush().expect("write y4m");
             println!("hash {hash:016x}");
+        }
+        ["y4mclip", inp, out, n] => {
+            if let Err(e) = y4mclip(inp, out, num(n)) {
+                eprintln!("y4mclip: {e}");
+                std::process::exit(1);
+            }
         }
         ["refppm", png, out] => {
             let rgb = load_png(png);

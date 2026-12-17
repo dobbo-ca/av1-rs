@@ -1,9 +1,10 @@
 #!/bin/sh
 # fetch.sh <corpus.txt> <dir>: download every file of corpus.txt into <dir>/<local name> once, at
 # most 20 MB/s, and check it against its pinned hash: `sha1` (sha1sum, libaom's test-data.sha1),
-# `blob` (git hash-object, the blob id at the pinned commit of the source repo) or `sha256`
-# (sha256sum). A line may have a fifth field and more, the licence (enc-corpus.txt: the licence
-# and the page that states it), which this script ignores. A file with its stamp (<file>.ok,
+# `blob` (git hash-object, the blob id at the pinned commit of the source repo), `sha256`
+# (sha256sum) or `md5` (md5sum, for a source that publishes MD5 only). A line may have a fifth
+# field and more, the licence (enc-corpus.txt: the licence and the page that states it), which
+# this script ignores. A file with its stamp (<file>.ok,
 # written after the hash matched) is hashed again, since a restored cache can be stale or cut
 # short, and downloaded again only when the hash differs, so a second run downloads nothing.
 # Run it inside the BuildKit cache mount id=av1-rs-data, sharing=locked, or on a restored
@@ -16,13 +17,14 @@ hash() {
   case $1 in
     sha1) sha1sum "$2" | cut -d' ' -f1 ;;
     sha256) sha256sum "$2" | cut -d' ' -f1 ;;
+    md5) md5sum "$2" | cut -d' ' -f1 ;;
     blob) git hash-object "$2" ;;
   esac
 }
 grep -v '^#' "$list" | while read -r kind sum url name licence; do
   [ -n "$name" ] || continue
   case $kind in
-    sha1 | sha256 | blob) ;;
+    sha1 | sha256 | md5 | blob) ;;
     *) echo "$name: unknown hash kind $kind" >&2; exit 1 ;;
   esac
   f=$dir/$name

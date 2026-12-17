@@ -623,7 +623,8 @@ The speed value `baseline` (dispatch only: `gh workflow run enc-bench.yml -f spe
 `base` and `masks` do not apply) runs `tests/parity/ext-baseline.sh` in the Dockerfile stage
 `ext-baseline` instead of `bench.sh`: 4 jobs (both architectures, 1 and 4 threads), artifacts
 `enc-<arch>-baseline-<threads>` with `summary.md` (the tables, one pair per clip), `results.txt`
-(machine readable: `cpu`, `pin` and `clip <name> <kind> <hash> <frames> <fps> <source>` lines,
+(machine readable: `cpu`, `pin` and `clip <name> <kind> <hash> <frames> <fps> <source>` lines (a
+natural clip also has a `source <name> <SHA-256> y4mclip <frames> <bits> <share>` line),
 and `enc <clip> <encoder> <setting> <rate control> <threads> <s> <min per min> <bytes> <mean>
 <min> <av1-rs Default bytes at the mean> <key base_q_idx> <inter base_q_idx>` lines, `-` where
 a column does not apply), `frames.txt` (one SSIMULACRA2 score per frame and stream),
@@ -641,10 +642,27 @@ order, each done and cleaned up before the next):
   10-bit 4:2:0 at 30 fps, its hash printed), the one the 1-thread bench times.
 - `pan`: the same pan with no noise (`encq vy4m pan`): clean content, where a temporal
   filter has nothing to remove. Same encoders and settings; the table is per clip.
-- The natural clips of `tests/parity/ext-clips.txt` (empty for now; the
-  layout of `enc-corpus.txt`, fetched by `fetch.sh`; each a Y4M `C420p10` of 60 frames of
-  1920x1080). They get every encoder and setting, scored against the frames of the Y4M, but no
-  av1-rs sweep (`encq vclip` reads no Y4M yet), so av1-rs has timed rows with no score there.
+- The natural clips of `tests/parity/ext-clips.txt` (fetched by `fetch.sh`; Xiph AOM CTC
+  `a2_2k`, `https://media.xiph.org/video/aomctc/test_set/a2_2k/`, which publishes MD5 only, so
+  the lines pin `md5`; the report gives the SHA-256 of each source, so a later change can pin
+  `sha256`). Each is a 4:2:0 Y4M of 130 frames of 1920x1080; `encq y4mclip` converts the first
+  60 frames to `C420p10` at 30 fps (8-bit samples shifted left by 2) and prints the source
+  depth and the share of luma samples with a nonzero low 2 bits, which shows whether a 10-bit
+  source is true 10-bit. The 60 frames are the input of every encoder and are timed as 1080p30:
+  the 25 fps sources are timed and reported as 30 fps frames, so min per min stays
+  frames-based. They get every encoder and setting and the same av1-rs sweep (60 to 95, with
+  the `base_q_idx` columns) as `pan`, scored against the decoded-style RGB of the converted
+  frames (`encq vclip y4m:<path>`):
+
+  | clip | source file | format | MD5 | licence |
+  |---|---|---|---|---|
+  | `pedestrian-area` | `PedestrianArea_1920x1080p25.y4m` | 25 fps, 8-bit | `2ded1b2064ee0c32ec07aa8bf6b3abf1` | no-copyright (`PedestrianArea_1920x1080p25_Copyright.txt`) |
+  | `riverbed` | `Riverbed_1920x1080p25.y4m` | 25 fps, 8-bit | `e4170a0ade450fb9b6d06d74c7656cf8` | no-copyright (`Riverbed_1920x1080p25_Copyright.txt`) |
+  | `skater227` | `Skater227_1920x1080_30fps.y4m` | 30 fps, 10-bit | `dce66dd6db8e9bf51782396f40e975a5` | CC-BY-SA-4.0, Copyright James Leslie Skinner (`Skater227_1920x1080_30fps_Copyright.txt`) |
+
+  The CC-BY-SA-4.0 clip is used in CI only and never redistributed. Each natural clip takes
+  about 2.5 h at 1 thread and the job limit is 355 min, so dispatch 1-thread runs one clip per
+  run (`-f clips=riverbed`).
 
 The encoders are built in the image (stage `ext-encoders`,
 never linked into the crate), each a git tag checked against its full commit, installed under
@@ -729,7 +747,8 @@ s and aomenc `cpu-used` 4 81 to 113 s each on arm64, so no external setting is d
 clips in one job (15 sweep encodes on `pan-noise`, 12 on `pan`, the timed encodes and the
 external encoders on each) are projected at about 3.5 to 4 hours at 1 thread, and about 4.5 to 5
 hours on the slowest cell (probably an EPYC 7763), under the 355-minute limit. A natural clip
-adds about one hour each. The jobs need about 5 GB of disk at the peak (reference frames and
+adds about 2.5 hours each at 1 thread (dispatch them one per run). The jobs need about 5 GB of
+disk at the peak (reference frames and
 decoded streams as PPM files; the files of a clip are removed before the next).
 
 ### First run
