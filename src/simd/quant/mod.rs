@@ -1,6 +1,9 @@
 //! Kernel family `quant`: the dead-zone quantizer of the encoder (`enc::quantize::quantize`)
 //! and the dequantization of its reconstruction (`recon::Dequant`, no quantizer matrix), which
-//! `aarch64` also runs as scalar.
+//! `aarch64` also runs as scalar. `quantize` has a NEON kernel (4 lanes, `vdivq_f32` and
+//! `vcvtq_s32_f32` for the same exact `f32` division; the scan length must be a multiple of 4
+//! and `eob` is read from the nonzero levels written, equal to the AVX2 mask); `dequant` has
+//! none.
 //!
 //! `quantize` (AVX2) runs `0..scan.len()` in raster order, 8 `i32` lanes at a time, which
 //! writes the positions of the scan since a scan table is a permutation of `0..len` (tested
@@ -26,11 +29,13 @@
 use crate::enc::quantize::quantize as quantize_scalar;
 use crate::recon::Dequant;
 use crate::simd::Simd;
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 use crate::simd::Tier;
 
 #[cfg(target_arch = "x86_64")]
 mod avx2;
+#[cfg(target_arch = "aarch64")]
+mod neon;
 
 /// `enc::quantize::quantize` on the tier `simd`, for `scan = get_scan( tx_sz, .. )` (a
 /// permutation of `0..scan.len()` when it has `scan.len() == n` entries, `n` the block size).
@@ -72,7 +77,35 @@ pub(crate) fn quantize(
             }
         }
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(target_arch = "aarch64")]
+    {
+        let n = scan.len();
+        if simd.tier() == Tier::Neon
+            && n.is_multiple_of(4)
+            && n <= 1024
+            && coefs.len() >= n
+            && out.len() >= n
+            && dc_q < 1 << 15
+            && ac_q < 1 << 15
+        {
+            // SAFETY: `simd` is a `Simd` of tier NEON, which only `simd::available()` and
+            // `simd::best()` make after detecting NEON (the kernel's feature).
+            let eob = unsafe {
+                neon::quantize(
+                    coefs,
+                    out,
+                    dc_q.max(1),
+                    ac_q.max(1),
+                    crate::recon::dq_shift(tx_sz),
+                    scan,
+                )
+            };
+            if let Some(eob) = eob {
+                return eob;
+            }
+        }
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     let _ = simd;
     quantize_scalar(coefs, out, dc_q, ac_q, tx_sz, scan)
 }

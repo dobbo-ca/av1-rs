@@ -998,8 +998,8 @@ Scope, in this order:
    under the same equal-output test across tiers; a finding that is not exact SIMD (an
    algorithm change) goes back to review.
 Not done: SAD (LLVM may already vectorise its in-frame loop; the profile says if it matters),
-`put_pred`, the residual loop of `pred_satd`, AVX-512 kernels, and NEON `ftx` and `quant`
-(unless the arm64 profile brings them into part 4, above).
+`put_pred`, the residual loop of `pred_satd`, and AVX-512 kernels
+(NEON `ftx` and `quant` now exist).
 Const generic plan (part 3): `src/mc.rs` is unchanged. `block_inter_prediction::<false>` stays
 the decoder's code; `block_inter_prediction::<true>`, the encoder's scalar instance, is the
 fallback and the oracle. `motion::pred_satd` calls

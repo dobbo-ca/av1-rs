@@ -1,12 +1,13 @@
 //! Kernel family `ftx`: the 2D forward transforms of the encoder (DCT 4..64, ADST 4..16,
 //! identity 4..32, `enc::fdct`; FLIPADST as the ADST of the residual mirrored by `forward`).
-//! The scalar oracle is `enc::fdct::forward`, which `aarch64` also runs.
+//! The scalar oracle is `enc::fdct::forward`.
 //!
 //! The AVX2 kernel runs 8 1D transforms at once, one per `i32` lane: the column pass takes 8
 //! columns of the residual, the row pass 8 coded rows of `mid` (column-major, so one load), and
 //! each 1D transform is the scalar flow graph step by step on vectors. The AVX-512 kernel is the
 //! same at 16 lanes, for blocks with both sides at least 16; the Avx512 tier runs the AVX2 kernel
-//! on the narrower blocks. Everything is exact:
+//! on the narrower blocks. The NEON kernel is the same at 4 lanes, for every block the plan
+//! accepts. Everything is exact:
 //! - A rotation is `( c x + s y + 2048 ) >> 12` narrowed to `i32`. Splitting each input as
 //!   `x = 4096 * hi + lo` (`hi = x >> 12`, `0 <= lo < 4096`) gives `sum c * hi + ( ( sum c * lo
 //!   + 2048 ) >> 12 )`; the low sum is below `11586 * 4095 + 2048 < 2^26`, and the high sum
@@ -32,7 +33,7 @@
 
 use crate::enc::fdct;
 use crate::simd::Simd;
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 use crate::simd::Tier;
 use crate::transform::Plan;
 
@@ -40,6 +41,8 @@ use crate::transform::Plan;
 mod avx2;
 #[cfg(target_arch = "x86_64")]
 mod avx512;
+#[cfg(target_arch = "aarch64")]
+mod neon;
 
 /// `fdct::forward` on the tier `simd`, after `fdct::plan`: returns false and leaves `out`
 /// untouched for an invalid size, type or bit depth, a flipped type with a side above 16, an
@@ -92,7 +95,14 @@ fn run(simd: Simd, p: &Plan, src: &[i32], out: &mut [i32], mid: &mut [i32; fdct:
         }
         return;
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(target_arch = "aarch64")]
+    if simd.tier() == Tier::Neon {
+        // SAFETY: `simd` is a `Simd` of tier NEON, which only `simd::available()` and
+        // `simd::best()` make after detecting NEON (the kernel's feature).
+        unsafe { neon::forward(p, src, out, mid) };
+        return;
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     let _ = simd;
     fdct::forward(p, src, out, mid);
 }
@@ -192,7 +202,7 @@ mod tests {
 
     /// The lane `finish` of each vector tier equals `fdct::finish` on the edges of every plan
     /// kind (rect or not, row shift 0..=2, bit depth 8, 10, 12) and on random `i32`.
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     #[test]
     #[allow(unsafe_code)]
     fn vector_finish_matches_scalar() {
@@ -225,6 +235,7 @@ mod tests {
                         let want = y.map(|v| fdct::finish(&p, v));
                         let tag = format!("{:?} tx_sz {tx_sz} bd {bd} {y:?}", simd.tier());
                         match simd.tier() {
+                            #[cfg(target_arch = "x86_64")]
                             Tier::Avx2 => {
                                 let (lo, hi) = y.split_at(8);
                                 // SAFETY: the tier is detected, so AVX2 is available.
@@ -236,9 +247,21 @@ mod tests {
                                 };
                                 assert_eq!([a, b].concat(), want, "{tag}");
                             }
+                            #[cfg(target_arch = "x86_64")]
                             Tier::Avx512 => {
                                 // SAFETY: the tier is detected, so AVX-512F is available.
                                 let got = unsafe { avx512::finish16(&p, &y) };
+                                assert_eq!(got, want, "{tag}");
+                            }
+                            #[cfg(target_arch = "aarch64")]
+                            Tier::Neon => {
+                                // SAFETY: the tier is detected, so NEON is available.
+                                let got: Vec<i32> = y
+                                    .as_chunks::<4>()
+                                    .0
+                                    .iter()
+                                    .flat_map(|c| unsafe { neon::finish4(&p, c) })
+                                    .collect();
                                 assert_eq!(got, want, "{tag}");
                             }
                             _ => {}
