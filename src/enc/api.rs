@@ -275,6 +275,10 @@ pub struct DebugHooks<'a> {
     /// coding of the blocks of the partitions other than split, by the side of their parent
     /// square. The output is the same.
     pub part_ns: Option<&'a [AtomicU64; 10]>,
+    /// Added to `base_q_idx` in every frame that is not a key frame, the result clamped to
+    /// 1..=255 (an experiment on the quantizer of inter frames; `delta_q` stays off). 0 changes
+    /// nothing.
+    pub inter_q_offset: i16,
 }
 
 /// The pruning rules of the inter mode decision (docs/inter-encoder.md steps 5b, 5c, 6b and 7)
@@ -391,6 +395,15 @@ fn base_q_idx(quality: u8, bit_depth: u8, layout: Layout) -> u8 {
         k - (k - 1) * (q - d) / (100 - d)
     };
     v as u8
+}
+
+/// `q` of a frame with `DebugHooks::inter_q_offset` `offset`: `q` for a key frame or offset 0,
+/// else `q + offset` clamped to 1..=255.
+fn offset_q_idx(q: u8, inter: bool, offset: i16) -> u8 {
+    if !inter || offset == 0 {
+        return q;
+    }
+    u8::try_from((i32::from(q) + i32::from(offset)).clamp(1, 255)).unwrap_or(q)
 }
 
 /// The `InvalidInput` checks of an image and its options. The sizes are checked first, so the
@@ -775,7 +788,11 @@ pub(crate) fn encode_frame_in(
         .and_then(Option::as_ref)
         .is_some_and(|f| f.saved.cdfs.is_some());
     let mut fp = FrameParams {
-        base_q_idx: base_q_idx(opts.quality, img.bit_depth, img.layout),
+        base_q_idx: offset_q_idx(
+            base_q_idx(opts.quality, img.bit_depth, img.layout),
+            ctx.inter.is_some(),
+            hooks.inter_q_offset,
+        ),
         delta_q_u_dc: 0,
         delta_q_u_ac: 0,
         // Loop filter and CDEF off in pass 1; the filter search sets them.
@@ -1176,6 +1193,17 @@ pub(crate) fn encode_frame_in(
 mod tests {
     use super::*;
     use crate::tile::PADDING_CHECKS;
+
+    #[test]
+    fn inter_q_offset_clamps_and_spares_key_frames() {
+        assert_eq!(offset_q_idx(45, true, 0), 45);
+        assert_eq!(offset_q_idx(0, true, 0), 0);
+        assert_eq!(offset_q_idx(45, false, 8), 45);
+        assert_eq!(offset_q_idx(45, true, 8), 53);
+        assert_eq!(offset_q_idx(250, true, 24), 255);
+        assert_eq!(offset_q_idx(3, true, -24), 1);
+        assert_eq!(offset_q_idx(255, true, i16::MAX), 255);
+    }
 
     fn meta(metadata_type: u64, payload: &[u8]) -> Metadata {
         Metadata {

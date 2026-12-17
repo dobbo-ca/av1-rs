@@ -1,0 +1,6 @@
+# Natural clips of the baseline job (tests/parity/ext-baseline.sh, docs/benchmarks.md, External
+# encoders). EMPTY FOR NOW: the clip choice comes later. One file per line, as enc-corpus.txt
+# (fetch.sh reads it): sha256 <SHA-256> <url> <local name> <licence> <page that states the
+# licence>. Licences: CC0-1.0 or public-domain only. The local name ends in .y4m and the file is
+# 60 frames of 1920x1080 10-bit 4:2:0 (`C420p10`, plain `FRAME` lines), the clip's name its file
+# name without the extension. Each clip is timed and scored with every encoder of the job.

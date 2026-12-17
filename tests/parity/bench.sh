@@ -110,6 +110,9 @@ if [ "${2:-}" = enc ]; then
             printf "| %.2f | %.3f | %d | %.3f | %d | %.3f | %d | %s | %s | %s |\n", v[11], (v[4] > 0 ? v[5] / v[4] : 0), v[6], v[7], v[8], v[9], v[10], (o == "" ? "-" : o), c, v[12] }' "$REP/encbench.txt"
       } > "$REP/summary.md"
     fi
+    # The vCPU to core layout of the runner (threads per core, cores, sockets, NUMA nodes).
+    { echo; echo 'Topology (`lscpu`, then `lscpu -e`: CPU, CORE, SOCKET, NODE):'; echo; echo '```'
+      lscpu 2>&1; lscpu -e=CPU,CORE,SOCKET,NODE 2>&1; echo '```'; } >> "$REP/summary.md"
     [ -s "$REP/failures.txt" ] && { echo; echo "WARNING: a command failed:"; sed 's/^/    /' "$REP/failures.txt"; } >> "$REP/summary.md"
     cat "$REP/summary.md"
     rm -rf $E

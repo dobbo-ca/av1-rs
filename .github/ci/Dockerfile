@@ -419,14 +419,19 @@ COPY --from=ext-encoders /opt/ext /opt/ext
 COPY . .
 RUN --mount=type=cache,id=av1-rs-target-bench,sharing=locked,target=/src/target \
     find src examples tests -name '*.rs' -exec touch {} + \
-    && cargo build --locked --release --features unstable-video --example encbench --example encq \
-    && cp target/release/examples/encbench /usr/local/bin/av1-encbench-video && cp target/release/examples/encq /usr/local/bin/av1-encq
+    && cargo build --locked --release --features unstable-video --example encbench \
+    && cp target/release/examples/encbench /usr/local/bin/av1-encbench-video \
+    && cargo build --locked --release --features unstable-video,fuzzing --example encq \
+    && cp target/release/examples/encq /usr/local/bin/av1-encq
 ARG BENCH_RUN=0
 ARG ENC_THREADS=1
+# ENC_CLIPS (enc-bench.yml input `clips`): the clips of the job, names separated by commas; empty = all.
+ARG ENC_CLIPS=
 RUN --mount=type=cache,id=av1-rs-data,target=/data,sharing=locked \
     echo "run $BENCH_RUN" \
     && grep -m 1 ' enc/16/' tests/parity/enc-corpus.txt > /enc-list.txt \
     && sh tests/parity/fetch.sh /enc-list.txt /data \
+    && sh tests/parity/fetch.sh tests/parity/ext-clips.txt /data \
     && mkdir -p /report && { sh tests/parity/ext-baseline.sh /report "$ENC_THREADS"; echo $? > /report/status; }
 
 FROM scratch AS ext-baseline-report

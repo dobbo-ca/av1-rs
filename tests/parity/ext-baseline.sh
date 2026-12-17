@@ -1,21 +1,32 @@
 #!/bin/sh
 # ext-baseline.sh <report-dir> <threads>: the baseline table (enc-bench.yml speed `baseline`,
-# docs/benchmarks.md, External encoders). The clip of `bench.sh enc video` (`encq vy4m pan-noise`,
-# 60 frames of 1920x1080 10-bit 4:2:0 at 30 fps) is timed with av1-rs (`Speed::Default`, the
-# default quality, av1-encbench-video) and with SVT-AV1, aomenc and rav1e (/opt/ext/bin, built in
-# the image from pinned tags, never linked), each external setting at two fixed quality points, one
-# encode at a time, on the first <threads> CPUs (taskset). av1-rs is also coded at a sweep of
-# qualities (`encq vclip`, untimed). Every stream is decoded by dav1d and scored frame by frame
-# with ssimulacra2 against the clip's frames, as tests/parity/enc-quality.sh scores video. The
-# table gives, for each external point, our bytes at its mean score (linear in log bytes between
-# our sweep points; never extrapolated). Files: summary.md, results.txt, frames.txt,
-# encbench.txt, failures.txt. Exit status: 1 when failures.txt is not empty.
+# docs/benchmarks.md, External encoders). Per clip: the clips are `encq vy4m pan-noise` (the
+# clip of `bench.sh enc video`: a pan with noise, 60 frames of 1920x1080 10-bit 4:2:0 at 30
+# fps), `encq vy4m pan` (the same pan, clean) and the natural clips of ext-clips.txt. Each is
+# timed with av1-rs (`av1-encbench-video`: Speed::Default, Fast and Quick at the default
+# quality) and with SVT-AV1, aomenc and rav1e (/opt/ext/bin, built in the image from pinned
+# tags, never linked), each external setting at two fixed quality points, one encode at a time,
+# on the first <threads> CPUs (taskset). av1-rs is also coded at a sweep of qualities (`encq
+# vclip`, untimed), and on the pan-noise clip at the default quality with an inter-frame
+# qindex offset (DebugHooks::inter_q_offset). Every stream is decoded by dav1d and scored frame
+# by frame with ssimulacra2 against the clip's frames, as tests/parity/enc-quality.sh scores
+# video. The table gives, for each row, our Default bytes at its mean score (linear in log
+# bytes between our sweep points; never extrapolated). ENC_CLIPS (environment, names separated
+# by commas or blanks; empty = all) picks the clips.
+# Files: summary.md, results.txt, frames.txt, encbench.txt, failures.txt. Exit status: 1 when
+# failures.txt is not empty.
 set -u
 X=/opt/ext/bin E=/work-ext
 N=60 FW=1920 FH=1080
-# av1-rs qualities (`default` is EncodeOptions::default().quality and writes the reference
-# frames) and the rate control points of the external encoders.
-SWEEP="default 60 65 70 75 80 90 95"
+# The synthetic clips (the `encq` motion is the name).
+CLIPS="pan-noise pan"
+# av1-rs <speed>:<quality> points (`default` is EncodeOptions::default().quality and writes
+# the reference frames of a clip; the other qualities and Fast give the curves).
+OURS="default:default default:60 default:65 default:70 default:75 default:80 default:90 default:95
+  fast:default fast:70 fast:95 quick:default"
+# Inter-frame qindex offsets of our Default at quality 85 (the pan-noise clip only).
+QOFFS="8 16 24"
+# The rate control points of the external encoders.
 SVT_PRESETS="4 6 8 10" SVT_CRFS="20 30"
 AOM_SPEEDS="4 6 rt8" AOM_CQS="16 24"
 RAV_SPEEDS="6 10" RAV_QS="64 96"
@@ -23,13 +34,13 @@ RAV_SPEEDS="6 10" RAV_QS="64 96"
 if [ "${1:-}" = job ]; then
   shift
   case $1 in
-    vclip) # <quality> <photograph>
-      q=$2 vp=$3
-      av1-encq vclip pan-noise $FW $FH $N "$vp" "$vp" "$q" 60 "$E/v$q" > "$E/v$q.txt" \
-        || { echo "FAIL vclip $q"; exit 0; }
-      [ "$q" = default ] || rm -f "$E/v$q".*.ref.ppm ;;
-    score) # <name> <stream>: prints `frame <name> <frame> <score>` per frame
-      n=$2 s=$3 o=$E/s.$2
+    vclip) # <clip> <speed> <quality> <qindex offset> <tag> <photograph>
+      c=$2 sp=$3 q=$4 off=$5 tag=$6 vp=$7 p=$E/$2/v.$6
+      ENCQ_SPEED=$sp ENCQ_INTER_QOFF=$off av1-encq vclip "$c" $FW $FH $N "$vp" "$vp" "$q" 60 "$p" > "$p.txt" \
+        || { echo "FAIL vclip $c $tag"; exit 0; }
+      [ "$tag" = default.default ] || rm -f "$p".*.ref.ppm ;;
+    score) # <name> <stream> <reference frames' prefix>: prints `frame <name> <frame> <score>` per frame
+      n=$2 s=$3 r=$4 o=$E/s.$2
       d=ivf; case $s in *.obu) d=section5 ;; esac
       dav1d -q --threads 1 --demuxer "$d" -i "$s" -o "$o.yuv" 2>/dev/null \
         || { echo "FAIL score $n: dav1d"; rm -f "$o".*; exit 0; }
@@ -37,7 +48,7 @@ if [ "${1:-}" = job ]; then
         || { echo "FAIL score $n: torgbn"; rm -f "$o".*; exit 0; }
       t=0
       while [ $t -lt $N ]; do
-        v=$(ssimulacra2 "$E/vdefault.$t.ref.ppm" "$o.$t.ppm" 2>/dev/null) && [ -n "$v" ] \
+        v=$(ssimulacra2 "$r.$t.ref.ppm" "$o.$t.ppm" 2>/dev/null) && [ -n "$v" ] \
           || { echo "FAIL score $n $t: ssimulacra2"; break; }
         echo "frame $n $t $v"
         t=$((t + 1))
@@ -58,88 +69,181 @@ case "$ARCH:$CPU" in
 esac
 C=$((T < NT ? T : NT))
 rm -rf "$E"; mkdir -p "$E" "$REP"
-: > "$REP/failures.txt"; : > "$E/timed"
+: > "$REP/failures.txt"; : > "$REP/results.txt"; : > "$REP/frames.txt"; : > "$REP/encbench.txt"
+# The vCPU to core layout of the runner: the whole `lscpu` and its per-CPU table.
+{ lscpu 2>&1; lscpu -e=CPU,CORE,SOCKET,NODE 2>&1; } > "$E/lscpu"
+{
+  echo "cpu $ARCH $NT $REF $T ${CPU:-unknown CPU}"
+  sed 's/^/pin /' /opt/ext/pins
+} >> "$REP/results.txt"
 vp=/data/$(awk '$1 == "sha256" && $4 ~ /^enc\/16\// { print $4; exit }' tests/parity/enc-corpus.txt)
-av1-encq vy4m pan-noise $FW $FH $N "$vp" "$vp" "$E/clip.y4m" > "$E/hash" \
-  || { echo "encq vy4m failed on $vp" >> "$REP/failures.txt"; cat "$REP/failures.txt"; exit 1; }
+WANT=$(echo "${ENC_CLIPS:-}" | tr ',' ' ')
+lp=; [ "$T" = 1 ] && lp="--lp 1"
+
+# The clips: `<name> <kind> <source>` (kind noise or clean: synthetic, over the photograph;
+# natural: the Y4M of ext-clips.txt, fetched into /data).
+: > "$E/clips"
+echo "pan-noise noise $vp" >> "$E/clips"
+echo "pan clean $vp" >> "$E/clips"
+# Natural clips. Each line of tests/parity/ext-clips.txt (the layout of enc-corpus.txt, the
+# local name ending in .y4m) is a clip of 60 frames of 1920x1080 10-bit 4:2:0 (C420p10). They
+# are timed and scored like the others; there is no quality sweep (`encq vclip` reads no Y4M
+# yet), so av1-rs gets timed rows with no score.
+grep -v '^#' tests/parity/ext-clips.txt | while read -r k s u name l; do
+  [ -n "$name" ] && echo "$(basename "$name" .y4m) natural /data/$name"
+done >> "$E/clips"
+# A requested name that is no clip is a failure, not a silent empty run.
+for w in $WANT; do
+  grep -q "^$w " "$E/clips" || echo "ENC_CLIPS: no clip named $w" >> "$REP/failures.txt"
+done
 
 # timed <encoder> <setting> <rate control> <output> <command>...: the command on the first C
-# CPUs, at most 3600 s; appends `<encoder> <setting> <rc> <ms> <bytes> <output>` to $E/timed.
+# CPUs, at most 3600 s; appends `<clip> <encoder> <setting> <rc> <ms> <bytes> <output>` to the
+# clip's `timed`.
 timed() {
   e=$1 st=$2 rc=$3 out=$4; shift 4
   t0=$(date +%s%N)
   if timeout 3600 taskset -c "0-$((C - 1))" "$@" > "$E/log" 2>&1 && [ -s "$out" ]; then
     t1=$(date +%s%N)
-    echo "$e $st $rc $(((t1 - t0) / 1000000)) $(stat -c %s "$out") $out" >> "$E/timed"
+    echo "$cl $e $st $rc $(((t1 - t0) / 1000000)) $(stat -c %s "$out") $out" >> "$E/$cl/timed"
   else
-    echo "$e $st $rc: failed or over 3600 s: $(tail -n 1 "$E/log")" >> "$REP/failures.txt"
+    echo "$cl $e $st $rc: failed or over 3600 s: $(tail -n 1 "$E/log")" >> "$REP/failures.txt"
   fi
 }
-
-# 1. Timed, one at a time, nothing else running: ours first (the video bench binary), then each
-# external encoder. SVT-AV1 sizes its threads from the online CPUs, not the affinity, so it gets
-# --lp 1 at one thread (taskset bounds it either way).
-a0=$(date +%s%N)
-timeout 3600 taskset -c "0-$((C - 1))" av1-encbench-video video "$E/clip.y4m" "$T" > "$REP/encbench.txt" \
-  || echo "encbench video failed or over 3600 s" >> "$REP/failures.txt"
-a1=$(date +%s%N)
-lp=; [ "$T" = 1 ] && lp="--lp 1"
-for p in $SVT_PRESETS; do for c in $SVT_CRFS; do
-  o=$E/svt-$p-$c.ivf
+# SVT-AV1 sizes its threads from the online CPUs, not the affinity, so it gets --lp 1 at one
+# thread (taskset bounds it either way). svt <preset> <crf> <tag> [<extra option>...]: the tag
+# marks a setting with extra options.
+svt() {
+  sp=$1 q=$2 tag=$3; shift 3
+  o=$E/$cl/svt-$sp$tag-$q.ivf
   # $lp unquoted: empty, or the two words `--lp 1`.
-  timed svt-av1 "preset$p" "crf$c" "$o" "$X/SvtAv1EncApp" -i "$E/clip.y4m" -b "$o" --preset "$p" --crf "$c" \
-    --keyint 60 --input-depth 10 -n $N --progress 0 $lp
-done; done
-for p in $AOM_SPEEDS; do for c in $AOM_CQS; do
+  timed svt-av1 "preset$sp$tag" "crf$q" "$o" "$X/SvtAv1EncApp" -i "$E/$cl/clip.y4m" -b "$o" --preset "$sp" \
+    --crf "$q" --keyint 60 --input-depth 10 -n $N --progress 0 $lp "$@"
+}
+# aom <speed|rt speed> <cq> <tag> [<extra option>...]
+aom() {
+  sp=$1 q=$2 tag=$3; shift 3
   # cpu-used 8 exists in realtime mode only (good mode: 0..6).
-  case $p in rt*) u=--rt s=${p#rt} ;; *) u=--good s=$p ;; esac
-  o=$E/aom-$p-$c.ivf
-  timed aomenc "cpu$p" "cq$c" "$o" "$X/aomenc" "$u" --cpu-used="$s" --passes=1 --end-usage=q --cq-level="$c" \
+  case $sp in rt*) u=--rt s=${sp#rt} ;; *) u=--good s=$sp ;; esac
+  o=$E/$cl/aom-$sp$tag-$q.ivf
+  timed aomenc "cpu$sp$tag" "cq$q" "$o" "$X/aomenc" "$u" --cpu-used="$s" --passes=1 --end-usage=q --cq-level="$q" \
     --profile=0 --bit-depth=10 --input-bit-depth=10 --threads="$T" --kf-min-dist=60 --kf-max-dist=60 \
-    --limit=$N --ivf -q -o "$o" "$E/clip.y4m"
-done; done
-for p in $RAV_SPEEDS; do for c in $RAV_QS; do
-  o=$E/rav1e-$p-$c.ivf
-  timed rav1e "speed$p" "q$c" "$o" "$X/rav1e" "$E/clip.y4m" -o "$o" -y -q --speed "$p" --quantizer "$c" \
-    --threads "$T" --tile-cols 2 --tile-rows 2 --keyint 60 --min-keyint 60 --limit $N
-done; done
+    --limit=$N --ivf -q "$@" -o "$o" "$E/$cl/clip.y4m"
+}
 
-# 2. Untimed: our quality sweep, one clip per CPU, then every stream decoded and scored, one per
-# CPU (the reference frames are those of the `default` clip).
-for q in $SWEEP; do echo "vclip $q $vp"; done | xargs -P "$NT" -L 1 sh "$0" job >> "$REP/failures.txt"
-{ for q in $SWEEP; do [ -s "$E/v$q.obu" ] && echo "score v$q $E/v$q.obu"; done
-  awk '{ print "score", $1 "-" $2 "-" $3, $6 }' "$E/timed"; } \
-  | xargs -P "$NT" -L 1 sh "$0" job > "$E/scores"
-grep '^FAIL' "$E/scores" >> "$REP/failures.txt"; grep '^frame ' "$E/scores" > "$REP/frames.txt"
+while read -r cl kind src <&3; do
+  [ -z "$WANT" ] || case " $WANT " in *" $cl "*) ;; *) continue ;; esac
+  mkdir -p "$E/$cl"; : > "$E/$cl/timed"; : > "$E/$cl/atime"
+  y=$E/$cl/clip.y4m
+  if [ "$kind" = natural ]; then
+    # The Y4M itself; its frames are the references, converted as the decoded streams are.
+    ln -s "$src" "$y"
+    hl=$(head -n 1 "$y" | wc -c); sz=$((FW * FH * 3))
+    [ "$(stat -L -c %s "$y")" = $((hl + N * (sz + 6))) ] \
+      || { echo "$cl: not $N frames of ${FW}x$FH 10-bit 4:2:0" >> "$REP/failures.txt"; rm -rf "$E/$cl"; continue; }
+    t=0
+    while [ $t -lt $N ]; do
+      tail -c +$((hl + t * (sz + 6) + 7)) "$y" | head -c "$sz" >> "$E/$cl/ref.yuv"
+      t=$((t + 1))
+    done
+    av1-encq torgbn "$E/$cl/ref.yuv" $FW $FH 10 $N "$E/$cl/ref" \
+      || { echo "$cl: torgbn of the clip failed" >> "$REP/failures.txt"; rm -rf "$E/$cl"; continue; }
+    rm -f "$E/$cl/ref.yuv"
+    t=0
+    while [ $t -lt $N ]; do mv "$E/$cl/ref.$t.ppm" "$E/$cl/ref.$t.ref.ppm"; t=$((t + 1)); done
+    ref=$E/$cl/ref h0=-
+  else
+    av1-encq vy4m "$cl" $FW $FH $N "$src" "$src" "$y" > "$E/$cl/hash" \
+      || { echo "encq vy4m $cl failed on $src" >> "$REP/failures.txt"; rm -rf "$E/$cl"; continue; }
+    ref=$E/$cl/v.default.default h0=$(sed -n 's/^hash //p' "$E/$cl/hash")
+  fi
 
-# 3. Checks. The clip of the sweep is the clip of the Y4M (the same hash), the sweep codes the
-# bytes of the timed encode, and every scored stream has $N scores.
-h0=$(sed -n 's/^hash //p' "$E/hash"); h1=$(sed -n 's/^hash //p' "$E/vdefault.txt" 2>/dev/null)
-[ "$h0" = "$h1" ] || echo "clip hash differs: y4m '$h0', vclip '$h1'" >> "$REP/failures.txt"
-db=$(awk '$1 == "frame" { s += $4 } END { print s + 0 }' "$E/vdefault.txt" 2>/dev/null)
-eb=$(awk '$1 == "video" { print $10 }' "$REP/encbench.txt")
-[ "$db" = "$eb" ] || echo "av1-rs bytes differ: vclip '$db', encbench '$eb'" >> "$REP/failures.txt"
-# name, frames, mean, min per stream
-awk '$1 == "frame" { n[$2]++; s[$2] += $4; if (!($2 in m) || $4 < m[$2]) m[$2] = $4 }
-  END { for (k in n) printf "%s %d %.4f %.4f\n", k, n[k], s[k] / n[k], m[k] }' "$REP/frames.txt" > "$E/stats"
-awk -v n=$N '$2 != n { print "FAIL " $1 ": " $2 " scores, not " n }' "$E/stats" >> "$REP/failures.txt"
+  # 1. Timed, one at a time, nothing else running: ours first (the video bench binary, each
+  # speed), then each external encoder.
+  for sp in default fast quick; do
+    a=; [ $sp = default ] || a=$sp
+    a0=$(date +%s%N)
+    # $a unquoted: empty, or the speed.
+    timeout 3600 taskset -c "0-$((C - 1))" av1-encbench-video video "$y" "$T" $a > "$E/$cl/eb.$sp" \
+      || echo "encbench video $cl $sp failed or over 3600 s" >> "$REP/failures.txt"
+    a1=$(date +%s%N)
+    # av1-rs time: the wall time of the process, as `timed` measures the external encoders.
+    ds=$(awk -v ms=$(((a1 - a0) / 1000000)) 'BEGIN { printf "%.3f", ms / 1000 }')
+    echo "$sp $ds $(awk -v s="$ds" -v n=$N 'BEGIN { printf "%.2f", s / (n / 30) }')" >> "$E/$cl/atime"
+    { echo "run $cl $sp"; cat "$E/$cl/eb.$sp"; } >> "$REP/encbench.txt"
+  done
+  for p in $SVT_PRESETS; do
+    for q in $SVT_CRFS; do svt "$p" "$q" ""; done
+  done
+  for p in $AOM_SPEEDS; do
+    for q in $AOM_CQS; do aom "$p" "$q" ""; done
+  done
+  for p in $RAV_SPEEDS; do for q in $RAV_QS; do
+    o=$E/$cl/rav1e-$p-$q.ivf
+    timed rav1e "speed$p" "q$q" "$o" "$X/rav1e" "$y" -o "$o" -y -q --speed "$p" --quantizer "$q" \
+      --threads "$T" --tile-cols 2 --tile-rows 2 --keyint 60 --min-keyint 60 --limit $N
+  done; done
+  # On the pan-noise clip: what the temporal filter and the lookahead do to the score.
+  if [ "$cl" = pan-noise ]; then
+    aom 6 24 "+enable-tf=0" --enable-tf=0
+    aom 6 24 "+lag-in-frames=0" --lag-in-frames=0
+    svt 8 30 "+enable-tf=0" --enable-tf 0
+  fi
 
-# 4. results.txt. Ours (name, quality, bytes) sorted by quality, then the rows.
-: > "$E/ours"
-for q in $SWEEP; do
-  [ -s "$E/v$q.txt" ] || continue
-  echo "$(sed -n 's/^quality //p' "$E/v$q.txt") $(awk '$1 == "frame" { s += $4 } END { print s + 0 }' "$E/v$q.txt") v$q" >> "$E/ours"
-done
-sort -n "$E/ours" > "$E/ours.sorted"
-# av1-rs time: the wall time of the process, as `timed` measures the external encoders.
-dsec=$(awk -v ms=$(((a1 - a0) / 1000000)) 'BEGIN { printf "%.3f", ms / 1000 }'); dmpm=$(awk -v s="$dsec" -v n=$N 'BEGIN { printf "%.2f", s / (n / 30) }')
-{
-  echo "cpu $ARCH $NT $REF $T ${CPU:-unknown CPU}"
-  echo "clip $h0 $N 30 $(basename "$vp")"
-  sed 's/^/pin /' /opt/ext/pins
-  # enc <encoder> <setting> <rc> <threads> <seconds|-> <min per min|-> <bytes> <mean> <min> <av1-rs bytes at the mean|->
-  awk -v T="$T" -v N=$N -v dsec="${dsec:--}" -v dmpm="${dmpm:--}" '
-    # Our bytes at the score S, linear in log bytes between consecutive points; -1 outside.
+  # 2. Untimed: our quality sweep and (pan-noise) the inter qindex offsets, one clip per CPU,
+  # then every stream decoded and scored, one per CPU. A natural clip has no sweep.
+  if [ "$kind" != natural ]; then
+    { for s in $OURS; do echo "vclip $cl ${s%%:*} ${s#*:} 0 ${s%%:*}.${s#*:} $src"; done
+      [ "$kind" = noise ] && for o in $QOFFS; do echo "vclip $cl default 85 $o default.85+$o $src"; done; } \
+      | xargs -r -P "$NT" -L 1 sh "$0" job >> "$REP/failures.txt"
+  fi
+  { for f in "$E/$cl"/v.*.obu; do
+      [ -s "$f" ] || continue
+      t=${f%.obu}; t=${t##*/v.}
+      echo "score $cl.$t $f $ref"
+    done
+    awk -v r="$ref" '{ print "score", $1 "." $2 "-" $3 "-" $4, $7, r }' "$E/$cl/timed"; } \
+    | xargs -r -P "$NT" -L 1 sh "$0" job > "$E/scores"
+  grep '^FAIL' "$E/scores" >> "$REP/failures.txt"
+  grep '^frame ' "$E/scores" > "$E/$cl/frames"; cat "$E/$cl/frames" >> "$REP/frames.txt"
+
+  # 3. Checks. The clip of the sweep is the clip of the Y4M (the same hash), the sweep codes
+  # the bytes of the timed encode of its speed, and every scored stream has $N scores.
+  if [ "$kind" != natural ]; then
+    h1=$(sed -n 's/^hash //p' "$E/$cl/v.default.default.txt" 2>/dev/null)
+    [ "$h0" = "$h1" ] || echo "$cl: clip hash differs: y4m '$h0', vclip '$h1'" >> "$REP/failures.txt"
+    for sp in default fast quick; do
+      db=$(awk '$1 == "frame" { s += $4 } END { print s + 0 }' "$E/$cl/v.$sp.default.txt" 2>/dev/null)
+      eb=$(awk '$1 == "video" { print $10 }' "$E/$cl/eb.$sp")
+      [ "$db" = "$eb" ] || echo "$cl: av1-rs $sp bytes differ: vclip '$db', encbench '$eb'" >> "$REP/failures.txt"
+    done
+  fi
+  # name, frames, mean, min per stream
+  awk '$1 == "frame" { n[$2]++; s[$2] += $4; if (!($2 in m) || $4 < m[$2]) m[$2] = $4 }
+    END { for (k in n) printf "%s %d %.4f %.4f\n", k, n[k], s[k] / n[k], m[k] }' "$E/$cl/frames" > "$E/$cl/stats"
+  awk -v n=$N '$2 != n { print "FAIL " $1 ": " $2 " scores, not " n }' "$E/$cl/stats" >> "$REP/failures.txt"
+
+  # 4. results.txt. Ours: `<speed> <rc> <tag> <quality> <qindex offset> <bytes> <key qidx>
+  # <inter qidx>`, sorted by speed, quality, offset (the base_q_idx of the first key frame and
+  # of the first inter frame, from the `frame` lines of `encq vclip`).
+  : > "$E/$cl/ours"
+  for f in "$E/$cl"/v.*.txt; do
+    [ -s "${f%.txt}.obu" ] || continue
+    tag=${f%.txt}; tag=${tag##*/v.}
+    sp=${tag%%.*} rest=${tag#*.} off=0
+    case $rest in *+*) off=${rest#*+} ;; esac
+    q=$(sed -n 's/^quality //p' "$f")
+    rc=q$q; [ "$off" = 0 ] || rc=$rc+$off
+    echo "$sp $rc $tag $q $off $(awk '$1 == "frame" { s += $4; if ($3 == 1 && !a) { kq = $5; a = 1 }
+      if ($3 == 0 && !b) { iq = $5; b = 1 } } END { print s + 0, kq + 0, iq + 0 }' "$f")" >> "$E/$cl/ours"
+  done
+  sort -k1,1 -k4,4n -k5,5n "$E/$cl/ours" > "$E/$cl/ours.sorted"
+  echo "clip $cl $kind $h0 $N 30 $(basename "$src")" >> "$REP/results.txt"
+  # enc <clip> <encoder> <setting> <rc> <threads> <seconds|-> <min per min|-> <bytes> <mean>
+  # <min> <av1-rs Default bytes at the mean|out|-> <key qidx|-> <inter qidx|->
+  awk -v C="$cl" -v T="$T" -v N=$N '
+    # Our Default bytes at the score S, linear in log bytes between consecutive points of the
+    # curve; -1 outside.
     function at(S,   i, f) {
       for (i = 1; i < k; i++)
         if ((s[i] - S) * (s[i + 1] - S) <= 0 && s[i] != s[i + 1]) {
@@ -148,44 +252,73 @@ dsec=$(awk -v ms=$(((a1 - a0) / 1000000)) 'BEGIN { printf "%.3f", ms / 1000 }');
         }
       return -1
     }
+    function near(S,   a) { if (k < 2) return "-"; a = at(S); return (a < 0 ? "out" : sprintf("%d", a + 0.5)) }
     FILENAME == ARGV[1] { mean[$1] = $3; mn[$1] = $4; next }
-    FILENAME == ARGV[2] { if ($3 in mean) { k++; q[k] = $1; b[k] = $2; s[k] = mean[$3]; lo[k] = mn[$3]; nm[k] = $3 } next }
-    { name = $1 "-" $2 "-" $3
+    FILENAME == ARGV[2] { asec[$1] = $2; ampm[$1] = $3; next }
+    FILENAME == ARGV[3] {
+      m = C "." $3
+      if (!(m in mean)) next
+      n++; sp[n] = $1; rc[n] = $2; tg[n] = $3; off[n] = $5; by[n] = $6; kq[n] = $7; iq[n] = $8; sc[n] = mean[m]; lo[n] = mn[m]
+      if ($1 == "default" && $5 == 0) { k++; b[k] = $6; s[k] = mean[m] }
+      next }
+    { name = C "." $2 "-" $3 "-" $4
       if (!(name in mean)) next
-      a = at(mean[name])
-      sec = $4 / 1000
-      x++; ext[x] = sprintf("enc %s %s %s %d %.1f %.2f %d %s %s %s", $1, $2, $3, T, sec, sec / (N / 30), $5, mean[name], mn[name], (a < 0 ? "-" : sprintf("%d", a + 0.5))) }
+      sec = $5 / 1000
+      x++; ext[x] = sprintf("enc %s %s %s %s %d %.1f %.2f %d %s %s %s - -", C, $2, $3, $4, T, sec, sec / (N / 30), $6, mean[name], mn[name], near(mean[name])) }
     END {
-      for (i = 1; i <= k; i++) {
-        d = (nm[i] == "vdefault")
-        printf "enc av1-rs default q%s %d %s %s %d %s %s -\n", q[i], T, (d ? dsec : "-"), (d ? dmpm : "-"), b[i], s[i], lo[i]
+      for (i = 1; i <= n; i++) {
+        t = (tg[i] == sp[i] ".default" && sp[i] in asec)
+        own = (sp[i] == "default" && off[i] == 0)
+        printf "enc %s av1-rs %s %s %d %s %s %d %s %s %s %d %d\n", C, sp[i], rc[i], (t ? T : 1), (t ? asec[sp[i]] : "-"), (t ? ampm[sp[i]] : "-"), by[i], sc[i], lo[i], (own ? "-" : near(sc[i])), kq[i], iq[i]
       }
       for (i = 1; i <= x; i++) print ext[i]
-    }' "$E/stats" "$E/ours.sorted" "$E/timed"
-} > "$REP/results.txt"
+    }' "$E/$cl/stats" "$E/$cl/atime" "$E/$cl/ours.sorted" "$E/$cl/timed" >> "$REP/results.txt"
+  if [ "$kind" = natural ]; then
+    # No sweep, no score: the timed encodes of ours only.
+    while read -r sp ds mpm; do
+      echo "enc $cl av1-rs $sp qdefault $T $ds $mpm $(awk '$1 == "video" { print $10 }' "$E/$cl/eb.$sp") - - - - -" >> "$REP/results.txt"
+    done < "$E/$cl/atime"
+  fi
+  rm -rf "$E/$cl"
+done 3< "$E/clips"
 
-# 5. summary.md, from results.txt.
+# 5. summary.md, from results.txt: per clip, the table of every timed or offset row and our
+# curve.
 {
-  echo "## av1-rs against SVT-AV1, aomenc and rav1e on the video clip (information only)"
+  echo "## av1-rs against SVT-AV1, aomenc and rav1e on the video clips (information only)"
   echo
-  echo "$ARCH, ${CPU:-unknown CPU}, $NT vCPU (nproc). Reference CPU (docs/inter-encoder.md 6.2): $REF. $T thread(s), 10-bit, one key frame per 60 frames; every encode on the first $C CPU(s) (taskset)."
-  echo "Clip: 1920x1080 10-bit 4:2:0, $N frames at 30 fps (2 s), a pan with noise over $(basename "$vp") (\`encq vy4m pan-noise\`, $h0). Pins: $(awk '{ printf "%s%s %s %s", (NR > 1 ? "; " : ""), $1, $2, substr($3, 1, 12) }' /opt/ext/pins)."
-  echo "Time: wall time of the encoder process, Y4M read and output included (av1-rs: the whole \`av1-encbench-video\` process); minutes per minute is the time over the clip's 2 s. Bytes: the IVF file (av1-rs: the OBU units). SSIMULACRA2: dav1d, \`encq torgbn\`, ssimulacra2 (tests/parity/enc-quality.sh) against the clip's frames, mean and minimum over the $N frames. The last two columns interpolate our sweep (table 2) in log bytes at the score of the row, and compare: negative = we need fewer bytes at that score. Differences of prediction structure, tiles and rate control: docs/benchmarks.md, External encoders."
+  echo "$ARCH, ${CPU:-unknown CPU}, $NT vCPU (nproc). Reference CPU (docs/inter-encoder.md 6.2): $REF. $T thread(s), 10-bit, one key frame per 60 frames; every encode on the first $C CPU(s) (taskset). Pins: $(awk '$1 == "pin" { printf "%s%s %s %s", (k++ ? "; " : ""), $2, $3, substr($4, 1, 12) }' "$REP/results.txt")."
+  echo "Clips: 1920x1080 10-bit 4:2:0, $N frames at 30 fps (2 s): \`pan-noise\` is a pan with noise over $(basename "$vp") (\`encq vy4m pan-noise\`, the clip of the video bench), \`pan\` the same pan with no noise (\`encq vy4m pan\`), others the natural clips of tests/parity/ext-clips.txt."
+  echo "Time: wall time of the encoder process, Y4M read and output included (av1-rs: the whole \`av1-encbench-video\` process); minutes per minute is the time over the clip's 2 s. Bytes: the IVF file (av1-rs: the OBU units). SSIMULACRA2: dav1d, \`encq torgbn\`, ssimulacra2 (tests/parity/enc-quality.sh) against the clip's frames, mean and minimum over the $N frames. \`av1-rs Fast\` and \`Quick\` are timed at the default quality. A rate control of \`q85+8\` is our Default at quality 85 with the base_q_idx of every inter frame raised by 8 (\`DebugHooks::inter_q_offset\`, untimed); the qindex column is that of the first key frame and the first inter frame. A setting with \`+\` is the encoder with that option (\`--enable-tf=0\`, \`--lag-in-frames=0\`, SVT-AV1 \`--enable-tf 0\`). The last two columns interpolate our Default sweep (the second table of the clip) in log bytes at the score of the row, and compare: negative = we need fewer bytes at that score. Differences of prediction structure, tiles and rate control: docs/benchmarks.md, External encoders."
+  grep '^clip ' "$REP/results.txt" | while read -r _ c kind h n fps src; do
+    echo
+    echo "### Clip $c ($kind, $h, $src)"
+    echo
+    lohi=$(awk -v C="$c" '$1 == "enc" && $2 == C && $3 == "av1-rs" && $4 == "default" && $5 !~ /\+/ && $10 != "-" {
+      if (!k++ || $10 < lo) lo = $10; if ($10 > hi) hi = $10 } END { print lo "," hi }' "$REP/results.txt")
+    echo "| encoder | setting | rate control | min per min of 1080p30 | s | bytes | SSIMULACRA2 mean | SSIMULACRA2 min | base_q_idx (key / inter) | av1-rs Default bytes at that mean | av1-rs Default vs it |"
+    echo "|---|---|---|---|---|---|---|---|---|---|---|"
+    awk -v C="$c" -v lohi="$lohi" '
+      function f(x, fmt) { return (x == "-" ? "-" : sprintf(fmt, x)) }
+      $1 == "enc" && $2 == C && ($3 != "av1-rs" || $7 != "-" || $5 ~ /\+/) {
+        if ($12 == "-") { at = "-"; vs = "-" }
+        else if ($12 == "out") { split(lohi, r, ","); at = "outside our curve (" r[1] ".." r[2] ")"; vs = "-" }
+        else { at = $12; vs = sprintf("%+.1f%%", ($12 / $9 - 1) * 100) }
+        printf "| %s | %s | %s | %s | %s | %d | %s | %s | %s | %s | %s |\n", $3, $4, $5, f($8, "%.2f"), f($7, "%.1f"), $9, f($10, "%.2f"), f($11, "%.2f"), ($13 == "-" ? "-" : $13 " / " $14), at, vs }' "$REP/results.txt"
+    echo
+    echo "Our curves (\`encq vclip\`, one thread, untimed; the default quality is the row of the first table):"
+    echo
+    echo "| speed | quality | base_q_idx (key / inter) | bytes | SSIMULACRA2 mean | SSIMULACRA2 min |"
+    echo "|---|---|---|---|---|---|"
+    awk -v C="$c" '$1 == "enc" && $2 == C && $3 == "av1-rs" && $5 !~ /\+/ && $10 != "-" {
+      printf "| %s | %s | %s / %s | %d | %.2f | %.2f |\n", $4, substr($5, 2), $13, $14, $9, $10, $11 }' "$REP/results.txt"
+  done
   echo
-  echo "| encoder | setting | rate control | min per min of 1080p30 | s | bytes | SSIMULACRA2 mean | SSIMULACRA2 min | av1-rs bytes at that mean | av1-rs vs it |"
-  echo "|---|---|---|---|---|---|---|---|---|---|"
-  awk '$1 == "enc" && $2 == "av1-rs" { if (!k++ || $9 < lo) lo = $9; if ($9 > hi) hi = $9 }
-    $1 == "enc" && ($2 != "av1-rs" || $6 != "-") {
-      if ($2 == "av1-rs") { at = "-"; vs = "-" }
-      else if ($11 == "-") { at = "outside our curve (" lo ".." hi ")"; vs = "-" }
-      else { at = $11; vs = sprintf("%+.1f%%", ($11 / $8 - 1) * 100) }
-      printf "| %s | %s | %s | %.2f | %.1f | %d | %.2f | %.2f | %s | %s |\n", $2, $3, $4, $7, $6, $8, $9, $10, at, vs }' "$REP/results.txt"
+  echo "Topology of the runner (\`lscpu\`, then \`lscpu -e\`: CPU, CORE, SOCKET, NODE):"
   echo
-  echo "Our curve (\`Speed::Default\`, \`encq vclip\`, one thread, untimed; the default quality is the row of table 1):"
-  echo
-  echo "| quality | bytes | SSIMULACRA2 mean | SSIMULACRA2 min |"
-  echo "|---|---|---|---|"
-  awk '$1 == "enc" && $2 == "av1-rs" { printf "| %s | %d | %.2f | %.2f |\n", substr($4, 2), $8, $9, $10 }' "$REP/results.txt"
+  echo '```'
+  cat "$E/lscpu"
+  echo '```'
   [ -s "$REP/failures.txt" ] && { echo; echo "WARNING: a command failed:"; sed 's/^/    /' "$REP/failures.txt"; }
 } > "$REP/summary.md"
 cat "$REP/summary.md"

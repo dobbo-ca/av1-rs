@@ -3,7 +3,7 @@
 //!
 //! ```text
 //! encbench <y4m-dir> <slow|default|quick|fast> <threads> [<obu-dir>]
-//! encbench video <clip.y4m> <threads>
+//! encbench video <clip.y4m> <threads> [slow|quick|fast]
 //! encbench video <clip.y4m> <threads> <prune spec>...
 //! ```
 //!
@@ -25,7 +25,9 @@
 //!
 //! `video` (feature `unstable-video`; the video bench of docs/inter-encoder.md 6.2) codes every
 //! frame of a 4:2:0 Y4M clip (`C420` or `C420p10`, as `encq vy4m` writes it; 30 fps) with
-//! `VideoEncoder` at `Speed::Default`, the default quality and `key_interval` 60, with
+//! `VideoEncoder` at `Speed::Default` (or the speed named by the optional last argument,
+//! `slow`, `quick` or `fast`; `default` is the omitted argument, since a lone `default` is the
+//! prune spec of the ablation below), the default quality and `key_interval` 60, with
 //! `Limits::max_threads` = `<threads>`, timing each `encode` call. It prints
 //! `vframe <t> <key|inter> <seconds> <bytes>` per frame, then
 //! `video <w>x<h> <bit_depth> <frames> <seconds> <key frames> <seconds per key frame>
@@ -396,20 +398,9 @@ mod video {
         }
     }
 
-    /// The options of the bench: `Speed::Default` (or the speed of `ENCBENCH_SPEED`: `slow`,
-    /// `quick` or `fast`; unset, empty or `default` is `Default`, anything else exits with 2),
-    /// the default quality, `key_interval` 60 (2 s at 30 fps).
-    fn options() -> VideoOptions {
-        let speed = match std::env::var("ENCBENCH_SPEED").as_deref() {
-            Err(_) | Ok("" | "default") => Speed::Default,
-            Ok("slow") => Speed::Slow,
-            Ok("quick") => Speed::Quick,
-            Ok("fast") => Speed::Fast,
-            Ok(s) => {
-                eprintln!("encbench: ENCBENCH_SPEED {s}: slow, default, quick or fast");
-                std::process::exit(2);
-            }
-        };
+    /// The options of the bench: `speed`, the default quality, `key_interval` 60 (2 s at 30
+    /// fps).
+    fn options(speed: Speed) -> VideoOptions {
         VideoOptions {
             quality: EncodeOptions::default().quality,
             speed,
@@ -427,11 +418,12 @@ mod video {
     /// each frame in order, with its index; returns the number of frames and the format.
     fn each_frame(
         path: &str,
+        speed: Speed,
         limits: &Limits,
         mut code: impl FnMut(usize, &mut VideoEncoder, &VideoFrame<'_>) -> Result<(), String>,
     ) -> Result<(usize, VideoFormat), String> {
         let mut clip = Clip::open(path)?;
-        let mut e = VideoEncoder::new(&clip.fmt, &options(), limits)
+        let mut e = VideoEncoder::new(&clip.fmt, &options(speed), limits)
             .map_err(|err| format!("VideoEncoder::new: {err:?}"))?;
         let mut t = 0;
         while let Some(planes) = clip.frame()? {
@@ -450,7 +442,7 @@ mod video {
     /// Encodes the clip, timing each `encode` call, prints the lines of the doc comment at the
     /// top, then (feature `fuzzing`, 1 thread) encodes it again at one tile, untimed, for its
     /// bytes.
-    pub fn run(path: &str, threads: &str) -> Result<(), String> {
+    pub fn run(path: &str, speed: Speed, threads: &str) -> Result<(), String> {
         let threads: usize = threads.parse().map_err(|_| format!("threads {threads}"))?;
         let limits = Limits {
             max_threads: threads,
@@ -461,7 +453,7 @@ mod video {
         let (mut key, mut inter) = ((0.0_f64, 0_usize), (0.0_f64, 0_usize));
         let mut bytes = 0_usize;
         let mut hash = FNV_START;
-        let (frames, fmt) = each_frame(path, &limits, |t, e, frame| {
+        let (frames, fmt) = each_frame(path, speed, &limits, |t, e, frame| {
             let t0 = Instant::now();
             let unit = e
                 .encode(frame, &limits, &cancel)
@@ -499,7 +491,7 @@ mod video {
         // One tile uses one thread and the bytes do not depend on the thread count: only the
         // 1-thread run pays for the second encode.
         let one = if threads == 1 {
-            one_tile(path, &limits)?
+            one_tile(path, speed, &limits)?
         } else {
             "-".to_string()
         };
@@ -509,14 +501,14 @@ mod video {
 
     /// The bytes of the clip coded at one tile (`DebugHooks::tile_layout_log2`).
     #[cfg(feature = "fuzzing")]
-    fn one_tile(path: &str, limits: &Limits) -> Result<String, String> {
+    fn one_tile(path: &str, speed: Speed, limits: &Limits) -> Result<String, String> {
         let hooks = DebugHooks {
             tile_layout_log2: Some((0, 0)),
             ..DebugHooks::default()
         };
         let cancel = AtomicBool::new(false);
         let mut bytes = 0_usize;
-        each_frame(path, limits, |_, e, frame| {
+        each_frame(path, speed, limits, |_, e, frame| {
             let (unit, _) = encode_video_debug(e, frame, limits, &cancel, &hooks)
                 .map_err(|err| format!("one tile: {err:?}"))?;
             bytes += unit.obus.len();
@@ -527,7 +519,7 @@ mod video {
 
     /// `-`: only the `fuzzing` build can force the tile layout.
     #[cfg(not(feature = "fuzzing"))]
-    fn one_tile(_: &str, _: &Limits) -> Result<String, String> {
+    fn one_tile(_: &str, _: Speed, _: &Limits) -> Result<String, String> {
         Ok("-".to_string())
     }
 
@@ -584,10 +576,22 @@ mod video {
                 ..h
             });
         }
+        // The speed of every variant: `ENCBENCH_SPEED` (`slow`, `quick` or `fast`; unset, empty
+        // or `default` is `Default`, anything else exits with 2).
+        let speed = match std::env::var("ENCBENCH_SPEED").as_deref() {
+            Err(_) | Ok("" | "default") => Speed::Default,
+            Ok("slow") => Speed::Slow,
+            Ok("quick") => Speed::Quick,
+            Ok("fast") => Speed::Fast,
+            Ok(s) => {
+                eprintln!("encbench: ENCBENCH_SPEED {s}: slow, default, quick or fast");
+                std::process::exit(2);
+            }
+        };
         let mut clip = Clip::open(path)?;
         let mut encs = Vec::with_capacity(specs.len());
         for h in &hooks {
-            let e = video_encoder_debug(&clip.fmt, &options(), &limits, h)
+            let e = video_encoder_debug(&clip.fmt, &options(speed), &limits, h)
                 .map_err(|err| format!("VideoEncoder::new: {err:?}"))?;
             encs.push(e);
         }
@@ -686,14 +690,20 @@ fn main() {
     let a: Vec<&str> = args.iter().map(String::as_str).collect();
     let r = match a.as_slice() {
         #[cfg(feature = "unstable-video")]
-        ["video", clip, threads] => video::run(clip, threads),
+        ["video", clip, threads] => video::run(clip, Speed::Default, threads),
+        #[cfg(feature = "unstable-video")]
+        ["video", clip, threads, "slow"] => video::run(clip, Speed::Slow, threads),
+        #[cfg(feature = "unstable-video")]
+        ["video", clip, threads, "quick"] => video::run(clip, Speed::Quick, threads),
+        #[cfg(feature = "unstable-video")]
+        ["video", clip, threads, "fast"] => video::run(clip, Speed::Fast, threads),
         #[cfg(feature = "unstable-video")]
         ["video", clip, threads, specs @ ..] => video::ablation(clip, threads, specs),
         [dir, speed, threads] => run(dir, speed, threads, None),
         [dir, speed, threads, out] => run(dir, speed, threads, Some(out)),
         _ => {
             eprintln!("usage: encbench <y4m-dir> <slow|default|quick|fast> <threads> [<obu-dir>]");
-            eprintln!("       encbench video <clip.y4m> <threads> (feature unstable-video)");
+            eprintln!("       encbench video <clip.y4m> <threads> [slow|quick|fast]");
             eprintln!("       encbench video <clip.y4m> <threads> <prune spec>... (and fuzzing)");
             std::process::exit(2);
         }

@@ -27,6 +27,9 @@
 //! docs/inter-encoder.md step 5b); unset or `default` is the speed's default, and any other spec
 //! needs the feature `fuzzing` (else `vclip` panics). The spec is parsed before the stream is
 //! built, since its `Prune::MFMV` bit (4096) sets `enable_ref_frame_mvs` for the whole stream.
+//! With `ENCQ_INTER_QOFF=<n>` (an integer; feature `fuzzing`, else `vclip` panics) every frame
+//! that is not a key frame has `base_q_idx` + `n` (clamped to 1..=255,
+//! `DebugHooks::inter_q_offset`); the `frame` lines show it.
 //! `vy4m` writes the same frames as 4:2:0 Y4M
 //! and prints the hash.
 //! `torgbn` is `torgb` (4:2:0) on each of the `<frames>` frames of a decode, to
@@ -585,9 +588,13 @@ fn encode_frame(
     limits: &Limits,
     cancel: &AtomicBool,
 ) -> av1::Unit {
-    use av1::fuzzing::{encode_video_debug, prune_spec};
+    use av1::fuzzing::{DebugHooks, encode_video_debug, prune_spec};
     let spec = std::env::var("ENCQ_PRUNE").unwrap_or_else(|_| "default".to_string());
-    let hooks = prune_spec(&spec).expect("ENCQ_PRUNE: a prune spec");
+    let hooks = DebugHooks {
+        inter_q_offset: std::env::var("ENCQ_INTER_QOFF")
+            .map_or(0, |s| s.parse().expect("ENCQ_INTER_QOFF: an integer")),
+        ..prune_spec(&spec).expect("ENCQ_PRUNE: a prune spec")
+    };
     let (unit, _) = encode_video_debug(e, frame, limits, cancel, &hooks).expect("encode");
     unit
 }
@@ -601,6 +608,10 @@ fn encode_frame(
     limits: &Limits,
     cancel: &AtomicBool,
 ) -> av1::Unit {
+    assert!(
+        std::env::var_os("ENCQ_INTER_QOFF").is_none(),
+        "ENCQ_INTER_QOFF: needs the feature fuzzing"
+    );
     match std::env::var("ENCQ_PRUNE").as_deref() {
         Err(_) | Ok("default") => e.encode(frame, limits, cancel).expect("encode"),
         Ok(s) => panic!("ENCQ_PRUNE {s}: needs the feature fuzzing"),
