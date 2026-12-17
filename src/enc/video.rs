@@ -11,9 +11,10 @@ use super::api::{
 use super::bitwriter::write_obu;
 use super::headers::{ORDER_HINT_BITS, SeqParams, av1c, sequence_header};
 use super::motion::{Luma, quarter_size, reduce4};
+use crate::cdf::CdfContext;
 use crate::consts::{NUM_REF_FRAMES, OBU_SEQUENCE_HEADER, REFS_PER_FRAME};
 use crate::error::Error;
-use crate::frame::{RefFrame, Saved};
+use crate::frame::RefFrame;
 use crate::header::RefState;
 use crate::ledger::Ledger;
 use crate::seq::SequenceHeader;
@@ -341,13 +342,18 @@ impl VideoEncoder {
             still_picture: false,
             video: Some(timing),
         };
+        // The stream's buffers, and the saved CDFs the slots hold (`Prune::CDFS`; none
+        // without it), which stay booked on the ledgers of their frames as the planes do.
+        let preload = saved_cdf_bytes(&self.store)
+            .checked_add(self.stream_bytes)
+            .ok_or(Error::AllocLimit)?;
         let ctx = FrameCtx {
             order_hints: true,
             order_hint,
             inter,
             refs: &self.refs,
             store: &self.store,
-            preload: self.stream_bytes,
+            preload,
             last_quarter: &self.last_quarter,
         };
         // The rate cap (docs/inter-encoder.md 4.10): the units in (pts - window, pts], this one
@@ -429,14 +435,14 @@ impl VideoEncoder {
             self.split_units = units.clone().filter(|&i| split(i)).count();
             self.typed_units = units.filter(|&i| typed(i)).count();
         }
-        // The frame's ledger lives on in the planes; what it pooled goes now.
+        // What a later frame inherits: with `Prune::CDFS` the frame-end CDFs, else nothing.
+        let saved = std::mem::take(&mut fs.saved);
+        // The frame's ledger lives on in the planes (and the saved CDFs); what it pooled goes
+        // now.
         let ledger = Arc::clone(&fs.ledger);
         drop(fs);
         ledger.evict();
-        let frame_ref = Arc::new(RefFrame {
-            planes,
-            saved: Saved::default(),
-        });
+        let frame_ref = Arc::new(RefFrame { planes, saved });
         for (i, slot) in self.store.iter_mut().enumerate() {
             if (fh.refresh_frame_flags >> i) & 1 != 0 {
                 *slot = Some(Arc::clone(&frame_ref));
@@ -524,6 +530,22 @@ fn stream_charge(format: &VideoFormat, opts: &VideoOptions) -> Option<usize> {
     refs.checked_add(quarter)?.checked_add(rings)
 }
 
+/// Bytes of the CDFs the slots `store` saved (`Prune::CDFS`, docs/inter-encoder.md step 10):
+/// one `CdfContext` per distinct frame, since the slots that took the same frame share it, as
+/// the decoder books them; 0 without the rule.
+fn saved_cdf_bytes(store: &[Option<Arc<RefFrame>>]) -> usize {
+    let mut n = 0usize;
+    for (i, f) in store.iter().enumerate() {
+        let Some(f) = f.as_ref().filter(|f| f.saved.cdfs.is_some()) else {
+            continue;
+        };
+        if !store.iter().take(i).flatten().any(|g| Arc::ptr_eq(f, g)) {
+            n = n.saturating_add(size_of::<CdfContext>());
+        }
+    }
+    n
+}
+
 /// Entries of the cap ring (docs/inter-encoder.md 4.11): the frame rate times the window in
 /// whole seconds, `ceil(window / timescale)`, the most frames in a window under the frame rate
 /// check of [`VideoEncoder::encode`]; 0 without a rate cap; `None` on overflow.
@@ -538,6 +560,7 @@ fn cap_entries(opts: &VideoOptions) -> Option<usize> {
 mod tests {
     use super::*;
     use crate::consts::{GOLDEN_FRAME, LAST_FRAME};
+    use crate::enc::api::Prune;
     use crate::ledger::SMALL;
 
     fn format(width: u32, height: u32, bit_depth: u8, layout: Layout) -> VideoFormat {
@@ -948,6 +971,51 @@ mod tests {
         let r = VideoEncoder::new(&f, &o, &at(held - 1));
         assert_eq!(r.map(|_| ()), Err(Error::AllocLimit));
         assert!(VideoEncoder::new(&f, &o, &at(held)).is_ok());
+    }
+
+    /// docs/inter-encoder.md step 10 (a): with `Prune::CDFS` every frame keeps its frame-end
+    /// CDFs and each inter frame starts from LAST's. K P P P P P through the decoder gives each
+    /// reconstruction, and after it the slots hold 4 saved sets (the three latest frames and the
+    /// key frame), which the next frame's ledger preloads. Without the rule nothing is saved.
+    #[test]
+    fn cdfs_saved_with_rule() {
+        let f = format(64, 64, 8, Layout::Yuv420);
+        let cdfs = Prune {
+            rules: Prune::DEFAULT.rules | Prune::CDFS,
+            ..Prune::DEFAULT
+        };
+        for prune in [None, Some(cdfs)] {
+            let hooks = DebugHooks {
+                prune,
+                ..DebugHooks::default()
+            };
+            let mut e = VideoEncoder::new(&f, &options(0), &Limits::default()).unwrap();
+            let (mut units, mut recons) = (Vec::new(), Vec::new());
+            for t in 0..6 {
+                let pl = planes(&f, t);
+                let frame = VideoFrame {
+                    image: image(&f, &pl),
+                    pts: t as u64 * 20,
+                    force_key: false,
+                    metadata: &[],
+                };
+                let cancel = AtomicBool::new(false);
+                let (u, r) = e
+                    .encode_with(&frame, &Limits::default(), &cancel, &hooks)
+                    .unwrap();
+                assert_eq!(r.saved.cdfs.is_some(), prune.is_some(), "frame {t}");
+                units.push(u);
+                recons.push(recon(&e));
+            }
+            let sets = if prune.is_some() { 4 } else { 0 };
+            assert_eq!(saved_cdf_bytes(&e.store), sets * size_of::<CdfContext>());
+            let frames = decode_all(&units);
+            assert_eq!(frames.len(), 6);
+            for (fr, r) in frames.iter().zip(&recons) {
+                let got: Vec<Vec<u16>> = fr.planes.iter().map(samples).collect();
+                assert_eq!(&got, r);
+            }
+        }
     }
 
     /// The order hint of the golden frame that inter frame `n` refers to: the last frame at a

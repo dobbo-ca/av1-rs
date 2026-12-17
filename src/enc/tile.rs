@@ -103,6 +103,10 @@ struct ResidScratch {
     tab: CostTab,
 }
 
+/// What [`TileEncoder::encode_tile`] returns: the bytes of one tile, the ledger bytes charged
+/// for them, its RD cost, its block records and the exit CDFs it kept.
+pub(crate) type TileOut = (Vec<u8>, usize, u64, Records, Option<Box<CdfContext>>);
+
 /// The state of the encode of one tile.
 /// The (squared error, rate) of a plane pass that a search already ran, so the caller does not
 /// code it again; `None` when it has to.
@@ -230,6 +234,9 @@ pub(crate) struct TileEncoder<'a> {
     /// `DebugHooks::filter_counts`: the inter blocks that code `interp_filter`, per filter,
     /// added to when written.
     pub filter_counts: Option<&'a [AtomicU64; 3]>,
+    /// [`TileEncoder::encode_tile`] returns the exit CDFs, still booked, for the frame end
+    /// update (`Prune::CDFS`, docs/inter-encoder.md step 10).
+    pub keep_cdf: bool,
 
     /// Ledger bytes of the symbol encoder's buffer, of the reconstruction scratch and of `cdf`.
     out_charged: usize,
@@ -358,6 +365,7 @@ impl<'a> TileEncoder<'a> {
             cand_counts: None,
             inter_tx_counts: None,
             filter_counts: None,
+            keep_cdf: false,
             out_charged: itx_bytes,
             _charged: charged,
         })
@@ -387,7 +395,8 @@ impl<'a> TileEncoder<'a> {
     /// Spec 5.11.2 `decode_tile( )` written: the superblocks in raster order, then the symbol
     /// encoder's flush. Returns the tile's bytes (`tileSize` bytes of `tile_group_obu`), which
     /// stay charged to the ledger, with the bytes charged for them, the sum of the RD cost of
-    /// its blocks and its block records (empty in pass 2).
+    /// its blocks, its block records (empty in pass 2) and with `keep_cdf` its exit CDFs (spec
+    /// 8.2.4), charged with the bytes.
     ///
     /// `cancel` is checked once per superblock row. `sb_rows` counts the superblock rows done
     /// in all tiles of the frame; when it reaches `cancel_after_sb_rows` the encoder sets
@@ -402,7 +411,7 @@ impl<'a> TileEncoder<'a> {
         cancel_after_sb_rows: Option<u32>,
         rows_after_cancel: Option<&AtomicU32>,
         sb_rows: &AtomicU32,
-    ) -> Result<(Vec<u8>, usize, u64, Records), Error> {
+    ) -> Result<TileOut, Error> {
         let ledger = std::sync::Arc::clone(&self.fs.ledger);
         let hook = |done: u32| {
             if cancel_after_sb_rows.is_some_and(|n| done >= n) {
@@ -468,8 +477,14 @@ impl<'a> TileEncoder<'a> {
         let (out_charged, rd) = (self.out_charged, self.rd_cost);
         let records = std::mem::replace(&mut self.records, Records::new(&ledger));
         let bytes = self.enc.finish()?;
-        ledger.release(out_charged);
-        Ok((bytes, out_bytes, rd, records))
+        // Kept exit CDFs stay booked with the output bytes.
+        let (cdf, cdf_bytes) = if self.keep_cdf {
+            (Some(self.cdf), size_of::<CdfContext>())
+        } else {
+            (None, 0)
+        };
+        ledger.release(out_charged.saturating_sub(cdf_bytes));
+        Ok((bytes, out_bytes.saturating_add(cdf_bytes), rd, records, cdf))
     }
 
     /// `is_inside( candidateR, candidateC )` (spec 5.11.51).

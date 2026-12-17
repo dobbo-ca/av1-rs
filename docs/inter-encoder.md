@@ -1774,7 +1774,7 @@ Must pass: `enc-oracle` with streams for each tool kept; quality gate; the count
 kept tool that shares or calls decoder code (CDF setup, `motion_field_estimation`,
 `interp_filter_ctx`); the numbers per tool in the PR.
 
-(a) CDF inheritance, measured and not kept. Built as a bit (512) on a branch (code at 9855afd):
+(a) CDF inheritance, measured and not kept. Built as a bit (512):
 every video frame coded `disable_frame_end_update_cdf` 0 and saved the exit CDFs of the context
 tile as the decoder does; an inter frame coded `primary_ref_frame` 0 and loaded LAST's CDFs with
 the decoder's `init_frame_cdfs`, and the RD decisions read those CDFs. At quality 85 on against
@@ -1788,9 +1788,33 @@ Reading (inference): the inherited CDFs make coefficients look cheap on fresh gr
 search codes more of the noise. A variant, a1, codes with the inherited CDFs but decides with
 the CDFs of the bit-off path, so only the bytes can change.
 
+(a) CDF inheritance, as built. A measured bit, `Prune::CDFS` = 512, in `Prune::ALL` and not in
+`Prune::DEFAULT`, so the A/B is `video_prune` specs `2457` (off, the default) and `2969` (on)
+and `enc-bench` masks `2457,2969`. Off, every stream keeps its bytes. On, `encode_frame_in`
+decides per video frame, from `DebugHooks::prune` and not from the tile's resolved rules: the
+tool applies at every speed, `Slow` included (where the other rules are off, so `2457` and
+`2969` differ by the tool alone); a lone image never uses it.
+Every frame then codes `disable_frame_end_update_cdf` 0 (key frames too, so frame 1 starts
+from the key frame's adapted CDFs) and an inter frame codes `primary_ref_frame` 0 where LAST's
+slot saved CDFs. Shared with the decoder: `init_frame_cdfs` (now `pub(crate)`) sets up the
+frame CDFs on both sides; `save_end_cdfs` (now `pub(crate)`, taking the exit CDFs as
+`Option<&CdfContext>` instead of the tile scratch) saves those of tile `context_update_tile_id`;
+`FrameState::prepare_saved_cdfs`, split out of `prepare_saved`, which calls it first, books
+and fills the saved copy. The decoder's behaviour is unchanged, but its code changed, so the
+count A/B runs. The tile encoder keeps its exit CDFs (`TileEncoder::keep_cdf`, still booked)
+and pass 2 replaces them, so the frame saves those of the final pass, picked by tile index
+after the team: the same at every thread count. The slots keep `Saved` at commit. Memory: the
+in-flight copies are on the frame ledger; the saved sets the slots hold, 1 `CdfContext` (about
+16 KB) per distinct frame, at most `HELD_FRAMES`, are added to the next frame's preload
+(`saved_cdf_bytes` in `src/enc/video.rs`), so `stream_charge` and the ledger pins do not change
+with the bit off. Tests: `video_cdfs_round_trip` (K and 7 P; two tile columns at 1 and 2
+threads), `cdfs_saved_with_rule`, `video_prune_off_at_slow`, the header parse-backs; three
+`_cdfs` streams in `encx` (one `Slow`, one of two tile columns, on the default rules with the
+bit), so `MIN_V` is 72 with them.
+
 (c) Switchable filters, as built (measured, kept, in the default):
 - Bit: `Prune::FILTERS` = 2048, in `Prune::ALL` and in `Prune::DEFAULT`, whose mask is 2457
-  (409 is the default without the filters; 512 and 1024 stay free for the other tools). It is
+  (409 is the default without the filters; 512 is tool (a), not in the default). It is
   a tool bit, not a prune: `encode_frame_in` reads it once per frame from `DebugHooks::prune`
   (`None` is `Prune::DEFAULT`, so on) and sets `FrameParams::switchable` in inter frames, at
   every speed, `Slow` too (the tile rules are off at `Slow`, the bit is not). The A/B is
@@ -1826,13 +1850,13 @@ the CDFs of the bit-off path, so only the bytes can change.
   coded, the refusals), `video_switchable_filters` (409 codes no symbol; 2457, the default,
   codes `EIGHTTAP_SMOOTH`; `Slow`; two tile columns the same at 1 and 2
   threads), `prune_spec_parses` (2048 and 2457, which is `Prune::DEFAULT`; 409 is the default
-  without the bit; refuses 512, 1024, 4096), `video_prune_exact_rules` (`REUSE` stays exact
+  without the bit; refuses 1024 and 4096), `video_prune_exact_rules` (`REUSE` stays exact
   with the bit, which is in `Prune::ALL`). `video_newrefs_rule` and `video_comprefs_rule` take
   the bit off (`refs_off`), as their counts were measured without it.
   `DebugHooks::filter_counts` counts the written blocks per filter; `examples/encx.rs` adds
   three `_filters` streams (128x96 `Default`, 128x96 `Slow`, 256x192 in two tile columns),
   prints their counts and fails when `EIGHTTAP_SMOOTH` or `EIGHTTAP_SHARP` never fires, so
-  `MIN_V` is 69; `encbench` prints the counts per variant.
+  `MIN_V` was 69 with them; `encbench` prints the counts per variant.
 - Results (quality job `409@84,409@85,409@86,2457@85`, enc-bench `409,2457`): at the same
   mean score, bytes -0.46% (8-bit) and -0.96% (10-bit) over all clips. Per set at the same
   mean (8-bit / 10-bit): pan -0.86 / -1.40, slide -0.67 / -0.83, cut -0.34 / -0.80, zoom
