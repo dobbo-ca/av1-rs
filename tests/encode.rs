@@ -1946,7 +1946,7 @@ mod video {
     /// 0 to 5, each capped stream checked by `check_cap`:
     /// - a cap never reached gives the units of no cap;
     /// - a cap 1 byte below the first two units within 2 ticks codes frame 1 again at a lower
-    ///   quality (a higher `base_q_idx`) or refuses it with `RateCap`;
+    ///   quality (a higher `base_q_idx`) and returns it;
     /// - a cap of the key frame's bytes within 2 ticks refuses frame 1 at every quality (the key
     ///   frame is in its window); frame 2, whose window leaves the key frame out, is coded, and
     ///   every call after the refusal gives the result of a stream that never had frame 1.
@@ -1968,10 +1968,9 @@ mod video {
         let got = capped(100, Some(tight), &frames);
         check_cap(&got, &frames, tight);
         assert_eq!(got[0].as_ref(), Ok(&free[0]));
-        match &got[1] {
-            Ok(u) => assert!(u.base_q_idx > free[1].base_q_idx, "{u:?}"),
-            Err(e) => assert_eq!(*e, Error::RateCap),
-        }
+        // Quality 85 (qindex about 45 against 1) fits well under the 1 byte cut.
+        let u = got[1].as_ref().unwrap();
+        assert!(u.base_q_idx > free[1].base_q_idx, "{u:?}");
         let key = RateCap {
             max_bytes: len(&free[0]),
             window: 2,
