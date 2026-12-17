@@ -15,9 +15,9 @@ use super::tile::TileEncoder;
 use crate::bits::BitReader;
 use crate::cdf::CdfContext;
 use crate::consts::{
-    GOLDEN_FRAME, LAST_FRAME, LAST2_FRAME, METADATA_TYPE_HDR_CLL, METADATA_TYPE_HDR_MDCV,
+    EIGHTTAP, GOLDEN_FRAME, LAST_FRAME, LAST2_FRAME, METADATA_TYPE_HDR_CLL, METADATA_TYPE_HDR_MDCV,
     METADATA_TYPE_ITUT_T35, MI_SIZE, NUM_REF_FRAMES, OBU_FRAME, OBU_METADATA, OBU_SEQUENCE_HEADER,
-    REFS_PER_FRAME, TOTAL_REFS_PER_FRAME,
+    REFS_PER_FRAME, SWITCHABLE, TOTAL_REFS_PER_FRAME,
 };
 use crate::decoder::check_cancel;
 use crate::error::Error;
@@ -224,7 +224,8 @@ pub struct DebugHooks<'a> {
     /// at the partition of `fixed_partition`, with no search (`av1::fuzzing::encode_video_debug`).
     pub inter_skip: bool,
     /// The pruning rules of the inter mode decision (docs/inter-encoder.md step 5b); `None` is
-    /// the speed's default, `Prune::DEFAULT`. `Speed::Slow` takes no rule, whatever is set.
+    /// the speed's default, `Prune::DEFAULT`. `Speed::Slow` takes no rule, whatever is set,
+    /// except the tool bits of step 10 (`Prune::FILTERS`), which every speed reads per frame.
     pub prune: Option<Prune>,
     /// The motion compensation and the SATD of an inter frame on the scalar tier, not
     /// `simd::best()` (the ablation of docs/inter-encoder.md step 5c). The output is the same.
@@ -248,13 +249,19 @@ pub struct DebugHooks<'a> {
     /// stay 0 where the transform search does not run (every speed but `Slow`). The output is
     /// the same.
     pub inter_tx_counts: Option<&'a [AtomicU64; 4]>,
+    /// Counts the inter blocks that code `interp_filter` as the stream codes them
+    /// (docs/inter-encoder.md step 10, `Prune::FILTERS`), per filter: `EIGHTTAP`,
+    /// `EIGHTTAP_SMOOTH`, `EIGHTTAP_SHARP`. All stay 0 in a frame without switchable filters.
+    /// The output is the same.
+    pub filter_counts: Option<&'a [AtomicU64; 3]>,
 }
 
-/// The pruning rules of the inter mode decision (docs/inter-encoder.md steps 5b, 5c, 6b and 7):
-/// a mask of rules and the bounds of the measured ones. No rule applies to an intra frame.
+/// The pruning rules of the inter mode decision (docs/inter-encoder.md steps 5b, 5c, 6b and 7)
+/// and the tool bits of step 10: a mask of rules and the bounds of the measured ones. No rule
+/// applies to an intra frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Prune {
-    /// The rules on, a sum of `INTRA`, `CHROMA`, `REUSE`, `NEWREFS` and `COMPREFS`.
+    /// The rules on, a sum of `INTRA`, `CHROMA`, `REUSE`, `NEWREFS`, `COMPREFS` and `FILTERS`.
     pub rules: u16,
     /// `INTRA`: the margin in 1/16 by which the best intra score must lose to the inter one.
     pub intra_margin: u16,
@@ -278,11 +285,20 @@ impl Prune {
     /// A compound pair (docs/inter-encoder.md step 7) only when both its references are among
     /// the `new_refs` of least integer search cost; skip mode is not bounded (gated).
     pub const COMPREFS: u16 = 256;
+    /// A tool of docs/inter-encoder.md step 10, not a prune: switchable interpolation filters
+    /// in every inter frame (`is_filter_switchable` 1), each inter block that codes
+    /// `interp_filter` choosing `EIGHTTAP`, `EIGHTTAP_SMOOTH` or `EIGHTTAP_SHARP` (measured).
+    /// Read once per frame, so at every speed, `Slow` too.
+    pub const FILTERS: u16 = 2048;
     /// Every rule (2, 4, 32 and 64 are free: `SPLIT` of step 5b, `KEEP`, `FLOOR` of step 5c
-    /// and `REFS` of step 6).
+    /// and `REFS` of step 6; 512 and 1024 are kept for other tools of step 10).
     #[cfg_attr(not(feature = "fuzzing"), allow(dead_code))]
-    pub const ALL: u16 =
-        Prune::INTRA | Prune::CHROMA | Prune::REUSE | Prune::NEWREFS | Prune::COMPREFS;
+    pub const ALL: u16 = Prune::INTRA
+        | Prune::CHROMA
+        | Prune::REUSE
+        | Prune::NEWREFS
+        | Prune::COMPREFS
+        | Prune::FILTERS;
     /// The rules that passed their review: no split prune did (`SPLIT` in step 5b, the one of
     /// step 5c); `NEWREFS` passed its gate at `new_refs` 3 (docs/inter-encoder.md step 6b);
     /// `COMPREFS` bounds the compound pairs of step 7 from the start, at the same `new_refs`.
@@ -521,6 +537,10 @@ fn frame_header_bytes(
     {
         return Err(Error::Invalid("compound flags parsed back otherwise"));
     }
+    let filter = if fp.switchable { SWITCHABLE } else { EIGHTTAP };
+    if !fh.frame_is_intra && fh.interpolation_filter != filter {
+        return Err(Error::Invalid("interpolation filter parsed back otherwise"));
+    }
     Ok((header, fh))
 }
 
@@ -696,6 +716,10 @@ pub(crate) fn encode_frame_in(
         inter: ctx.inter,
         reference_select: false,
         skip_mode_present: None,
+        // docs/inter-encoder.md step 10: a tool bit, read here for the frame (so at every
+        // speed), not from the rules of the tiles, which are off at `Slow`.
+        switchable: ctx.inter.is_some()
+            && hooks.prune.unwrap_or(Prune::DEFAULT).rules & Prune::FILTERS != 0,
     };
     let seq_payload = sequence_header(&sp)?;
     let seq = SequenceHeader::parse(&seq_payload, 0)?;
@@ -782,6 +806,7 @@ pub(crate) fn encode_frame_in(
         te.subpel_counts = hooks.subpel_counts;
         te.cand_counts = hooks.cand_counts;
         te.inter_tx_counts = hooks.inter_tx_counts;
+        te.filter_counts = hooks.filter_counts;
         if inter {
             te.start_inter(inter_skip)?;
         }

@@ -455,7 +455,7 @@ const BREAKOUT_MBPP: u64 = 64;
 /// info arrays of the frame state the context derivations, `find_mv_stack` and the inter
 /// prediction read, the above and left coefficient contexts, `BlockDecoded` and the samples of
 /// `CurrFrame`. The arrays an inter frame leaves at one value in this encoder are not saved:
-/// `InterpFilters` (`EIGHTTAP`), `CompGroupIdxs` (0) and `CompoundIdxs` (1); nor is `TxTypes`,
+/// `CompGroupIdxs` (0) and `CompoundIdxs` (1); nor is `TxTypes`,
 /// which only the chroma of an inter block reads, in its own area, after its luma (in every
 /// pass) wrote it. Arrays the frame does not have (the inter ones in an intra frame) are
 /// skipped by `copy_rect`.
@@ -470,6 +470,8 @@ struct Snapshot {
     refs: [[i8; 256]; 2],
     is_inters: [bool; 256],
     mvs: [[[i16; 2]; 2]; 256],
+    /// `InterpFilters`, which switchable filters (docs/inter-encoder.md step 10) change.
+    filters: [[u8; 2]; 256],
     skips: [bool; 256],
     skip_modes: [bool; 256],
     /// Per plane: `AboveLevelContext`, `AboveDcContext`, `LeftLevelContext`, `LeftDcContext`.
@@ -491,6 +493,7 @@ impl Snapshot {
             refs: [[0; 256]; 2],
             is_inters: [false; 256],
             mvs: [[[0; 2]; 2]; 256],
+            filters: [[0; 2]; 256],
             skips: [false; 256],
             skip_modes: [false; 256],
             ctx: [[[0; 16]; 4]; 3],
@@ -515,6 +518,7 @@ impl Snapshot {
         }
         copy_rect(&mut s.is_inters, (0, n4), &fs.is_inters, at, dims);
         copy_rect(&mut s.mvs, (0, n4), &fs.mvs, at, dims);
+        copy_rect(&mut s.filters, (0, n4), &fs.interp_filters, at, dims);
         copy_rect(&mut s.skips, (0, n4), &fs.skips, at, dims);
         copy_rect(&mut s.skip_modes, (0, n4), &fs.skip_modes, at, dims);
         for plane in 0..fs.num_planes.min(3) {
@@ -561,6 +565,7 @@ impl Snapshot {
         }
         copy_rect(&mut fs.is_inters, at, &self.is_inters, (0, n4), dims);
         copy_rect(&mut fs.mvs, at, &self.mvs, (0, n4), dims);
+        copy_rect(&mut fs.interp_filters, at, &self.filters, (0, n4), dims);
         copy_rect(&mut fs.skips, at, &self.skips, (0, n4), dims);
         copy_rect(&mut fs.skip_modes, at, &self.skip_modes, (0, n4), dims);
         for plane in 0..fs.num_planes.min(3) {

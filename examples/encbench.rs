@@ -48,11 +48,13 @@
 //! `vframe <spec> <t> <key|inter> <seconds> <bytes>` per frame and variant, then per variant
 //! in argument order `variant <spec> <frames> <seconds> <key frames> <seconds per key frame>
 //! <inter frames> <seconds per inter frame> <bytes> <minutes per minute> <hash> <last> <last2>
-//! <last3> <golden> <single> <compound> <skip_mode> <blocks>` (the hash as above, so that
-//! variants and SIMD tiers compare across jobs; then the sub-pixel motion searches per
-//! reference, LAST, LAST2, LAST3 and GOLDEN, of `DebugHooks::subpel_counts`; then the
-//! candidates of the inter search, single reference, compound and skip mode, and the blocks
-//! searched, of `DebugHooks::cand_counts`, step 7); no one-tile encode. A bad spec, or a
+//! <last3> <golden> <single> <compound> <skip_mode> <blocks> <eighttap> <smooth> <sharp>` (the
+//! hash as above, so that variants and SIMD tiers compare across jobs; then the sub-pixel
+//! motion searches per reference, LAST, LAST2, LAST3 and GOLDEN, of `DebugHooks::subpel_counts`;
+//! then the candidates of the inter search, single reference, compound and skip mode, and the
+//! blocks searched, of `DebugHooks::cand_counts`, step 7; then the blocks coded with each
+//! interpolation filter, `DebugHooks::filter_counts`, step 10, all 0 without `Prune::FILTERS`;
+//! `tests/parity/bench.sh` does not show the last three); no one-tile encode. A bad spec, or a
 //! build without `fuzzing`, is an error (exit status 1).
 
 use av1::{ColorInfo, EncodeOptions, Image, Layout, Limits, Speed, encode};
@@ -529,12 +531,15 @@ mod video {
         let counts: Vec<[AtomicU64; 4]> = specs.iter().map(|_| Default::default()).collect();
         // The candidates of each variant's inter search (`DebugHooks::cand_counts`).
         let cands: Vec<[AtomicU64; 4]> = specs.iter().map(|_| Default::default()).collect();
+        // The blocks of each variant per interpolation filter (`DebugHooks::filter_counts`).
+        let filters: Vec<[AtomicU64; 3]> = specs.iter().map(|_| Default::default()).collect();
         let mut hooks = Vec::with_capacity(specs.len());
-        for ((s, c), k) in specs.iter().zip(&counts).zip(&cands) {
+        for (((s, c), k), f) in specs.iter().zip(&counts).zip(&cands).zip(&filters) {
             let h = prune_spec(s).ok_or_else(|| format!("prune spec '{s}'"))?;
             hooks.push(DebugHooks {
                 subpel_counts: Some(c),
                 cand_counts: Some(k),
+                filter_counts: Some(f),
                 ..h
             });
         }
@@ -584,7 +589,8 @@ mod video {
             return Err(format!("{path}: no frames"));
         }
         let mean = |(s, n): (f64, usize)| if n > 0 { s / n as f64 } else { 0.0 };
-        for (((spec, sum), c), k) in specs.iter().zip(&tally).zip(&counts).zip(&cands) {
+        let tallies = specs.iter().zip(&tally).zip(&counts);
+        for ((((spec, sum), c), k), f) in tallies.zip(&cands).zip(&filters) {
             let total = sum.key.0 + sum.inter.0;
             let per_min = total / (t as f64 / f64::from(FPS));
             print!(
@@ -599,7 +605,9 @@ mod video {
             let [last, last2, last3, golden] = c.each_ref().map(|a| a.load(Ordering::Relaxed));
             print!(" {last} {last2} {last3} {golden}");
             let [one, comp, skip, n] = k.each_ref().map(|a| a.load(Ordering::Relaxed));
-            println!(" {one} {comp} {skip} {n}");
+            print!(" {one} {comp} {skip} {n}");
+            let [regular, smooth, sharp] = f.each_ref().map(|a| a.load(Ordering::Relaxed));
+            println!(" {regular} {smooth} {sharp}");
         }
         Ok(())
     }

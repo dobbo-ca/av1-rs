@@ -30,8 +30,8 @@ use super::coefw::{
 use super::cost::symbol_cost;
 use super::fdct;
 use super::inter::{
-    self, InterBest, InterDec, MvCost, codes_txfm_split, txfm_split_ctx,
-    write_inter_block_mode_info,
+    self, InterBest, InterDec, MvCost, codes_interp_filter, codes_txfm_split, filter_ctx,
+    txfm_split_ctx, write_inter_block_mode_info,
 };
 use super::mode::{self, PlaneMode};
 use super::partition::{self, BlockDec, MAX_STEPS, Step};
@@ -83,7 +83,9 @@ const SB_SYMBOLS: usize = 85 + 256 * 9;
 /// component `mv_sign`, `mv_class`, 10 `mv_bit`, `mv_fr` and `mv_hp`, and one `txfm_split`); a
 /// single reference block codes fewer, an intra block `skip_mode`, `is_inter` and the 9 above.
 /// A block with more `txfm_split` (3 for a 2:1 block split in two, 5 for a square split in four)
-/// is at least 4x16 or 16x16, so 4 or 16 units' worth.
+/// is at least 4x16 or 16x16, so 4 or 16 units' worth. With switchable filters a block adds one
+/// `interp_filter`: a compound block is at least 8x8 (4 units) and a single reference 4x4
+/// block codes fewer than 45 symbols, so the bound holds.
 const SB_SYMBOLS_INTER: usize = 85 + 256 * 70;
 
 /// The buffers of [`TileEncoder::code_residual`], kept across its calls: each call writes the
@@ -225,6 +227,9 @@ pub(crate) struct TileEncoder<'a> {
     /// `DebugHooks::inter_tx_counts`: the luma transform blocks of the coded non-skip inter
     /// blocks by `txfm_split` depth and type (`count_inter_tx`), added to when written.
     pub inter_tx_counts: Option<&'a [AtomicU64; 4]>,
+    /// `DebugHooks::filter_counts`: the inter blocks that code `interp_filter`, per filter,
+    /// added to when written.
+    pub filter_counts: Option<&'a [AtomicU64; 3]>,
 
     /// Ledger bytes of the symbol encoder's buffer, of the reconstruction scratch and of `cdf`.
     out_charged: usize,
@@ -352,6 +357,7 @@ impl<'a> TileEncoder<'a> {
             subpel_counts: None,
             cand_counts: None,
             inter_tx_counts: None,
+            filter_counts: None,
             out_charged: itx_bytes,
             _charged: charged,
         })
@@ -855,9 +861,10 @@ impl<'a> TileEncoder<'a> {
     /// and the block size code it ([`TileEncoder::skip_mode_ctx`]); for skip mode nothing else,
     /// else `skip` (5.11.11; the frame has no segmentation, delta q or delta lf), `cdef_idx` at
     /// the first non-skip block of the superblock ([`TileEncoder::write_cdef`]), `is_inter` 1
-    /// (5.11.20), then [`write_inter_block_mode_info`]. Nothing else of the mode info is coded:
-    /// no interintra, motion mode or compound type (all off), no interpolation filter (not
-    /// `SWITCHABLE`). Then `read_block_tx_size( )` (5.11.16): where `read_var_tx_size( )` reads
+    /// (5.11.20), then [`write_inter_block_mode_info`] (with `interp_filter` where the frame is
+    /// `SWITCHABLE` and the block codes it, counted in `filter_counts` when written). Nothing
+    /// else of the mode info is coded: no interintra, motion mode or compound type (all off).
+    /// Then `read_block_tx_size( )` (5.11.16): where `read_var_tx_size( )` reads
     /// `txfm_split` (a non-skip block, [`codes_txfm_split`]), every node above the depth `tx.0`
     /// split ([`TileEncoder::var_tx`]), else the largest transform; the prediction (5.11.33,
     /// [`TileEncoder::predict_inter_block`]); and the residual with the luma types `tx.1` in
@@ -865,14 +872,15 @@ impl<'a> TileEncoder<'a> {
     /// decoder stores for the block. With `write` the symbols are written and the RD cost is
     /// added to `rd_cost`. Returns the RD cost. With `reuse` (`Prune::REUSE`, exact) the
     /// prediction is the one a trial of the inter search kept in that slot
-    /// ([`TileEncoder::pred_slot`]): it depends only on the block's references and vectors,
-    /// which do not change in a frame.
+    /// ([`TileEncoder::pred_slot`]): it depends only on the block's references, vectors and
+    /// filter, and the slots hold `EIGHTTAP` predictions only (a candidate whose filter the
+    /// search changed has no slot).
     ///
     /// # Errors
     /// `Invalid` for a decision the syntax cannot code (skip mode where the block codes no
     /// `skip_mode`, or other than `NEAREST_NEARESTMV` on `SkipModeFrame` with the stack's
-    /// vectors and `skip`), a reference without the plane or a missing scratch; `AllocLimit` /
-    /// `OutOfMemory` from the output buffer.
+    /// vectors, `skip` and `EIGHTTAP`), a reference without the plane or a missing scratch;
+    /// `AllocLimit` / `OutOfMemory` from the output buffer.
     fn code_inter(
         &mut self,
         d: InterDec,
@@ -907,6 +915,7 @@ impl<'a> TileEncoder<'a> {
                 || d.ref_mv_idx != 0
                 || d.mv != mv
                 || !d.skip
+                || d.filter != EIGHTTAP
             {
                 return Err(bad);
             }
@@ -915,10 +924,18 @@ impl<'a> TileEncoder<'a> {
             let skip = usize::from(d.skip);
             rate += put(enc, write, skip, &mut cdf.skip_cdf[skip_ctx]);
             self.write_cdef(d.skip, write);
+            let k = filter_ctx(self, &n, d.ref_frame);
             let (enc, cdf) = (&mut self.enc, &mut *self.cdf);
             rate += put(enc, write, 1, &mut cdf.is_inter_cdf[is_inter_ctx]);
             let b = (&n, &st, size);
-            rate += write_inter_block_mode_info(enc, write, cdf, self.fh, b, &d)?;
+            rate += write_inter_block_mode_info(enc, write, cdf, self.fh, b, &d, k)?;
+            let f = usize::from(d.filter);
+            if write
+                && codes_interp_filter(self.fh, size, &d)
+                && let Some(a) = self.filter_counts.and_then(|c| c.get(f))
+            {
+                a.fetch_add(1, Ordering::Relaxed);
+            }
         }
 
         // read_block_tx_size( ) (no block is lossless, `base_q_idx` is never 0): where
@@ -1099,16 +1116,17 @@ impl<'a> TileEncoder<'a> {
             skip: true,
             skip_mode: false,
             settled: false,
+            filter: EIGHTTAP,
         })
     }
 
     /// Stores what the decoder stores for the inter block `d` at the current position before
     /// `compute_prediction( )`, which reads it: `YModes`, `RefFrames`, `CompGroupIdxs` (0) and
     /// `CompoundIdxs` (1), as `read_compound_type( )` leaves them without masked or distance
-    /// compound, `InterpFilters` and `Mvs`.
+    /// compound, `InterpFilters` (`d.filter` in both directions) and `Mvs`.
     pub(crate) fn set_inter_arrays(&mut self, d: &InterDec) {
         let (r, c, size) = (self.mi_row, self.mi_col, self.mi_size);
-        let filter = [self.fh.interpolation_filter; 2];
+        let filter = [d.filter; 2];
         let fs = &mut *self.fs;
         let mi_cols = fs.mi_cols;
         let rows = NUM_4X4_BLOCKS_HIGH[size].min(fs.mi_rows.saturating_sub(r));
@@ -1189,11 +1207,20 @@ impl<'a> TileEncoder<'a> {
     /// `Invalid` for a chroma block size that is `BLOCK_INVALID`, a reference without the plane
     /// or a missing scratch.
     pub(crate) fn predict_inter_block(&mut self) -> Result<(), Error> {
+        self.predict_inter(false)
+    }
+
+    /// [`TileEncoder::predict_inter_block`], of the luma only with `luma_only` (the filter
+    /// screen of `crate::enc::inter`).
+    ///
+    /// # Errors
+    /// As [`TileEncoder::predict_inter_block`].
+    pub(crate) fn predict_inter(&mut self, luma_only: bool) -> Result<(), Error> {
         let (r, c, size) = (self.mi_row, self.mi_col, self.mi_size);
         let simd = self.simd;
         let bit_depth = u32::from(self.seq.bit_depth);
         let missing = Error::Invalid("inter prediction scratch missing");
-        let planes = if self.has_chroma { 3 } else { 1 };
+        let planes = if self.has_chroma && !luma_only { 3 } else { 1 };
         for plane in 0..planes {
             let (sub_x, sub_y) = self.plane_subsampling(plane);
             let plane_sz = SUBSAMPLED_SIZE[size][sub_x][sub_y];

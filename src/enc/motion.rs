@@ -290,7 +290,7 @@ pub(crate) struct Search<'a> {
     /// The reference's luma: its `w` x `h` is the frame size (the encoder never scales a
     /// reference), so it is both `ref_size` and `frame_size` of `mc::scale_mv`.
     pub reference: Luma<'a>,
-    /// `interpolation_filter` of the frame header (both directions).
+    /// `interpolation_filter` of the frame header, `EIGHTTAP` for `SWITCHABLE` (both directions).
     pub filter: u8,
     pub bit_depth: u8,
     /// The MV rate: the costs of the superblock, `PredMv` of `RefMvIdx` 0 and the RD lambda.
