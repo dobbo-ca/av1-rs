@@ -1000,15 +1000,16 @@ mod tests {
     /// docs/inter-encoder.md step 10 (a1): with `Prune::CDFS` every frame keeps its frame-end
     /// CDFs and each inter frame codes with LAST's. K P P P P P through the decoder gives each
     /// reconstruction, and after it the slots hold 4 saved sets (the three latest frames and the
-    /// key frame), which the next frame's ledger preloads. Without the rule nothing is saved.
+    /// key frame), which the next frame's ledger preloads. Without the rule (2457) nothing is
+    /// saved; the default rules (2969) have it.
     #[test]
     fn cdfs_saved_with_rule() {
         let f = format(64, 64, 8, Layout::Yuv420);
-        let cdfs = Prune {
-            rules: Prune::DEFAULT.rules | Prune::CDFS,
+        let no_cdfs = Prune {
+            rules: Prune::DEFAULT.rules & !Prune::CDFS,
             ..Prune::DEFAULT
         };
-        for prune in [None, Some(cdfs)] {
+        for (prune, on) in [(Some(no_cdfs), false), (None, true)] {
             let hooks = DebugHooks {
                 prune,
                 ..DebugHooks::default()
@@ -1027,11 +1028,11 @@ mod tests {
                 let (u, r) = e
                     .encode_with(&frame, &Limits::default(), &cancel, &hooks)
                     .unwrap();
-                assert_eq!(r.saved.cdfs.is_some(), prune.is_some(), "frame {t}");
+                assert_eq!(r.saved.cdfs.is_some(), on, "frame {t}");
                 units.push(u);
                 recons.push(recon(&e));
             }
-            let sets = if prune.is_some() { 4 } else { 0 };
+            let sets = if on { 4 } else { 0 };
             assert_eq!(saved_cdf_bytes(&e.store), sets * size_of::<CdfContext>());
             let frames = decode_all(&units);
             assert_eq!(frames.len(), 6);
@@ -1125,14 +1126,14 @@ mod tests {
 
     /// docs/inter-encoder.md step 10 (a1): `Prune::CDFS` on the default rules (2969) codes each
     /// inter frame with LAST's CDFs but decides on the defaults, as the default rules alone
-    /// (2457): [`same_decisions`] for K and 7 P of moving gradients under
-    /// grain at 128x96 4:2:0 8-bit and monochrome 10-bit, and for K and 3 P of `quads` at
+    /// (2457, the default without `CDFS`): [`same_decisions`] for K and 7 P of moving gradients
+    /// under grain at 128x96 4:2:0 8-bit and monochrome 10-bit, and for K and 3 P of `quads` at
     /// 256x192 in 2x2 tiles at qualities 10, 40 and 70, at 1 and 2 threads, where pass 2 runs
     /// (`cdef_bits` above 0) in some P frame.
     #[test]
     fn cdfs_decides_as_without() {
-        let off = Prune::DEFAULT.rules;
-        let a1 = off | Prune::CDFS;
+        let off = Prune::DEFAULT.rules & !Prune::CDFS;
+        let a1 = Prune::DEFAULT.rules;
         let one = Limits::default();
         for (bit_depth, layout) in [(8, Layout::Yuv420), (10, Layout::Mono)] {
             let f = format(128, 96, bit_depth, layout);
@@ -1358,7 +1359,7 @@ mod tests {
     }
 
     /// A still sequence is coded mostly as skip mode from frame 2 on, the first frame with
-    /// `skip_mode_present` (two distinct forward references); without switchable filters (409),
+    /// `skip_mode_present` (two distinct forward references); without switchable filters,
     /// as the count was measured without them.
     #[test]
     fn still_picks_skip_mode() {

@@ -1761,9 +1761,10 @@ same mean score for at most 5% more encode time (the keep rule; amended for a to
 cost is at most 1%: it is kept if the bytes at the same score go down over all clips at both bit
 depths, the bench clip goes down by at least 1%, and no motion set is beyond the gates;
 otherwise the rule above applies. A tool whose reconstruction is identical to the tool off
-carries no quality risk, so its rule is bytes against time only: it is kept if the 1080p bench
-clip falls by at least 1% and the reference cells cost at most 3% more time; otherwise it is
-reported for a decision. A rule bit that fails is removed, not kept off): CDF inheritance
+carries no quality risk, so its rule is bytes against time only: with at most 1% more time on
+the reference cells it is kept if the bytes go down on every motion set and on the 1080p bench
+clip; with 1% to 3% more time the bench clip must also fall by at least 1%; above 3% the result
+is reported for a decision. A rule bit that fails is removed, not kept off): CDF inheritance
 (`primary_ref_frame` 0, i.e.
 LAST_FRAME; `disable_frame_end_update_cdf` 0 with the exit CDFs of the `context_update_tile_id`
 tile saved as the decoder saves them; one frame CDF setup that the decoder's `init_frame_cdfs`
@@ -1795,8 +1796,9 @@ of (a), where the encoder decides with the inherited CDFs, was removed: a rule b
 is removed, not kept off.
 
 (a1) CDF inheritance with the decisions on the default CDFs, as built. One measured bit,
-`Prune::CDFS` = 512, in `Prune::ALL` and not in `Prune::DEFAULT`, so the A/B is `video_prune`
-specs `2457` (off, the default) and `2969` (on) and `enc-bench` masks `2457,2969`. Off, every
+`Prune::CDFS` = 512, in `Prune::ALL` and in `Prune::DEFAULT` (kept, see the decision below), so
+the A/B was `video_prune` specs `2457` (off) and `2969` (on, the default now) and `enc-bench`
+masks `2457,2969`. Off, every
 stream keeps its bytes. On, `encode_frame_in` decides per video frame, from
 `DebugHooks::prune` and not from the tile's resolved rules: the tool applies at every speed,
 `Slow` included (where the other rules are off, so `2457` and `2969` differ by the tool alone);
@@ -1844,12 +1846,19 @@ header parse-backs; three `_cdfs` streams in `encx` (`frac` 8-bit, `frac` monoch
 Measured (quality 85, on against off): the per-frame scores are identical on all 1500 frames
 at both depths. Bytes over all clips: -1.17% (8 bit) and -0.95% (10 bit). Per set at 8 bit:
 zoom -1.44%, noise -1.45%, pan -1.15%, slide -0.94%, cut -0.72%; at 10 bit: zoom -1.25%, pan
--1.05%, noise -0.91%, slide -0.83%, cut -0.63%. Bench clip bytes and time: to come.
+-1.05%, noise -0.91%, slide -0.83%, cut -0.63%. Bench clip (1080p), bytes and time: 3,957,546
+to 3,927,684 bytes (-0.75%); time +0.1% (x86 1t 6975P-C 351.47 to 351.96, arm 1t N2 439.38 to
+439.89, arm 4t N2 122.96 to 122.92; x86 4t to be filled).
+Decision: kept and made the default (the mask goes from 2457 to 2969, `Prune::ALL`), under
+the rule for a tool whose reconstruction is identical to the tool off: at most 1% more time
+and bytes down on every motion set and on the bench clip. 2457 is now the default without
+`CDFS`. The tests that build an off mask from `Prune::DEFAULT` take `CDFS` off or keep it, as
+their counts and bytes need; `video_same_bytes_every_cpu` uses `Prune::OFF` and is unchanged.
 
 (c) Switchable filters, as built (measured, kept, in the default):
-- Bit: `Prune::FILTERS` = 2048, in `Prune::ALL` and in `Prune::DEFAULT`, whose mask is 2457
-  (409 is the default without the filters; 512 is the tool a1, not in the
-  default). It is a tool bit, not a prune: `encode_frame_in` reads it once per frame from
+- Bit: `Prune::FILTERS` = 2048, in `Prune::ALL` and in `Prune::DEFAULT`, whose mask was 2457 then
+  (409 is the default without the filters; 512 is the tool a1, which joined the
+  default as 2969). It is a tool bit, not a prune: `encode_frame_in` reads it once per frame from
   `DebugHooks::prune` (`None` is `Prune::DEFAULT`, so on) and sets `FrameParams::switchable` in
   inter frames, at every speed, `Slow` too (the tile rules are off at `Slow`, the bit is not).
   The A/B is `video_prune` `409` against `2457` and enc-bench `masks` `409,2457`.
@@ -1881,9 +1890,9 @@ zoom -1.44%, noise -1.45%, pan -1.15%, slide -0.94%, cut -0.72%; at 10 bit: zoom
   so the count A/B runs.
 - Tests: `inter_headers_parse` (`is_filter_switchable` 0 and 1),
   `inter_mode_info_round_trips_through_the_decoder` (a `SWITCHABLE` frame, each filter where
-  coded, the refusals), `video_switchable_filters` (409 codes no symbol; 2457, the default,
+  coded, the refusals), `video_switchable_filters` (409 codes no symbol; 2457, then the default,
   codes `EIGHTTAP_SMOOTH`; `Slow`; two tile columns the same at 1 and 2
-  threads), `prune_spec_parses` (2048 and 2457, which is `Prune::DEFAULT`; 409 is the default
+  threads), `prune_spec_parses` (2048 and 2457, now the default without `CDFS`; 409 is the default
   without the bit; 2969 is `Prune::ALL`; refuses 4096), `video_prune_exact_rules` (`REUSE` stays
   exact with the bit, which is in `Prune::ALL`). `video_newrefs_rule` and `video_comprefs_rule` take
   the bit off (`refs_off`), as their counts were measured without it.

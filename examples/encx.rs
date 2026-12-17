@@ -285,7 +285,7 @@ fn main() {
 /// suffix `_filters`), 6 frames of the fractional shift under noise new in each frame at 128x96
 /// 4:2:0 8-bit `Default`, 10-bit `Slow`, and at 256x192 8-bit `Default` in two tile columns
 /// (a searched multi-tile stream); for the CDF inheritance of docs/inter-encoder.md step 10
-/// (a1), with `Prune::CDFS` on the default rules (suffix `_cdfs`), 8 frames of the fractional
+/// (a1), with `Prune::CDFS` set explicitly (suffix `_cdfs`; it is in the default now), 8 frames of the fractional
 /// shift at 128x96 4:2:0 8-bit `Default`, 6 of it at 128x96 monochrome 10-bit `Slow` and 6 of
 /// regions that want different CDEF strengths (the `quads` image of `tests/encode.rs`, moving)
 /// in 2x2 tiles at 256x192 4:2:0 8-bit `Default`, quality 40. Each is `v-<name>.obu`, its
@@ -460,7 +460,8 @@ fn videos(dir: &std::path::Path) -> (usize, usize, [u64; 4], [u64; 3]) {
     // docs/inter-encoder.md step 10 (a1): the streams named `..._cdfs` are coded with
     // `Prune::CDFS` on the default rules (frame-end CDFs saved, inter frames code with LAST's
     // and decide on the defaults): 8-bit, 10-bit at `Slow`, and one in 2x2 tiles at quality 40
-    // (`_q40`) of regions that want different CDEF strengths, for pass 2.
+    // (`_q40`) of regions that want different CDEF strengths, for pass 2. The bit is now in
+    // `Prune::DEFAULT` and every stream has it; these set it explicitly and are kept.
     let name = "frac_128x96_420_8b_cdfs".to_string();
     let fmt = (128, 96, 8, Layout::Yuv420);
     streams.push((name, fmt, 0, None, 8, Speed::Default, Some(moving[1].1)));
@@ -510,9 +511,10 @@ fn videos(dir: &std::path::Path) -> (usize, usize, [u64; 4], [u64; 3]) {
         };
         let filters = name.ends_with("_filters");
         let cdfs = name.ends_with("_cdfs");
-        // The still stream keeps the rules of 409, under which it is coded as skip mode: with
-        // switchable filters its first inter frame can differ from the key frame, and skip mode
-        // then loses (docs/inter-encoder.md step 10, still content).
+        // The still stream takes the filters off (`Prune::DEFAULT.rules & !Prune::FILTERS`, 921:
+        // the CDF inheritance stays on, which decides as without it), under which it is coded as
+        // skip mode: with switchable filters its first inter frame can differ from the key
+        // frame, and skip mode then loses (docs/inter-encoder.md step 10, still content).
         let still = name.starts_with("still_");
         let mut rules = if still {
             Prune::DEFAULT.rules & !Prune::FILTERS
