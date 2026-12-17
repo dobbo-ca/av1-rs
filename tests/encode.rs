@@ -1031,8 +1031,8 @@ fn same_bytes_every_cpu() {
 
 /// `prune_spec`: `default`, a mask alone, a mask with one or both bounds, the prefix `scalar:`,
 /// the tool bits `CDFS` (512) and `FILTERS` (2048) of docs/inter-encoder.md step 10, and what it
-/// refuses (bits 2, 4, 32, 64, 1024 and 4096, which no rule has, a `new_refs` outside 1 to 4, a spec of four fields, an overflow and an unknown prefix,
-/// among them).
+/// refuses (bits 2, 4, 32, 64, 1024 and 4096, which no rule has, a `new_refs` outside 1 to 4, a
+/// spec of four fields, an overflow and an unknown prefix, among them).
 #[test]
 fn prune_spec_parses() {
     let parse = |s: &str| prune_spec(s).map(|h| (h.prune, h.scalar_inter));

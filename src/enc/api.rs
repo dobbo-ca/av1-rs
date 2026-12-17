@@ -312,7 +312,7 @@ impl Prune {
     /// step 5c); `NEWREFS` passed its gate at `new_refs` 3 (docs/inter-encoder.md step 6b);
     /// `COMPREFS` bounds the compound pairs of step 7 from the start, at the same `new_refs`.
     /// `FILTERS` (step 10) is kept, so the mask is 2457; 409 is the same without it. `CDFS` is
-    /// not (measured, not kept).
+    /// not in it.
     pub const DEFAULT: Prune = Prune {
         rules: Prune::INTRA
             | Prune::CHROMA

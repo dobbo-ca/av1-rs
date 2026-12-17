@@ -288,10 +288,11 @@ fn main() {
 /// (a1), with `Prune::CDFS` on the default rules (suffix `_cdfs`), 8 frames of the fractional
 /// shift at 128x96 4:2:0 8-bit `Default`, 6 of it at 128x96 monochrome 10-bit `Slow` and 6 of
 /// regions that want different CDEF strengths (the `quads` image of `tests/encode.rs`, moving)
-/// in 2x2 tiles at 256x192 4:2:0 8-bit `Default`, quality 40. Each is `v-<name>.obu`, its temporal units one after another, and
-/// `v-<name>.recon.yuv`, the reconstruction of every frame in order. Returns the number of
-/// streams and of frames written, `DebugHooks::inter_tx_counts` summed over every `Slow`
-/// stream and `DebugHooks::filter_counts` over every stream.
+/// in 2x2 tiles at 256x192 4:2:0 8-bit `Default`, quality 40. Each is `v-<name>.obu`, its
+/// temporal units one after another, and `v-<name>.recon.yuv`, the reconstruction of every
+/// frame in order. Returns the number of streams and of frames written,
+/// `DebugHooks::inter_tx_counts` summed over every `Slow` stream and
+/// `DebugHooks::filter_counts` over every stream.
 #[cfg(feature = "unstable-video")]
 fn videos(dir: &std::path::Path) -> (usize, usize, [u64; 4], [u64; 3]) {
     /// A moving content: `f(t, plane, x, y)` is sample `(x, y)` of frame `t` at 8 bit, with
