@@ -1771,6 +1771,30 @@ Must pass: `enc-oracle` with streams for each tool kept; quality gate; the count
 kept tool that shares or calls decoder code (CDF setup, `motion_field_estimation`,
 `interp_filter_ctx`); the numbers per tool in the PR.
 
+(a) CDF inheritance, as built. A measured bit, `Prune::CDFS` = 512, in `Prune::ALL` and not in
+`Prune::DEFAULT`, so the A/B is `video_prune` specs `409` (off) and `921` (on) and `enc-bench`
+masks `409,921`. Off, every stream keeps its bytes. On, `encode_frame_in` decides per video
+frame, from `DebugHooks::prune` and not from the tile's resolved rules: the tool applies at
+every speed, `Slow` included (where the other rules are off, so `409` and `921` differ by the
+tool alone); a lone image never uses it.
+Every frame then codes `disable_frame_end_update_cdf` 0 (key frames too, so frame 1 starts
+from the key frame's adapted CDFs) and an inter frame codes `primary_ref_frame` 0 where LAST's
+slot saved CDFs. Shared with the decoder: `init_frame_cdfs` (now `pub(crate)`) sets up the
+frame CDFs on both sides; `save_end_cdfs` (now `pub(crate)`, taking the exit CDFs as
+`Option<&CdfContext>` instead of the tile scratch) saves those of tile `context_update_tile_id`;
+`FrameState::prepare_saved_cdfs`, split out of `prepare_saved`, which calls it first, books
+and fills the saved copy. The decoder's behaviour is unchanged, but its code changed, so the
+count A/B runs. The tile encoder keeps its exit CDFs (`TileEncoder::keep_cdf`, still booked)
+and pass 2 replaces them, so the frame saves those of the final pass, picked by tile index
+after the team: the same at every thread count. The slots keep `Saved` at commit. Memory: the
+in-flight copies are on the frame ledger; the saved sets the slots hold, 1 `CdfContext` (about
+16 KB) per distinct frame, at most `HELD_FRAMES`, are added to the next frame's preload
+(`saved_cdf_bytes` in `src/enc/video.rs`), so `stream_charge` and the ledger pins do not change
+with the bit off. Tests: `video_cdfs_round_trip` (K and 7 P; two tile columns at 1 and 2
+threads), `cdfs_saved_with_rule`, `video_prune_off_at_slow`, the header parse-backs; three
+`_cdfs` streams in `encx` (one `Slow`, one of two tile columns), so `MIN_V` is 69. Results to
+come.
+
 **Step 11. Tuning and release.**
 Scope: the qindex offsets of 4.7 and the early-exit thresholds by the quality job; the tile
 layout by the bench (section 4.9); a fuzz target `encode_video` (a few small frames from fuzz

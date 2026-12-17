@@ -36,7 +36,7 @@ use av1::{ColorInfo, EncodeOptions, Image, Layout, Limits, Metadata, Speed, enco
 use std::sync::atomic::AtomicBool;
 
 #[cfg(feature = "unstable-video")]
-use av1::fuzzing::encode_video_debug;
+use av1::fuzzing::{Prune, encode_video_debug};
 #[cfg(feature = "unstable-video")]
 use av1::{VideoEncoder, VideoFormat, VideoFrame, VideoOptions, VideoTiming};
 #[cfg(feature = "unstable-video")]
@@ -273,7 +273,11 @@ fn main() {
 /// 10-bit and the pan in monochrome 8-bit; for the compound and skip mode of
 /// docs/inter-encoder.md step 7, at 128x96 `Default`, a still texture under grain new in each
 /// frame (6 frames, 4:2:0 8-bit and monochrome 10-bit) and the still texture (5 frames, 4:2:0
-/// 10-bit). Each is `v-<name>.obu`, its temporal units one after another, and
+/// 10-bit); for the CDF inheritance of docs/inter-encoder.md step 10 (a), with `Prune::CDFS` on
+/// the default rules (suffix `_cdfs`), 8 frames of the pan at 128x96 4:2:0 8-bit `Default`, 6
+/// of the fractional shift at 128x96 monochrome 10-bit `Slow` and 6 of the pan in two tile
+/// columns at 256x192 4:2:0 8-bit `Default`. Each is `v-<name>.obu`, its temporal units one
+/// after another, and
 /// `v-<name>.recon.yuv`, the reconstruction of every frame in order. Returns the number of
 /// streams and of frames written and `DebugHooks::inter_tx_counts` summed over every `Slow`
 /// stream.
@@ -424,6 +428,23 @@ fn videos(dir: &std::path::Path) -> (usize, usize, [u64; 4]) {
         let fmt = (128, 96, bit_depth, layout);
         streams.push((name, fmt, 0, None, n, Speed::Default, Some(f)));
     }
+    // docs/inter-encoder.md step 10 (a): the streams named `..._cdfs` are coded with
+    // `Prune::CDFS` on the default rules (frame-end CDFs saved, inter frames start from LAST's),
+    // one at `Slow` and one in two tile columns.
+    let cdfs = Prune {
+        rules: Prune::DEFAULT.rules | Prune::CDFS,
+        ..Prune::DEFAULT
+    };
+    let pan = Some(moving[5].1);
+    let name = "pan_128x96_420_8b_cdfs".to_string();
+    let fmt = (128, 96, 8, Layout::Yuv420);
+    streams.push((name, fmt, 0, None, 8, Speed::Default, pan));
+    let name = "frac_128x96_400_10b_slow_cdfs".to_string();
+    let fmt = (128, 96, 10, Layout::Mono);
+    streams.push((name, fmt, 0, None, 6, Speed::Slow, Some(moving[1].1)));
+    let name = "pan_256x192_420_8b_tiles10_cdfs".to_string();
+    let fmt = (256, 192, 8, Layout::Yuv420);
+    streams.push((name, fmt, 0, Some((1, 0)), 6, Speed::Default, pan));
     let (count, mut frames) = (streams.len(), 0);
     let cancel = AtomicBool::new(false);
     // `DebugHooks::inter_tx_counts` over every `Slow` stream.
@@ -447,9 +468,15 @@ fn videos(dir: &std::path::Path) -> (usize, usize, [u64; 4]) {
             key_interval,
             rate_cap: None,
         };
+        let prune = if name.ends_with("_cdfs") {
+            Some(cdfs)
+        } else {
+            None
+        };
         let hooks = DebugHooks {
             inter_skip: content.is_none(),
             tile_layout_log2: tiles,
+            prune,
             inter_tx_counts: if speed == Speed::Slow {
                 Some(&tx_counts)
             } else {

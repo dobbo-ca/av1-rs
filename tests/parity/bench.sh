@@ -70,7 +70,7 @@ if [ "${2:-}" = enc ]; then
         echo "## av1-rs video encoder ablation (information only)"
         echo
         echo "$ARCH, ${CPU:-unknown CPU}, $NT vCPU (nproc). Reference CPU (docs/inter-encoder.md 6.2): $REF. \`Speed::Default\`, $T thread(s) (\`Limits::max_threads\`), default quality, \`key_interval\` 60 (examples/encbench.rs \`video\` with prune specs). $clip"
-        echo "One variant per prune spec (docs/inter-encoder.md steps 5b, 6b and 7; rules 1 intra, 8 chroma, 16 reuse, 128 newrefs, 256 comprefs; a spec is \`<rules>\`, \`<rules>-<intra_margin>\` or \`<rules>-<intra_margin>-<new_refs>\`; \`default\` is \`Prune::DEFAULT\`, \`409-8-3\`, whose bounds a spec of rules alone takes (\`25\` is newrefs and comprefs off); a \`scalar:\` prefix also runs the motion compensation and SATD of the inter frames on the scalar tier, step 5c, and must print the stream hash of the spec without it), each with its own encoder, all in one process: each frame is coded by every variant in the order of the table before the next frame, so the variants share the runner and its drift. The time is the wall time of each encode call. The key frame is the same in every variant: the spread of its time is the noise of the run. The last two columns count the sub-pixel motion searches per reference (\`DebugHooks::subpel_counts\`; steps 6 and 6b) and the candidates of the inter search per block searched (\`DebugHooks::cand_counts\`; step 7)."
+        echo "One variant per prune spec (docs/inter-encoder.md steps 5b, 6b and 7; rules 1 intra, 8 chroma, 16 reuse, 128 newrefs, 256 comprefs, 512 cdfs; a spec is \`<rules>\`, \`<rules>-<intra_margin>\` or \`<rules>-<intra_margin>-<new_refs>\`; \`default\` is \`Prune::DEFAULT\`, \`409-8-3\`, whose bounds a spec of rules alone takes (\`25\` is newrefs and comprefs off); a \`scalar:\` prefix also runs the motion compensation and SATD of the inter frames on the scalar tier, step 5c, and must print the stream hash of the spec without it), each with its own encoder, all in one process: each frame is coded by every variant in the order of the table before the next frame, so the variants share the runner and its drift. The time is the wall time of each encode call. The key frame is the same in every variant: the spread of its time is the noise of the run. The last two columns count the sub-pixel motion searches per reference (\`DebugHooks::subpel_counts\`; steps 6 and 6b) and the candidates of the inter search per block searched (\`DebugHooks::cand_counts\`; step 7)."
         echo
         echo "| spec | rules on | min per min of 1080p30 | s per key frame | s per inter frame (mean) | bytes | s per inter frame vs the first | bytes vs the first | stream hash | sub-pixel searches (LAST / LAST2 / LAST3 / GOLDEN) | candidates per block (single / compound / skip mode) |"
         echo "|---|---|---|---|---|---|---|---|---|---|---|"
@@ -81,8 +81,8 @@ if [ "${2:-}" = enc ]; then
             sc = sub(/^scalar:/, "", s) ? "; scalar MC and SATD" : ""
             if (s == "default") return "intra, chroma, reuse, newrefs, comprefs (default)" sc
             split(s, f, "-"); r = f[1] + 0; o = ""
-            split("intra - - chroma reuse - - newrefs comprefs", nm, " ")
-            for (i = 1; i <= 9; i++) if (int(r / 2 ^ (i - 1)) % 2) o = o (o == "" ? "" : ", ") nm[i]
+            split("intra - - chroma reuse - - newrefs comprefs cdfs", nm, " ")
+            for (i = 1; i <= 10; i++) if (int(r / 2 ^ (i - 1)) % 2) o = o (o == "" ? "" : ", ") nm[i]
             return (o == "" ? "none" : o) sc }
           # Candidates per block searched (field 19).
           function per(n) { return ($19 > 0 ? sprintf("%.2f", n / $19) : "-") }

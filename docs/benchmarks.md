@@ -568,9 +568,10 @@ Information only: no `base` A/B and no aomenc in this mode.
 
 The dispatch input `masks` (comma-separated prune specs: `default`, `<rules>`,
 `<rules>-<intra_margin>` or `<rules>-<intra_margin>-<new_refs>`, `av1::fuzzing::prune_spec`;
-rules 1 intra, 8 chroma, 16 reuse, 128 newrefs, 256 comprefs; `default` is `Prune::DEFAULT`,
-`409-8-3`, whose bounds a spec of rules alone takes, so `25` is newrefs and comprefs off and
-`153` comprefs off; a `scalar:` prefix also runs
+rules 1 intra, 8 chroma, 16 reuse, 128 newrefs, 256 comprefs, 512 cdfs (a tool of step 10,
+not a prune); `default` is `Prune::DEFAULT`, `409-8-3`, whose bounds a spec of rules alone
+takes, so `25` is newrefs and comprefs off, `153` comprefs off and `921` the default with
+cdfs; a `scalar:` prefix also runs
 the motion compensation and SATD of the inter frames on the scalar tier, step 5c, and must
 print the stream hash of the spec without it) turns the video jobs into the ablation of
 docs/inter-encoder.md step 5b (build-arg `ENC_MASKS`). `encbench video <clip> <threads>

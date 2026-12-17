@@ -763,17 +763,7 @@ impl FrameState {
         h: &FrameHeader,
         frame_cdf: &CdfContext,
     ) -> Result<(), Error> {
-        match &mut self.saved.cdfs {
-            Some(c) => c.v.as_mut().clone_from(frame_cdf),
-            None => {
-                let mut charged = Charged::new(&self.ledger);
-                charged.book(size_of::<CdfContext>())?;
-                self.saved.cdfs = Some(Booked {
-                    v: frame_cdf.save_cdfs(),
-                    _charged: charged,
-                });
-            }
-        }
+        self.prepare_saved_cdfs(frame_cdf)?;
         // Without a new map the frame saves the previous one, or none.
         let n = if h.segmentation_enabled && h.segmentation_update_map {
             self.segment_ids.len()
@@ -807,6 +797,26 @@ impl FrameState {
             *field = None;
             if n8 > 0 {
                 *field = Some(Booked::mv_field(n8, &self.ledger)?);
+            }
+        }
+        Ok(())
+    }
+
+    /// The CDF part of [`FrameState::prepare_saved`], which the encoder calls alone: the saved
+    /// CDFs start as `frame_cdf`, in the buffer already there or in a new one, booked.
+    ///
+    /// # Errors
+    /// `AllocLimit` from the booking.
+    pub(crate) fn prepare_saved_cdfs(&mut self, frame_cdf: &CdfContext) -> Result<(), Error> {
+        match &mut self.saved.cdfs {
+            Some(c) => c.v.as_mut().clone_from(frame_cdf),
+            None => {
+                let mut charged = Charged::new(&self.ledger);
+                charged.book(size_of::<CdfContext>())?;
+                self.saved.cdfs = Some(Booked {
+                    v: frame_cdf.save_cdfs(),
+                    _charged: charged,
+                });
             }
         }
         Ok(())
