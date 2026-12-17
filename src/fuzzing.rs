@@ -429,8 +429,9 @@ pub use crate::enc::{DebugHooks, Prune};
 /// `<rules>` is that mask with the bounds of `Prune::DEFAULT`; `<rules>-<intra_margin>` sets
 /// `intra_margin` too and `<rules>-<intra_margin>-<new_refs>` both bounds; all decimal. The
 /// prefix `scalar:` also sets `DebugHooks::scalar_inter`. Any other string, a rule not in
-/// `Prune::ALL` or a `new_refs` outside 1 to 4 gives `None`. A spec with `Prune::MFMV` (4096)
-/// needs a stream built from the same hooks (`video_encoder_debug`).
+/// `Prune::ALL` or a `new_refs` outside 1 to 4 gives `None`. A spec's `Prune::MFMV` bit (4096)
+/// is the stream's: a stream for a spec is built from the same hooks (`video_encoder_debug`);
+/// `VideoEncoder::new` has the bit, so a spec without 4096 is refused on it.
 pub fn prune_spec(s: &str) -> Option<DebugHooks<'static>> {
     let (scalar_inter, s) = match s.strip_prefix("scalar:") {
         Some(rest) => (true, rest),

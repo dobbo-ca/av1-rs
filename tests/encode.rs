@@ -1038,19 +1038,27 @@ fn prune_spec_parses() {
     let parse = |s: &str| prune_spec(s).map(|h| (h.prune, h.scalar_inter));
     assert_eq!(parse("default"), Some((None, false)));
     assert_eq!(parse("0"), Some((Some(Prune::OFF), false)));
-    assert_eq!(parse("2969"), Some((Some(Prune::DEFAULT), false)));
-    assert_eq!(parse("2969-8-3"), Some((Some(Prune::DEFAULT), false)));
-    assert_eq!(parse("scalar:2969"), Some((Some(Prune::DEFAULT), true)));
+    assert_eq!(parse("7065"), Some((Some(Prune::DEFAULT), false)));
+    assert_eq!(parse("7065-8-3"), Some((Some(Prune::DEFAULT), false)));
+    assert_eq!(parse("scalar:7065"), Some((Some(Prune::DEFAULT), true)));
     assert_eq!(parse("scalar:default"), Some((None, true)));
-    // 2457 is the default without `CDFS`.
+    // 2969 is the default without `MFMV`.
+    let no_mfmv = Prune {
+        rules: Prune::DEFAULT.rules & !Prune::MFMV,
+        ..Prune::DEFAULT
+    };
+    assert_eq!(parse("2969"), Some((Some(no_mfmv), false)));
+    assert_eq!(parse("2969-8-3"), Some((Some(no_mfmv), false)));
+    assert_eq!(parse("scalar:2969"), Some((Some(no_mfmv), true)));
+    // 2457 is that without `CDFS`.
     let no_cdfs = Prune {
-        rules: Prune::DEFAULT.rules & !Prune::CDFS,
+        rules: no_mfmv.rules & !Prune::CDFS,
         ..Prune::DEFAULT
     };
     assert_eq!(parse("2457"), Some((Some(no_cdfs), false)));
-    // 409 is the default without `FILTERS` and `CDFS`.
+    // 409 is that without `FILTERS` and `CDFS`.
     let no_filters = Prune {
-        rules: Prune::DEFAULT.rules & !(Prune::FILTERS | Prune::CDFS),
+        rules: no_mfmv.rules & !(Prune::FILTERS | Prune::CDFS),
         ..Prune::DEFAULT
     };
     assert_eq!(parse("409"), Some((Some(no_filters), false)));
@@ -1058,7 +1066,7 @@ fn prune_spec_parses() {
     assert_eq!(parse("scalar:409"), Some((Some(no_filters), true)));
     // `COMPREFS`, `FILTERS` and `CDFS` off, the default bounds otherwise.
     let comprefs_off = Prune {
-        rules: Prune::DEFAULT.rules & !(Prune::COMPREFS | Prune::FILTERS | Prune::CDFS),
+        rules: no_mfmv.rules & !(Prune::COMPREFS | Prune::FILTERS | Prune::CDFS),
         ..Prune::DEFAULT
     };
     assert_eq!(parse("153"), Some((Some(comprefs_off), false)));
@@ -1108,16 +1116,15 @@ fn prune_spec_parses() {
         new_refs: 4,
         ..Prune::DEFAULT
     };
-    assert_eq!(parse("2969-8-4"), Some((Some(default4), false)));
-    // `ALL` is the default and `MFMV`.
-    let all = Prune {
-        rules: Prune::ALL,
-        intra_margin: 8,
+    assert_eq!(parse("7065-8-4"), Some((Some(default4), false)));
+    assert_eq!(parse("scalar:7065-8-4"), Some((Some(default4), true)));
+    let no_mfmv4 = Prune {
         new_refs: 4,
+        ..no_mfmv
     };
-    assert_eq!(Prune::ALL, Prune::DEFAULT.rules | Prune::MFMV);
-    assert_eq!(parse("7065-8-4"), Some((Some(all), false)));
-    assert_eq!(parse("scalar:7065-8-4"), Some((Some(all), true)));
+    assert_eq!(parse("2969-8-4"), Some((Some(no_mfmv4), false)));
+    // `ALL` is the default.
+    assert_eq!(Prune::ALL, Prune::DEFAULT.rules);
     for bad in [
         "", "2", "4", "31", "32", "57", "64", "89", "89-8-24", "57-8-8", "27-8-2", "1-4-48",
         "153-8-0", "153-8-5", "409-8-0", "409-8-5", "1024", "3993", "3993-8-4", "8192", "1-4-1-2",
@@ -1667,19 +1674,18 @@ mod video {
     /// `None`, every rule and none (K P P of the pan at 64x48). The tool bits `FILTERS` and
     /// `CDFS` of step 10 are not rules and apply at `Slow` too (`None` has them), so they are
     /// on in each; without `CDFS` the units are others, which decode to the reconstructions.
-    /// `MFMV` is a tool of the stream too, which `None` has off, so every rule here is `ALL`
-    /// without it.
+    /// `MFMV` is a tool of the stream too, which `None` has on, so `no_rule` keeps it.
     #[test]
     fn video_prune_off_at_slow() {
         let fmt = (64, 48, 8, Layout::Yuv420);
         let at = |prune| pruned(fmt, Speed::Slow, MOVING[5].1, 3, prune);
         let none = at(None);
         let all = Prune {
-            rules: Prune::ALL & !Prune::MFMV,
+            rules: Prune::ALL,
             ..Prune::DEFAULT
         };
         let no_rule = Prune {
-            rules: Prune::CDFS | Prune::FILTERS,
+            rules: Prune::CDFS | Prune::FILTERS | Prune::MFMV,
             ..Prune::DEFAULT
         };
         assert_eq!(at(Some(all)), none, "every rule");
@@ -1740,10 +1746,7 @@ mod video {
     /// and 2 threads.
     #[test]
     fn video_mfmv_round_trip() {
-        let mfmv = Some(Prune {
-            rules: Prune::DEFAULT.rules | Prune::MFMV,
-            ..Prune::DEFAULT
-        });
+        let mfmv = Some(Prune::DEFAULT);
         let keys: Vec<bool> = (0..18).map(|t| t == 0).collect();
         for (bit_depth, (name, f)) in [(8, MOVING[1]), (10, MOVING[5])] {
             let counts: [AtomicU64; 2] = Default::default();
@@ -1783,8 +1786,8 @@ mod video {
         assert_eq!(at(2), one, "two tile columns, 2 threads");
     }
 
-    /// docs/inter-encoder.md step 10 (a1): `Prune::CDFS` on the default rules (2969) codes with
-    /// LAST's CDFs but decides as the default rules without it (2457). K and 7 P of
+    /// docs/inter-encoder.md step 10 (a1): `Prune::CDFS` on the default rules without `MFMV`
+    /// (2969) codes with LAST's CDFs but decides as those rules without it (2457). K and 7 P of
     /// the fractional shift (8 bit) and the pan (10 bit) at 128x96 give the same reconstruction
     /// in every frame and the same sub-pixel searches and candidates (`DebugHooks::subpel_counts`,
     /// `cand_counts`), other inter units, and decode to the reconstructions. The RD costs and
@@ -1811,8 +1814,8 @@ mod video {
             let subpel = subpel.map(AtomicU64::into_inner);
             (units, (subpel, cands.map(AtomicU64::into_inner)))
         };
-        let a1_rules = Prune::DEFAULT.rules;
-        let off_rules = Prune::DEFAULT.rules & !Prune::CDFS;
+        let a1_rules = Prune::DEFAULT.rules & !Prune::MFMV;
+        let off_rules = a1_rules & !Prune::CDFS;
         for (bit_depth, (name, f)) in [(8, MOVING[1]), (10, MOVING[5])] {
             let fmt = (128, 96, bit_depth, Layout::Yuv420);
             let what = format!("{name} {bit_depth}-bit");
@@ -1875,10 +1878,11 @@ mod video {
     }
 
     /// docs/inter-encoder.md step 5c, as `same_bytes_every_cpu`: six frames (K and 5 P) of
-    /// `frac_noise` at 256x144 4:2:0, `Default` with every prune rule off, at 8 and 10 bit,
-    /// give the stored hashes of the stream on every CPU and SIMD tier (the Dockerfile runs the
-    /// video tests at each tier). A change to the encoder's inter decisions changes them; the
-    /// PR that makes it updates them (from the failure message).
+    /// `frac_noise` at 256x144 4:2:0, `Default` with every prune rule and tool off (`MFMV`
+    /// too: the stream is built from the same hooks, without `enable_ref_frame_mvs`), at 8 and
+    /// 10 bit, give the stored hashes of the stream on every CPU and SIMD tier (the Dockerfile
+    /// runs the video tests at each tier). A change to the encoder's inter decisions changes
+    /// them; the PR that makes it updates them (from the failure message).
     #[test]
     fn video_same_bytes_every_cpu() {
         const WANT: [u64; 2] = [0xc9cb_0a5e_8fd8_f66b, 0xa486_af5b_2054_0a9c];
@@ -1958,10 +1962,11 @@ mod video {
     }
 
     /// `Prune::DEFAULT` without `NEWREFS` and `COMPREFS`: both read `new_refs`; and without
-    /// `FILTERS`, which the counts of steps 6 and 7 are taken without.
+    /// `FILTERS` and `MFMV`, which the counts of steps 6 and 7 are taken without.
     fn refs_off() -> Prune {
+        let refs = Prune::NEWREFS | Prune::COMPREFS;
         Prune {
-            rules: Prune::DEFAULT.rules & !(Prune::NEWREFS | Prune::COMPREFS | Prune::FILTERS),
+            rules: Prune::DEFAULT.rules & !(refs | Prune::FILTERS | Prune::MFMV),
             ..Prune::DEFAULT
         }
     }
@@ -2078,10 +2083,11 @@ mod video {
 
     /// docs/inter-encoder.md step 10, switchable filters (`Prune::FILTERS`), on 6 frames of
     /// `frac_noise`, each stream round tripping:
-    /// - at 128x96 4:2:0 8-bit `Default`, the rules of `Prune::DEFAULT` without the bit (921)
-    ///   code no `interp_filter`; with the bit (2969, the default) some blocks code
-    ///   `EIGHTTAP_SMOOTH` (none of this content or of `MOVING` picks `EIGHTTAP_SHARP` there;
-    ///   `examples/encx.rs` fails when no block of its `v-` streams codes it);
+    /// - at 128x96 4:2:0 8-bit `Default`, the rules of `Prune::DEFAULT` without `MFMV` and the
+    ///   bit (921) code no `interp_filter`; with the bit (2969, the default without `MFMV`) some
+    ///   blocks code `EIGHTTAP_SMOOTH` (none of this content or of `MOVING` picks
+    ///   `EIGHTTAP_SHARP` there; `examples/encx.rs` fails when no block of its `v-` streams
+    ///   codes it);
     /// - at `Slow`, where no prune rule applies, the bit still codes `interp_filter` (64x48);
     /// - in two tile columns (256x192) with the bit, the same units and counts at 1 and 2
     ///   threads.
@@ -2089,11 +2095,11 @@ mod video {
     fn video_switchable_filters() {
         let keys: Vec<bool> = (0..6).map(|t| t == 0).collect();
         let on = Prune {
-            rules: Prune::DEFAULT.rules | Prune::FILTERS,
+            rules: Prune::DEFAULT.rules & !Prune::MFMV,
             ..Prune::DEFAULT
         };
         let off = Prune {
-            rules: Prune::DEFAULT.rules & !Prune::FILTERS,
+            rules: on.rules & !Prune::FILTERS,
             ..Prune::DEFAULT
         };
         let fmt = (128, 96, 8, Layout::Yuv420);

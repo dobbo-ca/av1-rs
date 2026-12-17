@@ -496,7 +496,8 @@ fn videos(dir: &std::path::Path) -> (usize, usize, [u64; 4], [u64; 3], [u64; 2])
     let content = Some(quads);
     streams.push((name, fmt, 0, Some((1, 1)), 6, Speed::Default, content));
     // docs/inter-encoder.md step 10 (b), `Prune::MFMV` set explicitly (suffix `_mfmv`; the stream
-    // has `enable_ref_frame_mvs` and every inter frame `use_ref_frame_mvs`), 18 frames so that
+    // has `enable_ref_frame_mvs` and every inter frame `use_ref_frame_mvs`; the bit is in
+    // `Prune::DEFAULT` now and these are kept), 18 frames so that
     // frame 17, where LAST first projects, is coded: the fractional shift at 128x96 4:2:0
     // 10-bit, and under noise at 256x192 8-bit in two tile columns (a searched multi-tile
     // stream, whose tiles read the shared motion field).
@@ -512,7 +513,8 @@ fn videos(dir: &std::path::Path) -> (usize, usize, [u64; 4], [u64; 3], [u64; 2])
     let tx_counts: [AtomicU64; 4] = Default::default();
     // `DebugHooks::filter_counts` over every stream (every one switches filters).
     let filter_counts: [AtomicU64; 3] = Default::default();
-    // `DebugHooks::mfmv_counts` over the `_mfmv` streams, the only ones with the bit.
+    // `DebugHooks::mfmv_counts` over the `_mfmv` streams (every stream but `still_` has the bit
+    // now; the counts stay those of the streams that set it explicitly).
     let mfmv_counts: [AtomicU64; 2] = Default::default();
     for (name, (w, h, bit_depth, layout), key_interval, tiles, n, speed, content) in streams {
         let format = VideoFormat {
@@ -536,13 +538,14 @@ fn videos(dir: &std::path::Path) -> (usize, usize, [u64; 4], [u64; 3], [u64; 2])
         let filters = name.ends_with("_filters");
         let cdfs = name.ends_with("_cdfs");
         let mfmv = name.ends_with("_mfmv");
-        // The still stream takes the filters off (`Prune::DEFAULT.rules & !Prune::FILTERS`, 921:
-        // the CDF inheritance stays on, which decides as without it), under which it is coded as
-        // skip mode: with switchable filters its first inter frame can differ from the key
-        // frame, and skip mode then loses (docs/inter-encoder.md step 10, still content).
+        // The still stream takes the filters and `MFMV` off (`Prune::DEFAULT.rules &
+        // !(Prune::FILTERS | Prune::MFMV)`, 921: the CDF inheritance stays on, which decides as
+        // without it), under which it is coded as skip mode: with switchable filters its first
+        // inter frame can differ from the key frame, and skip mode then loses
+        // (docs/inter-encoder.md step 10, still content).
         let still = name.starts_with("still_");
         let mut rules = if still {
-            Prune::DEFAULT.rules & !Prune::FILTERS
+            Prune::DEFAULT.rules & !(Prune::FILTERS | Prune::MFMV)
         } else {
             Prune::DEFAULT.rules | Prune::FILTERS
         };
@@ -565,7 +568,7 @@ fn videos(dir: &std::path::Path) -> (usize, usize, [u64; 4], [u64; 3], [u64; 2])
                 ..Prune::DEFAULT
             }),
             filter_counts: Some(&filter_counts),
-            mfmv_counts: Some(&mfmv_counts),
+            mfmv_counts: if mfmv { Some(&mfmv_counts) } else { None },
             ..DebugHooks::default()
         };
         let mut e = video_encoder_debug(&format, &opts, &Limits::default(), &hooks)

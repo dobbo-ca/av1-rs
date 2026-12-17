@@ -326,8 +326,8 @@ impl Prune {
     /// The rules that passed their review: no split prune did (`SPLIT` in step 5b, the one of
     /// step 5c); `NEWREFS` passed its gate at `new_refs` 3 (docs/inter-encoder.md step 6b);
     /// `COMPREFS` bounds the compound pairs of step 7 from the start, at the same `new_refs`.
-    /// `FILTERS` and `CDFS` (step 10) are kept, so the mask is 2969; 2457 is the same without
-    /// `CDFS` and 409 without both. `MFMV` (step 10 (b)) is not in it: `ALL` is 7065.
+    /// `FILTERS`, `CDFS` and `MFMV` (step 10) are kept, so the mask is 7065, `ALL`; 2969 is the
+    /// same without `MFMV`, 2457 without `MFMV` and `CDFS`, and 409 without those and `FILTERS`.
     pub const DEFAULT: Prune = Prune {
         rules: Prune::INTRA
             | Prune::CHROMA
@@ -335,7 +335,8 @@ impl Prune {
             | Prune::NEWREFS
             | Prune::COMPREFS
             | Prune::CDFS
-            | Prune::FILTERS,
+            | Prune::FILTERS
+            | Prune::MFMV,
         intra_margin: 8,
         new_refs: 3,
     };

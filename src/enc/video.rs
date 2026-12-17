@@ -1041,20 +1041,23 @@ mod tests {
     /// CDFs and each inter frame codes with LAST's. K P P P P P through the decoder gives each
     /// reconstruction, and after it the slots hold 4 saved sets (the three latest frames and the
     /// key frame), which the next frame's ledger preloads. Without the rule (2457) nothing is
-    /// saved; the default rules (2969) have it.
+    /// saved; the default rules without `MFMV` (2969; the default, 7065, also saves MV fields)
+    /// have it. The stream is built from the same hooks, so `MFMV` is off in both.
     #[test]
     fn cdfs_saved_with_rule() {
         let f = format(64, 64, 8, Layout::Yuv420);
-        let no_cdfs = Prune {
-            rules: Prune::DEFAULT.rules & !Prune::CDFS,
-            ..Prune::DEFAULT
-        };
-        for (prune, on) in [(Some(no_cdfs), false), (None, true)] {
+        let no_mfmv = Prune::DEFAULT.rules & !Prune::MFMV;
+        let cases = [(no_mfmv & !Prune::CDFS, false), (no_mfmv, true)];
+        for (rules, on) in cases {
             let hooks = DebugHooks {
-                prune,
+                prune: Some(Prune {
+                    rules,
+                    ..Prune::DEFAULT
+                }),
                 ..DebugHooks::default()
             };
-            let mut e = VideoEncoder::new(&f, &options(0), &Limits::default()).unwrap();
+            let limits = Limits::default();
+            let mut e = VideoEncoder::new_with(&f, &options(0), &limits, &hooks).unwrap();
             let (mut units, mut recons) = (Vec::new(), Vec::new());
             for t in 0..6 {
                 let pl = planes(&f, t);
@@ -1088,8 +1091,8 @@ mod tests {
     /// `use_ref_frame_mvs` 1. K P P P P P through the decoder gives each reconstruction, the key
     /// frame's unit starts with `sequence_header()`, and after it the slots hold 4 distinct
     /// frames, 3 of them with a field (the key frame has none), which the next frame's ledger
-    /// preloads with their CDFs. Without the bit nothing is saved, and a spec whose bit is not
-    /// the stream's is `InvalidInput`.
+    /// preloads with their CDFs. Without the bit (2969) nothing is saved, and a spec whose bit
+    /// is not the stream's is `InvalidInput` (`VideoEncoder::new` has the bit, as the default).
     #[test]
     fn mfmv_saved_with_bit() {
         let f = format(64, 64, 8, Layout::Yuv420);
@@ -1097,7 +1100,11 @@ mod tests {
         let limits = Limits::default();
         let cancel = AtomicBool::new(false);
         let rules = |on: bool| Prune {
-            rules: Prune::DEFAULT.rules | if on { Prune::MFMV } else { 0 },
+            rules: if on {
+                Prune::DEFAULT.rules
+            } else {
+                Prune::DEFAULT.rules & !Prune::MFMV
+            },
             ..Prune::DEFAULT
         };
         let hooks = |on| DebugHooks {
@@ -1137,6 +1144,7 @@ mod tests {
             }
         }
         let mut plain = VideoEncoder::new(&f, &options(0), &limits).unwrap();
+        assert!(plain.seq.enable_ref_frame_mvs);
         let pl = planes(&f, 0);
         let frame = VideoFrame {
             image: image(&f, &pl),
@@ -1144,7 +1152,7 @@ mod tests {
             force_key: false,
             metadata: &[],
         };
-        let r = plain.encode_with(&frame, &limits, &cancel, &hooks(true));
+        let r = plain.encode_with(&frame, &limits, &cancel, &hooks(false));
         assert!(matches!(r, Err(Error::InvalidInput(_))));
     }
 
@@ -1229,16 +1237,16 @@ mod tests {
         (0..3).map(plane).collect()
     }
 
-    /// docs/inter-encoder.md step 10 (a1): `Prune::CDFS` on the default rules (2969) codes each
-    /// inter frame with LAST's CDFs but decides on the defaults, as the default rules alone
-    /// (2457, the default without `CDFS`): [`same_decisions`] for K and 7 P of moving gradients
+    /// docs/inter-encoder.md step 10 (a1): `Prune::CDFS` on the default rules without `MFMV`
+    /// (2969) codes each inter frame with LAST's CDFs but decides on the defaults, as the rules
+    /// without it (2457): [`same_decisions`] for K and 7 P of moving gradients
     /// under grain at 128x96 4:2:0 8-bit and monochrome 10-bit, and for K and 3 P of `quads` at
     /// 256x192 in 2x2 tiles at qualities 10, 40 and 70, at 1 and 2 threads, where pass 2 runs
     /// (`cdef_bits` above 0) in some P frame.
     #[test]
     fn cdfs_decides_as_without() {
-        let off = Prune::DEFAULT.rules & !Prune::CDFS;
-        let a1 = Prune::DEFAULT.rules;
+        let off = Prune::DEFAULT.rules & !(Prune::CDFS | Prune::MFMV);
+        let a1 = Prune::DEFAULT.rules & !Prune::MFMV;
         let one = Limits::default();
         for (bit_depth, layout) in [(8, Layout::Yuv420), (10, Layout::Mono)] {
             let f = format(128, 96, bit_depth, layout);
@@ -1465,20 +1473,20 @@ mod tests {
 
     /// A still sequence is coded mostly as skip mode from frame 2 on, the first frame with
     /// `skip_mode_present` (two distinct forward references); without switchable filters,
-    /// as the count was measured without them.
+    /// as the count was measured without them and without `MFMV` (921).
     #[test]
     fn still_picks_skip_mode() {
         use crate::enc::api::Prune;
         let f = format(64, 64, 8, Layout::Yuv420);
-        let mut e = VideoEncoder::new(&f, &options(0), &Limits::default()).unwrap();
         let pl = planes(&f, 0);
         let hooks = DebugHooks {
             prune: Some(Prune {
-                rules: Prune::DEFAULT.rules & !Prune::FILTERS,
+                rules: Prune::DEFAULT.rules & !(Prune::FILTERS | Prune::MFMV),
                 ..Prune::DEFAULT
             }),
             ..DebugHooks::default()
         };
+        let mut e = VideoEncoder::new_with(&f, &options(0), &Limits::default(), &hooks).unwrap();
         let cancel = AtomicBool::new(false);
         for t in 0..5u64 {
             let frame = VideoFrame {
