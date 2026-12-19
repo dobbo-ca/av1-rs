@@ -12,15 +12,18 @@
 //! The partitions tried depend on `Speed`: `Default` keeps every block side at 8 or more (from
 //! 64x64 down to 8x8, with `PARTITION_HORZ` and `PARTITION_VERT` down to 16x8 and 8x16, tried
 //! inside the frame only where the costs of `PARTITION_NONE` and `PARTITION_SPLIT` say they can
-//! win: `rect_gate`), `Fast` at 16 or more with no rectangle inside the frame, and `Slow` adds
-//! the 4-sample sides (down to 4x4) and `PARTITION_HORZ_A` / `_B`, `PARTITION_VERT_A` / `_B`,
-//! `PARTITION_HORZ_4` and `PARTITION_VERT_4`. At the frame edge the syntax allows only the
-//! split, or the split and the one partition whose first half is inside (spec 5.11.4). Except
+//! win: `rect_gate`, and at 16x16 with `Prune::RECT16` only where the split's 8x8 inter blocks
+//! merge in pairs that way: [`rect_skips`]), `Fast` at 16 or more with no rectangle inside the
+//! frame, and `Slow` adds the 4-sample sides (down to 4x4) and `PARTITION_HORZ_A` / `_B`,
+//! `PARTITION_VERT_A` / `_B`, `PARTITION_HORZ_4` and `PARTITION_VERT_4`. At the frame edge
+//! the syntax allows only the split, or the split and the one partition whose first half is
+//! inside (spec 5.11.4). Except
 //! at `Slow`, a block whose `PARTITION_NONE` is an inter block coded as a settled `GLOBALMV`,
 //! `NEARESTMV`, `GLOBAL_GLOBALMV` or `NEAREST_NEARESTMV` skip tries no other partition
 //! (docs/inter-encoder.md 4.6).
 
 use super::Speed;
+use super::api::Prune;
 use super::inter::InterDec;
 use super::mode::PlaneMode;
 use super::rdo::rd_cost;
@@ -114,6 +117,8 @@ fn search(te: &mut TileEncoder<'_>, r: usize, c: usize, b_size: usize) -> Result
     let mut win: Option<Snapshot> = None;
     // Whether NONE's block ended the search (`InterDec::ends_search`, not at `Slow`).
     let mut ends = false;
+    // `Prune::RECT16`: whether HORZ and VERT are skipped, once the split's quarters are known.
+    let mut rect: Option<(bool, bool)> = None;
     for (i, &p) in parts.iter().take(n).enumerate() {
         if gated && i == 2 && !rect_gate(none_cost, split_cost, leaf) {
             break;
@@ -150,6 +155,11 @@ fn search(te: &mut TileEncoder<'_>, r: usize, c: usize, b_size: usize) -> Result
             {
                 continue;
             }
+        }
+        if let (true, Some((h, v))) = (te.rule(Prune::RECT16), rect)
+            && ((p == PARTITION_HORZ && h) || (p == PARTITION_VERT && v))
+        {
+            continue;
         }
         if let (true, Some(s)) = (i > 0, &snap) {
             // The current best is about to be overwritten by this trial: keep its state.
@@ -203,6 +213,12 @@ fn search(te: &mut TileEncoder<'_>, r: usize, c: usize, b_size: usize) -> Result
                             .step_by(2)
                             .all(|s| matches!(s, Step::Partition(PARTITION_NONE)))
                     });
+                if leaf
+                    && b_size == BLOCK_16X16
+                    && (te.rule(Prune::RECT16) || te.rect_counts.is_some())
+                {
+                    rect = te.steps.get(mark + 1..te.n_steps).and_then(rect_skips);
+                }
             }
             _ => {}
         }
@@ -227,8 +243,51 @@ fn search(te: &mut TileEncoder<'_>, r: usize, c: usize, b_size: usize) -> Result
     add_ns(te, depth(b_size), t0);
     if let Some(&p) = parts.get(best.2) {
         add_count(te, 60 + 10 * depth(b_size) + p);
+        if let (Some(a), Some((h, v))) = (te.rect_counts, rect) {
+            let hit = [
+                true,
+                h,
+                h && p == PARTITION_HORZ,
+                v,
+                v && p == PARTITION_VERT,
+            ];
+            for (x, n) in a.iter().zip(hit) {
+                x.fetch_add(u64::from(n), Ordering::Relaxed);
+            }
+        }
     }
     Ok(best.0)
+}
+
+/// `Prune::RECT16`: whether HORZ and VERT are skipped after the split `s` of a 16x16 (the
+/// partition and the block of each 8x8 quarter, in raster order). HORZ is kept only where the
+/// top pair and the bottom pair each merge, VERT only where the left pair and the right pair
+/// do. `None` (both kept) when a quarter is not an inter block.
+fn rect_skips(s: &[Step]) -> Option<(bool, bool)> {
+    let mut q = [None; 4];
+    for (o, st) in q.iter_mut().zip(s.iter().skip(1).step_by(2)) {
+        if let Step::Block(d) = st {
+            *o = d.inter;
+        }
+    }
+    let [Some(a), Some(b), Some(c), Some(d)] = q else {
+        return None;
+    };
+    let h = merges(&a, &b) && merges(&c, &d);
+    let v = merges(&a, &c) && merges(&b, &d);
+    Some((!h, !v))
+}
+
+/// Whether two inter blocks have the same references and vectors within one sample (8 in
+/// 1/8 sample) on each component of each reference they use.
+fn merges(a: &InterDec, b: &InterDec) -> bool {
+    let n = if a.ref_frame[1] > 0 { 2 } else { 1 };
+    a.ref_frame == b.ref_frame
+        && a.mv
+            .iter()
+            .zip(&b.mv)
+            .take(n)
+            .all(|(x, y)| x.iter().zip(y).all(|(p, q)| p.abs_diff(*q) <= 8))
 }
 
 /// The depth of the square `b_size`: 0 for 64x64 to 4 for 4x4.

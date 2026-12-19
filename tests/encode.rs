@@ -1031,27 +1031,34 @@ fn same_bytes_every_cpu() {
 
 /// `prune_spec`: `default`, a mask alone, a mask with one or both bounds, the prefix `scalar:`,
 /// the rule `MODEL` (32), the tool bits `CDFS` (512), `FILTERS` (2048) and `MFMV` (4096) of
-/// docs/inter-encoder.md step 10, and what it refuses (bits 2, 4, 64, 1024 and 8192, which no
-/// rule has, a `new_refs` outside 1 to 4, a spec of four fields, an overflow and an unknown
-/// prefix, among them).
+/// docs/inter-encoder.md step 10, the rule `RECT16` (8192), and what it refuses (bits 2, 4, 64,
+/// 1024 and 16384, which no rule has, a `new_refs` outside 1 to 4, a spec of four fields, an
+/// overflow and an unknown prefix, among them).
 #[test]
 fn prune_spec_parses() {
     let parse = |s: &str| prune_spec(s).map(|h| (h.prune, h.scalar_inter));
     assert_eq!(parse("default"), Some((None, false)));
     assert_eq!(parse("0"), Some((Some(Prune::OFF), false)));
-    assert_eq!(parse("7097"), Some((Some(Prune::DEFAULT), false)));
-    assert_eq!(parse("7097-8-3"), Some((Some(Prune::DEFAULT), false)));
-    assert_eq!(parse("scalar:7097"), Some((Some(Prune::DEFAULT), true)));
-    // 7065 is the default without `MODEL`.
+    assert_eq!(parse("15289"), Some((Some(Prune::DEFAULT), false)));
+    assert_eq!(parse("15289-8-3"), Some((Some(Prune::DEFAULT), false)));
+    assert_eq!(parse("scalar:15289"), Some((Some(Prune::DEFAULT), true)));
+    // 7097 is the default without `RECT16`.
+    let no_rect = Prune {
+        rules: Prune::DEFAULT.rules & !Prune::RECT16,
+        ..Prune::DEFAULT
+    };
+    assert_eq!(parse("7097"), Some((Some(no_rect), false)));
+    assert_eq!(parse("7097-8-3"), Some((Some(no_rect), false)));
+    // 7065 is that without `MODEL`.
     let no_model = Prune {
-        rules: Prune::DEFAULT.rules & !Prune::MODEL,
+        rules: no_rect.rules & !Prune::MODEL,
         ..Prune::DEFAULT
     };
     assert_eq!(parse("7065"), Some((Some(no_model), false)));
     assert_eq!(parse("scalar:default"), Some((None, true)));
-    // 3001 is the default without `MFMV`.
+    // 3001 is that without `MFMV`.
     let no_mfmv = Prune {
-        rules: Prune::DEFAULT.rules & !Prune::MFMV,
+        rules: no_rect.rules & !Prune::MFMV,
         ..Prune::DEFAULT
     };
     assert_eq!(parse("3001"), Some((Some(no_mfmv), false)));
@@ -1123,8 +1130,8 @@ fn prune_spec_parses() {
         new_refs: 4,
         ..Prune::DEFAULT
     };
-    assert_eq!(parse("7097-8-4"), Some((Some(default4), false)));
-    assert_eq!(parse("scalar:7097-8-4"), Some((Some(default4), true)));
+    assert_eq!(parse("15289-8-4"), Some((Some(default4), false)));
+    assert_eq!(parse("scalar:15289-8-4"), Some((Some(default4), true)));
     let no_mfmv4 = Prune {
         new_refs: 4,
         ..no_mfmv
@@ -1134,7 +1141,7 @@ fn prune_spec_parses() {
     assert_eq!(Prune::ALL, Prune::DEFAULT.rules);
     for bad in [
         "", "2", "4", "31", "64", "89", "89-8-24", "57-8-8", "27-8-2", "1-4-48", "153-8-0",
-        "153-8-5", "409-8-0", "409-8-5", "1024", "3993", "3993-8-4", "8192", "1-4-1-2", "1-4-",
+        "153-8-5", "409-8-0", "409-8-5", "1024", "3993", "3993-8-4", "16384", "1-4-1-2", "1-4-",
         "1-", "x", "x:25", "1-65536", "-1", "4-0", "scalar:", "scalar:2", "scalar25", "Scalar:1",
     ] {
         assert_eq!(parse(bad), None, "{bad}");
@@ -1743,7 +1750,7 @@ mod video {
         assert_eq!(at(2), one, "two tile columns, 2 threads");
     }
 
-    /// docs/inter-encoder.md step 10 (b), `Prune::MFMV` on the default rules (7097): the stream
+    /// docs/inter-encoder.md step 10 (b), `Prune::MFMV` on the default rules (15289): the stream
     /// has `enable_ref_frame_mvs` and every inter frame codes `use_ref_frame_mvs` 1. K and 17 P
     /// (frame 17 is where LAST first projects) of the fractional shift (8 bit) and the pan (10
     /// bit) at 128x96 decode to the reconstructions, 17 frames code the tool, and the
@@ -1984,6 +1991,40 @@ mod video {
         assert!(binned <= t[4], "histogram {t:?}");
         assert!(ns[0].load(Ordering::Relaxed) > 0, "partition time");
         assert!(ns[60].load(Ordering::Relaxed) > 0, "LAST_FRAME search");
+    }
+
+    /// `Prune::RECT16`, K P P P of `frac_noise` at 128x96 4:2:0 8-bit `Default`: with the bit
+    /// off, `DebugHooks::rect_counts` changes no unit, the test runs, and no more rectangles
+    /// win than are skipped; with it on the units decode and no skipped rectangle wins.
+    #[test]
+    fn video_rect16() {
+        let fmt = (128, 96, 8, Layout::Yuv420);
+        let limits = [Limits::default()];
+        let run = |rules, counted: bool| {
+            let rect: [AtomicU64; 5] = Default::default();
+            let hooks = DebugHooks {
+                prune: Some(Prune {
+                    rules,
+                    ..Prune::DEFAULT
+                }),
+                rect_counts: if counted { Some(&rect) } else { None },
+                ..DebugHooks::default()
+            };
+            let units = encode_frames(fmt, (Speed::Default, 0), &hooks, &limits, 4, |t| {
+                moving_frame(frac_noise, t, fmt)
+            });
+            (units, rect.map(AtomicU64::into_inner))
+        };
+        let off = Prune::ALL & !Prune::RECT16;
+        let (plain, _) = run(off, false);
+        let (counted, r) = run(off, true);
+        assert_eq!(counted, plain, "same units");
+        assert!(r[0] > 0, "tested {r:?}");
+        assert!(r[1] <= r[0] && r[3] <= r[0], "skips {r:?}");
+        assert!(r[2] <= r[1] && r[4] <= r[3], "lost {r:?}");
+        let (on, r) = run(Prune::ALL, true);
+        check(&on, &[true, false, false, false], "rect16");
+        assert_eq!((r[2], r[4]), (0, 0), "a skipped rectangle won {r:?}");
     }
 
     /// docs/inter-encoder.md step 10 (d), `Prune::MODEL`: two frames (K and P) of `frac_noise`
