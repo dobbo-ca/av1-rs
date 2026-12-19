@@ -263,10 +263,12 @@ pub struct DebugHooks<'a> {
     pub mfmv_counts: Option<&'a [AtomicU64; 2]>,
     /// Counts the residual trials of the inter mode decision (docs/benchmarks.md): `[0]` the
     /// trials run (one per distinct mode, reference, vector and filter reaching the residual
-    /// pass), `[1]` of them that coded a residual, `[2]` that skip settled (no residual coded),
-    /// `[3]` the candidates answered from another candidate's shared trial, `[4]` the blocks
-    /// searched, `[5..11]` the blocks with 1, 2, 3-4, 5-8, 9-16 and more than 16 trials. The
-    /// output is the same.
+    /// pass; with `Prune::MODEL` they predict and measure skip, and only the 2 of least score
+    /// per block code a residual, in a second trial that `[0]` does not count again), `[1]` of
+    /// them that coded a residual, `[2]` that skip settled (no residual coded), `[3]` the
+    /// candidates answered from another candidate's shared trial, `[4]` the blocks searched,
+    /// `[5..11]` the blocks with 1, 2, 3-4, 5-8, 9-16 and more than 16 trials. The output is
+    /// the same.
     pub trial_counts: Option<&'a [AtomicU64; 11]>,
     /// Wall time in nanoseconds of the partition search (no clock is read when unset): `[0..5]`
     /// the search of the blocks of side 64, 32, 16, 8 and 4, children included, `[5..10]` the
@@ -281,7 +283,7 @@ pub struct DebugHooks<'a> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Prune {
     /// The rules on, a sum of `INTRA`, `CHROMA`, `REUSE`, `NEWREFS`, `COMPREFS`, `CDFS`,
-    /// `FILTERS` and `MFMV`.
+    /// `FILTERS`, `MFMV` and `MODEL`.
     pub rules: u16,
     /// `INTRA`: the margin in 1/16 by which the best intra score must lose to the inter one.
     pub intra_margin: u16,
@@ -323,7 +325,9 @@ impl Prune {
     /// projected candidates (measured). Decided once per stream, from `DebugHooks::prune` when
     /// the encoder is built, so it applies at every speed; no effect without `video`.
     pub const MFMV: u16 = 4096;
-    /// Every rule (2, 4, 32, 64 and 1024 are free: `SPLIT` of step 5b, `KEEP`, `FLOOR` of step
+    /// Only the 2 distinct residual trials of least SATD score code a residual (gated).
+    pub const MODEL: u16 = 32;
+    /// Every rule (2, 4, 64 and 1024 are free: `SPLIT` of step 5b, `KEEP`, `FLOOR` of step
     /// 5c, `REFS` of step 6 and the split bit of step 10 (a1); 8192 is the first bit no rule
     /// has).
     #[cfg_attr(not(feature = "fuzzing"), allow(dead_code))]
@@ -334,12 +338,14 @@ impl Prune {
         | Prune::COMPREFS
         | Prune::CDFS
         | Prune::FILTERS
-        | Prune::MFMV;
+        | Prune::MFMV
+        | Prune::MODEL;
     /// The rules that passed their review: no split prune did (`SPLIT` in step 5b, the one of
     /// step 5c); `NEWREFS` passed its gate at `new_refs` 3 (docs/inter-encoder.md step 6b);
     /// `COMPREFS` bounds the compound pairs of step 7 from the start, at the same `new_refs`.
-    /// `FILTERS`, `CDFS` and `MFMV` (step 10) are kept, so the mask is 7065, `ALL`; 2969 is the
-    /// same without `MFMV`, 2457 without `MFMV` and `CDFS`, and 409 without those and `FILTERS`.
+    /// `FILTERS`, `CDFS`, `MFMV` (step 10) and `MODEL` are kept, so the mask is 7097, `ALL`;
+    /// 3001 is the same without `MFMV`, 2489 without `MFMV` and `CDFS`, and 441 without those
+    /// and `FILTERS`.
     pub const DEFAULT: Prune = Prune {
         rules: Prune::INTRA
             | Prune::CHROMA
@@ -348,7 +354,8 @@ impl Prune {
             | Prune::COMPREFS
             | Prune::CDFS
             | Prune::FILTERS
-            | Prune::MFMV,
+            | Prune::MFMV
+            | Prune::MODEL,
         intra_margin: 8,
         new_refs: 3,
     };

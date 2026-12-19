@@ -216,9 +216,9 @@ Two dispatch inputs of `ci` tune and check the pruning rules of docs/inter-encod
 a dispatch that sets either skips `parity`, `parity-arm64`, `enc-oracle`, `quality` and
 `quality-quick`. `video_prune` is a comma-separated list of prune specs (`default`, `<rules>`,
 `<rules>-<intra_margin>` or `<rules>-<intra_margin>-<new_refs>`, `av1::fuzzing::prune_spec`;
-`default` is `Prune::DEFAULT`, `7065-8-3` (`2969` without `MFMV`, `2457` without that and `CDFS`,
-`409` without those and the filters), whose bounds a spec of rules alone takes, so `25` is
-`NEWREFS`, `COMPREFS`, `CDFS`, `FILTERS` and `MFMV` off): n shard jobs (5 for one
+`default` is `Prune::DEFAULT`, `7097-8-3` (`3001` without `MFMV`, `2489` without that and `CDFS`,
+`441` without those and the filters, `7065` without `MODEL`), whose bounds a spec of rules alone
+takes, so `25` is `MODEL`, `NEWREFS`, `COMPREFS`, `CDFS`, `FILTERS` and `MFMV` off): n shard jobs (5 for one
 spec, 5 / k for k specs, at least 1) and one merge job per spec and bit depth (job `video-plan`
 makes the list and n; empty = `default`), each with the build-arg `ENCQ_PRUNE` (encq is built
 with `--features fuzzing,unstable-video`), the merge job's artifact

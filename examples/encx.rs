@@ -539,7 +539,7 @@ fn videos(dir: &std::path::Path) -> (usize, usize, [u64; 4], [u64; 3], [u64; 2])
         let cdfs = name.ends_with("_cdfs");
         let mfmv = name.ends_with("_mfmv");
         // The still stream takes the filters and `MFMV` off (`Prune::DEFAULT.rules &
-        // !(Prune::FILTERS | Prune::MFMV)`, 921: the CDF inheritance stays on, which decides as
+        // !(Prune::FILTERS | Prune::MFMV)`, 953: the CDF inheritance stays on, which decides as
         // without it), under which it is coded as skip mode: with switchable filters its first
         // inter frame can differ from the key frame, and skip mode then loses
         // (docs/inter-encoder.md step 10, still content).

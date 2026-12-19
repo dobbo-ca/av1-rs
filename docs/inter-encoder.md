@@ -2003,6 +2003,53 @@ their counts and bytes need; `video_same_bytes_every_cpu` uses `Prune::OFF` and 
   changes: `video_same_bytes_every_cpu` codes at `Prune::OFF`, and `VHASH8`/`VHASH10` hash the
   source frames.
 
+(d) Model-based RD in the inter search, as built (not yet measured, in the default):
+- What: with `Prune::MODEL` the inter search runs the residual trial (transform, quantisation,
+  coefficient rate, reconstruction error) for only the 2 distinct keys (references and vectors)
+  of least SATD score, not for every key. Every key still runs one trial that predicts and
+  measures the skip error and the luma SATD, so every candidate keeps its skip cost; a key the
+  model drops keeps `u64::MAX` as its residual cost and so cannot win with a residual. The
+  score is `satd_cost` of the luma SATD and the rate of `is_inter` 1 plus the mode info (the
+  `score` that `Prune::INTRA` already reads), the least over the key's candidates that are not
+  skip mode; ties go to the earlier key. Keys that skip settles (`skip_settled`) and keys only
+  skip mode uses do not count toward the 2. Compound keys rank with single-reference keys.
+- Why: before (d) the search ran about 14.9 distinct trials per searched block and 95.6% of them
+  coded a full residual (`DebugHooks::trial_counts`, docs/benchmarks.md), each with the
+  transform and quantiser passes of all planes; the SATD ranks the keys at the cost of one
+  luma prediction each, which the trial makes anyway.
+- Bit: `Prune::MODEL` = 32, in `Prune::ALL` and `Prune::DEFAULT`, so the masks are 7097 (7065 is
+  the default without it), 3001 without `MFMV`, 2489 without that and `CDFS`, 441 without those
+  and `FILTERS`. `Speed::Slow` takes no rule, as before (`Prune::OFF` in `encode_frame_in`),
+  so the rule applies at `Default`, `Quick` and `Fast`.
+- Code, in `search_inter` (`src/enc/inter.rs`): `trial` measures the SATD under `INTRA` or
+  `MODEL`. The first pass runs each key with `residual && !model` and notes in `wants` the keys
+  that would code a residual and are not settled; `cost_of` reads `settled` from `skip_settled`
+  of the skip error, so a dropped key is not marked settled (which would end the partition
+  search). The second pass ranks the keys, runs the residual trial of the best 2 (no `save`:
+  the first pass saved the slot for `REUSE`, and the same samples are predicted again) and
+  recomputes the costs of every candidate of the key. The filter step and the transform search
+  are unchanged; the filter step's re-trial is a third coded residual, so a block codes at most
+  3. With the bit off every expression is that of main, so the stream is byte-identical.
+- Counters: `DebugHooks::trial_counts` `[0]` counts the first-pass trials (and the filter
+  step's), so the second pass adds only to `[1]` (coded); `[2]` settled and `[3]` shared are as
+  before. `trials - coded - settled` is the keys the model dropped plus the keys only skip mode
+  uses.
+- Files: `src/enc/api.rs` (bit, masks, doc), `src/enc/inter.rs`,
+  `tests/encode.rs`, `tests/parity/bench.sh`, `docs/benchmarks.md`, `docs/parity.md`.
+- Tests: `prune_spec_parses` (7097 is `Prune::DEFAULT`, 3001 the default without `MFMV`, 7065
+  the default without `MODEL`; 32 is no longer refused), `video_model_rd` (`frac_noise`
+  at 128x96, fixed partition: with the bit the units differ, decode, code fewer residuals per
+  block, at most 2, and run about as many trials). With the bit off the stream equals main's:
+  the A/B below, not a unit test.
+- A/B: quality `video_prune=7065@85` against main (byte identity), then
+  `video_prune=7065@84,7065@85,7065@86,7097@85`; enc-bench `masks=7065,7097`.
+- Gates still to measure: min and p1 per motion set at the even and the odd frames, within the
+  step's gates; the bench clip bytes within +1%; and the cumulative check against step 5c (main
+  903a071; the drop at either bit depth at most 1.0, else the matched-bytes comparison per
+  motion set decides).
+- Risk (inferred, not measured): the luma SATD is blind to chroma error and to the coefficient
+  rate on noisy content, so it can misrank `NEWMV` against `NEARMV` and compound against single.
+
 **Step 11. Tuning and release.**
 Scope: the qindex offsets of 4.7 and the early-exit thresholds by the quality job; the tile
 layout by the bench (section 4.9); a fuzz target `encode_video` (a few small frames from fuzz
