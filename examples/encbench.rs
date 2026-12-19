@@ -25,9 +25,10 @@
 //!
 //! `video` (feature `unstable-video`; the video bench of docs/inter-encoder.md 6.2) codes every
 //! frame of a 4:2:0 Y4M clip (`C420` or `C420p10`, as `encq vy4m` writes it; 30 fps) with
-//! `VideoEncoder` at `Speed::Default` (or the speed named by the optional last argument,
-//! `slow`, `quick` or `fast`; `default` is the omitted argument, since a lone `default` is the
-//! prune spec of the ablation below), the default quality and `key_interval` 60, with
+//! `VideoEncoder` at the speed named by the optional last argument (`slow`, `quick` or `fast`;
+//! without it, that of `ENCBENCH_SPEED`, `Speed::Default` when unset, empty or `default`;
+//! another value exits with 2; a lone `default` argument is the prune spec of the ablation
+//! below), the default quality and `key_interval` 60, with
 //! `Limits::max_threads` = `<threads>`, timing each `encode` call. It prints
 //! `vframe <t> <key|inter> <seconds> <bytes>` per frame, then
 //! `video <w>x<h> <bit_depth> <frames> <seconds> <key frames> <seconds per key frame>
@@ -46,7 +47,8 @@
 //! of one variant (`DebugHooks::prune`); the prefix `scalar:` also puts the variant's inter frames
 //! on the scalar motion compensation and SATD (`DebugHooks::scalar_inter`; step 5c, the same bytes
 //! as the spec without it). Every variant
-//! has its own `VideoEncoder` with the options above; each frame is read once and coded by
+//! has its own `VideoEncoder` with the options above, at the speed of `ENCBENCH_SPEED` (no
+//! speed argument here); each frame is read once and coded by
 //! every variant in argument order, so all variants run in one process on one runner. The time
 //! is that of each `encode_video_debug` call (which also copies out the reconstruction). It prints
 //! `vframe <spec> <t> <key|inter> <seconds> <bytes>` per frame and variant, then per variant
@@ -439,6 +441,22 @@ mod video {
         Ok((t, clip.fmt))
     }
 
+    /// The speed of `ENCBENCH_SPEED`, for the video bench without a speed argument and for the
+    /// ablation: `slow`, `quick` or `fast`; unset, empty or `default` is `Speed::Default`;
+    /// anything else exits with 2.
+    pub fn env_speed() -> Speed {
+        match std::env::var("ENCBENCH_SPEED").as_deref() {
+            Err(_) | Ok("" | "default") => Speed::Default,
+            Ok("slow") => Speed::Slow,
+            Ok("quick") => Speed::Quick,
+            Ok("fast") => Speed::Fast,
+            Ok(s) => {
+                eprintln!("encbench: ENCBENCH_SPEED {s}: slow, default, quick or fast");
+                std::process::exit(2);
+            }
+        }
+    }
+
     /// Encodes the clip, timing each `encode` call, prints the lines of the doc comment at the
     /// top, then (feature `fuzzing`, 1 thread) encodes it again at one tile, untimed, for its
     /// bytes.
@@ -576,18 +594,7 @@ mod video {
                 ..h
             });
         }
-        // The speed of every variant: `ENCBENCH_SPEED` (`slow`, `quick` or `fast`; unset, empty
-        // or `default` is `Default`, anything else exits with 2).
-        let speed = match std::env::var("ENCBENCH_SPEED").as_deref() {
-            Err(_) | Ok("" | "default") => Speed::Default,
-            Ok("slow") => Speed::Slow,
-            Ok("quick") => Speed::Quick,
-            Ok("fast") => Speed::Fast,
-            Ok(s) => {
-                eprintln!("encbench: ENCBENCH_SPEED {s}: slow, default, quick or fast");
-                std::process::exit(2);
-            }
-        };
+        let speed = env_speed();
         let mut clip = Clip::open(path)?;
         let mut encs = Vec::with_capacity(specs.len());
         for h in &hooks {
@@ -690,7 +697,7 @@ fn main() {
     let a: Vec<&str> = args.iter().map(String::as_str).collect();
     let r = match a.as_slice() {
         #[cfg(feature = "unstable-video")]
-        ["video", clip, threads] => video::run(clip, Speed::Default, threads),
+        ["video", clip, threads] => video::run(clip, video::env_speed(), threads),
         #[cfg(feature = "unstable-video")]
         ["video", clip, threads, "slow"] => video::run(clip, Speed::Slow, threads),
         #[cfg(feature = "unstable-video")]

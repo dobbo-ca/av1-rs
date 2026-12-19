@@ -8,7 +8,7 @@
 # (/opt/ext/bin, built in the image from pinned tags, never linked), each external setting at
 # two fixed quality points, one encode at a time,
 # on the first <threads> CPUs (taskset). av1-rs is also coded at a sweep of qualities (`encq
-# vclip`, untimed), and on the pan-noise clip at the default quality with an inter-frame
+# vclip`, untimed), and on every clip at the default quality with an inter-frame
 # qindex offset (DebugHooks::inter_q_offset). Every stream is decoded by dav1d and scored frame
 # by frame with ssimulacra2 against the clip's frames, as tests/parity/enc-quality.sh scores
 # video. The table gives, for each row, our Default bytes at its mean score (linear in log

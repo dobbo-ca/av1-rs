@@ -620,7 +620,7 @@ with compound and skip mode in every variant, are not timed yet either.
 ### External encoders (baseline)
 
 The speed value `baseline` (dispatch only: `gh workflow run enc-bench.yml -f speeds=baseline`;
-`base` and `masks` do not apply) runs `tests/parity/ext-baseline.sh` in the Dockerfile stage
+`base` does not apply; `masks` selects the gate mode below) runs `tests/parity/ext-baseline.sh` in the Dockerfile stage
 `ext-baseline` instead of `bench.sh`: 4 jobs (both architectures, 1 and 4 threads), artifacts
 `enc-<arch>-baseline-<threads>` with `summary.md` (the tables, one pair per clip), `results.txt`
 (machine readable: `cpu`, `pin` and `clip <name> <kind> <hash> <frames> <fps> <source>` lines (a
@@ -643,7 +643,7 @@ scored. A pruning rule is gated on the natural clips this way: the A/B lists the
 the rule and the spec with it. The external encoders stay CI-only oracles: built in the image,
 never linked.
 
-The clips (the input `clips` of the workflow, or `ENC_CLIPS`, picks some; empty = all, in this
+The clips (the input `clips` of the workflow, or `ENC_CLIPS`, picks some; empty = `pan-noise,pan` in the workflow, all in the script; in this
 order, each done and cleaned up before the next):
 
 - `pan-noise`: the clip of the `video` speed (`encq vy4m pan-noise`, 60 frames of 1920x1080
@@ -720,7 +720,7 @@ them in the script header. Checks that fail the job: the clip hash of `vclip` an
 must be equal, the bytes of the default-quality `vclip` of each speed must equal those of the
 timed encode of that speed, and each stream must have 60 scores.
 
-On the `pan-noise` clip: our Default at quality 85 with `base_q_idx` of every inter frame
+On every clip: our Default at quality 85 with `base_q_idx` of every inter frame
 raised by 8, 16 and 24 (rate controls `q85+8`, `q85+16`, `q85+24`; scored, untimed). The hook is
 `DebugHooks::inter_q_offset` (crate, feature `fuzzing` only; 0 by default, which leaves the
 bytes as they are; the sum is clamped to 1..255, key frames and the frame header's `delta_q`
@@ -752,7 +752,7 @@ because the untimed 1-thread sweep of our encoder dominates there. The timed av1
 Fast, Quick) took 853 s on arm64, 676 s on the Xeon and 415 s at 4 threads on the 7763. The 18
 external encodes took 633 s on arm64 and 476 s on x86 at 1 thread; SVT-AV1 preset 4 took 12 to 13
 s and aomenc `cpu-used` 4 81 to 113 s each on arm64, so no external setting is dropped. Both
-clips in one job (15 sweep encodes on `pan-noise`, 12 on `pan`, the timed encodes and the
+clips in one job (15 sweep encodes on each, the timed encodes and the
 external encoders on each) are projected at about 3.5 to 4 hours at 1 thread, and about 4.5 to 5
 hours on the slowest cell (probably an EPYC 7763), under the 355-minute limit. A natural clip
 adds about 2.5 hours each at 1 thread (dispatch them one per run). The jobs need about 5 GB of
