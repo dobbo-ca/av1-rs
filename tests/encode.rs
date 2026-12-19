@@ -2098,7 +2098,10 @@ mod video {
         });
         assert_eq!(on, off, "same units");
         let td = td.map(AtomicU64::into_inner);
-        assert!(td.chunks(6).map(|s| s[0]).sum::<u64>() > 0, "squares {td:?}");
+        assert!(
+            td.chunks(6).map(|s| s[0]).sum::<u64>() > 0,
+            "squares {td:?}"
+        );
         for s in td.chunks(6) {
             assert!(s[1] + s[2] <= s[0], "winners {td:?}");
         }
