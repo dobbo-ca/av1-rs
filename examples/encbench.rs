@@ -396,12 +396,18 @@ mod video {
         }
     }
 
-    /// The options of the bench: `Speed::Default`, the default quality, `key_interval` 60 (2 s
-    /// at 30 fps).
+    /// The options of the bench: `Speed::Default` (or the speed of `ENCBENCH_SPEED`: `slow`,
+    /// `quick` or `fast`), the default quality, `key_interval` 60 (2 s at 30 fps).
     fn options() -> VideoOptions {
+        let speed = match std::env::var("ENCBENCH_SPEED").as_deref() {
+            Ok("slow") => Speed::Slow,
+            Ok("quick") => Speed::Quick,
+            Ok("fast") => Speed::Fast,
+            _ => Speed::Default,
+        };
         VideoOptions {
             quality: EncodeOptions::default().quality,
-            speed: Speed::Default,
+            speed,
             timing: VideoTiming {
                 timescale: FPS,
                 min_gap: Some(1),
