@@ -2189,8 +2189,9 @@ their counts and bytes need; `video_same_bytes_every_cpu` uses `Prune::OFF` and 
   half of the square's and of them those `PARTITION_NONE` won. encbench prints `tdepth` and
   `tcut`.
 - `DebugHooks::iparent_counts`: of the blocks that reach the intra search in an inter frame,
-  those whose enclosing square's `PARTITION_NONE` block was inter, with a finite inter cost and no
-  intra block above or to the left, and of them those where intra won; `part_ns` has three more
+  those whose enclosing square's `PARTITION_NONE` block was inter, with an inter cost below
+  `INTRAPARENT_MBPP` (step 10 (i); a finite one before the cap) and no intra block above or to
+  the left, and of them those where intra won; `part_ns` has three more
   slots (the intra search, of that the eligible blocks, the sub-pixel search); encbench prints
   `iparent` and 65 `ptime` values.
 - The previous frame's map (`VideoEncoder::last_sides`) is built only with `tdepth_counts` set,
@@ -2218,9 +2219,10 @@ The values of the existing bits and of `Prune::DEFAULT` (31673) do not change.
   -0.84 / -0.73 at 10-bit at matched bytes. A histogram of the intra search under an inter
   parent `PARTITION_NONE` (blocks, intra wins, gain, time, by the block's inter cost per
   luma sample, with the bit off) puts 91% (8-bit) and 92% (10-bit) of the slide clips' gain
-  above 2048, in 2.6% of the blocks and 3.2% to 3.5% of the time of that intra search on the
+  at or above 2048, in 2.6% of the blocks and 3.2% to 3.5% of the time of that intra search on the
   bench clip; the slide clips hold 87% of the gain of all clips.
-- Why: the counts of `DebugHooks::iparent_counts` on the bench clip. At `Default` 3,284,990 of
+- Why (measured before the cost cap, with a finite inter cost as the only cost test): the
+  counts of `DebugHooks::iparent_counts` on the bench clip. At `Default` 3,284,990 of
   the 3,317,566 blocks that reach the intra search are eligible and the intra search won in
   2,067 of them; the intra
   search is 9.1% of the `Default` time, 7.9% in the eligible blocks. At `Fast` 608,865 blocks

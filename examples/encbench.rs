@@ -83,7 +83,8 @@
 //! 6: the squares where the previous frame's side is at most half, and of them where
 //! `PARTITION_NONE` won, `DebugHooks::tdepth_cut`), `iparent <spec> <eligible> <intra won>
 //! <intra searched>` (the blocks of the intra search of the inter frames whose square's
-//! `PARTITION_NONE` block is inter with no intra block above or left, of them those where the
+//! `PARTITION_NONE` block is inter with an inter cost below 2048 thousandths of a bit per luma
+//! sample and no intra block above or left, of them those where the
 //! intra cost is not above the inter cost, and all the blocks of the intra search,
 //! `DebugHooks::iparent_counts`; with `INTRAPARENT` on the first are not searched, so the
 //! second is 0 and they add no time to the eligible-intra `ptime` slot),

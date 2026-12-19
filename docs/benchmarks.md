@@ -578,7 +578,8 @@ default), 16384 refrank (with more references than `new_refs`, the integer motio
 the seeds not run on the reference other than LAST whose best seed scores highest, in the
 default), 32768 intraparent (no intra search for a block of a partition other than
 `PARTITION_NONE` of a square whose `PARTITION_NONE` block is inter, unless the block above or to
-the left is intra, in the default); `default` is `Prune::DEFAULT`, `64441-8-3`, whose bounds a
+the left is intra or its inter cost is 2048 thousandths of a bit per luma sample or more, in the
+default); `default` is `Prune::DEFAULT`, `64441-8-3`, whose bounds a
 spec of rules alone takes (`31673` is the default without intraparent, `15289` without that
 and refrank, `7097` without those and rect16, `3001` without those
 and mfmv, `2489` without those and the cdfs, `441` without those and the filters, `7065`
@@ -645,10 +646,10 @@ always printed) give, for each frame change class 0 to 6 (0 right after a key fr
 pre-pass SAD per quarter-scale sample at 8 bits below 1, 2, 4, 8, 16 and more), the squares
 where the previous frame's side is at most half the square's and of them those `NONE` won.
 `iparent <spec>` and 3 counts (`DebugHooks::iparent_counts`, always printed) give the blocks of
-the intra search of the inter frames whose enclosing square's `NONE` block was inter with no intra
-block above or left, of them those where the intra cost is not above the inter cost, and all
-the blocks of the intra search; with `INTRAPARENT` on, the first are not searched and the
-second count is 0. The three change no byte. No one-tile
+the intra search of the inter frames whose enclosing square's `NONE` block was inter with an inter
+cost below 2048 thousandths of a bit per luma sample and no intra block above or left, of them
+those where the intra cost is not above the inter cost, and all the blocks of the intra search;
+with `INTRAPARENT` on, the first are not searched and the second count is 0. The three change no byte. No one-tile
 encode in this mode. The key frame is the same in
 every variant, so the spread of its time is the noise of the run. The standard list is
 `409,408,401,393,281,153,0,scalar:409` (all on, each rule off in turn, all off, all on with the

@@ -2089,11 +2089,14 @@ mod video {
     /// `Prune::INTRAPARENT`, K and 5 P of `frac` at 128x96 4:2:0 8-bit `Default`: with the
     /// bit off, `DebugHooks::iparent_counts` changes no unit and some blocks are eligible; with
     /// it on the units decode, some blocks are eligible and the intra search won none of them.
+    /// On `frac_noise` the new noise of each frame puts every block at or above the cost cap
+    /// (`INTRAPARENT_MBPP`): none is eligible.
     #[test]
     fn video_intraparent() {
         let fmt = (128, 96, 8, Layout::Yuv420);
         let limits = [Limits::default()];
-        let run = |rules, counted: bool| {
+        let frac = MOVING[1].1;
+        let run = |rules, counted: bool, f: Moving| {
             let ip: [AtomicU64; 3] = Default::default();
             let hooks = DebugHooks {
                 prune: Some(Prune {
@@ -2104,16 +2107,18 @@ mod video {
                 ..DebugHooks::default()
             };
             let units = encode_frames(fmt, (Speed::Default, 0), &hooks, &limits, 6, |t| {
-                moving_frame(MOVING[1].1, t, fmt)
+                moving_frame(f, t, fmt)
             });
             (units, ip.map(AtomicU64::into_inner))
         };
         let off = Prune::ALL & !Prune::INTRAPARENT;
-        let (plain, _) = run(off, false);
-        let (counted, r) = run(off, true);
+        let (plain, _) = run(off, false, frac);
+        let (counted, r) = run(off, true, frac);
         assert_eq!(counted, plain, "same units");
         assert!(r[0] > 0, "eligible {r:?}");
-        let (on, r) = run(Prune::ALL, true);
+        let (_, r) = run(Prune::ALL, true, frac_noise);
+        assert!(r[0] == 0 && r[2] > 0, "above the cap {r:?}");
+        let (on, r) = run(Prune::ALL, true, frac);
         check(
             &on,
             &[true, false, false, false, false, false],

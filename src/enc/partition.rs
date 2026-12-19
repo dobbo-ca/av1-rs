@@ -639,7 +639,7 @@ const BREAKOUT_MBPP: u64 = 64;
 
 /// `Prune::INTRAPARENT` skips the intra search of a block only when its inter cost is below
 /// this many thousandths of a bit per luma sample (the unit of [`BREAKOUT_MBPP`]). Most of the
-/// intra wins it would lose, nearly all on screen content, sit above it, and about 3% of the
+/// intra wins it would lose, nearly all on screen content, sit at or above it, and about 3% of the
 /// time of that intra search (docs/inter-encoder.md, INTRAPARENT).
 pub(crate) const INTRAPARENT_MBPP: u64 = 2048;
 
