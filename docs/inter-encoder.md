@@ -2003,7 +2003,7 @@ their counts and bytes need; `video_same_bytes_every_cpu` uses `Prune::OFF` and 
   changes: `video_same_bytes_every_cpu` codes at `Prune::OFF`, and `VHASH8`/`VHASH10` hash the
   source frames.
 
-(d) Model-based RD in the inter search, as built (not yet measured, in the default):
+(d) Model-based RD in the inter search, as built (in the default):
 - What: with `Prune::MODEL` the inter search runs the residual trial (transform, quantisation,
   coefficient rate, reconstruction error) for only the 2 distinct keys (references and vectors)
   of least SATD score, not for every key. Every key still runs one trial that predicts and
@@ -2043,10 +2043,36 @@ their counts and bytes need; `video_same_bytes_every_cpu` uses `Prune::OFF` and 
   the A/B below, not a unit test.
 - A/B: quality `video_prune=7065@85` against main (byte identity), then
   `video_prune=7065@84,7065@85,7065@86,7097@85`; enc-bench `masks=7065,7097`.
-- Gates still to measure: min and p1 per motion set at the even and the odd frames, within the
-  step's gates; the bench clip bytes within +1%; and the cumulative check against step 5c (main
-  903a071; the drop at either bit depth at most 1.0, else the matched-bytes comparison per
-  motion set decides).
+- Gates: min and p1 of every motion set within 0.5 of 7065 on the clips of even index and
+  within 1.0 on the clips of odd index, at 8 and 10 bit; the bench clip bytes within +1%; and the
+  cumulative check against step 5c (main 903a071; the drop at either bit depth at most 1.0, else
+  the matched-bytes comparison per motion set against main decides). Measured at `Default` and
+  at `Fast` (dispatch inputs `video_speed`, docs/parity.md and docs/benchmarks.md).
+- Results, `Default` (ci run 50433973506, enc-bench runs 50434029989 and 50437395873):
+  - Bit off (7065) equals main: 0 differing rows of 1500 per depth at quality 84, 85 and 86
+    (against the step 10 (b) runs 50109620522 and 50101858743), and the bench clip keeps
+    3,765,374 bytes and stream hash 9f76f081e865ae85.
+  - Gate: the even clips' worst -0.22 (8-bit slide and zoom minimum), the odd clips' worst
+    -0.34 (8-bit cut minimum). At quality 85, 8-bit min/p1 76.50/77.09 (7065: 76.74/77.26),
+    10-bit 77.62/77.94 (77.74/78.00); quality clip bytes -0.32% (8-bit), -0.25% (10-bit).
+  - Matched bytes against main (7065 at quality 84, 85 and 86 interpolated in log bytes): no
+    set more than 0.34 below at the minimum or 0.22 at p1; bytes at main's mean score +0.10%
+    (8-bit), -0.05% (10-bit). The 10-bit drop past step 5c stays above 1.0, as on main.
+  - Bench clip 3,765,374 to 3,724,408 bytes (-1.09%). Time per inter frame: Xeon 6975P-C 1
+    thread -33.1% (307.65 to 206.97 min per min), 4 threads -29.6% (130.80 to 92.49);
+    Neoverse-N2 1 thread -31.4% (349.12 to 240.84), 4 threads -30.0% (98.14 to 69.06).
+  - Trials (`trials` line): 66,556,145 run, 63,597,719 coded without the bit; 66,594,901 run,
+    9,152,777 coded with it (-85.6%), over the same 4.47 M blocks.
+- Results, `Fast` (ci run 50437068510, enc-bench runs 50434079182 and 50439040642):
+  - Gate: the even clips' worst -0.14 (8-bit slide minimum at matched bytes; -0.12 at quality
+    85), the odd clips' worst -0.29 (8-bit noise p1). At quality 85, 8-bit min/p1 75.63/75.91
+    (7065: 75.86/76.15), 10-bit 77.19/77.52 (77.17/77.52); bytes at the same mean score +0.03%
+    (8-bit), +0.13% (10-bit).
+  - Bench clip 3,233,807 to 3,213,384 bytes (-0.63%). Time per inter frame: Xeon 6975P-C 1
+    thread -41.8% (104.98 to 61.39 min per min), 4 threads FAST_X86_4T; Neoverse-N2 1 thread
+    -44.2% (129.40 to 72.65), 4 threads -43.0% (34.98 to 20.05).
+  - Trials: 11,329,604 run, 10,907,440 coded without the bit; 11,330,573 run, 1,325,919 coded
+    with it (-87.8%), over the same 638,970 blocks.
 - Risk (inferred, not measured): the luma SATD is blind to chroma error and to the coefficient
   rate on noisy content, so it can misrank `NEWMV` against `NEARMV` and compound against single.
 

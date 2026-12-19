@@ -228,7 +228,9 @@ the 0-based position in the job order: 1280x720 first, photographs in list order
 zoom, noise, cut, slide), wants 750 frames, and checks the hash pin only when the pinned clip
 (index 10) is in the run; the rebuilt-hash check runs on the first 640x360 clip of the run. The
 summary gives the spec and the half; a run of all clips has the sets `even` and `odd` beside
-`all` in its table, a half run only its own half. `ci` cancels a running dispatch on the same
+`all` in its table, a half run only its own half. `video_speed` (`default`, `quick`, `fast` or
+`slow`; empty = `default`) sets `ENCQ_SPEED` for these jobs, so a rule is gated at another speed
+with the same specs. `ci` cancels a running dispatch on the same
 branch, so all variants go in one dispatch.
 
 The compression sweep of section 6.1 (qualities 55, 70 and 85, the same clips at
