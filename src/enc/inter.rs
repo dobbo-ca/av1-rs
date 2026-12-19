@@ -13,7 +13,8 @@
 //! `GOLDEN_FRAME` ([`SEARCHED`]), each with and without residual, the `NEWMV` vectors from the
 //! motion search of `crate::enc::motion` ([`new_vectors`], fewer with `Prune::NEWREFS`); from
 //! step 7 the average compound candidates of the pairs [`PAIRS`] (fewer with
-//! `Prune::COMPREFS`) and skip mode; and the skip exit of 4.6 ([`skip_settled`]). The CDFs are
+//! `Prune::COMPREFS`) and skip mode; and the skip exit of 4.6 ([`skip_settled`]); with
+//! `Prune::MODEL` only the 2 keys of least SATD score code a residual. The CDFs are
 //! frozen while a superblock is searched, so the writers without `write` and [`MvCost`] are its
 //! mode and vector cost tables.
 
@@ -800,9 +801,9 @@ pub(crate) struct InterBest {
     /// The RD cost of `dec`.
     pub cost: u64,
     pub dec: InterDec,
-    /// `Prune::INTRA`: `satd_cost` of the SATD of the luma prediction of `dec` and the rate of
-    /// `is_inter` 1 and its mode info (of `skip_mode` 1 for skip mode); `u64::MAX` without the
-    /// rule.
+    /// `Prune::INTRA` or `Prune::MODEL`: `satd_cost` of the SATD of the luma prediction of `dec`
+    /// and the rate of `is_inter` 1 and its mode info (of `skip_mode` 1 for skip mode);
+    /// `u64::MAX` without `INTRA` or `MODEL`.
     pub score: u64,
     /// `Prune::REUSE`: the slot of `TileEncoder::inter_saved` that holds the prediction of
     /// `dec` (the index of the candidate whose trial made it); none for a candidate whose
@@ -853,9 +854,11 @@ pub(crate) struct InterBest {
 /// `DebugHooks::cand_counts` the candidates of each kind are counted.
 ///
 /// The rules of docs/inter-encoder.md steps 5b, 6b and 7 that are on in `te.prune`: `INTRA`
-/// scores the winner ([`InterBest::score`]); `REUSE` keeps the prediction of each trial in a
-/// slot ([`InterBest::slot`]); `NEWREFS` limits `NEWMV` and the sub-pixel searches
-/// ([`new_vectors`]); `COMPREFS` the compound pairs.
+/// scores the winner ([`InterBest::score`]); `MODEL` runs the residual trial only for the 2
+/// keys of least score (the least score of a key's candidates that are not skip mode, ties
+/// to the earlier key), the others keep their skip cost and no residual cost; `REUSE` keeps
+/// the prediction of each trial in a slot ([`InterBest::slot`]); `NEWREFS` limits `NEWMV` and
+/// the sub-pixel searches ([`new_vectors`]); `COMPREFS` the compound pairs.
 ///
 /// # Errors
 /// `AllocLimit` / `OutOfMemory`, `Invalid` from the prediction or the transform block path.
@@ -1069,12 +1072,16 @@ pub(crate) fn search_inter(te: &mut TileEncoder<'_>) -> Result<Option<InterBest>
             rd_cost(sse, res, lambda)
         });
         let skip = rd_cost(skip_sse, base.saturating_add(skip_rate[1]), lambda);
-        (skip, res, coded.is_none(), satd_cost(satd, base, mult))
+        let settled = skip_settled(te, skip_sse, skip_rate, split_floor);
+        (skip, res, settled, satd_cost(satd, base, mult))
     };
     let mut costs = [(u64::MAX, u64::MAX, false, u64::MAX); MAX_CANDS];
-    // The luma SATD of each candidate's trial (`u64::MAX` without `INTRA`).
+    // The luma SATD of each candidate's trial (`u64::MAX` without `INTRA` or `MODEL`).
     let mut satds = [u64::MAX; MAX_CANDS];
     let mut done = [false; MAX_CANDS];
+    // `Prune::MODEL`: the keys whose residual trial is left to the ranking below.
+    let model = te.rule(Prune::MODEL);
+    let mut wants = [false; MAX_CANDS];
     // `DebugHooks::trial_counts`: trials run, with a residual coded, settled, candidates that
     // took another's trial.
     let mut tc = [0u64; 4];
@@ -1085,10 +1092,14 @@ pub(crate) fn search_inter(te: &mut TileEncoder<'_>) -> Result<Option<InterBest>
         let shared = |e: &InterDec| key(e) == key(&d);
         let residual = cands.iter().skip(i).any(|(e, _)| shared(e) && !e.skip_mode);
         let save = reuse.then_some(i);
-        let t = trial(te, &d, skip_rate, split_floor, save, residual)?;
+        let t = trial(te, &d, skip_rate, split_floor, save, residual && !model)?;
+        let settled = skip_settled(te, t.0, skip_rate, split_floor);
         tc[0] += 1;
         tc[1] += u64::from(t.1.is_some());
-        tc[2] += u64::from(residual && t.1.is_none());
+        tc[2] += u64::from(residual && settled);
+        if let Some(w) = wants.get_mut(i) {
+            *w = model && residual && !settled;
+        }
         for (j, &(e, rate)) in cands.iter().enumerate().skip(i) {
             if !shared(&e) {
                 continue;
@@ -1101,6 +1112,35 @@ pub(crate) fn search_inter(te: &mut TileEncoder<'_>) -> Result<Option<InterBest>
             *cost = cost_of(te, &e, rate, t);
             if let Some(s) = satds.get_mut(j) {
                 *s = t.2;
+            }
+        }
+    }
+    if model {
+        // `Prune::MODEL`: the residual trial of the 2 keys of least score (the least score of
+        // the key's candidates that are not skip mode; ties to the earlier key).
+        let mut rank = [(u64::MAX, usize::MAX); MAX_CANDS];
+        for (j, (&(e, _), c)) in cands.iter().zip(&costs).enumerate() {
+            let i = first.get(j).copied().unwrap_or(j);
+            if !e.skip_mode
+                && wants.get(i) == Some(&true)
+                && let Some(r) = rank.get_mut(i)
+            {
+                *r = (r.0.min(c.3), i);
+            }
+        }
+        rank.sort_unstable();
+        for &(_, i) in rank.iter().take(2).filter(|r| r.1 < MAX_CANDS) {
+            let Some(&(d, _)) = cands.get(i) else {
+                continue;
+            };
+            let t = trial(te, &d, skip_rate, split_floor, None, true)?;
+            tc[1] += u64::from(t.1.is_some());
+            for (j, &(e, rate)) in cands.iter().enumerate() {
+                if first.get(j) == Some(&i)
+                    && let Some(cost) = costs.get_mut(j)
+                {
+                    *cost = cost_of(te, &e, rate, t);
+                }
             }
         }
     }
@@ -1248,7 +1288,7 @@ pub(crate) fn filter_ctx(te: &TileEncoder<'_>, n: &RefNeighbours, ref_frame: [i8
 }
 
 /// docs/inter-encoder.md step 10: the filter the screen picks for the candidate `d` (coded
-/// with `EIGHTTAP`; `satd`, the luma SATD of its trial where `Prune::INTRA` measured it) of the
+/// with `EIGHTTAP`; `satd`, the luma SATD of its trial where `INTRA` or `MODEL` measured it) of the
 /// current block of `te`, whose neighbours are `n`: the least `satd_cost` of the luma SATD of
 /// the prediction with each filter and the rate of its `interp_filter` symbol, ties to
 /// `EIGHTTAP`, then `EIGHTTAP_SMOOTH`. `EIGHTTAP_SHARP` is not tried on a 4x4 block, where
@@ -1314,9 +1354,9 @@ type Trial = (u64, Option<(u64, u32)>, u64);
 /// squared error of the prediction (`skip`) and, with `residual` and unless skip is settled by
 /// the rates `skip_rate` and `split_rate` ([`skip_settled`]), the squared error and the
 /// coefficient rate of the residual coded over it (the largest transform, `DCT_DCT`), each
-/// plane as a trial pass. Last, the SATD of the luma prediction with `Prune::INTRA` (else
-/// `u64::MAX`). With `save` the prediction is kept in that slot (`Prune::REUSE`,
-/// `TileEncoder::pred_slot`).
+/// plane as a trial pass. Last, the SATD of the luma prediction with `Prune::INTRA` or
+/// `Prune::MODEL` (else `u64::MAX`). With `save` the prediction is kept in that slot
+/// (`Prune::REUSE`, `TileEncoder::pred_slot`).
 ///
 /// # Errors
 /// As [`search_inter`].
@@ -1333,7 +1373,7 @@ fn trial(
     if let Some(k) = save {
         te.pred_slot(k, false);
     }
-    let satd = if te.rule(Prune::INTRA) {
+    let satd = if te.rule(Prune::INTRA) || te.rule(Prune::MODEL) {
         te.luma_satd()?
     } else {
         u64::MAX

@@ -69,8 +69,12 @@ if [ "${2:-}" = enc ]; then
       {
         echo "## av1-rs video encoder ablation (information only)"
         echo
-        echo "$ARCH, ${CPU:-unknown CPU}, $NT vCPU (nproc). Reference CPU (docs/inter-encoder.md 6.2): $REF. \`Speed::Default\`, $T thread(s) (\`Limits::max_threads\`), default quality, \`key_interval\` 60 (examples/encbench.rs \`video\` with prune specs). $clip"
-        echo "One variant per prune spec (docs/inter-encoder.md steps 5b, 6b and 7; rules 1 intra, 8 chroma, 16 reuse, 128 newrefs, 256 comprefs, 512 cdfs (a tool of step 10, not a prune: code with LAST's CDFs, decide on the default ones), 2048 filters (the switchable filters of step 10), 4096 mfmv (the temporal motion vector projection of step 10 (b): the stream has \`enable_ref_frame_mvs\`; in the default, so all rules are 7065); a spec is \`<rules>\`, \`<rules>-<intra_margin>\` or \`<rules>-<intra_margin>-<new_refs>\`; \`default\` is \`Prune::DEFAULT\`, \`7065-8-3\` (\`2969\` without mfmv, \`2457\` without mfmv and the cdfs, \`409\` without those and the filters), whose bounds a spec of rules alone takes (\`25\` is newrefs, comprefs, cdfs, filters and mfmv off); a \`scalar:\` prefix also runs the motion compensation and SATD of the inter frames on the scalar tier, step 5c, and must print the stream hash of the spec without it), each with its own encoder, all in one process: each frame is coded by every variant in the order of the table before the next frame, so the variants share the runner and its drift. The time is the wall time of each encode call. The key frame is the same in every variant: the spread of its time is the noise of the run. The last two columns count the sub-pixel motion searches per reference (\`DebugHooks::subpel_counts\`; steps 6 and 6b) and the candidates of the inter search per block searched (\`DebugHooks::cand_counts\`; step 7)."
+        echo "$ARCH, ${CPU:-unknown CPU}, $NT vCPU (nproc). Reference CPU (docs/inter-encoder.md 6.2): $REF. speed \`${ENCBENCH_SPEED:-default}\` (\`ENCBENCH_SPEED\`), $T thread(s) (\`Limits::max_threads\`), default quality, \`key_interval\` 60 (examples/encbench.rs \`video\` with prune specs). $clip"
+        echo "One variant per prune spec (docs/inter-encoder.md steps 5b, 6b and 7; rules 1 intra, 8 chroma, 16 reuse, 32 model (only the 2 distinct residual trials of least SATD score code a residual), 128 newrefs, 256 comprefs, 512 cdfs (a tool of step 10, not a prune: code with LAST's CDFs, decide on the default ones), 2048 filters (the switchable filters of step 10), 4096 mfmv (the temporal motion vector projection of step 10 (b): the stream has \`enable_ref_frame_mvs\`; in the default, so all rules are 7097); a spec is \`<rules>\`, \`<rules>-<intra_margin>\` or \`<rules>-<intra_margin>-<new_refs>\`; \`default\` is \`Prune::DEFAULT\`, \`7097-8-3\` (\`3001\` without mfmv, \`2489\` without mfmv and the cdfs, \`441\` without those and the filters), whose bounds a spec of rules alone takes (\`25\` is model, newrefs, comprefs, cdfs, filters and mfmv off); a \`scalar:\` prefix also runs the motion compensation and SATD of the inter frames on the scalar tier, step 5c, and must print the stream hash of the spec without it), each with its own encoder, all in one process: each frame is coded by every variant in the order of the table before the next frame, so the variants share the runner and its drift. The time is the wall time of each encode call. The key frame is the same in every variant: the spread of its time is the noise of the run. The last two columns count the sub-pixel motion searches per reference (\`DebugHooks::subpel_counts\`; steps 6 and 6b) and the candidates of the inter search per block searched (\`DebugHooks::cand_counts\`; step 7)."
+        if [ "${ENCBENCH_SPEED:-}" = slow ]; then
+          echo
+          echo "At \`slow\` the rules of the tile search (intra, chroma, reuse, model, newrefs, comprefs) are off whatever the spec: \`Speed::Slow\` takes \`Prune::OFF\` there. Only cdfs, filters and mfmv follow the spec, so the \"rules on\" column overstates the rows."
+        fi
         echo
         echo "| spec | rules on | min per min of 1080p30 | s per key frame | s per inter frame (mean) | bytes | s per inter frame vs the first | bytes vs the first | stream hash | sub-pixel searches (LAST / LAST2 / LAST3 / GOLDEN) | candidates per block (single / compound / skip mode) |"
         echo "|---|---|---|---|---|---|---|---|---|---|---|"
@@ -79,9 +83,9 @@ if [ "${2:-}" = enc ]; then
         # A `scalar:` prefix is stripped before the mask is read ("scalar:25" + 0 is 0 in awk).
         awk 'function rules(s,   r, i, o, sc) {
             sc = sub(/^scalar:/, "", s) ? "; scalar MC and SATD" : ""
-            if (s == "default") return "intra, chroma, reuse, newrefs, comprefs, cdfs, filters, mfmv (default)" sc
+            if (s == "default") return "intra, chroma, reuse, model, newrefs, comprefs, cdfs, filters, mfmv (default)" sc
             split(s, f, "-"); r = f[1] + 0; o = ""
-            split("intra - - chroma reuse - - newrefs comprefs cdfs - filters mfmv", nm, " ")
+            split("intra - - chroma reuse model - newrefs comprefs cdfs - filters mfmv", nm, " ")
             for (i = 1; i <= 13; i++) if (int(r / 2 ^ (i - 1)) % 2) o = o (o == "" ? "" : ", ") nm[i]
             return (o == "" ? "none" : o) sc }
           # Candidates per block searched (field 19).
@@ -93,7 +97,7 @@ if [ "${2:-}" = enc ]; then
       {
         echo "## av1-rs video encoder bench (information only)"
         echo
-        echo "$ARCH, ${CPU:-unknown CPU}, $NT vCPU (nproc). Reference CPU (docs/inter-encoder.md 6.2): $REF. \`Speed::Default\`, $T thread(s) (\`Limits::max_threads\`), default quality, \`key_interval\` 60 (examples/encbench.rs \`video\`). $clip"
+        echo "$ARCH, ${CPU:-unknown CPU}, $NT vCPU (nproc). Reference CPU (docs/inter-encoder.md 6.2): $REF. speed \`${ENCBENCH_SPEED:-default}\` (\`ENCBENCH_SPEED\`), $T thread(s) (\`Limits::max_threads\`), default quality, \`key_interval\` 60 (examples/encbench.rs \`video\`). $clip"
         echo "The time is the wall time of each \`VideoEncoder::encode\` call; minutes per minute is the encode time over the clip's duration. Targets (docs/inter-encoder.md 6.2, reported on the reference CPUs only), 1 / 4 threads: interim 60 / 20, final 15 / 5, stretch 10 / 3. The one-tile bytes come from a second, untimed encode with the tile layout forced to 1x1 (\`DebugHooks::tile_layout_log2\`), in the 1-thread job only (the bytes do not depend on the thread count)."
         echo
         echo "| min per min of 1080p30 | s per frame | key frames | s per key frame | inter frames | s per inter frame (mean) | bytes | bytes at one tile | tile cost | stream hash |"

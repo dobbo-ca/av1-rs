@@ -9,6 +9,9 @@ on:
       video_prune:
         description: 'quality-video only: prune specs (examples/encbench.rs), comma separated, one merge job (and 5 / k shard jobs, at least 1, for k specs) per spec and bit depth, for example 0,1-4,25; empty = default'
         default: ''
+      video_speed:
+        description: 'quality-video only: the speed of the clips (default, quick, fast or slow); empty = default'
+        default: ''
       video_half:
         description: 'quality-video only: the clips of even or odd index (docs/inter-encoder.md 6.1); empty = all'
         default: ''
@@ -383,6 +386,7 @@ jobs:
             ENCQ_VIDEO=${{ matrix.depth }}
             ENCQ_PRUNE=${{ matrix.variant }}
             ENCQ_HALF=${{ inputs.video_half || 'all' }}
+            ENCQ_SPEED=${{ inputs.video_speed || 'default' }}
             ENCQ_SHARD=${{ matrix.shard }}/${{ needs.video-plan.outputs.nshards }}
           build-contexts: encdata=${{ runner.temp }}/enc-data
           push: false
@@ -437,6 +441,7 @@ jobs:
             ENCQ_VIDEO=${{ matrix.depth }}
             ENCQ_PRUNE=${{ matrix.variant }}
             ENCQ_HALF=${{ inputs.video_half || 'all' }}
+            ENCQ_SPEED=${{ inputs.video_speed || 'default' }}
             ENCQ_SHARD=merge/${{ needs.video-plan.outputs.nshards }}
           build-contexts: |
             encdata=${{ runner.temp }}/enc-data

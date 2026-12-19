@@ -568,17 +568,20 @@ Information only: no `base` A/B and no aomenc in this mode.
 
 The dispatch input `masks` (comma-separated prune specs: `default`, `<rules>`,
 `<rules>-<intra_margin>` or `<rules>-<intra_margin>-<new_refs>`, `av1::fuzzing::prune_spec`;
-rules 1 intra, 8 chroma, 16 reuse, 128 newrefs, 256 comprefs, 512 cdfs (a tool of step 10, not a
-prune: code with LAST's CDFs, decide on the default ones, in the default), 2048 filters (the
-switchable filters of docs/inter-encoder.md step 10, a tool bit, in the default), 4096 mfmv (the
-temporal motion vector projection of step 10 (b), a tool bit, in the default); `default` is
-`Prune::DEFAULT`, `7065-8-3`, whose bounds a spec of rules alone takes (`2969` is the default
-without mfmv, `2457` without mfmv and the cdfs, `409` without those and the filters), so `25`
-is newrefs, comprefs, cdfs, filters and mfmv off and `153` comprefs, cdfs, filters and mfmv
-off; a `scalar:` prefix also runs
+rules 1 intra, 8 chroma, 16 reuse, 32 model (only the 2 distinct residual trials of least SATD
+score code a residual, in the default), 128 newrefs, 256 comprefs, 512 cdfs (a tool of step 10,
+not a prune: code with LAST's CDFs, decide on the default ones, in the default), 2048 filters
+(the switchable filters of docs/inter-encoder.md step 10, a tool bit, in the default), 4096 mfmv
+(the temporal motion vector projection of step 10 (b), a tool bit, in the default); `default` is
+`Prune::DEFAULT`, `7097-8-3`, whose bounds a spec of rules alone takes (`3001` is the default
+without mfmv, `2489` without mfmv and the cdfs, `441` without those and the filters, `7065`
+without model), so `25` is model, newrefs, comprefs, cdfs, filters and mfmv off and `153`
+model, comprefs, cdfs, filters and mfmv off; a `scalar:` prefix also runs
 the motion compensation and SATD of the inter frames on the scalar tier, step 5c, and must
 print the stream hash of the spec without it) turns the video jobs into the ablation of
-docs/inter-encoder.md step 5b (build-arg `ENC_MASKS`). `encbench video <clip> <threads>
+docs/inter-encoder.md step 5b (build-arg `ENC_MASKS`). The input `video_speed` (`default`,
+`quick`, `fast` or `slow`; empty = `default`; build-arg `ENCBENCH_SPEED`) sets the speed of
+every variant, and the summary names it. `encbench video <clip> <threads>
 <spec>...` then makes one `VideoEncoder` per spec and codes each frame with every variant, in
 the order given, before it reads the next, so all variants run in one process on one runner and
 its drift falls on all of them; the times would not compare across dispatches (the runner CPU
@@ -593,8 +596,12 @@ coded with each interpolation filter (`DebugHooks::filter_counts`, step 10), whi
 does not show. Two more lines follow each `variant` line, also not in the table. `trials <spec>
 <trials> <coded> <settled> <shared> <blocks> <1> <2> <3-4> <5-8> <9-16> <over 16>` counts the
 residual trials of the inter search (`DebugHooks::trial_counts`): the trials run (one per
-distinct mode, reference, vector and filter that reaches the residual pass), of them those that
-coded a residual and those where skip was settled (no residual coded), the candidates answered
+distinct mode, reference, vector and filter that reaches the residual pass; with `Prune::MODEL`
+they predict and measure skip, and a second trial codes the residual of the 2 keys of least SATD
+score, which the count does not add again, so coded residuals are at most 2 per block plus the
+filter re-trial), of them those that coded a residual and those where skip was settled (no
+residual coded; `trials - coded - settled` is then the keys the model dropped plus the keys
+only skip mode uses), the candidates answered
 from another candidate's shared trial, the blocks searched, and how many blocks ran 1, 2, 3 to 4,
 5 to 8, 9 to 16 and more than 16 trials. `ptime <spec> <s64> <s32> <s16> <s8> <s4> <b64> <b32>
 <b16> <b8> <b4>` is the wall time in seconds of the partition search (`DebugHooks::part_ns`): the
@@ -951,6 +958,22 @@ the scalar code. Both are bit-identical to it (`ftx::tests::every_size_type_and_
 change. Bench clip (enc-bench run 50180668339 against run 50154821899, both after part 1 of
 the exact speed fixes): 3,765,374 bytes and stream hash 9f76f081e865ae85 as before; Neoverse-N2
 1 thread 395.02 to 348.06 min per min (-11.9%), 4 threads 110.73 to 98.07 (-11.4%).
+
+### Model-based RD
+
+`Prune::MODEL` (docs/inter-encoder.md step 10 (d)) runs the residual trial of the inter search
+only for the 2 distinct keys of least SATD score; every other key keeps its skip cost. It
+changes the stream (bench clip -1.09% bytes at `Default`, -0.63% at `Fast`) and passes the gates
+of a gated rule at both speeds. Video bench, 7065 (the rule off) against 7097 (on) in one
+process: s per inter frame (mean), and in brackets min per min of 1080p30 (key frame included):
+
+| speed | Xeon 6975P-C 1t | Xeon 6975P-C 4t | Neoverse-N2 1t | Neoverse-N2 4t |
+|---|---|---|---|---|
+| `Default` | 10.306 to 6.894 (-33.1%) [307.65 to 206.97] | 4.384 to 3.086 (-29.6%) [130.80 to 92.49] | 11.697 to 8.027 (-31.4%) [349.12 to 240.84] | 3.291 to 2.305 (-30.0%) [98.14 to 69.06] |
+| `Fast` | 3.532 to 2.055 (-41.8%) [104.98 to 61.39] | not run on the 6975P-C in 3 tries: EPYC 9V74 1.575 to 0.986 (-37.4%), EPYC 9V45 1.083 to 0.673 (-37.9%) | 4.354 to 2.431 (-44.2%) [129.40 to 72.65] | 1.177 to 0.671 (-43.0%) [34.98 to 20.05] |
+
+Coded residual trials fall from 63.6 M to 9.15 M at `Default` and from
+10.9 M to 1.33 M at `Fast`; the trials run stay the same.
 
 ## Earlier runs
 

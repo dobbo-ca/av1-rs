@@ -206,6 +206,8 @@ ARG ENCQ_VIDEO=8
 ARG ENCQ_PRUNE=default
 ARG ENCQ_HALF=all
 ARG ENCQ_SHARD=
+# ENCQ_SPEED (ci.yml input `video_speed`): the speed of the clips (examples/encq.rs).
+ARG ENCQ_SPEED=default
 RUN --network=none --mount=type=bind,from=encdata,target=/data,rw --mount=type=bind,from=shards,target=/shards \
     if [ "$ENCQ_VIDEO" = 8 ]; then grep ' enc/8/' tests/parity/enc-corpus.txt; else grep ' enc/16/' tests/parity/enc-corpus.txt; fi > /encv.txt \
     && sh tests/parity/fetch.sh /encv.txt /data \
@@ -372,6 +374,8 @@ ARG BENCH_RUN=0
 ARG ENC_THREADS=1
 ARG ENC_BASE_SPEED=
 ARG ENC_MASKS=
+# ENCBENCH_SPEED (enc-bench.yml input `video_speed`): the speed of the video bench (examples/encbench.rs).
+ARG ENCBENCH_SPEED=
 RUN --mount=type=cache,id=av1-rs-data,target=/data,sharing=locked \
     echo "run $BENCH_RUN" \
     && if [ "$ENC_SPEED" = video ]; then grep -m 1 ' enc/16/' tests/parity/enc-corpus.txt; else grep -v ' enc/16/' tests/parity/enc-corpus.txt; fi > /enc-list.txt \

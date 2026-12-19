@@ -1040,8 +1040,8 @@ mod tests {
     /// docs/inter-encoder.md step 10 (a1): with `Prune::CDFS` every frame keeps its frame-end
     /// CDFs and each inter frame codes with LAST's. K P P P P P through the decoder gives each
     /// reconstruction, and after it the slots hold 4 saved sets (the three latest frames and the
-    /// key frame), which the next frame's ledger preloads. Without the rule (2457) nothing is
-    /// saved; the default rules without `MFMV` (2969; the default, 7065, also saves MV fields)
+    /// key frame), which the next frame's ledger preloads. Without the rule (2489) nothing is
+    /// saved; the default rules without `MFMV` (3001; the default, 7097, also saves MV fields)
     /// have it. The stream is built from the same hooks, so `MFMV` is off in both.
     #[test]
     fn cdfs_saved_with_rule() {
@@ -1091,7 +1091,7 @@ mod tests {
     /// `use_ref_frame_mvs` 1. K P P P P P through the decoder gives each reconstruction, the key
     /// frame's unit starts with `sequence_header()`, and after it the slots hold 4 distinct
     /// frames, 3 of them with a field (the key frame has none), which the next frame's ledger
-    /// preloads with their CDFs. Without the bit (2969) nothing is saved, and a spec whose bit
+    /// preloads with their CDFs. Without the bit (3001) nothing is saved, and a spec whose bit
     /// is not the stream's is `InvalidInput` (`VideoEncoder::new` has the bit, as the default).
     #[test]
     fn mfmv_saved_with_bit() {
@@ -1238,8 +1238,8 @@ mod tests {
     }
 
     /// docs/inter-encoder.md step 10 (a1): `Prune::CDFS` on the default rules without `MFMV`
-    /// (2969) codes each inter frame with LAST's CDFs but decides on the defaults, as the rules
-    /// without it (2457): [`same_decisions`] for K and 7 P of moving gradients
+    /// (3001) codes each inter frame with LAST's CDFs but decides on the defaults, as the rules
+    /// without it (2489): [`same_decisions`] for K and 7 P of moving gradients
     /// under grain at 128x96 4:2:0 8-bit and monochrome 10-bit, and for K and 3 P of `quads` at
     /// 256x192 in 2x2 tiles at qualities 10, 40 and 70, at 1 and 2 threads, where pass 2 runs
     /// (`cdef_bits` above 0) in some P frame.
@@ -1473,7 +1473,7 @@ mod tests {
 
     /// A still sequence is coded mostly as skip mode from frame 2 on, the first frame with
     /// `skip_mode_present` (two distinct forward references); without switchable filters,
-    /// as the count was measured without them and without `MFMV` (921).
+    /// as the count was measured without them and without `MFMV` (953).
     #[test]
     fn still_picks_skip_mode() {
         use crate::enc::api::Prune;

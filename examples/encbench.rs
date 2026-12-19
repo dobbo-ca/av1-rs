@@ -38,11 +38,11 @@
 //! `video` with prune specs (feature `fuzzing` too; the ablation of docs/inter-encoder.md step
 //! 5b): each spec is `default`, `<rules>`, `<rules>-<intra_margin>` or
 //! `<rules>-<intra_margin>-<new_refs>` (`av1::fuzzing::prune_spec`; `default` is
-//! `Prune::DEFAULT`, `7065-8-3`, `2969-8-3` without `MFMV`, `2457-8-3` without that and `CDFS`
-//! and `409-8-3` without those and the filters, whose bounds a spec of rules alone takes, so
-//! `25` is `NEWREFS`, `COMPREFS`, `CDFS`, `FILTERS` and `MFMV` off), the pruning rules of one
-//! variant (`DebugHooks::prune`); the prefix `scalar:` also puts the variant's inter frames on
-//! the scalar motion compensation and SATD (`DebugHooks::scalar_inter`; step 5c, the same bytes
+//! `Prune::DEFAULT`, `7097-8-3`, `3001-8-3` without `MFMV`, `2489-8-3` without that and `CDFS`
+//! and `441-8-3` without those and the filters, whose bounds a spec of rules alone takes, so
+//! `25` is `NEWREFS`, `COMPREFS`, `MODEL`, `CDFS`, `FILTERS` and `MFMV` off), the pruning rules
+//! of one variant (`DebugHooks::prune`); the prefix `scalar:` also puts the variant's inter frames
+//! on the scalar motion compensation and SATD (`DebugHooks::scalar_inter`; step 5c, the same bytes
 //! as the spec without it). Every variant
 //! has its own `VideoEncoder` with the options above; each frame is read once and coded by
 //! every variant in argument order, so all variants run in one process on one runner. The time
@@ -396,12 +396,23 @@ mod video {
         }
     }
 
-    /// The options of the bench: `Speed::Default`, the default quality, `key_interval` 60 (2 s
-    /// at 30 fps).
+    /// The options of the bench: `Speed::Default` (or the speed of `ENCBENCH_SPEED`: `slow`,
+    /// `quick` or `fast`; unset, empty or `default` is `Default`, anything else exits with 2),
+    /// the default quality, `key_interval` 60 (2 s at 30 fps).
     fn options() -> VideoOptions {
+        let speed = match std::env::var("ENCBENCH_SPEED").as_deref() {
+            Err(_) | Ok("" | "default") => Speed::Default,
+            Ok("slow") => Speed::Slow,
+            Ok("quick") => Speed::Quick,
+            Ok("fast") => Speed::Fast,
+            Ok(s) => {
+                eprintln!("encbench: ENCBENCH_SPEED {s}: slow, default, quick or fast");
+                std::process::exit(2);
+            }
+        };
         VideoOptions {
             quality: EncodeOptions::default().quality,
-            speed: Speed::Default,
+            speed,
             timing: VideoTiming {
                 timescale: FPS,
                 min_gap: Some(1),

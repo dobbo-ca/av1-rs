@@ -2003,6 +2003,79 @@ their counts and bytes need; `video_same_bytes_every_cpu` uses `Prune::OFF` and 
   changes: `video_same_bytes_every_cpu` codes at `Prune::OFF`, and `VHASH8`/`VHASH10` hash the
   source frames.
 
+(d) Model-based RD in the inter search, as built (in the default):
+- What: with `Prune::MODEL` the inter search runs the residual trial (transform, quantisation,
+  coefficient rate, reconstruction error) for only the 2 distinct keys (references and vectors)
+  of least SATD score, not for every key. Every key still runs one trial that predicts and
+  measures the skip error and the luma SATD, so every candidate keeps its skip cost; a key the
+  model drops keeps `u64::MAX` as its residual cost and so cannot win with a residual. The
+  score is `satd_cost` of the luma SATD and the rate of `is_inter` 1 plus the mode info (the
+  `score` that `Prune::INTRA` already reads), the least over the key's candidates that are not
+  skip mode; ties go to the earlier key. Keys that skip settles (`skip_settled`) and keys only
+  skip mode uses do not count toward the 2. Compound keys rank with single-reference keys.
+- Why: before (d) the search ran about 14.9 distinct trials per searched block and 95.6% of them
+  coded a full residual (`DebugHooks::trial_counts`, docs/benchmarks.md), each with the
+  transform and quantiser passes of all planes; the SATD ranks the keys at the cost of one
+  luma prediction each, which the trial makes anyway.
+- Bit: `Prune::MODEL` = 32, in `Prune::ALL` and `Prune::DEFAULT`, so the masks are 7097 (7065 is
+  the default without it), 3001 without `MFMV`, 2489 without that and `CDFS`, 441 without those
+  and `FILTERS`. `Speed::Slow` takes no rule, as before (`Prune::OFF` in `encode_frame_in`),
+  so the rule applies at `Default`, `Quick` and `Fast`.
+- Code, in `search_inter` (`src/enc/inter.rs`): `trial` measures the SATD under `INTRA` or
+  `MODEL`. The first pass runs each key with `residual && !model` and notes in `wants` the keys
+  that would code a residual and are not settled; `cost_of` reads `settled` from `skip_settled`
+  of the skip error, so a dropped key is not marked settled (which would end the partition
+  search). The second pass ranks the keys, runs the residual trial of the best 2 (no `save`:
+  the first pass saved the slot for `REUSE`, and the same samples are predicted again) and
+  recomputes the costs of every candidate of the key. The filter step and the transform search
+  are unchanged; the filter step's re-trial is a third coded residual, so a block codes at most
+  3. With the bit off every expression is that of main, so the stream is byte-identical.
+- Counters: `DebugHooks::trial_counts` `[0]` counts the first-pass trials (and the filter
+  step's), so the second pass adds only to `[1]` (coded); `[2]` settled and `[3]` shared are as
+  before. `trials - coded - settled` is the keys the model dropped plus the keys only skip mode
+  uses.
+- Files: `src/enc/api.rs` (bit, masks, doc), `src/enc/inter.rs`,
+  `tests/encode.rs`, `tests/parity/bench.sh`, `docs/benchmarks.md`, `docs/parity.md`.
+- Tests: `prune_spec_parses` (7097 is `Prune::DEFAULT`, 3001 the default without `MFMV`, 7065
+  the default without `MODEL`; 32 is no longer refused), `video_model_rd` (`frac_noise`
+  at 128x96, fixed partition: with the bit the units decode, code fewer residuals per
+  block, at most 2, and run about as many trials). With the bit off the stream equals main's:
+  the A/B below, not a unit test.
+- A/B: quality `video_prune=7065@85` against main (byte identity), then
+  `video_prune=7065@84,7065@85,7065@86,7097@85`; enc-bench `masks=7065,7097`.
+- Gates: min and p1 of every motion set within 0.5 of 7065 on the clips of even index and
+  within 1.0 on the clips of odd index, at 8 and 10 bit; the bench clip bytes within +1%; and the
+  cumulative check against step 5c (main 903a071; the drop at either bit depth at most 1.0, else
+  the matched-bytes comparison per motion set against main decides). Measured at `Default` and
+  at `Fast` (dispatch inputs `video_speed`, docs/parity.md and docs/benchmarks.md).
+- Results, `Default` (ci run 50433973506, enc-bench runs 50434029989 and 50437395873):
+  - Bit off (7065) equals main: 0 differing rows of 1500 per depth at quality 84, 85 and 86
+    (against the step 10 (b) runs 50109620522 and 50101858743), and the bench clip keeps
+    3,765,374 bytes and stream hash 9f76f081e865ae85.
+  - Gate: the even clips' worst -0.22 (8-bit slide and zoom minimum), the odd clips' worst
+    -0.34 (8-bit cut minimum). At quality 85, 8-bit min/p1 76.50/77.09 (7065: 76.74/77.26),
+    10-bit 77.62/77.94 (77.74/78.00); quality clip bytes -0.32% (8-bit), -0.25% (10-bit).
+  - Matched bytes against main (7065 at quality 84, 85 and 86 interpolated in log bytes): no
+    set more than 0.34 below at the minimum or 0.22 at p1; bytes at main's mean score +0.10%
+    (8-bit), -0.05% (10-bit). The 10-bit drop past step 5c stays above 1.0, as on main.
+  - Bench clip 3,765,374 to 3,724,408 bytes (-1.09%). Time per inter frame: Xeon 6975P-C 1
+    thread -33.1% (10.306 to 6.894 s), 4 threads -29.6% (4.384 to 3.086 s); Neoverse-N2 1 thread
+    -31.4% (11.697 to 8.027 s), 4 threads -30.0% (3.291 to 2.305 s); docs/benchmarks.md gives min per min.
+  - Trials (`trials` line): 66,556,145 run, 63,597,719 coded without the bit; 66,594,901 run,
+    9,152,777 coded with it (-85.6%), over the same 4.47 M blocks.
+- Results, `Fast` (ci run 50437068510, enc-bench runs 50434079182 and 50439040642):
+  - Gate: the even clips' worst -0.14 (8-bit slide minimum at matched bytes; -0.12 at quality
+    85), the odd clips' worst -0.29 (8-bit noise p1). At quality 85, 8-bit min/p1 75.63/75.91
+    (7065: 75.86/76.15), 10-bit 77.19/77.52 (77.17/77.52); bytes at the same mean score +0.03%
+    (8-bit), +0.13% (10-bit).
+  - Bench clip 3,233,807 to 3,213,384 bytes (-0.63%). Time per inter frame: Xeon 6975P-C 1
+    thread -41.8% (3.532 to 2.055 s), 4 threads not on it in 3 tries (EPYC 9V74 -37.4%, 9V45 -37.9%); Neoverse-N2 1 thread -44.2% (4.354 to
+    2.431 s), 4 threads -43.0% (1.177 to 0.671 s).
+  - Trials: 11,329,604 run, 10,907,440 coded without the bit; 11,330,573 run, 1,325,919 coded
+    with it (-87.8%), over the same 638,970 blocks.
+- Risk (inferred, not measured): the luma SATD is blind to chroma error and to the coefficient
+  rate on noisy content, so it can misrank `NEWMV` against `NEARMV` and compound against single.
+
 **Step 11. Tuning and release.**
 Scope: the qindex offsets of 4.7 and the early-exit thresholds by the quality job; the tile
 layout by the bench (section 4.9); a fuzz target `encode_video` (a few small frames from fuzz
