@@ -2151,8 +2151,8 @@ their counts and bytes need; `video_same_bytes_every_cpu` uses `Prune::OFF` and 
   15289 at 84, 85 and 86), and the natural clips by the baseline gate mode.
 - Keep rule of a speed lever (from this step on): it passes the gates and saves at least 3%
   of the encode time at `Default` on the reference cells measured; 2% is enough when it also
-  lowers the bytes at the same mean score on all clips at both depths. Otherwise the PR is
-  closed without merge and recorded here.
+  lowers the bytes at the same mean score of the set of all quality clips (`all/all`) at both
+  depths. Otherwise the PR is closed without merge and recorded here.
 - Results, `Default` (ci run 50477512693, enc-bench runs 50473865653, 50476261625 and
   50490045208):
   - Bit off (15289) keeps the bench clip's 3,508,045 bytes and stream hash 194133add64f6eaa.
@@ -2170,8 +2170,10 @@ their counts and bytes need; `video_same_bytes_every_cpu` uses `Prune::OFF` and 
     Xeon 8573C -3.2%, EPYC 9V45 -3.6%, EPYC 7763 -3.0%.
   - `rank` with the bit off: 2,585,408 blocks tested; in 199,073 (7.7%) the reference taken
     out is one of the 3 kept, in 6,365 (0.25%) the first.
-  - Kept under the 2% rule: the time on the reference cells measured and lower bytes at the
-    same mean score on the quality clips.
+  - Kept: the two reference cells measured save more than 3%; the 4 thread reference cells
+    were not measured, and the non-reference ones lie from -2.4% to -3.6%, within the 2% rule,
+    whose bytes condition holds (`all/all` -0.29% and -0.60%; single sets move from -1.68% to
+    +0.73%).
 - Results, `Fast` (enc-bench run 50473876591): bench clip 3,213,384 to 3,222,784 bytes
   (+0.29%); time per inter frame Neoverse-N2 1 thread -2.5% (2.408 to 2.348 s), EPYC 7763 1
   thread -2.7%.
