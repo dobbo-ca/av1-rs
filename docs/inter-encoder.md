@@ -2069,7 +2069,7 @@ their counts and bytes need; `video_same_bytes_every_cpu` uses `Prune::OFF` and 
     (7065: 75.86/76.15), 10-bit 77.19/77.52 (77.17/77.52); bytes at the same mean score +0.03%
     (8-bit), +0.13% (10-bit).
   - Bench clip 3,233,807 to 3,213,384 bytes (-0.63%). Time per inter frame: Xeon 6975P-C 1
-    thread -41.8% (3.532 to 2.055 s), 4 threads FAST_X86_4T; Neoverse-N2 1 thread -44.2% (4.354 to
+    thread -41.8% (3.532 to 2.055 s), 4 threads not on it in 3 tries (EPYC 9V74 -37.4%, 9V45 -37.9%); Neoverse-N2 1 thread -44.2% (4.354 to
     2.431 s), 4 threads -43.0% (1.177 to 0.671 s).
   - Trials: 11,329,604 run, 10,907,440 coded without the bit; 11,330,573 run, 1,325,919 coded
     with it (-87.8%), over the same 638,970 blocks.
