@@ -651,7 +651,9 @@ impl<'a> TileEncoder<'a> {
         // search, so its residual is coded on the contexts the write pass sees. Except at
         // `Slow`, an inter winner that ends the search (`InterDec::ends_search`) is coded
         // without the intra search; the trials of the inter search left the contexts as they
-        // were. The winner of the search is coded from its kept prediction with
+        // were. With `Prune::INTRAPARENT`, an eligible block (its parent square's
+        // `PARTITION_NONE` inter, a finite inter cost, no intra block above or left) is coded
+        // the same way. The winner of the search is coded from its kept prediction with
         // `Prune::REUSE` (its slot).
         let searched = match dec {
             Some(d) => match d.inter {
@@ -737,7 +739,7 @@ impl<'a> TileEncoder<'a> {
     }
 
     /// Whether the block above or the block to the left of (`r`, `c`), inside the tile, is
-    /// intra (`DebugHooks::iparent_counts`).
+    /// intra (`Prune::INTRAPARENT`, `DebugHooks::iparent_counts`).
     fn neighbour_intra(&self, r: usize, c: usize) -> bool {
         let cols = self.fs.mi_cols;
         let intra = |i: usize| self.fs.is_inters.get(i) == Some(&false);
