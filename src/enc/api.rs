@@ -278,8 +278,8 @@ pub struct DebugHooks<'a> {
     /// children included, `[60]` the integer motion search on `LAST_FRAME` and `[61]` on the
     /// other references, `[62]` the intra search of the blocks of inter frames
     /// (`TileEncoder::code_block`), `[63]` of that the blocks counted in `[0]` of
-    /// `iparent_counts` (so with it set too) and `[64]` the sub-pixel search. The output is the
-    /// same.
+    /// `iparent_counts` (so with it set too; with `Prune::INTRAPARENT` on those blocks skip the
+    /// intra search and add no time) and `[64]` the sub-pixel search. The output is the same.
     pub part_ns: Option<&'a [AtomicU64; 65]>,
     /// The work of the partition search by depth `d` (0 to 4 for sides 64, 32, 16, 8 and 4)
     /// and partition `p` (`PARTITION_NONE` 0 to `PARTITION_VERT_4` 9), every frame: `[0..5]`
@@ -319,9 +319,12 @@ pub struct DebugHooks<'a> {
     pub tdepth_cut: Option<&'a [AtomicU64; 14]>,
     /// The blocks of the intra search of the inter frames (`TileEncoder::code_block`): `[0]`
     /// those whose enclosing square's `PARTITION_NONE` block (tried before them) is inter, with
-    /// a finite inter cost and no intra block above or to the left in the tile, `[1]` of them
+    /// an inter cost below 2048 thousandths of a bit per luma sample and no intra block above
+    /// or to the left in the tile, `[1]` of them
     /// where the intra cost is not above the inter cost, and `[2]` all the blocks searched there
-    /// (not the coding of a decided block). The output is the same.
+    /// (not the coding of a decided block). With `Prune::INTRAPARENT` on, the blocks of `[0]`
+    /// skip the intra search: they count in `[0]` and `[2]`, and `[1]` stays 0. The output is
+    /// the same.
     pub iparent_counts: Option<&'a [AtomicU64; 3]>,
 }
 
@@ -331,7 +334,7 @@ pub struct DebugHooks<'a> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Prune {
     /// The rules on, a sum of `INTRA`, `CHROMA`, `REUSE`, `NEWREFS`, `COMPREFS`, `CDFS`,
-    /// `FILTERS`, `MFMV`, `MODEL`, `RECT16` and `REFRANK`.
+    /// `FILTERS`, `MFMV`, `MODEL`, `RECT16`, `REFRANK` and `INTRAPARENT`.
     pub rules: u32,
     /// `INTRA`: the margin in 1/16 by which the best intra score must lose to the inter one.
     pub intra_margin: u16,
@@ -384,9 +387,14 @@ impl Prune {
     /// run on the reference other than `LAST_FRAME` whose best seed scores highest; it gets no
     /// `NEWMV` and ranks last (gated).
     pub const REFRANK: u32 = 16384;
+    /// A block of an inter frame searched inside a partition other than `PARTITION_NONE` of a
+    /// square whose `PARTITION_NONE` block is inter skips the intra search and codes its inter
+    /// winner, unless the block above or to the left in the tile is intra or its inter cost is
+    /// not below 2048 thousandths of a bit per luma sample (gated).
+    pub const INTRAPARENT: u32 = 32768;
     /// Every rule (2, 4, 64 and 1024 are free: `SPLIT` of step 5b, `KEEP`, `REFS` of step 6 and
     /// the split bit of step 10 (a1); 32, once `FLOOR` of step 5c, is `MODEL`; the bits from
-    /// 32768 up have no rule).
+    /// 65536 up have no rule).
     #[cfg_attr(not(feature = "fuzzing"), allow(dead_code))]
     pub const ALL: u32 = Prune::INTRA
         | Prune::CHROMA
@@ -398,14 +406,15 @@ impl Prune {
         | Prune::MFMV
         | Prune::MODEL
         | Prune::RECT16
-        | Prune::REFRANK;
+        | Prune::REFRANK
+        | Prune::INTRAPARENT;
     /// The rules that passed their review: no split prune did (`SPLIT` in step 5b, the one of
     /// step 5c); `NEWREFS` passed its gate at `new_refs` 3 (docs/inter-encoder.md step 6b);
     /// `COMPREFS` bounds the compound pairs of step 7 from the start, at the same `new_refs`.
-    /// `FILTERS`, `CDFS`, `MFMV` (step 10), `MODEL`, `RECT16` and `REFRANK` are kept, so the
-    /// mask is 31673, `ALL`; 15289 is the same without `REFRANK`, 7097 without that and
-    /// `RECT16`, 3001 without those and `MFMV`, 2489 without those and `CDFS`, and 441 without
-    /// those and `FILTERS`.
+    /// `FILTERS`, `CDFS`, `MFMV` (step 10), `MODEL`, `RECT16`, `REFRANK` and `INTRAPARENT` are
+    /// kept, so the mask is 64441, `ALL`; 31673 is the same without `INTRAPARENT`, 15289
+    /// without that and `REFRANK`, 7097 without those and `RECT16`, 3001 without those and
+    /// `MFMV`, 2489 without those and `CDFS`, and 441 without those and `FILTERS`.
     pub const DEFAULT: Prune = Prune {
         rules: Prune::INTRA
             | Prune::CHROMA
@@ -417,7 +426,8 @@ impl Prune {
             | Prune::MFMV
             | Prune::MODEL
             | Prune::RECT16
-            | Prune::REFRANK,
+            | Prune::REFRANK
+            | Prune::INTRAPARENT,
         intra_margin: 8,
         new_refs: 3,
     };

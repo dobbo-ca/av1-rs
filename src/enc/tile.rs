@@ -273,10 +273,12 @@ pub(crate) struct TileEncoder<'a> {
     /// to by `crate::enc::partition`.
     pub tdepth_cut: Option<&'a [AtomicU64; 14]>,
     /// `DebugHooks::iparent_counts`: the blocks of the intra search by whether the parent
-    /// square's `PARTITION_NONE` was inter, added to by [`TileEncoder::code_block`].
+    /// square's `PARTITION_NONE` was inter (with `Prune::INTRAPARENT` on, those skip the intra
+    /// search), added to by [`TileEncoder::code_block`].
     pub iparent_counts: Option<&'a [AtomicU64; 3]>,
     /// Whether the `PARTITION_NONE` block of the square that holds the block being searched is
-    /// inter; kept only with `iparent_counts` set (`crate::enc::partition`).
+    /// inter; kept only with `iparent_counts` set or `Prune::INTRAPARENT` on
+    /// (`crate::enc::partition`).
     pub parent_inter: bool,
     /// [`TileEncoder::encode_tile`] returns the exit CDFs, still booked, for the frame end
     /// update (`Prune::CDFS`, docs/inter-encoder.md step 10).
@@ -649,7 +651,10 @@ impl<'a> TileEncoder<'a> {
         // search, so its residual is coded on the contexts the write pass sees. Except at
         // `Slow`, an inter winner that ends the search (`InterDec::ends_search`) is coded
         // without the intra search; the trials of the inter search left the contexts as they
-        // were. The winner of the search is coded from its kept prediction with
+        // were. With `Prune::INTRAPARENT`, an eligible block (its parent square's
+        // `PARTITION_NONE` inter, an inter cost below `partition::INTRAPARENT_MBPP`, no intra
+        // block above or left) is coded
+        // the same way. The winner of the search is coded from its kept prediction with
         // `Prune::REUSE` (its slot).
         let searched = match dec {
             Some(d) => match d.inter {
@@ -678,17 +683,38 @@ impl<'a> TileEncoder<'a> {
                 inter_block(i, b.tx),
             ));
         }
-        let mut saved = [[[0u8; 16]; 4]; 3];
-        self.block_coef_ctx(&mut saved, false);
         // `Prune::INTRA` and `CHROMA` stop the intra search with the cost `u64::MAX` only below a
         // finite inter cost, so inter wins then.
         let bound = searched.filter(|b| b.cost < u64::MAX);
-        let eligible = self.iparent_counts.is_some()
-            && self.parent_inter
-            && bound.is_some()
-            && !self.neighbour_intra(r, c);
         // Only a search counts (`dec` is `None`), not the coding of a decided block.
         let searching = dec.is_none();
+        let cap = partition::INTRAPARENT_MBPP;
+        let low = bound.is_some_and(|b| partition::mbpp(b.cost, self.lambda, sub_size) < cap);
+        let eligible = (self.rule(Prune::INTRAPARENT) || self.iparent_counts.is_some())
+            && searching
+            && self.parent_inter
+            && low
+            && !self.neighbour_intra(r, c);
+        // `Prune::INTRAPARENT`: an eligible block codes its inter winner, with no intra search.
+        if eligible
+            && self.rule(Prune::INTRAPARENT)
+            && let Some(b) = searched
+        {
+            if let Some(a) = self.iparent_counts {
+                for k in [0, 2] {
+                    if let Some(x) = a.get(k) {
+                        x.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
+            let i = b.dec;
+            return Ok((
+                self.code_inter(i, b.tx, write, b.slot)?,
+                inter_block(i, b.tx),
+            ));
+        }
+        let mut saved = [[[0u8; 16]; 4]; 3];
+        self.block_coef_ctx(&mut saved, false);
         let t0 = self.part_ns.filter(|_| searching).map(|_| Instant::now());
         let (cost, d) = self.code_intra(dec, write, bound)?;
         partition::add_ns(self, 62, t0);
@@ -716,7 +742,7 @@ impl<'a> TileEncoder<'a> {
     }
 
     /// Whether the block above or the block to the left of (`r`, `c`), inside the tile, is
-    /// intra (`DebugHooks::iparent_counts`).
+    /// intra (`Prune::INTRAPARENT`, `DebugHooks::iparent_counts`).
     fn neighbour_intra(&self, r: usize, c: usize) -> bool {
         let cols = self.fs.mi_cols;
         let intra = |i: usize| self.fs.is_inters.get(i) == Some(&false);

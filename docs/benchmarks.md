@@ -576,11 +576,16 @@ not a prune: code with LAST's CDFs, decide on the default ones, in the default),
 (at 16x16 a rectangle only where the 8x8 inter blocks of the split merge in pairs, in the
 default), 16384 refrank (with more references than `new_refs`, the integer motion search past
 the seeds not run on the reference other than LAST whose best seed scores highest, in the
-default); `default` is `Prune::DEFAULT`, `31673-8-3`, whose bounds a spec of rules alone takes
-(`15289` is the default without refrank, `7097` without that and rect16, `3001` without those
+default), 32768 intraparent (no intra search for a block of a partition other than
+`PARTITION_NONE` of a square whose `PARTITION_NONE` block is inter, unless the block above or to
+the left is intra or its inter cost is 2048 thousandths of a bit per luma sample or more, in the
+default); `default` is `Prune::DEFAULT`, `64441-8-3`, whose bounds a
+spec of rules alone takes (`31673` is the default without intraparent, `15289` without that
+and refrank, `7097` without those and rect16, `3001` without those
 and mfmv, `2489` without those and the cdfs, `441` without those and the filters, `7065`
-without refrank, rect16 and model), so `25` is model, newrefs, comprefs, cdfs, filters, mfmv,
-rect16 and refrank off and `153` model, comprefs, cdfs, filters, mfmv, rect16 and refrank off;
+without intraparent, refrank, rect16 and model), so `25` is model, newrefs, comprefs, cdfs,
+filters, mfmv, rect16, refrank and intraparent off and `153` model, comprefs, cdfs, filters,
+mfmv, rect16, refrank and intraparent off;
 a `scalar:` prefix also runs
 the motion compensation and SATD of the inter frames on the scalar tier, step 5c, and must
 print the stream hash of the spec without it) turns the video jobs into the ablation of
@@ -641,10 +646,11 @@ always printed) give, for each frame change class 0 to 6 (0 right after a key fr
 pre-pass SAD per quarter-scale sample at 8 bits below 1, 2, 4, 8, 16 and more), the squares
 where the previous frame's side is at most half the square's and of them those `NONE` won.
 `iparent <spec>` and 3 counts (`DebugHooks::iparent_counts`, always printed) give the blocks of
-the intra search of the inter frames whose enclosing square's `NONE` block was inter with no intra
-block above or left, of them those where the intra cost is not above the inter cost, and all
-the blocks of the intra search. The three change no byte. No one-tile
-encode in this mode. The key frame is the same in
+the intra search of the inter frames whose enclosing square's `NONE` block was inter with an inter
+cost below 2048 thousandths of a bit per luma sample and no intra block above or left, of them
+those where the intra cost is not above the inter cost, and all the blocks of the intra search;
+with `INTRAPARENT` on, the first are not searched and the second count is 0. The three change no
+byte. No one-tile encode in this mode. The key frame is the same in
 every variant, so the spread of its time is the noise of the run. The standard list is
 `409,408,401,393,281,153,0,scalar:409` (all on, each rule off in turn, all off, all on with the
 scalar tier; all without the filters, the cdfs and mfmv, which `7065` adds). Before step 6b the five specs `25,24,17,9,0` took at most about 80 minutes at 1 thread
@@ -674,7 +680,9 @@ Gate mode: with the input `masks` (build-arg `ENC_MASKS`, prune specs as for the
 the job times nothing and runs no external encoder. Each clip is coded at the default (its
 reference frames), then with each spec at `Default` and `Fast`, qualities 84, 85 and 86 or
 those of the input `gate_qs` (build-arg `ENC_GATE_QS`, comma separated) (`encq vclip` with
-`ENCQ_PRUNE`; rate control `q85@<spec>` in the tables), and every stream is scored. A pruning
+`ENCQ_PRUNE`; rate control `q85@<spec>` in the tables), and every stream is scored. In this
+mode the script sets `ENCQ_COUNTS`, so the clips also write their `iparent` and `itime` lines
+(`encq vclip`) to `counts.txt`, per clip and tag (empty in the other modes). A pruning
 rule is gated on the natural clips this way: the A/B lists the spec without
 the rule and the spec with it. The gate mode also checks the floors of the video quality gate
 (`docs/inter-encoder.md` 6.1) per stream, over the frames of every clip of the run: the minimum
