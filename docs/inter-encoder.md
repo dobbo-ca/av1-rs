@@ -2059,8 +2059,8 @@ their counts and bytes need; `video_same_bytes_every_cpu` uses `Prune::OFF` and 
     set more than 0.34 below at the minimum or 0.22 at p1; bytes at main's mean score +0.10%
     (8-bit), -0.05% (10-bit). The 10-bit drop past step 5c stays above 1.0, as on main.
   - Bench clip 3,765,374 to 3,724,408 bytes (-1.09%). Time per inter frame: Xeon 6975P-C 1
-    thread -33.1% (307.65 to 206.97 min per min), 4 threads -29.6% (130.80 to 92.49);
-    Neoverse-N2 1 thread -31.4% (349.12 to 240.84), 4 threads -30.0% (98.14 to 69.06).
+    thread -33.1% (10.306 to 6.894 s), 4 threads -29.6% (4.384 to 3.086 s); Neoverse-N2 1 thread
+    -31.4% (11.697 to 8.027 s), 4 threads -30.0% (3.291 to 2.305 s); docs/benchmarks.md gives min per min.
   - Trials (`trials` line): 66,556,145 run, 63,597,719 coded without the bit; 66,594,901 run,
     9,152,777 coded with it (-85.6%), over the same 4.47 M blocks.
 - Results, `Fast` (ci run 50437068510, enc-bench runs 50434079182 and 50439040642):
@@ -2069,8 +2069,8 @@ their counts and bytes need; `video_same_bytes_every_cpu` uses `Prune::OFF` and 
     (7065: 75.86/76.15), 10-bit 77.19/77.52 (77.17/77.52); bytes at the same mean score +0.03%
     (8-bit), +0.13% (10-bit).
   - Bench clip 3,233,807 to 3,213,384 bytes (-0.63%). Time per inter frame: Xeon 6975P-C 1
-    thread -41.8% (104.98 to 61.39 min per min), 4 threads FAST_X86_4T; Neoverse-N2 1 thread
-    -44.2% (129.40 to 72.65), 4 threads -43.0% (34.98 to 20.05).
+    thread -41.8% (3.532 to 2.055 s), 4 threads FAST_X86_4T; Neoverse-N2 1 thread -44.2% (4.354 to
+    2.431 s), 4 threads -43.0% (1.177 to 0.671 s).
   - Trials: 11,329,604 run, 10,907,440 coded without the bit; 11,330,573 run, 1,325,919 coded
     with it (-87.8%), over the same 638,970 blocks.
 - Risk (inferred, not measured): the luma SATD is blind to chroma error and to the coefficient

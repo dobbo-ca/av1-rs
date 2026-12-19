@@ -965,14 +965,14 @@ the exact speed fixes): 3,765,374 bytes and stream hash 9f76f081e865ae85 as befo
 only for the 2 distinct keys of least SATD score; every other key keeps its skip cost. It
 changes the stream (bench clip -1.09% bytes at `Default`, -0.63% at `Fast`) and passes the gates
 of a gated rule at both speeds. Video bench, 7065 (the rule off) against 7097 (on) in one
-process, time per inter frame:
+process: s per inter frame (mean), and in brackets min per min of 1080p30 (key frame included):
 
 | speed | Xeon 6975P-C 1t | Xeon 6975P-C 4t | Neoverse-N2 1t | Neoverse-N2 4t |
 |---|---|---|---|---|
-| `Default` | 307.65 to 206.97 (-33.1%) | 130.80 to 92.49 (-29.6%) | 349.12 to 240.84 (-31.4%) | 98.14 to 69.06 (-30.0%) |
-| `Fast` | 104.98 to 61.39 (-41.8%) | FAST_X86_4T | 129.40 to 72.65 (-44.2%) | 34.98 to 20.05 (-43.0%) |
+| `Default` | 10.306 to 6.894 (-33.1%) [307.65 to 206.97] | 4.384 to 3.086 (-29.6%) [130.80 to 92.49] | 11.697 to 8.027 (-31.4%) [349.12 to 240.84] | 3.291 to 2.305 (-30.0%) [98.14 to 69.06] |
+| `Fast` | 3.532 to 2.055 (-41.8%) [104.98 to 61.39] | FAST_X86_4T | 4.354 to 2.431 (-44.2%) [129.40 to 72.65] | 1.177 to 0.671 (-43.0%) [34.98 to 20.05] |
 
-Min per min of 1080p30. Coded residual trials fall from 63.6 M to 9.15 M at `Default` and from
+Coded residual trials fall from 63.6 M to 9.15 M at `Default` and from
 10.9 M to 1.33 M at `Fast`; the trials run stay the same.
 
 ## Earlier runs

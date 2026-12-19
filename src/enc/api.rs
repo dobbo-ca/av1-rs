@@ -327,9 +327,9 @@ impl Prune {
     pub const MFMV: u16 = 4096;
     /// Only the 2 distinct residual trials of least SATD score code a residual (gated).
     pub const MODEL: u16 = 32;
-    /// Every rule (2, 4, 64 and 1024 are free: `SPLIT` of step 5b, `KEEP`, `FLOOR` of step
-    /// 5c, `REFS` of step 6 and the split bit of step 10 (a1); 8192 is the first bit no rule
-    /// has).
+    /// Every rule (2, 4, 64 and 1024 are free: `SPLIT` of step 5b, `KEEP`, `REFS` of step 6 and
+    /// the split bit of step 10 (a1); 32, once `FLOOR` of step 5c, is `MODEL`; 8192 is the first
+    /// bit no rule has).
     #[cfg_attr(not(feature = "fuzzing"), allow(dead_code))]
     pub const ALL: u16 = Prune::INTRA
         | Prune::CHROMA
