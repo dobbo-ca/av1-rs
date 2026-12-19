@@ -594,8 +594,8 @@ inter search per block searched (single reference / compound / skip mode,
 `DebugHooks::cand_counts`, step 7). The `variant` lines of `encbench.txt` end with the blocks
 coded with each interpolation filter (`DebugHooks::filter_counts`, step 10), which the table
 does not show. Two or three more lines follow each `variant` line, also not in the table.
-`trials <spec> <trials> <coded> <settled> <shared> <blocks> <1> <2> <3-4> <5-8> <9-16> <over 16>` counts the
-residual trials of the inter search (`DebugHooks::trial_counts`): the trials run (one per
+`trials <spec> <trials> <coded> <settled> <shared> <blocks> <1> <2> <3-4> <5-8> <9-16> <over 16>`
+counts the residual trials of the inter search (`DebugHooks::trial_counts`): the trials run (one per
 distinct mode, reference, vector and filter that reaches the residual pass; with `Prune::MODEL`
 they predict and measure skip, and a second trial codes the residual of the 2 keys of least SATD
 score, which the count does not add again, so coded residuals are at most 2 per block plus the
