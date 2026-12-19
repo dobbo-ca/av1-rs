@@ -2263,8 +2263,9 @@ item.
   frames at `Speed::Default`. The same floors are also checked at `Speed::Fast`, quality 75, on
   the three natural clips of `tests/parity/ext-clips.txt` (the first 60 frames each, 1920x1080
   10-bit 30 fps, `key_interval` 60), by the gate mode of the baseline job
-  (`docs/benchmarks.md`, External encoders). It is dispatched, not run on each push (about
-  a run takes hours).
+  (`docs/benchmarks.md`, External encoders), one dispatch per clip; it is dispatched, not run
+  on each push. A clip has 60 frames, so its 1st percentile (nearest rank) is its minimum: each
+  clip's minimum must be at least 70, stricter than the synthetic gate's 15th-lowest of 1,500.
 - **Compression goal (not a gate).** At the same mean SSIMULACRA2 (bytes interpolated over
   `quality` 55, 70 and 85), the median clip at most 0.5x the bytes of the same clip coded with
   `key_interval` 1 after step 6, at most 0.4x after step 11; `aomenc --good --cpu-used=6

@@ -284,7 +284,7 @@ while read -r cl kind src <&3; do
   rm -rf "$E/$cl"
 done 3< "$E/clips"
 
-# Floors of the gate mode (docs/parity.md, Natural clips): per stream tag, over the frames of
+# Floors of the gate mode (docs/inter-encoder.md 6.1): per stream tag, over the frames of
 # every clip, the minimum SSIMULACRA2 at least 60 and the 1st percentile (the ceil(n/100)-th
 # lowest) at least 70. `floor <tag> <frames> <min> <p1>` lines go to results.txt.
 if [ -n "$MASKS" ]; then
