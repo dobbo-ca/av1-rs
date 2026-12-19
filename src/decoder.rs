@@ -212,6 +212,9 @@ fn frame_estimate(h: &FrameHeader, seq: &SequenceHeader) -> usize {
 /// Most plane lists of recycled frames a decoder keeps.
 const SPARE_LISTS: usize = 16;
 
+/// The error of a frame refused by [`Options::tile_exit_check`].
+const TILE_EXIT: Error = Error::Invalid("tile exit: trailing or padding bits (spec 8.2.4)");
+
 /// Heap an output frame holds besides its samples, booked with them: two `Frame` slots (a
 /// growing `Vec<Frame>` doubles), its list of `planes` entries, and an allocator chunk (32 bytes)
 /// for the list and for each sample buffer, so a stream of tiny frames cannot outgrow
@@ -821,6 +824,9 @@ impl Decoder {
                 }
             };
             let mut state = match fs {
+                Ok(s) if self.options.tile_exit_check && s.tile_exits.1 > 0 => {
+                    return Err(self.job_failed(&job, TILE_EXIT, false, b));
+                }
                 Ok(s) if s.lr_frame.len() == usize::from(job.seq.num_planes) => s,
                 Ok(_) => {
                     let e = Error::Invalid("frame decode produced no output planes");
@@ -917,9 +923,9 @@ impl Decoder {
 
     /// Marks the slots a frame with `h` refreshes invalid (`RefValid` 0) when the frame failed
     /// after its header (a tile group error, `AllocLimit`, cancel, `InterFrame`, `WidthLimit`,
-    /// `HeightLimit`, `PixelLimit`): a later frame header or `show_existing_frame` that names one
-    /// is `Invalid`, never the slot's old frame. dav1d empties them too. A probe decodes no tile
-    /// and keeps the slots.
+    /// `HeightLimit`, `PixelLimit`, [`Options::tile_exit_check`]): a later frame header or
+    /// `show_existing_frame` that names one is `Invalid`, never the slot's old frame. dav1d
+    /// empties them too. A probe decodes no tile and keeps the slots.
     fn invalidate_refs(&mut self, h: &FrameHeader) {
         if self.probe_only {
             return;
@@ -980,8 +986,8 @@ impl Decoder {
 
     /// The tile exit report, for this repository's oracle only (docs/parity.md): the tiles of
     /// the frames decoded so far, and how many of them broke the conformance requirement of the
-    /// symbol decoder's exit process (spec 8.2.4), which libaom enforces and this decoder does
-    /// not.
+    /// symbol decoder's exit process (spec 8.2.4), which libaom enforces and this decoder only
+    /// with [`Options::tile_exit_check`]. A frame refused by it is not counted.
     #[doc(hidden)]
     pub fn tile_exits(&self) -> (u64, u64) {
         self.tile_exits
@@ -1446,6 +1452,9 @@ impl Decoder {
             .state
             .take()
             .ok_or(Error::Invalid("frame decode left no state"))?;
+        if self.options.tile_exit_check && state.tile_exits.1 > 0 {
+            return Err(TILE_EXIT);
+        }
         if state.lr_frame.len() != usize::from(seq.num_planes) {
             return Err(Error::Invalid("frame decode produced no output planes"));
         }
@@ -4071,6 +4080,63 @@ mod tests {
         assert_eq!(d.tile_exits, (3, 0));
         let (_, _, d) = run_batch(&units, 3, 64 << 20);
         assert_eq!(d.tile_exits, (3, 0));
+    }
+
+    /// A tile with a one bit in its padding (spec 8.2.4) decodes by default and is counted;
+    /// `Options::tile_exit_check` refuses its frame, in a loop and in a batch, and a key frame
+    /// after it decodes.
+    #[test]
+    fn tile_exit_check_refuses_bad_padding() {
+        let good = encode_flat(64, 64, 8, &[]).obus;
+        let mut bad = Vec::new();
+        for o in ObuIter::new(&good, Format::Section5) {
+            let o = o.unwrap();
+            if o.header.obu_type == OBU_FRAME {
+                // One tile runs to the end of the payload: the one bit lands 31 bits after the
+                // old end, past what the symbol decoder read (at most 14 bits), in the padding.
+                let mut payload = o.payload.to_vec();
+                payload.extend_from_slice(&[0, 0, 0, 1]);
+                assert!(payload.len() < 128);
+                bad.extend(obu(OBU_FRAME, &payload));
+            } else {
+                let end = o.payload_start + o.payload.len();
+                bad.extend_from_slice(&good[o.start..end]);
+            }
+        }
+        assert_ne!(bad, good);
+        // By default the frame decodes the same, and the failed tile is counted.
+        let (want, err, _) = run_loop(std::slice::from_ref(&good), 64 << 20);
+        assert_eq!((want.len(), err), (1, None));
+        let (got, err, d) = run_loop(std::slice::from_ref(&bad), 64 << 20);
+        assert_eq!((&got, err), (&want, None));
+        assert_eq!(d.tile_exits, (1, 1));
+        let strict = Options {
+            tile_exit_check: true,
+            ..Options::default()
+        };
+        // A loop of units: the bad frame is `Invalid`, the next key frame decodes.
+        let limits = Limits {
+            max_threads: 1,
+            ..Limits::default()
+        };
+        let mut d = Decoder::new(strict.clone(), limits);
+        let f = d.decode_temporal_unit(&good, Format::Section5, &cancel());
+        assert_eq!(f.unwrap(), want);
+        let r = d.decode_temporal_unit(&bad, Format::Section5, &cancel());
+        assert!(matches!(r, Err(Error::Invalid(_))));
+        let f = d.decode_temporal_unit(&good, Format::Section5, &cancel());
+        assert_eq!(f.unwrap(), want);
+        assert_eq!(d.tile_exits, (2, 0));
+        // A batch: the frame before the bad one is output, nothing after it.
+        let limits = Limits {
+            max_threads: 3,
+            ..Limits::default()
+        };
+        let mut d = Decoder::new(strict, limits);
+        let units: [&[u8]; 3] = [&good, &bad, &good];
+        let r = d.decode_temporal_units(&units, Format::Section5, &cancel());
+        assert!(matches!(r, Err(Error::Invalid(_))));
+        assert_eq!(d.take_frames(), want);
     }
 
     /// The frame-end CDFs are the exit CDFs of the `context_update_tile_id` tile, for one thread

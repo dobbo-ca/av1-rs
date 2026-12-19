@@ -1028,6 +1028,7 @@ mod tests {
         film_grain: true,
         keep_metadata: true,
         apply_transforms: true,
+        tile_exit_check: false,
     };
 
     #[test]

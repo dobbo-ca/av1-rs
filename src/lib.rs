@@ -182,6 +182,11 @@ pub struct Options {
     /// `false` returns every image untransformed; [`AvifImage::transforms`] always lists the
     /// properties as stored. The result is charged to `max_alloc`. A decoder ignores it.
     pub apply_transforms: bool,
+    /// Refuse a frame with a tile that fails the padding check of the symbol decoder's exit
+    /// process (spec 8.2.4), as libaom does: [`Error::Invalid`], and the slots the frame refreshes
+    /// become invalid. Default `false`: the check is only counted, and the frame decodes, as in
+    /// dav1d.
+    pub tile_exit_check: bool,
 }
 
 impl Default for Options {
@@ -192,6 +197,7 @@ impl Default for Options {
             film_grain: true,
             keep_metadata: true,
             apply_transforms: false,
+            tile_exit_check: false,
         }
     }
 }
