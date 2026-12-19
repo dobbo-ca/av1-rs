@@ -1087,7 +1087,7 @@ mod tests {
     /// CDFs and each inter frame codes with LAST's. K P P P P P through the decoder gives each
     /// reconstruction, and after it the slots hold 4 saved sets (the three latest frames and the
     /// key frame), which the next frame's ledger preloads. Without the rule (2489) nothing is
-    /// saved; the default rules without `MFMV` (3001; the default, 31673, also saves MV fields)
+    /// saved; the default rules without `MFMV` (3001; the default, 64441, also saves MV fields)
     /// have it. The stream is built from the same hooks, so `MFMV` is off in both.
     #[test]
     fn cdfs_saved_with_rule() {

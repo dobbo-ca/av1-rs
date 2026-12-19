@@ -2207,6 +2207,30 @@ their counts and bytes need; `video_same_bytes_every_cpu` uses `Prune::OFF` and 
 bit was 32768): the next rules take bits from 32768 up, in the one mask, not in a preset field.
 The values of the existing bits and of `Prune::DEFAULT` (31673) do not change.
 
+(i) A block inside a square whose `PARTITION_NONE` block is inter takes no intra search (gated):
+- Rule: in an inter frame, a block searched inside a partition other than `PARTITION_NONE` of a
+  square whose `PARTITION_NONE` block is inter skips the intra search and codes its inter
+  winner, unless the block above or to the left in the tile is intra or the inter search found
+  no finite cost. The test is the one of `iparent_counts` (`TileEncoder::code_block`), made
+  before the intra search; the block is coded as one whose inter winner ends the search.
+- Why: the counts of `DebugHooks::iparent_counts` on the bench clip. At `Default` 3,284,990 of
+  3,317,566 searched blocks are eligible and the intra search won in 2,067 of them; the intra
+  search is 9.1% of the `Default` time, 7.9% in the eligible blocks. At `Fast` 608,865 blocks
+  are eligible and the intra search won 20; it is 6.0% of the time.
+- Bit: `Prune::INTRAPARENT` = 32768, in `Prune::ALL` and `Prune::DEFAULT`, both 64441 (31673 is
+  the default without it). `Speed::Slow` takes no rule. With the bit off the stream does not
+  change.
+- Counters: with the bit on `iparent_counts` counts the eligible blocks in `[0]` and `[2]`;
+  `[1]` stays 0 and `part_ns` `[62]` and `[63]` get no time from them.
+- Tests: `prune_spec_parses` (64441 is `Prune::DEFAULT`, 31673 the default without
+  `INTRAPARENT`; 32768 alone is accepted, 65536 refused), `video_intraparent` (`frac_noise` at
+  128x96, K and 5 P: the counter changes no unit with the bit off, blocks are eligible, with
+  the bit on the units decode and the intra search won none); `video_tdepth_counters` measures
+  with the bit off.
+- A/B and gates: as (f), with 31673 for the rule off; per-clip counts of the quality jobs
+  (`ENCQ_COUNTS`, `counts` lines, `counts.txt` of the gate mode).
+- Results: pending.
+
 **Step 11. Tuning and release.**
 Scope: the qindex offsets of 4.7 and the early-exit thresholds by the quality job; the tile
 layout by the bench (section 4.9); a fuzz target `encode_video` (a few small frames from fuzz
