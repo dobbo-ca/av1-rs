@@ -676,8 +676,16 @@ reference frames), then with each spec at `Default` and `Fast`, qualities 84, 85
 those of the input `gate_qs` (build-arg `ENC_GATE_QS`, comma separated) (`encq vclip` with
 `ENCQ_PRUNE`; rate control `q85@<spec>` in the tables), and every stream is scored. A pruning
 rule is gated on the natural clips this way: the A/B lists the spec without
-the rule and the spec with it. The external encoders stay CI-only oracles: built in the image,
-never linked.
+the rule and the spec with it. The gate mode also checks the floors of the video quality gate
+(`docs/inter-encoder.md` 6.1) per stream, over the frames of every clip of the run: the minimum
+SSIMULACRA2 at least 60 and the 1st percentile (nearest rank) at least 70. A stream under a
+floor is a `FAIL floor` line in `failures.txt` and fails the job; the `floor` lines of
+`results.txt` and a table in the summary give each stream's frames, minimum and 1st percentile.
+A quality far below the default can fail the floors by design. The `Speed::Fast` row at quality
+75 on the natural clips is the dispatch `speeds=baseline`, `masks=default`, `gate_qs=75`,
+`clips` one of `pedestrian-area`, `riverbed`, `skater227` (one dispatch per clip; stream
+`fast.75@default`). The external encoders stay CI-only oracles: built in the image, never
+linked.
 
 The clips (the input `clips` of the workflow, or `ENC_CLIPS`, picks some; empty = `pan-noise,pan` in the workflow, all in the script; in this
 order, each done and cleaned up before the next):

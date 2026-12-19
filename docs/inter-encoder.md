@@ -2259,6 +2259,12 @@ item.
   from one frame to the next, and the bytes. When a floor fails, the job also scores the failing
   clips at `key_interval` 1; a clip whose all-intra coding fails the same floor is a content
   error to fix in the clip, not an encoder failure.
+- **Fast at quality 75 on natural clips (from 2026-12-19).** The synthetic clips above are 30
+  frames at `Speed::Default`. The same floors are also checked at `Speed::Fast`, quality 75, on
+  the three natural clips of `tests/parity/ext-clips.txt` (the first 60 frames each, 1920x1080
+  10-bit 30 fps, `key_interval` 60), by the gate mode of the baseline job
+  (`docs/benchmarks.md`, External encoders). It is dispatched, not run on each push (about
+  a run takes hours).
 - **Compression goal (not a gate).** At the same mean SSIMULACRA2 (bytes interpolated over
   `quality` 55, 70 and 85), the median clip at most 0.5x the bytes of the same clip coded with
   `key_interval` 1 after step 6, at most 0.4x after step 11; `aomenc --good --cpu-used=6

@@ -284,6 +284,21 @@ while read -r cl kind src <&3; do
   rm -rf "$E/$cl"
 done 3< "$E/clips"
 
+# Floors of the gate mode (docs/parity.md, Natural clips): per stream tag, over the frames of
+# every clip, the minimum SSIMULACRA2 at least 60 and the 1st percentile (the ceil(n/100)-th
+# lowest) at least 70. `floor <tag> <frames> <min> <p1>` lines go to results.txt.
+if [ -n "$MASKS" ]; then
+  awk '$1 == "frame" { t = $2; sub(/^[^.]*\./, "", t); print t, $4 }' "$REP/frames.txt" \
+    | sort -k1,1 -k2,2g \
+    | awk '{ n[$1]++; v[$1, n[$1]] = $2 }
+      END { for (t in n) { p = int((n[t] + 99) / 100); printf "floor %s %d %s %s\n", t, n[t], v[t, 1], v[t, p] } }' \
+    | sort > "$E/floors"
+  cat "$E/floors" >> "$REP/results.txt"
+  awk '$4 < 60 { print "FAIL floor " $2 ": minimum SSIMULACRA2 " $4 " (floor 60)" }
+    $5 < 70 { print "FAIL floor " $2 ": 1st percentile SSIMULACRA2 " $5 " (floor 70)" }' \
+    "$E/floors" >> "$REP/failures.txt"
+fi
+
 # 5. summary.md, from results.txt: per clip, the table of every timed row and our
 # curve.
 {
@@ -293,6 +308,14 @@ done 3< "$E/clips"
   echo "Clips: 1920x1080 10-bit 4:2:0, $N frames at 30 fps (2 s): \`pan-noise\` is a pan with noise over $(basename "$vp") (\`encq vy4m pan-noise\`, the clip of the video bench), \`pan\` the same pan with no noise (\`encq vy4m pan\`), others the natural clips of tests/parity/ext-clips.txt (the first $N frames, converted to 10-bit 30 fps; a 25 fps source is timed and reported as 30 fps frames, so minutes per minute count frames)."
   echo "Time: wall time of the encoder process, Y4M read and output included (av1-rs: the whole \`av1-encbench-video\` process); minutes per minute is the time over the clip's 2 s. Bytes: the IVF file (av1-rs: the OBU units). SSIMULACRA2: dav1d, \`encq torgbn\`, ssimulacra2 (tests/parity/enc-quality.sh) against the clip's frames, mean and minimum over the $N frames. \`av1-rs Fast\` and \`Quick\` are timed at the default quality. The qindex column is that of the first key frame and the first inter frame. A setting with \`+\` is the encoder with that option (aomenc \`+tf=0\`: \`--enable-keyframe-filtering=0 --arnr-strength=0\`; \`--lag-in-frames=0\`; SVT-AV1 \`--enable-tf 0\`). The last two columns interpolate our Default sweep (the second table of the clip) in log bytes at the score of the row, and compare: negative = we need fewer bytes at that score. Differences of prediction structure, tiles and rate control: docs/benchmarks.md, External encoders."
   [ -z "$MASKS" ] || echo "Gate mode (ENC_MASKS: $MASKS; qualities $GATE_QS): nothing timed, no external encoder; a rate control \`q85@<spec>\` is our encoder at quality 85 with the pruning rules of that spec (\`ENCQ_PRUNE\`), at the speed of its row; the per-frame scores are in frames.txt."
+  if [ -n "$MASKS" ]; then
+    echo
+    echo "Floors (every clip's frames per stream; minimum >= 60, 1st percentile >= 70):"
+    echo
+    echo "| stream | frames | SSIMULACRA2 min | SSIMULACRA2 p1 | floors |"
+    echo "|---|---|---|---|---|"
+    awk '{ printf "| %s | %d | %.2f | %.2f | %s |\n", $2, $3, $4, $5, ($4 >= 60 && $5 >= 70 ? "PASS" : "FAIL") }' "$E/floors"
+  fi
   grep '^clip ' "$REP/results.txt" | while read -r _ c kind h n fps src; do
     echo
     echo "### Clip $c ($kind, $h, $src)"
