@@ -2242,7 +2242,9 @@ The values of the existing bits and of `Prune::DEFAULT` (31673) do not change.
 - Results (with the cost cap; the bound read on all clips, so the odd half is checked alone):
   - `Default` time per inter frame, 64441 against 31673 in one process: Neoverse-N2 1 thread
     -9.9%, 4 threads -11.7%; Xeon 6975P-C 1 thread -8.4%. Bench clip bytes +0.28% (+0.47%
-    without the cap). `Fast` (6975P-C, 4 threads): -4.3%, the same bytes.
+    without the cap). `Fast` (6975P-C, 4 threads): -4.3%, the same bytes. No `Default` cell
+    of the 6975P-C at 4 threads: that runner was not reached (nor in 3 tries before the cap);
+    the gap is accepted, the three cells measured being at -8% or better.
   - Quality at matched bytes against 31673 (64441 at 84, 85 and 86, ci.yml run 50537941907),
     the slide clips, minimum / 1st percentile: 8 bit all -0.09 / -0.20, even -0.25 / -0.11,
     odd -0.06 / -0.20; 10 bit all -0.28 / -0.16, even 0.00 / +0.30, odd -0.31 / -0.06
