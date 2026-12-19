@@ -608,16 +608,19 @@ filter re-trial), of them those that coded a residual and those where skip was s
 residual coded; `trials - coded - settled` is then the keys the model dropped plus the keys
 only skip mode uses), the candidates answered
 from another candidate's shared trial, the blocks searched, and how many blocks ran 1, 2, 3 to 4,
-5 to 8, 9 to 16 and more than 16 trials. `ptime <spec>` and 62 times give the wall time in
+5 to 8, 9 to 16 and more than 16 trials. `ptime <spec>` and 65 times give the wall time in
 seconds of the partition search (`DebugHooks::part_ns`): the search of the blocks of side 64, 32,
 16, 8 and 4 with the searches inside them, then the coding of the blocks of the partitions other
 than split (square and rectangular) by the side of their parent square, without the smaller
 searches, then for each side (64 first) the trials of each of the 10 partitions (`PARTITION_NONE`
 to `PARTITION_VERT_4`, the searches inside a split included), then the integer motion search on
-`LAST_FRAME` and on the other references. The clock is read only when the counter is set, which
-encbench does only with `ENCBENCH_PTIME` set (the line is printed then), so the variant times
-carry no clock cost otherwise; the dispatch input `ptime` (any text; build-arg
-`ENCBENCH_PTIME`) sets it. `pcount <spec>` and 110 counts (`DebugHooks::part_counts`, every
+`LAST_FRAME` and on the other references, then the intra search of the blocks of the inter
+frames, of that the blocks `iparent` counts as eligible, and the sub-pixel search. This clock is
+read only when the counter is set, which encbench does only with `ENCBENCH_PTIME` set (the line
+is printed then); the dispatch input `ptime` (any text; build-arg `ENCBENCH_PTIME`) sets it.
+`tdepth` reads the clock in every run, around the `NONE`, `HORZ` and `VERT` trials of the
+squares it counts, so the variant times carry that small cost.
+`pcount <spec>` and 110 counts (`DebugHooks::part_counts`, every
 frame, always printed) give the work of the partition search by depth: the squares searched of
 side 64, 32, 16, 8 and 4, the blocks coded for the partitions other than split by the side of
 their parent square, then for each side the trials of each of the 10 partitions (a trial that a
@@ -628,7 +631,19 @@ the bit on nothing skipped is tried, so the two won counts are 0). `rank <spec>`
 (`DebugHooks::rank_counts`, always printed) give the blocks the `REFRANK` rule tested, of them
 those where the reference it takes out ranks among the `new_refs` kept by integer cost and
 those where it ranks first (with the bit on that reference has no integer result and ranks
-last, so both are 0). No one-tile
+last, so both are 0). `tdepth <spec>` and 48 values (`DebugHooks::tdepth_counts`, always
+printed) give, for the 64x64 squares and then the 32x32 squares of the inter frames (not at
+`Slow`) that try `NONE` first, and for each bucket of the largest block side the previous frame
+had there (64, 32, 16, at most 8), six values: the squares, those `NONE` won, those `HORZ` or
+`VERT` won, those where the `NONE` block ended the search, then the seconds of the `NONE` trials
+and of the `HORZ` and `VERT` trials. `tcut <spec>` and 14 counts (`DebugHooks::tdepth_cut`,
+always printed) give, for each frame change class 0 to 6 (0 right after a key frame, else the
+pre-pass SAD per quarter-scale sample at 8 bits below 1, 2, 4, 8, 16 and more), the squares
+where the previous frame's side is at most half the square's and of them those `NONE` won.
+`iparent <spec>` and 3 counts (`DebugHooks::iparent_counts`, always printed) give the blocks of
+the intra search of the inter frames whose enclosing square's `NONE` block was inter with no intra
+block above or left, of them those where the intra cost is not above the inter cost, and all
+the blocks of the intra search. The three change no byte. No one-tile
 encode in this mode. The key frame is the same in
 every variant, so the spread of its time is the noise of the run. The standard list is
 `409,408,401,393,281,153,0,scalar:409` (all on, each rule off in turn, all off, all on with the

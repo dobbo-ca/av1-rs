@@ -81,6 +81,7 @@ pub(crate) fn encode_superblock(te: &mut TileEncoder<'_>, r: usize, c: usize) ->
     }
     let snap = Snapshot::take(te, r, c, BLOCK_64X64);
     te.n_steps = 0;
+    te.parent_inter = false;
     search(te, r, c, BLOCK_64X64)?;
     snap.restore(te);
     let mut at = 0;
@@ -104,6 +105,10 @@ fn search(te: &mut TileEncoder<'_>, r: usize, c: usize, b_size: usize) -> Result
     let (parts, n, gated) = candidates(te.speed, te.fixed_partition, b_size, has_rows, has_cols);
     let snap = (n > 1).then(|| Snapshot::take(te, r, c, b_size));
     let start = te.n_steps;
+    // `DebugHooks::tdepth_counts`: the first slot of this square and whether the rule fires.
+    let td = tdepth_base(te, r, c, b_size).filter(|_| parts.first() == Some(&PARTITION_NONE));
+    // `DebugHooks::iparent_counts`: put back on every return.
+    let parent_inter = te.parent_inter;
     // (cost, rank, index tried): the least cost wins, ties to the lower rank. The rank is the
     // place in the order NONE, HORZ, VERT, SPLIT (the partition values) for the gated list,
     // which tries SPLIT second, else the place in the list.
@@ -184,10 +189,15 @@ fn search(te: &mut TileEncoder<'_>, r: usize, c: usize, b_size: usize) -> Result
         } else {
             u64::MAX
         };
-        let tp = te.part_ns.map(|_| Instant::now());
+        // `tdepth_counts` times only the trials it keeps: NONE, HORZ and VERT.
+        let timed = td.is_some() && p != PARTITION_SPLIT;
+        let tp = (te.part_ns.is_some() || timed).then(Instant::now);
         let cost = try_partition(te, r, c, b_size, p, limit)?;
         add_ns(te, 10 + 10 * depth(b_size) + p, tp);
         add_count(te, 10 + 10 * depth(b_size) + p);
+        if let Some((k, _)) = td {
+            add_tdepth_ns(te, k, p, tp);
+        }
         last = i;
         if i == 0 && p == PARTITION_NONE && te.speed != Speed::Slow {
             let inter = match te.steps.get(mark + 1) {
@@ -195,6 +205,12 @@ fn search(te: &mut TileEncoder<'_>, r: usize, c: usize, b_size: usize) -> Result
                 _ => None,
             };
             ends = inter.is_some_and(|d| d.ends_search());
+        }
+        if i == 0 && p == PARTITION_NONE && te.iparent_counts.is_some() {
+            te.parent_inter = matches!(
+                te.steps.get(mark + 1),
+                Some(Step::Block(d)) if d.inter.is_some()
+            );
         }
         match (gated, i) {
             (true, 0) => {
@@ -255,8 +271,83 @@ fn search(te: &mut TileEncoder<'_>, r: usize, c: usize, b_size: usize) -> Result
                 x.fetch_add(u64::from(n), Ordering::Relaxed);
             }
         }
+        if let Some((k, fired)) = td {
+            add_tdepth(te, k, fired, p, ends);
+        }
     }
+    te.parent_inter = parent_inter;
     Ok(best.0)
+}
+
+/// `DebugHooks::tdepth_counts`: for a square of side 64 or 32 whose search tries
+/// `PARTITION_NONE` first, in an inter frame not at `Slow` with the previous frame's map, the
+/// first of its 6 slots (`(side * 4 + bucket) * 6`, side 0 for 64 and 1 for 32, bucket 0 to 3 for
+/// the largest block side of the previous frame there: 64, 32, 16, at most 8) and whether the
+/// rule would skip `PARTITION_NONE` (that side is at most half of the square's). `None` when
+/// the counts are off.
+fn tdepth_base(te: &TileEncoder<'_>, r: usize, c: usize, b_size: usize) -> Option<(usize, bool)> {
+    let s = match b_size {
+        BLOCK_64X64 => 0,
+        BLOCK_32X32 => 1,
+        _ => return None,
+    };
+    if te.tdepth_counts.is_none() || te.speed == Speed::Slow || te.fh.frame_is_intra {
+        return None;
+    }
+    // The map is the frame's: frame coordinates (the tile's origin added) and the frame's stride.
+    let cols = usize::try_from(te.fh.mi_cols).ok()?.div_ceil(8);
+    let (r, c) = (r + te.fs.mi_row0, c + te.fs.mi_col0);
+    let n = 2 - s;
+    let mut prev: Option<u8> = None;
+    for y in (r >> 3)..(r >> 3) + n {
+        for x in ((c >> 3)..(c >> 3) + n).filter(|&x| x < cols) {
+            if let Some(&v) = te.last_sides.get(y * cols + x) {
+                prev = prev.max(Some(v));
+            }
+        }
+    }
+    let b = match prev? {
+        64.. => 0,
+        32.. => 1,
+        16.. => 2,
+        _ => 3,
+    };
+    Some(((s * 4 + b) * 6, b > s))
+}
+
+/// Adds the time since `t0` to the slot of `DebugHooks::tdepth_counts` for the trial of `p`:
+/// `k + 4` for `PARTITION_NONE`, `k + 5` for `PARTITION_HORZ` and `PARTITION_VERT`.
+fn add_tdepth_ns(te: &TileEncoder<'_>, k: usize, p: usize, t0: Option<Instant>) {
+    let slot = match p {
+        PARTITION_NONE => k + 4,
+        PARTITION_HORZ | PARTITION_VERT => k + 5,
+        _ => return,
+    };
+    if let (Some(a), Some(t)) = (te.tdepth_counts, t0)
+        && let Some(x) = a.get(slot)
+    {
+        let ns = u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        x.fetch_add(ns, Ordering::Relaxed);
+    }
+}
+
+/// Records the square of `tdepth_base` (`k`, `fired`) whose winner is `p` and whose
+/// `PARTITION_NONE` block ended the search when `ends`, in `DebugHooks::tdepth_counts` and
+/// `DebugHooks::tdepth_cut`.
+fn add_tdepth(te: &TileEncoder<'_>, k: usize, fired: bool, p: usize, ends: bool) {
+    let none = p == PARTITION_NONE;
+    let rect = p == PARTITION_HORZ || p == PARTITION_VERT;
+    let hit = [true, none, rect, ends];
+    if let Some(a) = te.tdepth_counts {
+        for (x, n) in a.iter().skip(k).zip(hit) {
+            x.fetch_add(u64::from(n), Ordering::Relaxed);
+        }
+    }
+    if let (Some(a), true) = (te.tdepth_cut, fired) {
+        for (x, n) in a.iter().skip(2 * te.tdepth_class).zip([true, none]) {
+            x.fetch_add(u64::from(n), Ordering::Relaxed);
+        }
+    }
 }
 
 /// `Prune::RECT16`: whether HORZ and VERT are skipped after the split `s` of a 16x16 (the

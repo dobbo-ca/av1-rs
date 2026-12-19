@@ -1965,7 +1965,7 @@ mod video {
         let off = run(&DebugHooks::default());
         let cands: [AtomicU64; 4] = Default::default();
         let trials: [AtomicU64; 11] = Default::default();
-        let ns: [AtomicU64; 62] = std::array::from_fn(|_| AtomicU64::new(0));
+        let ns: [AtomicU64; 65] = std::array::from_fn(|_| AtomicU64::new(0));
         let parts: [AtomicU64; 110] = std::array::from_fn(|_| AtomicU64::new(0));
         let on = run(&DebugHooks {
             cand_counts: Some(&cands),
@@ -2068,6 +2068,48 @@ mod video {
         check(&on, &[true, false, false, false, false, false], "refrank");
         assert!(r[0] > 0, "tested {r:?}");
         assert_eq!((r[1], r[2]), (0, 0), "a reference taken out was kept {r:?}");
+    }
+
+    /// `DebugHooks::tdepth_counts`, `tdepth_cut` and `iparent_counts`, K and 5 P of `frac_noise`
+    /// at 128x96 4:2:0 8-bit `Default`: with them set (and `part_ns`) the units are those
+    /// without, squares are counted, no more squares are won than counted, the squares of a
+    /// class where the rule fires include those `PARTITION_NONE` won, the blocks of the intra
+    /// search are counted with the eligible ones among them, and the sub-pixel search is timed.
+    #[test]
+    fn video_tdepth_counters() {
+        let fmt = (128, 96, 8, Layout::Yuv420);
+        let limits = [Limits::default()];
+        let run = |hooks: &DebugHooks<'_>| {
+            encode_frames(fmt, (Speed::Default, 0), hooks, &limits, 6, |t| {
+                moving_frame(frac_noise, t, fmt)
+            })
+        };
+        let off = run(&DebugHooks::default());
+        let td: [AtomicU64; 48] = std::array::from_fn(|_| AtomicU64::new(0));
+        let tc: [AtomicU64; 14] = Default::default();
+        let ip: [AtomicU64; 3] = Default::default();
+        let ns: [AtomicU64; 65] = std::array::from_fn(|_| AtomicU64::new(0));
+        let on = run(&DebugHooks {
+            tdepth_counts: Some(&td),
+            tdepth_cut: Some(&tc),
+            iparent_counts: Some(&ip),
+            part_ns: Some(&ns),
+            ..DebugHooks::default()
+        });
+        assert_eq!(on, off, "same units");
+        let td = td.map(AtomicU64::into_inner);
+        assert!(td.chunks(6).map(|s| s[0]).sum::<u64>() > 0, "squares {td:?}");
+        for s in td.chunks(6) {
+            assert!(s[1] + s[2] <= s[0], "winners {td:?}");
+        }
+        let tc = tc.map(AtomicU64::into_inner);
+        for s in tc.chunks(2) {
+            assert!(s[1] <= s[0], "fired {tc:?}");
+        }
+        let ip = ip.map(AtomicU64::into_inner);
+        assert!(ip[1] <= ip[0] && ip[0] <= ip[2], "intra {ip:?}");
+        assert!(ip[2] > 0, "intra searched {ip:?}");
+        assert!(ns[64].load(Ordering::Relaxed) > 0, "sub-pixel search time");
     }
 
     /// docs/inter-encoder.md step 10 (d), `Prune::MODEL`: two frames (K and P) of `frac_noise`

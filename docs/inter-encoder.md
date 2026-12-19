@@ -2178,6 +2178,31 @@ their counts and bytes need; `video_same_bytes_every_cpu` uses `Prune::OFF` and 
   (+0.29%); time per inter frame Neoverse-N2 1 thread -2.5% (2.408 to 2.348 s), EPYC 7763 1
   thread -2.7%.
 
+(g) Measure counters for two levers (no rule, no `Prune` bit, the stream does not change):
+- `DebugHooks::tdepth_counts` and `tdepth_cut`: the 64x64 and 32x32 squares of the inter frames
+  (not at `Slow`) that try `PARTITION_NONE` first, by the largest block side the previous frame
+  had in the same 32x32 cell (64, 32, 16, at most 8; the largest of up to 4 cells for a 64x64): the
+  squares, those `PARTITION_NONE` won, those a rectangle won, those where the `NONE` block
+  ended the search, and the time of the `NONE` trials and of the rectangle trials. `tdepth_cut`
+  counts, by the frame's change class (0 right after a key frame, else 1 to 6 from the mean SAD
+  of the pre-pass per quarter-scale sample), the squares where the previous side is at most
+  half of the square's and of them those `PARTITION_NONE` won. encbench prints `tdepth` and
+  `tcut`.
+- `DebugHooks::iparent_counts`: of the blocks that reach the intra search in an inter frame,
+  those whose enclosing square's `PARTITION_NONE` block was inter, with a finite inter cost and no
+  intra block above or to the left, and of them those where intra won; `part_ns` has three more
+  slots (the intra search, of that the eligible blocks, the sub-pixel search); encbench prints
+  `iparent` and 65 `ptime` values.
+- The previous frame's map (`VideoEncoder::last_sides`) is built only with `tdepth_counts` set,
+  is for measuring and is not booked on any ledger.
+- Planned rules, if the counters support them: TDEPTH, no `PARTITION_NONE` at 64x64 and 32x32
+  where the previous frame split the square, off on the first inter frame after a key frame and
+  above a pre-pass change bound set from `tcut`, with a rotating refresh. INTRAPARENT, no intra
+  search in a block whose own parent square's `PARTITION_NONE` was inter, unless the block above
+  or to the left is intra.
+- Test: `video_tdepth_counters` (`frac_noise` at 128x96, K and 5 P: the counters change no
+  unit, squares and intra blocks are counted, the counts stay within their totals).
+
 **Step 11. Tuning and release.**
 Scope: the qindex offsets of 4.7 and the early-exit thresholds by the quality job; the tile
 layout by the bench (section 4.9); a fuzz target `encode_video` (a few small frames from fuzz

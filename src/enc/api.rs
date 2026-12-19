@@ -276,8 +276,11 @@ pub struct DebugHooks<'a> {
     /// square, `[10 + 10 * d + p]` the trials of partition `p` (`PARTITION_NONE` 0 to
     /// `PARTITION_VERT_4` 9) of the squares of depth `d` (0 for side 64 to 4 for side 4),
     /// children included, `[60]` the integer motion search on `LAST_FRAME` and `[61]` on the
-    /// other references. The output is the same.
-    pub part_ns: Option<&'a [AtomicU64; 62]>,
+    /// other references, `[62]` the intra search of the blocks of inter frames
+    /// (`TileEncoder::code_block`), `[63]` of that the blocks counted in `[0]` of
+    /// `iparent_counts` (so with it set too) and `[64]` the sub-pixel search. The output is the
+    /// same.
+    pub part_ns: Option<&'a [AtomicU64; 65]>,
     /// The work of the partition search by depth `d` (0 to 4 for sides 64, 32, 16, 8 and 4)
     /// and partition `p` (`PARTITION_NONE` 0 to `PARTITION_VERT_4` 9), every frame: `[0..5]`
     /// the squares searched, `[5..10]` the blocks coded for the partitions other than split, by
@@ -298,6 +301,28 @@ pub struct DebugHooks<'a> {
     /// kept and `[2]` where it ranks first. With the bit off nothing is taken out, so `[1]` and
     /// `[2]` count the blocks the rule would change. The output is the same.
     pub rank_counts: Option<&'a [AtomicU64; 3]>,
+    /// The squares of side 64 and 32 of the inter frames, not at `Slow`, that try
+    /// `PARTITION_NONE` first, with the largest block side the previous frame had in the same
+    /// 32x32 cell (the largest of up to 4 cells for side 64): bucket 0 for 64, 1 for 32, 2 for 16
+    /// and 3 for at most 8. At `(side * 4 + bucket) * 6` (side 0 for 64, 1 for 32): `[0]` the
+    /// squares, `[1]` those where `PARTITION_NONE` won, `[2]` where `PARTITION_HORZ` or
+    /// `PARTITION_VERT` won, `[3]` where the `PARTITION_NONE` block ended the search, `[4]` the
+    /// nanoseconds of the `PARTITION_NONE` trials and `[5]` of the `PARTITION_HORZ` and
+    /// `PARTITION_VERT` trials. Nothing is counted for the first frame of a stream (no previous
+    /// frame) or without a previous frame's map. The output is the same.
+    pub tdepth_counts: Option<&'a [AtomicU64; 48]>,
+    /// The squares of `tdepth_counts` where the previous frame's block side is at most half of
+    /// the square's side, by the change class of the frame (0 after a key frame, else 1 to 6 by
+    /// the mean SAD of the pre-pass per sample of the quarter-scale luma, in 8-bit units: below
+    /// 1, 2, 4, 8, 16 and more): `[2 * class]` how many and `[2 * class + 1]` of them where
+    /// `PARTITION_NONE` won. Set together with `tdepth_counts`. The output is the same.
+    pub tdepth_cut: Option<&'a [AtomicU64; 14]>,
+    /// The blocks of the intra search of the inter frames (`TileEncoder::code_block`): `[0]`
+    /// those whose enclosing square's `PARTITION_NONE` block (tried before them) is inter, with
+    /// a finite inter cost and no intra block above or to the left in the tile, `[1]` of them
+    /// where the intra cost is not above the inter cost, and `[2]` all the blocks searched there
+    /// (not the coding of a decided block). The output is the same.
+    pub iparent_counts: Option<&'a [AtomicU64; 3]>,
 }
 
 /// The pruning rules of the inter mode decision (docs/inter-encoder.md steps 5b, 5c, 6b and 7)
@@ -594,6 +619,11 @@ pub(crate) struct FrameCtx<'a> {
     pub last_quarter: &'a [u16],
     /// [`SeqParams::ref_frame_mvs`]: the stream's `Prune::MFMV`, which every inter frame follows.
     pub ref_frame_mvs: bool,
+    /// The previous frame's partition by 32x32 cell (`VideoEncoder::last_sides`), for
+    /// `DebugHooks::tdepth_counts`; empty for none.
+    pub last_sides: &'a [u8],
+    /// The previous frame was a key frame.
+    pub after_key: bool,
 }
 
 /// A stage of a frame on its team ([`encode_frame_in`]): item `i` is tile `i` of pass 1
@@ -701,14 +731,17 @@ pub(crate) fn encode_frame(
         preload: 0,
         last_quarter: &[],
         ref_frame_mvs: false,
+        last_sides: &[],
+        after_key: false,
     };
     encode_frame_in(img, opts, metadata, limits, cancel, hooks, &ctx)
 }
 
 /// The pre-pass of docs/inter-encoder.md 4.5 for the luma of `img` against `last4`, LAST's luma
 /// reduced by `motion::reduce4`: the vector of each 64x64 superblock of the frame in raster
-/// order (`motion::prepass`). The result is booked on `charged`, the reduced source on the
-/// ledger until the pre-pass ends.
+/// order (`motion::prepass`), the sum of the SAD of those vectors and the samples of the reduced
+/// luma. The result is booked on `charged`, the reduced source on the ledger until the pre-pass
+/// ends.
 ///
 /// # Errors
 /// `AllocLimit` / `OutOfMemory`.
@@ -717,7 +750,7 @@ fn prepass(
     last4: &[u16],
     ledger: &Arc<Ledger>,
     charged: &mut Charged,
-) -> Result<Vec<[i16; 2]>, Error> {
+) -> Result<(Vec<[i16; 2]>, u64, usize), Error> {
     let (w, h) = (img.width as usize, img.height as usize);
     let (w4, h4, n4) = motion::quarter_size(w, h).ok_or(Error::AllocLimit)?;
     let sb_cols = w.div_ceil(64);
@@ -741,8 +774,8 @@ fn prepass(
         h: h4,
     };
     let l4 = Luma { px: last4, ..s4 };
-    motion::prepass(s4, l4, &mut out, sb_cols);
-    Ok(out)
+    let sad = motion::prepass(s4, l4, &mut out, sb_cols);
+    Ok((out, sad, n4))
 }
 
 /// [`encode_frame`] for a frame of a video stream: the header fields, the reference slots and
@@ -921,10 +954,27 @@ pub(crate) fn encode_frame_in(
     // The pre-pass of the motion search, over the whole frame before the tiles, so that its
     // vectors depend on neither the tiles nor the thread count.
     let mut vectors_charged = Charged::new(&ledger);
-    let vectors = if inter && !inter_skip && !ctx.last_quarter.is_empty() {
+    let (vectors, sad_sum, n4) = if inter && !inter_skip && !ctx.last_quarter.is_empty() {
         prepass(img, ctx.last_quarter, &ledger, &mut vectors_charged)?
     } else {
-        Vec::new()
+        (Vec::new(), 0, 0)
+    };
+    // `DebugHooks::tdepth_cut`: the change class of the frame from the pre-pass (0 after a key
+    // frame, else 1 to 6 by the mean SAD per quarter-scale sample at 8 bits).
+    let tdepth_class = if hooks.tdepth_counts.is_some() && !ctx.last_sides.is_empty() {
+        let sad = sad_sum >> seq.bit_depth.saturating_sub(8);
+        let m = sad.checked_div(n4 as u64).unwrap_or(0);
+        match m {
+            _ if ctx.after_key => 0,
+            0 => 1,
+            1 => 2,
+            2..4 => 3,
+            4..8 => 4,
+            8..16 => 5,
+            _ => 6,
+        }
+    } else {
+        0
     };
 
     let ti = &fh.tile_info;
@@ -964,6 +1014,11 @@ pub(crate) fn encode_frame_in(
         te.part_counts = hooks.part_counts;
         te.rect_counts = hooks.rect_counts;
         te.rank_counts = hooks.rank_counts;
+        te.last_sides = ctx.last_sides;
+        te.tdepth_class = tdepth_class;
+        te.tdepth_counts = hooks.tdepth_counts;
+        te.tdepth_cut = hooks.tdepth_cut;
+        te.iparent_counts = hooks.iparent_counts;
         te.keep_cdf = cdfs;
         if inter {
             te.start_inter(inter_skip)?;
