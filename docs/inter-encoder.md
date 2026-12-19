@@ -2084,6 +2084,43 @@ their counts and bytes need; `video_same_bytes_every_cpu` uses `Prune::OFF` and 
 - Risk (inferred, not measured): the luma SATD is blind to chroma error and to the coefficient
   rate on noisy content, so it can misrank `NEWMV` against `NEARMV` and compound against single.
 
+(e) 16x16 rectangles only where the split's 8x8 blocks merge, as built (in the default):
+- Rule: after the `SPLIT` trial of a 16x16 whose four 8x8 blocks are all inter, `HORZ` is tried
+  only if the top pair and the bottom pair each merge, `VERT` only if the left pair and the
+  right pair each merge. Two blocks merge when they have the same references and their vectors
+  are within one sample (8 in 1/8 sample) on each component. A quarter coded intra keeps both.
+- Why: `DebugHooks::part_ns` on the bench clip at `Default` (enc-bench input `ptime`): `HORZ`
+  and `VERT` at 16x16 took 37% of the partition search, tried on about every 16x16 since the
+  8x8 children are single blocks and `rect_gate` stays open; they won 22.7% and 19.1% of them.
+- Bit: `Prune::RECT16` = 8192, in `Prune::ALL` and `Prune::DEFAULT`, both 15289 (7097 is the
+  default without it). `Speed::Slow` takes no rule; `Fast` tries no rectangle inside the frame,
+  so its stream does not change (bench clip hash 6a73309cc625f7ab with and without the bit).
+- Counters: `DebugHooks::rect_counts` (measure mode, also with the bit off): the 16x16 squares
+  tested, the `HORZ` skips, of them the squares `HORZ` won, then the same for `VERT`; encbench
+  prints them as `rect`. With the bit off on the bench clip: 472,831 tested, 306,125 `HORZ`
+  skips of which `HORZ` won 65,637, 306,139 `VERT` skips of which `VERT` won 58,218.
+- Tests: `prune_spec_parses` (15289 is `Prune::DEFAULT`, 7097 the default without `RECT16`;
+  16384 is refused), `video_rect16` (`frac_noise` at 128x96: the counter changes no unit,
+  squares are tested, no skipped rectangle wins with the bit on, the units decode).
+- Results, `Default` (ci run 50454254042, enc-bench runs 50453294279 and 50458848660):
+  - Bit off (7097) keeps the bench clip's 3,724,408 bytes and stream hash 1175e65e762e2766.
+  - Gate: the even clips' worst -0.25 (8-bit noise minimum), the odd clips' worst -0.39
+    (8-bit zoom p1). At quality 85, 8-bit min/p1 76.52/76.88 (7097: 76.50/77.09), 10-bit
+    77.47/77.76 (77.62/77.94); quality clip bytes -0.90% (8-bit), -0.09% (10-bit).
+  - Matched bytes against 7097 (quality 84, 85 and 86 interpolated in log bytes): no set more
+    than 0.18 below at the minimum or 0.19 at p1; bytes at the same mean score +0.34% (8-bit),
+    +0.51% (10-bit), of it zoom +2.6% to +3.6% and slide +0.4% to +0.9%. The 10-bit drop past
+    step 5c stays above 1.0, as on main.
+  - Natural clips (enc-bench run 50455119806, gate mode, quality 84 to 86): bytes at the same
+    mean score pan-noise -0.85%, pan -0.67%, pedestrian-area +0.45%, riverbed -0.02%, skater227
+    -0.10%; the minimum at that score at most 0.11 below.
+  - Bench clip 3,724,408 to 3,508,045 bytes (-5.81%). Time per inter frame: Xeon 6975P-C
+    1 thread -21.3% (6.898 to 5.427 s), 4 threads -20.5% (3.142 to 2.499 s); Neoverse-N2 1
+    thread -21.1% (8.049 to 6.349 s), 4 threads -19.3% (2.327 to 1.879 s); docs/benchmarks.md
+    gives min per min. The 16x16 rectangle trials took 170 s of the search, 65 s with the bit.
+- Not kept: vectors within two samples. It skipped about as many rectangles (306,113 `HORZ`),
+  so the time and the zoom bytes at the same mean score stayed where they were.
+
 **Step 11. Tuning and release.**
 Scope: the qindex offsets of 4.7 and the early-exit thresholds by the quality job; the tile
 layout by the bench (section 4.9); a fuzz target `encode_video` (a few small frames from fuzz

@@ -618,7 +618,10 @@ carry no clock cost otherwise; the dispatch input `ptime` (any text; build-arg
 frame, always printed) give the work of the partition search by depth: the squares searched of
 side 64, 32, 16, 8 and 4, the blocks coded for the partitions other than split by the side of
 their parent square, then for each side the trials of each of the 10 partitions (a trial that a
-rule skips is not counted), then the squares won by each partition at each side. No one-tile
+rule skips is not counted), then the squares won by each partition at each side. `rect <spec>`
+and 5 counts (`DebugHooks::rect_counts`, always printed) give the 16x16 squares the `RECT16`
+rule tested, the `HORZ` skips and of them the squares `HORZ` won, then the same for `VERT` (with
+the bit on nothing skipped is tried, so the two won counts are 0). No one-tile
 encode in this mode. The key frame is the same in
 every variant, so the spread of its time is the noise of the run. The standard list is
 `409,408,401,393,281,153,0,scalar:409` (all on, each rule off in turn, all off, all on with the
@@ -1117,6 +1120,19 @@ process: s per inter frame (mean), and in brackets min per min of 1080p30 (key f
 
 Coded residual trials fall from 63.6 M to 9.15 M at `Default` and from
 10.9 M to 1.33 M at `Fast`; the trials run stay the same.
+
+### 16x16 rectangles
+
+`Prune::RECT16` (docs/inter-encoder.md step 10 (e)) tries `HORZ` and `VERT` at 16x16 only where
+the split's 8x8 blocks merge in pairs. It changes the stream at `Default` (bench clip -5.81%
+bytes) and passes the gates of a gated rule; `Fast` tries no rectangle inside the frame, so its
+stream does not change. Video bench, 7097 (the rule off) against 15289 (on) in one process, at
+`Default`: s per inter frame (mean), and in brackets min per min of 1080p30 (key frame
+included):
+
+| speed | Xeon 6975P-C 1t | Xeon 6975P-C 4t | Neoverse-N2 1t | Neoverse-N2 4t |
+|---|---|---|---|---|
+| `Default` | 6.898 to 5.427 (-21.3%) [207.09 to 163.69] | 3.142 to 2.499 (-20.5%) [94.19 to 75.25] | 8.049 to 6.349 (-21.1%) [241.51 to 191.37] | 2.327 to 1.879 (-19.3%) [69.72 to 56.50] |
 
 ## Earlier runs
 
