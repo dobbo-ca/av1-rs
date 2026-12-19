@@ -23,6 +23,10 @@ let frames = av1::decode(&data, Format::Section5, &Options::default(), &limits, 
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
+A tile that breaks the padding check of the symbol decoder's exit process (spec 8.2.4) decodes,
+as in dav1d; `Options { tile_exit_check: true, ..Options::default() }` refuses its frame with
+`Error::Invalid`, as libaom does (docs/parity.md).
+
 ## Resource limits
 
 | Field | Default | Error |

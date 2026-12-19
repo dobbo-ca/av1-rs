@@ -63,10 +63,12 @@ at operating point 2, the highest spatial layer of that point, and compared with
 ## Tile exit report
 
 The exit process of the symbol decoder (spec 8.2.4) requires a trailing one bit and zero padding
-after the last symbol of each tile. av1-rs does not refuse a tile that breaks it, because dav1d
-1.0.0 decodes such a stream: it only refuses a read well past the end of a tile
+after the last symbol of each tile. By default av1-rs does not refuse a tile that breaks it,
+because dav1d 1.0.0 decodes such a stream: it only refuses a read well past the end of a tile
 (`src/decode.c`). libaom v3.6.0 enforces the check (`check_trailing_bits_after_symbol_coder` in
-`av1/decoder/decodeframe.c`), and the frame fails with "Failed to decode tile data".
+`av1/decoder/decodeframe.c`), and the frame fails with "Failed to decode tile data". With
+`Options::tile_exit_check` av1-rs does the same: a frame with a failed tile is `Error::Invalid`
+and the slots it refreshes become invalid, and its tiles are not in the report.
 
 `run.sh full` reports it. `examples/oracle.rs` writes `<stem>.exits`: `tiles failed`, the tiles
 of the frames it decoded and how many of them failed the check. Gate `exits`, for every stream

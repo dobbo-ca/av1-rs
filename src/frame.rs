@@ -387,7 +387,8 @@ pub(crate) struct FrameState {
     /// decode is done. A tile state holds the same.
     pub refs: [Option<Arc<RefFrame>>; REFS_PER_FRAME],
     /// Tiles decoded, and those that failed the padding check of the symbol decoder's exit process
-    /// (spec 8.2.4), which does not stop the decode.
+    /// (spec 8.2.4), which does not stop the decode (the decoder refuses the frame afterwards with
+    /// `Options::tile_exit_check`).
     pub tile_exits: (u64, u64),
     /// The sizes every buffer above was allocated for.
     shape: Shape,

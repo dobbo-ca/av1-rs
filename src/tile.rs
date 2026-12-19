@@ -614,8 +614,9 @@ impl<'a> TileDecoder<'a> {
 
     /// Spec 5.11.2 `decode_tile( )`, followed by the symbol decoder's exit process (spec 8.2.4).
     /// The tile's final CDFs and its buffers go back to the frame state's [`TileScratch`], for the
-    /// caller and the next tile. The result of the exit process's padding check is only counted
-    /// ([`FrameState::tile_exits`]).
+    /// caller and the next tile. The result of the exit process's padding check is counted
+    /// ([`FrameState::tile_exits`]); the decoder refuses the frame on it only with
+    /// `Options::tile_exit_check`.
     ///
     /// # Errors
     /// `Cancelled` when `cancel` is set (checked once per superblock row), `Invalid` for a
@@ -682,7 +683,8 @@ impl<'a> TileDecoder<'a> {
         // The padding check of the exit process is a conformance requirement on the encoder.
         // libaom (v3.6.0, `check_trailing_bits_after_symbol_coder`) fails the frame on it; dav1d
         // (1.0.0) only fails a tile read well past its end. A stream that dav1d decodes is not
-        // refused here: the result is counted for the tile exit report (docs/parity.md).
+        // refused here: the result is counted for the tile exit report (docs/parity.md), and the
+        // decoder refuses the frame with `Options::tile_exit_check`.
         let padding_ok = sd.exit();
         fs.tile_exits.0 += 1;
         fs.tile_exits.1 += u64::from(!padding_ok);

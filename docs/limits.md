@@ -139,8 +139,9 @@ stops allocating after the first frames:
   CDFs and its segment map, so the frames of a parallel batch, which book new ones while the
   slots keep the old, are planned with them. A frame that fails after its header (a tile group
   error, `AllocLimit`, cancel, a refused inter frame of profile 1 or 2, `WidthLimit`,
-  `HeightLimit`, `PixelLimit`) leaves the slots it refreshes invalid (`RefValid` 0), in a loop of
-  units and in a batch: a later frame or `show_existing_frame` that names one is `Invalid`.
+  `HeightLimit`, `PixelLimit`, a frame refused by `Options::tile_exit_check`) leaves the slots it
+  refreshes invalid (`RefValid` 0), in a loop of units and in a batch: a later frame or
+  `show_existing_frame` that names one is `Invalid`.
 - **Output frames.** `Decoder::recycle(frames)` takes back returned frames: their sample buffers
   go to the pool (charged; a buffer that does not fit is dropped instead), their plane lists and
   the `Vec` itself are reused for the next frames. It cannot fail.
