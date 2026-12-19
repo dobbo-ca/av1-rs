@@ -278,7 +278,7 @@ fn rect_skips(s: &[Step]) -> Option<(bool, bool)> {
     Some((!h, !v))
 }
 
-/// Whether two inter blocks have the same references and vectors within one sample (8 in
+/// Whether two inter blocks have the same references and vectors within two samples (16 in
 /// 1/8 sample) on each component of each reference they use.
 fn merges(a: &InterDec, b: &InterDec) -> bool {
     let n = if a.ref_frame[1] > 0 { 2 } else { 1 };
@@ -287,7 +287,7 @@ fn merges(a: &InterDec, b: &InterDec) -> bool {
             .iter()
             .zip(&b.mv)
             .take(n)
-            .all(|(x, y)| x.iter().zip(y).all(|(p, q)| p.abs_diff(*q) <= 8))
+            .all(|(x, y)| x.iter().zip(y).all(|(p, q)| p.abs_diff(*q) <= 16))
 }
 
 /// The depth of the square `b_size`: 0 for 64x64 to 4 for 4x4.

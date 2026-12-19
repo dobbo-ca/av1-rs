@@ -350,8 +350,8 @@ impl Prune {
     pub const MODEL: u16 = 32;
     /// At 16x16 in the gated search, after a split into four 8x8 inter blocks, `PARTITION_HORZ`
     /// is tried only where the top pair and the bottom pair each merge, `PARTITION_VERT` only
-    /// where the left pair and the right pair do: the same references and vectors within one
-    /// sample (gated). A quarter coded intra keeps both.
+    /// where the left pair and the right pair do: the same references and vectors within two
+    /// samples (gated). A quarter coded intra keeps both.
     pub const RECT16: u16 = 8192;
     /// Every rule (2, 4, 64 and 1024 are free: `SPLIT` of step 5b, `KEEP`, `REFS` of step 6 and
     /// the split bit of step 10 (a1); 32, once `FLOOR` of step 5c, is `MODEL`; 16384 is the first
