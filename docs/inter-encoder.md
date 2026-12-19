@@ -2210,9 +2210,16 @@ The values of the existing bits and of `Prune::DEFAULT` (31673) do not change.
 (i) A block inside a square whose `PARTITION_NONE` block is inter takes no intra search (gated):
 - Rule: in an inter frame, a block searched inside a partition other than `PARTITION_NONE` of a
   square whose `PARTITION_NONE` block is inter skips the intra search and codes its inter
-  winner, unless the block above or to the left in the tile is intra or the inter search found
-  no finite cost. The test is the one of `iparent_counts` (`TileEncoder::code_block`), made
-  before the intra search; the block is coded as one whose inter winner ends the search.
+  winner, unless the block above or to the left in the tile is intra or its inter cost is not
+  below `INTRAPARENT_MBPP`, 2048 thousandths of a bit per luma sample. The test is the one of
+  `iparent_counts` (`TileEncoder::code_block`), made before the intra search; the block is
+  coded as one whose inter winner ends the search.
+- The cost cap: without it the rule cost the slide clips -0.55 min / -0.87 p1 at 8-bit and
+  -0.84 / -0.73 at 10-bit at matched bytes. A histogram of the intra search under an inter
+  parent `PARTITION_NONE` (blocks, intra wins, gain, time, by the block's inter cost per
+  luma sample, with the bit off) puts 91% (8-bit) and 92% (10-bit) of the slide clips' gain
+  above 2048, in 2.6% of the blocks and 3.2% to 3.5% of the time of that intra search on the
+  bench clip; the slide clips hold 87% of the gain of all clips.
 - Why: the counts of `DebugHooks::iparent_counts` on the bench clip. At `Default` 3,284,990 of
   the 3,317,566 blocks that reach the intra search are eligible and the intra search won in
   2,067 of them; the intra

@@ -652,7 +652,8 @@ impl<'a> TileEncoder<'a> {
         // `Slow`, an inter winner that ends the search (`InterDec::ends_search`) is coded
         // without the intra search; the trials of the inter search left the contexts as they
         // were. With `Prune::INTRAPARENT`, an eligible block (its parent square's
-        // `PARTITION_NONE` inter, a finite inter cost, no intra block above or left) is coded
+        // `PARTITION_NONE` inter, an inter cost below `partition::INTRAPARENT_MBPP`, no intra
+        // block above or left) is coded
         // the same way. The winner of the search is coded from its kept prediction with
         // `Prune::REUSE` (its slot).
         let searched = match dec {
@@ -687,10 +688,12 @@ impl<'a> TileEncoder<'a> {
         let bound = searched.filter(|b| b.cost < u64::MAX);
         // Only a search counts (`dec` is `None`), not the coding of a decided block.
         let searching = dec.is_none();
+        let cap = partition::INTRAPARENT_MBPP;
+        let low = bound.is_some_and(|b| partition::mbpp(b.cost, self.lambda, sub_size) < cap);
         let eligible = (self.rule(Prune::INTRAPARENT) || self.iparent_counts.is_some())
             && searching
             && self.parent_inter
-            && bound.is_some()
+            && low
             && !self.neighbour_intra(r, c);
         // `Prune::INTRAPARENT`: an eligible block codes its inter winner, with no intra search.
         if eligible

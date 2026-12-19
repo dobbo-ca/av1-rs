@@ -319,7 +319,8 @@ pub struct DebugHooks<'a> {
     pub tdepth_cut: Option<&'a [AtomicU64; 14]>,
     /// The blocks of the intra search of the inter frames (`TileEncoder::code_block`): `[0]`
     /// those whose enclosing square's `PARTITION_NONE` block (tried before them) is inter, with
-    /// a finite inter cost and no intra block above or to the left in the tile, `[1]` of them
+    /// an inter cost below 2048 thousandths of a bit per luma sample and no intra block above
+    /// or to the left in the tile, `[1]` of them
     /// where the intra cost is not above the inter cost, and `[2]` all the blocks searched there
     /// (not the coding of a decided block). With `Prune::INTRAPARENT` on, the blocks of `[0]`
     /// skip the intra search: they count in `[0]` and `[2]`, and `[1]` stays 0. The output is
@@ -388,8 +389,8 @@ impl Prune {
     pub const REFRANK: u32 = 16384;
     /// A block of an inter frame searched inside a partition other than `PARTITION_NONE` of a
     /// square whose `PARTITION_NONE` block is inter skips the intra search and codes its inter
-    /// winner, unless the block above or to the left in the tile is intra or the inter search
-    /// found no finite cost (gated).
+    /// winner, unless the block above or to the left in the tile is intra or its inter cost is
+    /// not below 2048 thousandths of a bit per luma sample (gated).
     pub const INTRAPARENT: u32 = 32768;
     /// Every rule (2, 4, 64 and 1024 are free: `SPLIT` of step 5b, `KEEP`, `REFS` of step 6 and
     /// the split bit of step 10 (a1); 32, once `FLOOR` of step 5c, is `MODEL`; the bits from

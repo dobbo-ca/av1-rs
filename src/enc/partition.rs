@@ -637,6 +637,20 @@ const RECT_LEAF: bool = true;
 /// apply to a one-plane (`Mono`) image, the alpha plane.
 const BREAKOUT_MBPP: u64 = 64;
 
+/// `Prune::INTRAPARENT` skips the intra search of a block only when its inter cost is below
+/// this many thousandths of a bit per luma sample (the unit of [`BREAKOUT_MBPP`]). Most of the
+/// intra wins it would lose, nearly all on screen content, sit above it, and about 3% of the
+/// time of that intra search (docs/inter-encoder.md, INTRAPARENT).
+pub(crate) const INTRAPARENT_MBPP: u64 = 2048;
+
+/// The RD cost `cost` of a block of size `b_size` in thousandths of a bit (rate plus distortion
+/// over lambda) per luma sample, the unit of [`BREAKOUT_MBPP`].
+pub(crate) fn mbpp(cost: u64, lambda: u64, b_size: usize) -> u64 {
+    let px = (BLOCK_WIDTH[b_size] * BLOCK_HEIGHT[b_size]) as u128;
+    let m = u128::from(cost) * 1000 / (u128::from(lambda) * 512 * px).max(1);
+    u64::try_from(m).unwrap_or(u64::MAX)
+}
+
 /// What a trial changes in the area of a block, saved so that it can be put back: the mode
 /// info arrays of the frame state the context derivations, `find_mv_stack` and the inter
 /// prediction read, the above and left coefficient contexts, `BlockDecoded` and the samples of
