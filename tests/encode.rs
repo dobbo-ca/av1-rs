@@ -2147,10 +2147,10 @@ mod video {
         )
     }
 
-    /// `Prune::DEFAULT` without `NEWREFS` and `COMPREFS`: both read `new_refs`; and without
-    /// `FILTERS` and `MFMV`, which the counts of steps 6 and 7 are taken without.
+    /// `Prune::DEFAULT` without `NEWREFS`, `COMPREFS` and `REFRANK`: all three read `new_refs`;
+    /// and without `FILTERS` and `MFMV`, which the counts of steps 6 and 7 are taken without.
     fn refs_off() -> Prune {
-        let refs = Prune::NEWREFS | Prune::COMPREFS;
+        let refs = Prune::NEWREFS | Prune::COMPREFS | Prune::REFRANK;
         Prune {
             rules: Prune::DEFAULT.rules & !(refs | Prune::FILTERS | Prune::MFMV),
             ..Prune::DEFAULT
