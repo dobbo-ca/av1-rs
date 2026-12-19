@@ -609,7 +609,12 @@ search of the blocks of side 64, 32, 16, 8 and 4 with the searches inside them, 
 of the blocks of the partitions other than split (square and rectangular) by the side of their
 parent square, without the smaller searches. The clock is read only when the counter is set, which
 encbench does only with `ENCBENCH_PTIME` set (the line is printed then), so the variant times
-carry no clock cost otherwise. No one-tile encode in this mode. The key frame is the same in
+carry no clock cost otherwise; the dispatch input `ptime` (any text; build-arg
+`ENCBENCH_PTIME`) sets it. `pcount <spec>` and 20 counts (`DebugHooks::part_counts`, every
+frame, always printed) give the work of the partition search by depth: the squares searched of
+side 64, 32, 16, 8 and 4, the blocks coded for the partitions other than split by the side of
+their parent square, then the squares won by `PARTITION_NONE` and by `PARTITION_SPLIT` at each
+side. No one-tile encode in this mode. The key frame is the same in
 every variant, so the spread of its time is the noise of the run. The standard list is
 `409,408,401,393,281,153,0,scalar:409` (all on, each rule off in turn, all off, all on with the
 scalar tier; all without the filters, the cdfs and mfmv, which `7065` adds). Before step 6b the five specs `25,24,17,9,0` took at most about 80 minutes at 1 thread

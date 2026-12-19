@@ -279,6 +279,12 @@ pub struct DebugHooks<'a> {
     /// 1..=255 (an experiment on the quantizer of inter frames; `delta_q` stays off). 0 changes
     /// nothing.
     pub inter_q_offset: i16,
+    /// The work of the partition search by depth (sides 64, 32, 16, 8 and 4), every frame:
+    /// `[0..5]` the squares searched, `[5..10]` the blocks coded for the partitions other than
+    /// split, by the side of their parent square, `[10..15]` the squares whose winner is
+    /// `PARTITION_NONE` and `[15..20]` those whose winner is `PARTITION_SPLIT`. The output is
+    /// the same.
+    pub part_counts: Option<&'a [AtomicU64; 20]>,
 }
 
 /// The pruning rules of the inter mode decision (docs/inter-encoder.md steps 5b, 5c, 6b and 7)
@@ -941,6 +947,7 @@ pub(crate) fn encode_frame_in(
         te.mfmv_counts = hooks.mfmv_counts;
         te.trial_counts = hooks.trial_counts;
         te.part_ns = hooks.part_ns;
+        te.part_counts = hooks.part_counts;
         te.keep_cdf = cdfs;
         if inter {
             te.start_inter(inter_skip)?;

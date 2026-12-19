@@ -63,8 +63,11 @@
 //! interpolation filter, `DebugHooks::filter_counts`, step 10, all 0 without `Prune::FILTERS`;
 //! then the frames coded with `use_ref_frame_mvs` and the blocks whose stack the projection
 //! changed, `DebugHooks::mfmv_counts`, step 10 (b), both 0 without `Prune::MFMV`;
-//! `tests/parity/bench.sh` does not show the last five); no one-tile encode. Two more lines
-//! follow each `variant` line: `trials <spec> <trials> <coded> <settled> <shared> <blocks> <1>
+//! `tests/parity/bench.sh` does not show the last five); no one-tile encode. More lines
+//! follow each `variant` line: `pcount <spec>` and 20 counts (the squares searched, the blocks
+//! coded for partitions other than split, and the squares won by `PARTITION_NONE` and by
+//! `PARTITION_SPLIT`, each for sides 64, 32, 16, 8 and 4, every frame,
+//! `DebugHooks::part_counts`), `trials <spec> <trials> <coded> <settled> <shared> <blocks> <1>
 //! <2> <3-4> <5-8> <9-16> <over 16>` (the residual trials of the inter search,
 //! `DebugHooks::trial_counts`: trials run, of them with a residual coded and with skip
 //! settled, candidates that took another's trial, blocks searched, then the blocks by trials
@@ -576,13 +579,16 @@ mod video {
         // (`DebugHooks::trial_counts`, `DebugHooks::part_ns`).
         let trials: Vec<[AtomicU64; 11]> = specs.iter().map(|_| Default::default()).collect();
         let times: Vec<[AtomicU64; 10]> = specs.iter().map(|_| Default::default()).collect();
-        // ENCBENCH_PTIME (set): time the partition search; the clock reads would otherwise
-        // add to the variants' times.
-        let ptime = std::env::var_os("ENCBENCH_PTIME").is_some();
+        // The work of each variant's partition search by depth (`DebugHooks::part_counts`).
+        let parts: Vec<[AtomicU64; 20]> = specs.iter().map(|_| Default::default()).collect();
+        // ENCBENCH_PTIME (set and not empty): time the partition search; the clock reads would
+        // otherwise add to the variants' times.
+        let ptime = std::env::var_os("ENCBENCH_PTIME").is_some_and(|v| !v.is_empty());
         let mut hooks = Vec::with_capacity(specs.len());
         let all = specs.iter().zip(&counts).zip(&cands);
-        let all = all.zip(&filters).zip(&mfmvs).zip(trials.iter().zip(&times));
-        for (((((s, c), k), f), m), (tr, tm)) in all {
+        let all = all.zip(&filters).zip(&mfmvs);
+        let all = all.zip(trials.iter().zip(&times).zip(&parts));
+        for (((((s, c), k), f), m), ((tr, tm), pc)) in all {
             let h = prune_spec(s).ok_or_else(|| format!("prune spec '{s}'"))?;
             hooks.push(DebugHooks {
                 subpel_counts: Some(c),
@@ -591,6 +597,7 @@ mod video {
                 mfmv_counts: Some(m),
                 trial_counts: Some(tr),
                 part_ns: ptime.then_some(tm),
+                part_counts: Some(pc),
                 ..h
             });
         }
@@ -643,8 +650,8 @@ mod video {
         let mean = |(s, n): (f64, usize)| if n > 0 { s / n as f64 } else { 0.0 };
         let tallies = specs.iter().zip(&tally).zip(&counts);
         let tallies = tallies.zip(&cands).zip(&filters).zip(&mfmvs);
-        let tallies = tallies.zip(trials.iter().zip(&times));
-        for ((((((spec, sum), c), k), f), m), (tr, tm)) in tallies {
+        let tallies = tallies.zip(trials.iter().zip(&times).zip(&parts));
+        for ((((((spec, sum), c), k), f), m), ((tr, tm), pc)) in tallies {
             let total = sum.key.0 + sum.inter.0;
             let per_min = total / (t as f64 / f64::from(FPS));
             print!(
@@ -671,6 +678,13 @@ mod video {
                 .map(|a| a.load(Ordering::Relaxed).to_string())
                 .collect();
             println!("trials {spec} {}", t.join(" "));
+            // `pcount <spec> <searched 64..4> <coded 64..4> <none 64..4> <split 64..4>`
+            // (`DebugHooks::part_counts`).
+            let p: Vec<String> = pc
+                .iter()
+                .map(|a| a.load(Ordering::Relaxed).to_string())
+                .collect();
+            println!("pcount {spec} {}", p.join(" "));
             // `ptime <spec> <s64> <s32> <s16> <s8> <s4> <b64> <b32> <b16> <b8> <b4>` seconds,
             // only with ENCBENCH_PTIME set (`DebugHooks::part_ns`).
             if !ptime {

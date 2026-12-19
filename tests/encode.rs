@@ -1933,9 +1933,11 @@ mod video {
         }
     }
 
-    /// `DebugHooks::trial_counts` and `part_ns` change no byte, count the blocks of
-    /// `cand_counts`, run no more coded and settled trials than trials, bin each block at most
-    /// once, and time the partition search. K and 3 P of the fractional shift at 128x96.
+    /// `DebugHooks::trial_counts`, `part_ns` and `part_counts` change no byte, count the blocks
+    /// of `cand_counts`, run no more coded and settled trials than trials, bin each block at
+    /// most once, time the partition search, and count the squares searched (every 64x64 of
+    /// the 4 frames once) and won (no more winners than squares). K and 3 P of the fractional
+    /// shift at 128x96.
     #[test]
     fn video_trial_counts_sane() {
         let fmt = (128, 96, 8, Layout::Yuv420);
@@ -1949,13 +1951,23 @@ mod video {
         let cands: [AtomicU64; 4] = Default::default();
         let trials: [AtomicU64; 11] = Default::default();
         let ns: [AtomicU64; 10] = Default::default();
+        let parts: [AtomicU64; 20] = Default::default();
         let on = run(&DebugHooks {
             cand_counts: Some(&cands),
             trial_counts: Some(&trials),
             part_ns: Some(&ns),
+            part_counts: Some(&parts),
             ..DebugHooks::default()
         });
         assert_eq!(on, off, "same units");
+        let p = parts.map(AtomicU64::into_inner);
+        // 128x96: 2x2 superblocks (the lower row half outside) in each of 4 frames.
+        assert_eq!(p[0], 16, "64x64 searched {p:?}");
+        assert!(
+            (0..5).all(|d| p[10 + d] + p[15 + d] <= p[d]),
+            "winners {p:?}"
+        );
+        assert!(p[5..10].iter().sum::<u64>() > 0, "blocks coded {p:?}");
         let cands = cands.map(AtomicU64::into_inner);
         let t = trials.map(AtomicU64::into_inner);
         assert!(t[0] > 0, "trials {t:?}");

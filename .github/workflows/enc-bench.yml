@@ -20,6 +20,9 @@ on:
       clips:
         description: 'Baseline only: clips to run, comma separated (pan-noise, pan, and the natural clips of tests/parity/ext-clips.txt: pedestrian-area, riverbed, skater227); empty = pan-noise,pan. Dispatch a natural clip alone (about 2.5 h each at 1 thread).'
         default: ''
+      ptime:
+        description: 'Video bench ablation only: any text (for example 1) times the partition search by block side (ENCBENCH_PTIME; the clock reads add to the variant times); empty = off'
+        default: ''
       threads:
         description: 'Thread counts to run, comma separated (for example 1,2,4,8; above the 4 vCPU of a runner the threads share cores); empty = 1,4'
         default: ''
@@ -93,6 +96,7 @@ jobs:
             ENC_MASKS=${{ inputs.masks }}
             ENCBENCH_SPEED=${{ inputs.video_speed }}
             ENC_CLIPS=${{ inputs.clips || 'pan-noise,pan' }}
+            ENCBENCH_PTIME=${{ inputs.ptime }}
           cache-from: |
             type=gha,scope=${{ matrix.arch == 'arm64' && 'av1-rs-bench-arm64' || 'av1-rs-bench' }}
             type=gha,scope=av1-rs-quality
