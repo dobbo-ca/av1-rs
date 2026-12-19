@@ -109,6 +109,7 @@ fn search(te: &mut TileEncoder<'_>, r: usize, c: usize, b_size: usize) -> Result
     let td = tdepth_base(te, r, c, b_size).filter(|_| parts.first() == Some(&PARTITION_NONE));
     // `DebugHooks::iparent_counts`: put back on every return.
     let parent_inter = te.parent_inter;
+    let parent_mbpp = te.parent_mbpp;
     // (cost, rank, index tried): the least cost wins, ties to the lower rank. The rank is the
     // place in the order NONE, HORZ, VERT, SPLIT (the partition values) for the gated list,
     // which tries SPLIT second, else the place in the list.
@@ -208,12 +209,17 @@ fn search(te: &mut TileEncoder<'_>, r: usize, c: usize, b_size: usize) -> Result
         }
         if i == 0
             && p == PARTITION_NONE
-            && (te.iparent_counts.is_some() || te.rule(Prune::INTRAPARENT))
+            && (te.iparent_counts.is_some()
+                || te.iparent_hist.is_some()
+                || te.rule(Prune::INTRAPARENT))
         {
             te.parent_inter = matches!(
                 te.steps.get(mark + 1),
                 Some(Step::Block(d)) if d.inter.is_some()
             );
+            if te.iparent_hist.is_some() {
+                te.parent_mbpp = mbpp(cost, te.lambda, b_size);
+            }
         }
         match (gated, i) {
             (true, 0) => {
@@ -279,6 +285,7 @@ fn search(te: &mut TileEncoder<'_>, r: usize, c: usize, b_size: usize) -> Result
         }
     }
     te.parent_inter = parent_inter;
+    te.parent_mbpp = parent_mbpp;
     Ok(best.0)
 }
 
@@ -636,6 +643,14 @@ const RECT_LEAF: bool = true;
 /// a bit (rate plus distortion over lambda) per luma sample tries nothing else. It does not
 /// apply to a one-plane (`Mono`) image, the alpha plane.
 const BREAKOUT_MBPP: u64 = 64;
+
+/// `DebugHooks::iparent_hist`: the RD cost `cost` of a block of size `b_size` in thousandths of
+/// a bit (rate plus distortion over lambda) per luma sample, the unit of [`BREAKOUT_MBPP`].
+pub(crate) fn mbpp(cost: u64, lambda: u64, b_size: usize) -> u64 {
+    let px = (BLOCK_WIDTH[b_size] * BLOCK_HEIGHT[b_size]) as u128;
+    let m = u128::from(cost) * 1000 / (u128::from(lambda) * 512 * px).max(1);
+    u64::try_from(m).unwrap_or(u64::MAX)
+}
 
 /// What a trial changes in the area of a block, saved so that it can be put back: the mode
 /// info arrays of the frame state the context derivations, `find_mv_stack` and the inter

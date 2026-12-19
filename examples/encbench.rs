@@ -97,7 +97,9 @@
 //! the trials of each of the 10 partitions for each side, then the integer motion search on
 //! `LAST_FRAME` and on the other references, the intra search of the blocks of the inter
 //! frames, of that the blocks counted as eligible in `iparent`, and the sub-pixel search,
-//! `DebugHooks::part_ns`). A bad spec, or a build without `fuzzing`, is an error (exit status
+//! `DebugHooks::part_ns`), preceded with ENCBENCH_PTIME by `ihist <spec>` and 200 values
+//! (`DebugHooks::iparent_hist`, which reads the clock around the eligible intra searches).
+//! A bad spec, or a build without `fuzzing`, is an error (exit status
 //! 1). The `Prune::MFMV` bit (4096) of a spec is
 //! that of the variant's stream, which is built from the spec's hooks.
 
@@ -623,6 +625,12 @@ mod video {
             .collect();
         let tcuts: Vec<[AtomicU64; 14]> = specs.iter().map(|_| Default::default()).collect();
         let iparents: Vec<[AtomicU64; 3]> = specs.iter().map(|_| Default::default()).collect();
+        // Those that reach the intra search by inter cost (`DebugHooks::iparent_hist`), only
+        // with ENCBENCH_PTIME.
+        let ihists: Vec<[AtomicU64; 200]> = specs
+            .iter()
+            .map(|_| std::array::from_fn(|_| AtomicU64::new(0)))
+            .collect();
         // ENCBENCH_PTIME (set and not empty): time the partition search; its clock reads add to
         // the variants' times. `tdepth` reads the clock around the NONE, HORZ and VERT trials
         // of the squares it counts in every run.
@@ -631,13 +639,14 @@ mod video {
         let all = specs.iter().zip(&counts).zip(&cands);
         let all = all.zip(&filters).zip(&mfmvs);
         let tests = rects.iter().zip(&ranks);
-        let more = tdepths.iter().zip(&tcuts).zip(&iparents);
+        let ips = iparents.iter().zip(&ihists);
+        let more = tdepths.iter().zip(&tcuts).zip(ips);
         let tests = tests.zip(more);
         let extra = trials.iter().zip(&times).zip(&parts).zip(tests);
         let all = all.zip(extra);
         for (head, (((tr, tm), pc), tests)) in all {
             let ((((s, c), k), f), m) = head;
-            let ((rc, rk), ((td, tc), ip)) = tests;
+            let ((rc, rk), ((td, tc), (ip, ih))) = tests;
             let h = prune_spec(s).ok_or_else(|| format!("prune spec '{s}'"))?;
             hooks.push(DebugHooks {
                 subpel_counts: Some(c),
@@ -652,6 +661,7 @@ mod video {
                 tdepth_counts: Some(td),
                 tdepth_cut: Some(tc),
                 iparent_counts: Some(ip),
+                iparent_hist: if ptime { Some(ih) } else { None },
                 ..h
             });
         }
@@ -705,13 +715,14 @@ mod video {
         let tallies = specs.iter().zip(&tally).zip(&counts);
         let tallies = tallies.zip(&cands).zip(&filters).zip(&mfmvs);
         let tests = rects.iter().zip(&ranks);
-        let more = tdepths.iter().zip(&tcuts).zip(&iparents);
+        let ips = iparents.iter().zip(&ihists);
+        let more = tdepths.iter().zip(&tcuts).zip(ips);
         let tests = tests.zip(more);
         let extra = trials.iter().zip(&times).zip(&parts).zip(tests);
         let tallies = tallies.zip(extra);
         for (head, (((tr, tm), pc), tests)) in tallies {
             let (((((spec, sum), c), k), f), m) = head;
-            let ((rc, rk), ((td, tc), ip)) = tests;
+            let ((rc, rk), ((td, tc), (ip, ih))) = tests;
             let total = sum.key.0 + sum.inter.0;
             let per_min = total / (t as f64 / f64::from(FPS));
             print!(
@@ -786,6 +797,12 @@ mod video {
             if !ptime {
                 continue;
             }
+            // `ihist <spec> <200 values>` (`DebugHooks::iparent_hist`).
+            let d: Vec<String> = ih
+                .iter()
+                .map(|a| a.load(Ordering::Relaxed).to_string())
+                .collect();
+            println!("ihist {spec} {}", d.join(" "));
             let s: Vec<String> = tm
                 .iter()
                 .map(|a| format!("{:.3}", a.load(Ordering::Relaxed) as f64 / 1e9))

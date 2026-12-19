@@ -2123,6 +2123,46 @@ mod video {
         assert_eq!(r[1], 0, "intra won {r:?}");
     }
 
+    /// `DebugHooks::iparent_hist`, K and 5 P of `frac_noise` at 128x96 4:2:0 8-bit `Default`,
+    /// the default rules without `INTRAPARENT`: with it set the units are those without, its
+    /// cells sum to `iparent_counts` `[0]` and `[1]`, a cell has a gain only where intra won,
+    /// and the intra search is timed.
+    #[test]
+    fn video_iparent_hist() {
+        let fmt = (128, 96, 8, Layout::Yuv420);
+        let limits = [Limits::default()];
+        let prune = Some(Prune {
+            rules: Prune::DEFAULT.rules & !Prune::INTRAPARENT,
+            ..Prune::DEFAULT
+        });
+        let run = |hooks: &DebugHooks<'_>| {
+            encode_frames(fmt, (Speed::Default, 0), hooks, &limits, 6, |t| {
+                moving_frame(frac_noise, t, fmt)
+            })
+        };
+        let off = run(&DebugHooks {
+            prune,
+            ..DebugHooks::default()
+        });
+        let ih: [AtomicU64; 200] = std::array::from_fn(|_| AtomicU64::new(0));
+        let ip: [AtomicU64; 3] = Default::default();
+        let on = run(&DebugHooks {
+            prune,
+            iparent_hist: Some(&ih),
+            iparent_counts: Some(&ip),
+            ..DebugHooks::default()
+        });
+        assert_eq!(on, off, "same units");
+        let (ih, ip) = (ih.map(AtomicU64::into_inner), ip.map(AtomicU64::into_inner));
+        let sum = |j: usize| ih.iter().skip(j).step_by(4).sum::<u64>();
+        assert_eq!((sum(0), sum(1)), (ip[0], ip[1]), "cells {ih:?}");
+        assert!(sum(0) > 0, "eligible {ih:?}");
+        for c in ih.chunks(4) {
+            assert!(c[1] <= c[0] && (c[1] > 0 || c[2] == 0), "cell {c:?}");
+        }
+        assert!(sum(3) > 0, "intra time");
+    }
+
     /// `DebugHooks::tdepth_counts`, `tdepth_cut` and `iparent_counts`, K and 5 P of `frac_noise`
     /// at 128x96 4:2:0 8-bit `Default`: with them set (and `part_ns`) the units are those
     /// without, squares are counted, no more squares are won than counted, the squares of a

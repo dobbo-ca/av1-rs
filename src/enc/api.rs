@@ -325,6 +325,17 @@ pub struct DebugHooks<'a> {
     /// skip the intra search: they count in `[0]` and `[2]`, and `[1]` stays 0. The output is
     /// the same.
     pub iparent_counts: Option<&'a [AtomicU64; 3]>,
+    /// The blocks of `iparent_counts` `[0]` that reach the intra search (with
+    /// `Prune::INTRAPARENT` on none do, so nothing is counted), by cell `5 * a + b` of their
+    /// inter cost `m` in thousandths of a bit (rate plus distortion over lambda) per luma
+    /// sample: `a` 0 for `m` below 64, then 1 to 9 per doubling (9 from 16384); `b` 0 to 4 for
+    /// `m` below half the parent's (the cost of the enclosing square's `PARTITION_NONE` trial,
+    /// partition symbol included, per luma sample of the square), below it, below twice it,
+    /// below 4 times it, and above. At `4 * cell`: `[0]` the blocks, `[1]` those where the
+    /// intra cost is not above the inter cost, `[2]` the sum over them of the inter cost minus
+    /// the intra cost over lambda (1/512 bit), `[3]` the nanoseconds of their intra search.
+    /// The output is the same.
+    pub iparent_hist: Option<&'a [AtomicU64; 200]>,
 }
 
 /// The pruning rules of the inter mode decision (docs/inter-encoder.md steps 5b, 5c, 6b and 7)
@@ -1028,6 +1039,7 @@ pub(crate) fn encode_frame_in(
         te.tdepth_counts = hooks.tdepth_counts;
         te.tdepth_cut = hooks.tdepth_cut;
         te.iparent_counts = hooks.iparent_counts;
+        te.iparent_hist = hooks.iparent_hist;
         te.keep_cdf = cdfs;
         if inter {
             te.start_inter(inter_skip)?;

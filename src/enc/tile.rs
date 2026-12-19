@@ -280,6 +280,12 @@ pub(crate) struct TileEncoder<'a> {
     /// inter; kept only with `iparent_counts` set or `Prune::INTRAPARENT` on
     /// (`crate::enc::partition`).
     pub parent_inter: bool,
+    /// `DebugHooks::iparent_hist`: the blocks of `iparent_counts` `[0]` that reach the intra
+    /// search by inter cost, added to by [`TileEncoder::code_block`].
+    pub iparent_hist: Option<&'a [AtomicU64; 200]>,
+    /// `partition::mbpp` of the `PARTITION_NONE` trial of that square; kept only with
+    /// `iparent_hist` set.
+    pub parent_mbpp: u64,
     /// [`TileEncoder::encode_tile`] returns the exit CDFs, still booked, for the frame end
     /// update (`Prune::CDFS`, docs/inter-encoder.md step 10).
     pub keep_cdf: bool,
@@ -427,6 +433,8 @@ impl<'a> TileEncoder<'a> {
             tdepth_cut: None,
             iparent_counts: None,
             parent_inter: false,
+            iparent_hist: None,
+            parent_mbpp: 0,
             keep_cdf: false,
             out_charged: itx_bytes,
             _charged: charged,
@@ -687,7 +695,8 @@ impl<'a> TileEncoder<'a> {
         let bound = searched.filter(|b| b.cost < u64::MAX);
         // Only a search counts (`dec` is `None`), not the coding of a decided block.
         let searching = dec.is_none();
-        let eligible = (self.rule(Prune::INTRAPARENT) || self.iparent_counts.is_some())
+        let measured = self.iparent_counts.is_some() || self.iparent_hist.is_some();
+        let eligible = (self.rule(Prune::INTRAPARENT) || measured)
             && searching
             && self.parent_inter
             && bound.is_some()
@@ -713,7 +722,10 @@ impl<'a> TileEncoder<'a> {
         let mut saved = [[[0u8; 16]; 4]; 3];
         self.block_coef_ctx(&mut saved, false);
         let t0 = self.part_ns.filter(|_| searching).map(|_| Instant::now());
+        let hist = self.iparent_hist.filter(|_| eligible);
+        let t1 = hist.map(|_| Instant::now());
         let (cost, d) = self.code_intra(dec, write, bound)?;
+        let ns = t1.map_or(0, |t| t.elapsed().as_nanos());
         partition::add_ns(self, 62, t0);
         if eligible {
             partition::add_ns(self, 63, t0);
@@ -723,6 +735,17 @@ impl<'a> TileEncoder<'a> {
             let hit = [eligible, eligible && won, true];
             for (x, n) in a.iter().zip(hit) {
                 x.fetch_add(u64::from(n), Ordering::Relaxed);
+            }
+        }
+        // `DebugHooks::iparent_hist`.
+        if let (Some(h), Some(b)) = (hist, bound) {
+            let m = partition::mbpp(b.cost, self.lambda, sub_size);
+            let gain = b.cost.saturating_sub(cost) / self.lambda.max(1);
+            let ns = u64::try_from(ns).unwrap_or(u64::MAX);
+            let add = [1, u64::from(b.cost >= cost), gain, ns];
+            let cell = h.iter().skip(4 * hist_cell(m, self.parent_mbpp));
+            for (x, n) in cell.zip(add) {
+                x.fetch_add(n, Ordering::Relaxed);
             }
         }
         match searched {
@@ -2262,6 +2285,18 @@ fn inter_block(d: InterDec, (tx_depth, tx_types): InterTx) -> BlockDec {
         tx_types,
         inter: Some(d),
     }
+}
+
+/// The cell of `DebugHooks::iparent_hist` of a block whose inter cost is `m` thousandths of a
+/// bit per luma sample under a parent `PARTITION_NONE` trial of `p`.
+fn hist_cell(m: u64, p: u64) -> usize {
+    let a = (m / 64)
+        .checked_ilog2()
+        .map_or(0, |l| l as usize + 1)
+        .min(9);
+    let (m, p) = (u128::from(m), u128::from(p));
+    let below = [2 * m < p, m < p, m < 2 * p, m < 4 * p];
+    5 * a + below.iter().position(|&x| x).unwrap_or(4)
 }
 
 /// Adds a luma transform block of size `tx_sz` coded with the type `t` (`DCT_DCT` for

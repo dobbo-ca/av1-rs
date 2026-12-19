@@ -32,7 +32,8 @@
 //! clip (`DebugHooks::iparent_counts` and `part_ns`; the stream is the same) and prints after
 //! `hash` the lines `iparent <eligible> <intra won> <searched>` (the blocks
 //! `Prune::INTRAPARENT` skips or would skip, of them those where intra won, and all the blocks
-//! of the intra search; with the rule on, `<intra won>` is 0) and
+//! of the intra search; with the rule on, `<intra won>` is 0),
+//! `ihist` followed by the 200 values of `DebugHooks::iparent_hist`, and
 //! `itime <intra> <intra eligible> <sub-pixel> <encode>` (seconds, 3 decimals: the intra
 //! search, of it the eligible blocks, the sub-pixel search, and every `encode` call); without
 //! the feature or the variable nothing more is printed. `vy4m` writes the same frames as 4:2:0 Y4M
@@ -704,10 +705,12 @@ fn new_encoder(format: &VideoFormat, opts: &VideoOptions, limits: &Limits) -> Vi
     VideoEncoder::new(format, opts, limits).expect("new")
 }
 
-/// `DebugHooks::iparent_counts` and `part_ns` of the whole `vclip` run (`ENCQ_COUNTS`), and the
-/// nanoseconds of its `encode_frame` calls.
+/// `DebugHooks::iparent_counts`, `iparent_hist` and `part_ns` of the whole `vclip` run
+/// (`ENCQ_COUNTS`), and the nanoseconds of its `encode_frame` calls.
 #[cfg(all(feature = "unstable-video", feature = "fuzzing"))]
 static IPARENT: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+#[cfg(all(feature = "unstable-video", feature = "fuzzing"))]
+static IHIST: [AtomicU64; 200] = [const { AtomicU64::new(0) }; 200];
 #[cfg(all(feature = "unstable-video", feature = "fuzzing"))]
 static PART_NS: [AtomicU64; 65] = [const { AtomicU64::new(0) }; 65];
 #[cfg(all(feature = "unstable-video", feature = "fuzzing"))]
@@ -730,6 +733,7 @@ fn encode_frame(
     let counts = std::env::var("ENCQ_COUNTS").is_ok_and(|s| !s.is_empty());
     if counts {
         hooks.iparent_counts = Some(&IPARENT);
+        hooks.iparent_hist = Some(&IHIST);
         hooks.part_ns = Some(&PART_NS);
     }
     let t0 = std::time::Instant::now();
@@ -741,9 +745,10 @@ fn encode_frame(
     unit
 }
 
-/// The `iparent` and `itime` lines of `vclip` (`ENCQ_COUNTS` set and not empty): the blocks of
-/// `DebugHooks::iparent_counts` (eligible, intra won, searched), then the seconds of the intra
-/// search, of that in the eligible blocks, of the sub-pixel search and of the encode calls.
+/// The `iparent`, `ihist` and `itime` lines of `vclip` (`ENCQ_COUNTS` set and not empty): the
+/// blocks of `DebugHooks::iparent_counts` (eligible, intra won, searched), the 200 values of
+/// `iparent_hist`, then the seconds of the intra search, of that in the eligible blocks, of the
+/// sub-pixel search and of the encode calls.
 #[cfg(all(feature = "unstable-video", feature = "fuzzing"))]
 fn print_counts() {
     if !std::env::var("ENCQ_COUNTS").is_ok_and(|s| !s.is_empty()) {
@@ -751,6 +756,11 @@ fn print_counts() {
     }
     let [eligible, won, searched] = IPARENT.each_ref().map(|a| a.load(Ordering::Relaxed));
     println!("iparent {eligible} {won} {searched}");
+    let h: Vec<String> = IHIST
+        .iter()
+        .map(|a| a.load(Ordering::Relaxed).to_string())
+        .collect();
+    println!("ihist {}", h.join(" "));
     let s = |n: u64| n as f64 / 1e9;
     let ns = |i: usize| PART_NS.get(i).map_or(0, |a| a.load(Ordering::Relaxed));
     let encode = ENCODE_NS.load(Ordering::Relaxed);

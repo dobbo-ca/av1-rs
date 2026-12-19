@@ -2223,6 +2223,13 @@ The values of the existing bits and of `Prune::DEFAULT` (31673) do not change.
   change.
 - Counters: with the bit on `iparent_counts` counts the eligible blocks in `[0]` and `[2]`;
   `[1]` stays 0 and `part_ns` `[62]` and `[63]` get no time from them.
+- Counter: `DebugHooks::iparent_hist`, the eligible blocks that reach the intra search (none
+  with the bit on) in 50 cells: 10 log2 buckets of the block's inter cost per luma sample (the
+  unit of `BREAKOUT_MBPP`) by 5 buckets of its ratio to the cost per sample of the square's
+  `PARTITION_NONE` trial; per cell the blocks, the intra wins, the RD gain of those wins and
+  the nanoseconds of the intra search. Printed as the `ihist` lines of `encq vclip`
+  (`ENCQ_COUNTS`; the quality job's `ihist <bit depth> <clip> <key interval>` lines) and of
+  `encbench` (`ENCBENCH_PTIME`); test `video_iparent_hist`.
 - Tests: `prune_spec_parses` (64441 is `Prune::DEFAULT`, 31673 the default without
   `INTRAPARENT`; 32768 alone is accepted, 65536 refused), `video_intraparent` (`frac_noise` at
   128x96, K and 5 P: the counter changes no unit with the bit off, blocks are eligible, with
@@ -2231,6 +2238,12 @@ The values of the existing bits and of `Prune::DEFAULT` (31673) do not change.
 - A/B and gates: as (f), with 31673 for the rule off; per-clip counts of the quality jobs
   (`ENCQ_COUNTS`, `counts` lines, `counts.txt` of the gate mode).
 - Results: pending.
+
+At matched bytes the slide set loses with the bit on, and with the bit off the intra search
+wins there in more eligible blocks than in the other sets. `iparent_hist` is the measurement
+for one narrowing variant: a threshold on the inter cost per sample, on its ratio to the
+parent's, or on both, chosen to keep most of the slide set's gain while still skipping most of
+the eligible intra search time. Results pending.
 
 **Step 11. Tuning and release.**
 Scope: the qindex offsets of 4.7 and the early-exit thresholds by the quality job; the tile
