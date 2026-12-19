@@ -2237,7 +2237,15 @@ The values of the existing bits and of `Prune::DEFAULT` (31673) do not change.
   with the bit off.
 - A/B and gates: as (f), with 31673 for the rule off; per-clip counts of the quality jobs
   (`ENCQ_COUNTS`, `counts` lines, `counts.txt` of the gate mode).
-- Results: pending.
+- Results (with the cost cap; the bound read on all clips, so the odd half is checked alone):
+  - `Default` time per inter frame, 64441 against 31673 in one process: Neoverse-N2 1 thread
+    -9.9%, 4 threads -11.7%; Xeon 6975P-C 1 thread -8.4%. Bench clip bytes +0.28% (+0.47%
+    without the cap). `Fast` (6975P-C, 4 threads): -4.3%, the same bytes.
+  - Quality at matched bytes against 31673 (64441 at 84, 85 and 86, ci.yml run 50537941907),
+    the slide clips, minimum / 1st percentile: 8 bit all -0.09 / -0.20, even -0.25 / -0.11,
+    odd -0.06 / -0.20; 10 bit all -0.28 / -0.16, even 0.00 / +0.30, odd -0.31 / -0.06
+    (without the cap: 8 bit -0.55 / -0.87, 10 bit -0.84 / -0.73). The other sets, each half,
+    both bit depths: within 0.26 (the worst 8 bit cut, -0.22 / -0.22).
 
 **Step 11. Tuning and release.**
 Scope: the qindex offsets of 4.7 and the early-exit thresholds by the quality job; the tile
