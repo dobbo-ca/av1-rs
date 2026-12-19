@@ -649,8 +649,8 @@ where the previous frame's side is at most half the square's and of them those `
 the intra search of the inter frames whose enclosing square's `NONE` block was inter with an inter
 cost below 2048 thousandths of a bit per luma sample and no intra block above or left, of them
 those where the intra cost is not above the inter cost, and all the blocks of the intra search;
-with `INTRAPARENT` on, the first are not searched and the second count is 0. The three change no byte. No one-tile
-encode in this mode. The key frame is the same in
+with `INTRAPARENT` on, the first are not searched and the second count is 0. The three change no
+byte. No one-tile encode in this mode. The key frame is the same in
 every variant, so the spread of its time is the noise of the run. The standard list is
 `409,408,401,393,281,153,0,scalar:409` (all on, each rule off in turn, all off, all on with the
 scalar tier; all without the filters, the cdfs and mfmv, which `7065` adds). Before step 6b the five specs `25,24,17,9,0` took at most about 80 minutes at 1 thread
