@@ -1935,9 +1935,10 @@ mod video {
 
     /// `DebugHooks::trial_counts`, `part_ns` and `part_counts` change no byte, count the blocks
     /// of `cand_counts`, run no more coded and settled trials than trials, bin each block at
-    /// most once, time the partition search, and count the squares searched (every 64x64 of
-    /// the 4 frames once) and won (no more winners than squares). K and 3 P of the fractional
-    /// shift at 128x96.
+    /// most once, time the partition search and the motion search on `LAST_FRAME`, and count
+    /// the squares searched (every 64x64 of the 4 frames once) and won (one winner per square,
+    /// each partition won at most as often as tried). K and 3 P of the fractional shift at
+    /// 128x96.
     #[test]
     fn video_trial_counts_sane() {
         let fmt = (128, 96, 8, Layout::Yuv420);
@@ -1950,8 +1951,8 @@ mod video {
         let off = run(&DebugHooks::default());
         let cands: [AtomicU64; 4] = Default::default();
         let trials: [AtomicU64; 11] = Default::default();
-        let ns: [AtomicU64; 10] = Default::default();
-        let parts: [AtomicU64; 20] = Default::default();
+        let ns: [AtomicU64; 62] = Default::default();
+        let parts: [AtomicU64; 110] = Default::default();
         let on = run(&DebugHooks {
             cand_counts: Some(&cands),
             trial_counts: Some(&trials),
@@ -1963,10 +1964,16 @@ mod video {
         let p = parts.map(AtomicU64::into_inner);
         // 128x96: 2x2 superblocks (the lower row half outside) in each of 4 frames.
         assert_eq!(p[0], 16, "64x64 searched {p:?}");
-        assert!(
-            (0..5).all(|d| p[10 + d] + p[15 + d] <= p[d]),
-            "winners {p:?}"
-        );
+        // One winner per square searched, and no partition wins more often than it is tried.
+        for (d, &n) in p.iter().take(5).enumerate() {
+            let won = &p[60 + 10 * d..70 + 10 * d];
+            let tried = &p[10 + 10 * d..20 + 10 * d];
+            assert_eq!(won.iter().sum::<u64>(), n, "winners {d} {p:?}");
+            assert!(
+                won.iter().zip(tried).all(|(w, t)| w <= t),
+                "tried {d} {p:?}"
+            );
+        }
         assert!(p[5..10].iter().sum::<u64>() > 0, "blocks coded {p:?}");
         let cands = cands.map(AtomicU64::into_inner);
         let t = trials.map(AtomicU64::into_inner);
@@ -1976,6 +1983,7 @@ mod video {
         let binned: u64 = t[5..].iter().sum();
         assert!(binned <= t[4], "histogram {t:?}");
         assert!(ns[0].load(Ordering::Relaxed) > 0, "partition time");
+        assert!(ns[60].load(Ordering::Relaxed) > 0, "LAST_FRAME search");
     }
 
     /// docs/inter-encoder.md step 10 (d), `Prune::MODEL`: two frames (K and P) of `frac_noise`

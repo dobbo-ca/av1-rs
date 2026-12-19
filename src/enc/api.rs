@@ -273,18 +273,22 @@ pub struct DebugHooks<'a> {
     /// Wall time in nanoseconds of the partition search (no clock is read when unset): `[0..5]`
     /// the search of the blocks of side 64, 32, 16, 8 and 4, children included, `[5..10]` the
     /// coding of the blocks of the partitions other than split, by the side of their parent
-    /// square. The output is the same.
-    pub part_ns: Option<&'a [AtomicU64; 10]>,
+    /// square, `[10 + 10 * d + p]` the trials of partition `p` (`PARTITION_NONE` 0 to
+    /// `PARTITION_VERT_4` 9) of the squares of depth `d` (0 for side 64 to 4 for side 4),
+    /// children included, `[60]` the integer motion search on `LAST_FRAME` and `[61]` on the
+    /// other references. The output is the same.
+    pub part_ns: Option<&'a [AtomicU64; 62]>,
     /// Added to `base_q_idx` in every frame that is not a key frame, the result clamped to
     /// 1..=255 (an experiment on the quantizer of inter frames; `delta_q` stays off). 0 changes
     /// nothing.
     pub inter_q_offset: i16,
-    /// The work of the partition search by depth (sides 64, 32, 16, 8 and 4), every frame:
-    /// `[0..5]` the squares searched, `[5..10]` the blocks coded for the partitions other than
-    /// split, by the side of their parent square, `[10..15]` the squares whose winner is
-    /// `PARTITION_NONE` and `[15..20]` those whose winner is `PARTITION_SPLIT`. The output is
-    /// the same.
-    pub part_counts: Option<&'a [AtomicU64; 20]>,
+    /// The work of the partition search by depth `d` (0 to 4 for sides 64, 32, 16, 8 and 4)
+    /// and partition `p` (`PARTITION_NONE` 0 to `PARTITION_VERT_4` 9), every frame: `[0..5]`
+    /// the squares searched, `[5..10]` the blocks coded for the partitions other than split, by
+    /// the side of their parent square, `[10 + 10 * d + p]` the trials of `p` (a trial a rule
+    /// skips is not counted) and `[60 + 10 * d + p]` the squares whose winner is `p`. The
+    /// output is the same.
+    pub part_counts: Option<&'a [AtomicU64; 110]>,
 }
 
 /// The pruning rules of the inter mode decision (docs/inter-encoder.md steps 5b, 5c, 6b and 7)

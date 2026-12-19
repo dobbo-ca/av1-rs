@@ -23,6 +23,7 @@ use super::api::Prune;
 use super::cost::symbol_cost;
 use super::mode;
 use super::motion::{self, Luma, Search};
+use super::partition;
 use super::rdo::{rd_cost, satd_cost};
 use super::symbol::SymbolEncoder;
 use super::tile::{TileEncoder, put};
@@ -38,6 +39,7 @@ use crate::mvpred::{MvStack, narrow_mv};
 use std::ops::RangeInclusive;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::time::Instant;
 
 /// The inter decision of one block: one reference (`RefFrame[ 1 ]` `NONE`) or an average
 /// compound pair, or skip mode.
@@ -722,7 +724,9 @@ fn new_vectors(te: &mut TileEncoder<'_>, refs: &[usize], stacks: &[MvStack]) -> 
         let (list, n) = seeds(te, st, r);
         let pred = pred_mv(st, NEWMV, 0, 0);
         let from = list.get(..n).unwrap_or_default();
+        let t0 = te.part_ns.map(|_| Instant::now());
         *int = with_search(te, r, pred, |s, _, _| motion::search_int(s, from));
+        partition::add_ns(te, if r == LAST_FRAME { 60 } else { 61 }, t0);
     }
     // Without the rule every reference ranks below `keep` (at most 3 others rank before it).
     let keep = if te.rule(Prune::NEWREFS) {

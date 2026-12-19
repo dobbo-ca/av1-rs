@@ -64,18 +64,18 @@
 //! then the frames coded with `use_ref_frame_mvs` and the blocks whose stack the projection
 //! changed, `DebugHooks::mfmv_counts`, step 10 (b), both 0 without `Prune::MFMV`;
 //! `tests/parity/bench.sh` does not show the last five); no one-tile encode. More lines
-//! follow each `variant` line: `pcount <spec>` and 20 counts (the squares searched, the blocks
-//! coded for partitions other than split, and the squares won by `PARTITION_NONE` and by
-//! `PARTITION_SPLIT`, each for sides 64, 32, 16, 8 and 4, every frame,
+//! follow each `variant` line: `pcount <spec>` and 110 counts (the squares searched and the
+//! blocks coded for partitions other than split, each for sides 64, 32, 16, 8 and 4, then the
+//! trials and the winners of each of the 10 partitions for each side, every frame,
 //! `DebugHooks::part_counts`), `trials <spec> <trials> <coded> <settled> <shared> <blocks> <1>
 //! <2> <3-4> <5-8> <9-16> <over 16>` (the residual trials of the inter search,
 //! `DebugHooks::trial_counts`: trials run, of them with a residual coded and with skip
 //! settled, candidates that took another's trial, blocks searched, then the blocks by trials
-//! per block) and `ptime <spec> <s64> <s32> <s16> <s8> <s4> <b64> <b32> <b16> <b8> <b4>` (the
-//! seconds of the partition search, printed only with ENCBENCH_PTIME set, by block side,
-//! children included, then of the coding of
-//! the blocks of the partitions other than split by their parent square's side,
-//! `DebugHooks::part_ns`). A bad spec, or a
+//! per block) and `ptime <spec>` and 62 times (the seconds of the partition search, printed
+//! only with ENCBENCH_PTIME set: by block side, children included, the coding of the blocks
+//! of the partitions other than split by their parent square's side, the trials of each of
+//! the 10 partitions for each side, then the integer motion search on `LAST_FRAME` and on the
+//! other references, `DebugHooks::part_ns`). A bad spec, or a
 //! build without `fuzzing`, is an error (exit status 1). The `Prune::MFMV` bit (4096) of a spec
 //! is that of the variant's stream, which is built from the spec's hooks.
 
@@ -578,9 +578,9 @@ mod video {
         // The residual trials and the partition search time of each variant
         // (`DebugHooks::trial_counts`, `DebugHooks::part_ns`).
         let trials: Vec<[AtomicU64; 11]> = specs.iter().map(|_| Default::default()).collect();
-        let times: Vec<[AtomicU64; 10]> = specs.iter().map(|_| Default::default()).collect();
+        let times: Vec<[AtomicU64; 62]> = specs.iter().map(|_| Default::default()).collect();
         // The work of each variant's partition search by depth (`DebugHooks::part_counts`).
-        let parts: Vec<[AtomicU64; 20]> = specs.iter().map(|_| Default::default()).collect();
+        let parts: Vec<[AtomicU64; 110]> = specs.iter().map(|_| Default::default()).collect();
         // ENCBENCH_PTIME (set and not empty): time the partition search; the clock reads would
         // otherwise add to the variants' times.
         let ptime = std::env::var_os("ENCBENCH_PTIME").is_some_and(|v| !v.is_empty());
@@ -678,14 +678,14 @@ mod video {
                 .map(|a| a.load(Ordering::Relaxed).to_string())
                 .collect();
             println!("trials {spec} {}", t.join(" "));
-            // `pcount <spec> <searched 64..4> <coded 64..4> <none 64..4> <split 64..4>`
+            // `pcount <spec> <searched 64..4> <coded 64..4> <tried 64..4 x 10> <won 64..4 x 10>`
             // (`DebugHooks::part_counts`).
             let p: Vec<String> = pc
                 .iter()
                 .map(|a| a.load(Ordering::Relaxed).to_string())
                 .collect();
             println!("pcount {spec} {}", p.join(" "));
-            // `ptime <spec> <s64> <s32> <s16> <s8> <s4> <b64> <b32> <b16> <b8> <b4>` seconds,
+            // `ptime <spec> <s64..4> <b64..4> <tried 64..4 x 10> <int LAST> <int other>` seconds,
             // only with ENCBENCH_PTIME set (`DebugHooks::part_ns`).
             if !ptime {
                 continue;
