@@ -59,7 +59,16 @@
 //! interpolation filter, `DebugHooks::filter_counts`, step 10, all 0 without `Prune::FILTERS`;
 //! then the frames coded with `use_ref_frame_mvs` and the blocks whose stack the projection
 //! changed, `DebugHooks::mfmv_counts`, step 10 (b), both 0 without `Prune::MFMV`;
-//! `tests/parity/bench.sh` does not show the last five); no one-tile encode. A bad spec, or a
+//! `tests/parity/bench.sh` does not show the last five); no one-tile encode. Two more lines
+//! follow each `variant` line: `trials <spec> <trials> <coded> <settled> <shared> <blocks> <1>
+//! <2> <3-4> <5-8> <9-16> <over 16>` (the residual trials of the inter search,
+//! `DebugHooks::trial_counts`: trials run, of them with a residual coded and with skip
+//! settled, candidates that took another's trial, blocks searched, then the blocks by trials
+//! per block) and `ptime <spec> <s64> <s32> <s16> <s8> <s4> <b64> <b32> <b16> <b8> <b4>` (the
+//! seconds of the partition search, printed only with ENCBENCH_PTIME set, by block side,
+//! children included, then of the coding of
+//! the blocks of the partitions other than split by their parent square's side,
+//! `DebugHooks::part_ns`). A bad spec, or a
 //! build without `fuzzing`, is an error (exit status 1). The `Prune::MFMV` bit (4096) of a spec
 //! is that of the variant's stream, which is built from the spec's hooks.
 
@@ -542,15 +551,25 @@ mod video {
         // The frames with `use_ref_frame_mvs` and the blocks it changed of each variant
         // (`DebugHooks::mfmv_counts`).
         let mfmvs: Vec<[AtomicU64; 2]> = specs.iter().map(|_| Default::default()).collect();
+        // The residual trials and the partition search time of each variant
+        // (`DebugHooks::trial_counts`, `DebugHooks::part_ns`).
+        let trials: Vec<[AtomicU64; 11]> = specs.iter().map(|_| Default::default()).collect();
+        let times: Vec<[AtomicU64; 10]> = specs.iter().map(|_| Default::default()).collect();
+        // ENCBENCH_PTIME (set): time the partition search; the clock reads would otherwise
+        // add to the variants' times.
+        let ptime = std::env::var_os("ENCBENCH_PTIME").is_some();
         let mut hooks = Vec::with_capacity(specs.len());
         let all = specs.iter().zip(&counts).zip(&cands);
-        for ((((s, c), k), f), m) in all.zip(&filters).zip(&mfmvs) {
+        let all = all.zip(&filters).zip(&mfmvs).zip(trials.iter().zip(&times));
+        for (((((s, c), k), f), m), (tr, tm)) in all {
             let h = prune_spec(s).ok_or_else(|| format!("prune spec '{s}'"))?;
             hooks.push(DebugHooks {
                 subpel_counts: Some(c),
                 cand_counts: Some(k),
                 filter_counts: Some(f),
                 mfmv_counts: Some(m),
+                trial_counts: Some(tr),
+                part_ns: ptime.then_some(tm),
                 ..h
             });
         }
@@ -601,7 +620,9 @@ mod video {
         }
         let mean = |(s, n): (f64, usize)| if n > 0 { s / n as f64 } else { 0.0 };
         let tallies = specs.iter().zip(&tally).zip(&counts);
-        for (((((spec, sum), c), k), f), m) in tallies.zip(&cands).zip(&filters).zip(&mfmvs) {
+        let tallies = tallies.zip(&cands).zip(&filters).zip(&mfmvs);
+        let tallies = tallies.zip(trials.iter().zip(&times));
+        for ((((((spec, sum), c), k), f), m), (tr, tm)) in tallies {
             let total = sum.key.0 + sum.inter.0;
             let per_min = total / (t as f64 / f64::from(FPS));
             print!(
@@ -621,6 +642,23 @@ mod video {
             print!(" {regular} {smooth} {sharp}");
             let [frames, blocks] = m.each_ref().map(|a| a.load(Ordering::Relaxed));
             println!(" {frames} {blocks}");
+            // `trials <spec> <trials> <coded> <settled> <shared> <blocks> <1> <2> <3-4> <5-8>
+            // <9-16> <>16>` (`DebugHooks::trial_counts`).
+            let t: Vec<String> = tr
+                .iter()
+                .map(|a| a.load(Ordering::Relaxed).to_string())
+                .collect();
+            println!("trials {spec} {}", t.join(" "));
+            // `ptime <spec> <s64> <s32> <s16> <s8> <s4> <b64> <b32> <b16> <b8> <b4>` seconds,
+            // only with ENCBENCH_PTIME set (`DebugHooks::part_ns`).
+            if !ptime {
+                continue;
+            }
+            let s: Vec<String> = tm
+                .iter()
+                .map(|a| format!("{:.3}", a.load(Ordering::Relaxed) as f64 / 1e9))
+                .collect();
+            println!("ptime {spec} {}", s.join(" "));
         }
         Ok(())
     }

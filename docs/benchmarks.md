@@ -590,8 +590,20 @@ sub-pixel motion searches per reference (LAST / LAST2 / LAST3 / GOLDEN,
 inter search per block searched (single reference / compound / skip mode,
 `DebugHooks::cand_counts`, step 7). The `variant` lines of `encbench.txt` end with the blocks
 coded with each interpolation filter (`DebugHooks::filter_counts`, step 10), which the table
-does not show. No one-tile encode in this mode. The key frame is the same in every variant, so the
-spread of its time is the noise of the run. The standard list is
+does not show. Two more lines follow each `variant` line, also not in the table. `trials <spec>
+<trials> <coded> <settled> <shared> <blocks> <1> <2> <3-4> <5-8> <9-16> <over 16>` counts the
+residual trials of the inter search (`DebugHooks::trial_counts`): the trials run (one per
+distinct mode, reference, vector and filter that reaches the residual pass), of them those that
+coded a residual and those where skip was settled (no residual coded), the candidates answered
+from another candidate's shared trial, the blocks searched, and how many blocks ran 1, 2, 3 to 4,
+5 to 8, 9 to 16 and more than 16 trials. `ptime <spec> <s64> <s32> <s16> <s8> <s4> <b64> <b32>
+<b16> <b8> <b4>` is the wall time in seconds of the partition search (`DebugHooks::part_ns`): the
+search of the blocks of side 64, 32, 16, 8 and 4 with the searches inside them, then the coding
+of the blocks of the partitions other than split (square and rectangular) by the side of their
+parent square, without the smaller searches. The clock is read only when the counter is set, which
+encbench does only with `ENCBENCH_PTIME` set (the line is printed then), so the variant times
+carry no clock cost otherwise. No one-tile encode in this mode. The key frame is the same in
+every variant, so the spread of its time is the noise of the run. The standard list is
 `409,408,401,393,281,153,0,scalar:409` (all on, each rule off in turn, all off, all on with the
 scalar tier; all without the filters, the cdfs and mfmv, which `7065` adds). Before step 6b the five specs `25,24,17,9,0` took at most about 80 minutes at 1 thread
 on the Xeon 6975P-C and 110 on the Neoverse-N2; the sixth adds about a fifth, still inside the

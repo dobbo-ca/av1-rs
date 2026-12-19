@@ -244,6 +244,12 @@ pub(crate) struct TileEncoder<'a> {
     /// `DebugHooks::mfmv_counts`: `[1]` is added to for each inter block written whose stack
     /// differs from the one without the motion field.
     pub mfmv_counts: Option<&'a [AtomicU64; 2]>,
+    /// `DebugHooks::trial_counts`: the residual trials of the inter search, added to by
+    /// `crate::enc::inter`.
+    pub trial_counts: Option<&'a [AtomicU64; 11]>,
+    /// `DebugHooks::part_ns`: the wall time of the partition search by block side, added to by
+    /// `crate::enc::partition`.
+    pub part_ns: Option<&'a [AtomicU64; 10]>,
     /// [`TileEncoder::encode_tile`] returns the exit CDFs, still booked, for the frame end
     /// update (`Prune::CDFS`, docs/inter-encoder.md step 10).
     pub keep_cdf: bool,
@@ -380,6 +386,8 @@ impl<'a> TileEncoder<'a> {
             inter_tx_counts: None,
             filter_counts: None,
             mfmv_counts: None,
+            trial_counts: None,
+            part_ns: None,
             keep_cdf: false,
             out_charged: itx_bytes,
             _charged: charged,

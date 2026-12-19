@@ -1927,6 +1927,39 @@ mod video {
         }
     }
 
+    /// `DebugHooks::trial_counts` and `part_ns` change no byte, count the blocks of
+    /// `cand_counts`, run no more coded and settled trials than trials, bin each block at most
+    /// once, and time the partition search. K and 3 P of the fractional shift at 128x96.
+    #[test]
+    fn video_trial_counts_sane() {
+        let fmt = (128, 96, 8, Layout::Yuv420);
+        let limits = [Limits::default()];
+        let run = |hooks: &DebugHooks<'_>| {
+            encode_frames(fmt, (Speed::Default, 0), hooks, &limits, 4, |t| {
+                moving_frame(frac_noise, t, fmt)
+            })
+        };
+        let off = run(&DebugHooks::default());
+        let cands: [AtomicU64; 4] = Default::default();
+        let trials: [AtomicU64; 11] = Default::default();
+        let ns: [AtomicU64; 10] = Default::default();
+        let on = run(&DebugHooks {
+            cand_counts: Some(&cands),
+            trial_counts: Some(&trials),
+            part_ns: Some(&ns),
+            ..DebugHooks::default()
+        });
+        assert_eq!(on, off, "same units");
+        let cands = cands.map(AtomicU64::into_inner);
+        let t = trials.map(AtomicU64::into_inner);
+        assert!(t[0] > 0, "trials {t:?}");
+        assert!(t[1] + t[2] <= t[0], "coded + settled {t:?}");
+        assert_eq!(t[4], cands[3], "blocks {t:?}");
+        let binned: u64 = t[5..].iter().sum();
+        assert!(binned <= t[4], "histogram {t:?}");
+        assert!(ns[0].load(Ordering::Relaxed) > 0, "partition time");
+    }
+
     type Units = Vec<(Unit, Vec<Vec<u16>>)>;
 
     /// The units of `n` frames of `frac_noise` at 128x96 4:2:0 8-bit, `Default`, with the rules
