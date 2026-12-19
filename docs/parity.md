@@ -218,15 +218,18 @@ Two dispatch inputs of `ci` tune and check the pruning rules of docs/inter-encod
 a dispatch that sets either skips `parity`, `parity-arm64`, `enc-oracle`, `quality` and
 `quality-quick`. `video_prune` is a comma-separated list of prune specs (`default`, `<rules>`,
 `<rules>-<intra_margin>` or `<rules>-<intra_margin>-<new_refs>`, `av1::fuzzing::prune_spec`;
-`default` is `Prune::DEFAULT`, `31673-8-3` (`15289` without `REFRANK`, `7097` without that and
-`RECT16`, `3001` without those and `MFMV`, `2489` without those and `CDFS`, `441` without those
-and the filters, `7065` without `REFRANK`, `RECT16` and `MODEL`), whose bounds a spec of rules
-alone takes, so `25` is `MODEL`, `NEWREFS`, `COMPREFS`, `CDFS`, `FILTERS`, `MFMV`, `RECT16` and
-`REFRANK` off): n shard jobs (5 for one
+`default` is `Prune::DEFAULT`, `64441-8-3` (`31673` without `INTRAPARENT`, `15289` without that
+and `REFRANK`, `7097` without those and `RECT16`, `3001` without those and `MFMV`, `2489`
+without those and `CDFS`, `441` without those and the filters, `7065` without `INTRAPARENT`,
+`REFRANK`, `RECT16` and `MODEL`), whose bounds a spec of rules alone takes, so `25` is `MODEL`,
+`NEWREFS`, `COMPREFS`, `CDFS`, `FILTERS`, `MFMV`, `RECT16`, `REFRANK` and `INTRAPARENT` off):
+n shard jobs (5 for one
 spec, 5 / k for k specs, at least 1) and one merge job per spec and bit depth (job `video-plan`
 makes the list and n; empty = `default`), each with the build-arg `ENCQ_PRUNE` (encq is built
 with `--features fuzzing,unstable-video`), the merge job's artifact
-`quality-video-<depth>-<spec>`. `video_half` (`even` or `odd`; empty = all) sets `ENCQ_HALF`:
+`quality-video-<depth>-<spec>`. Its `results.txt` also has one `counts` line per clip: the
+`iparent` and `itime` values of `encq vclip` with `ENCQ_COUNTS` (no byte changes, not gated).
+`video_half` (`even` or `odd`; empty = all) sets `ENCQ_HALF`:
 the job runs only the clips of that index parity (the clip index of docs/inter-encoder.md 6.1,
 the 0-based position in the job order: 1280x720 first, photographs in list order, motions pan,
 zoom, noise, cut, slide), wants 750 frames, and checks the hash pin only when the pinned clip

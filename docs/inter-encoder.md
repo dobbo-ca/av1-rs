@@ -2189,8 +2189,9 @@ their counts and bytes need; `video_same_bytes_every_cpu` uses `Prune::OFF` and 
   half of the square's and of them those `PARTITION_NONE` won. encbench prints `tdepth` and
   `tcut`.
 - `DebugHooks::iparent_counts`: of the blocks that reach the intra search in an inter frame,
-  those whose enclosing square's `PARTITION_NONE` block was inter, with a finite inter cost and no
-  intra block above or to the left, and of them those where intra won; `part_ns` has three more
+  those whose enclosing square's `PARTITION_NONE` block was inter, with an inter cost below
+  `INTRAPARENT_MBPP` (step 10 (i); a finite one before the cap) and no intra block above or to
+  the left, and of them those where intra won; `part_ns` has three more
   slots (the intra search, of that the eligible blocks, the sub-pixel search); encbench prints
   `iparent` and 65 `ptime` values.
 - The previous frame's map (`VideoEncoder::last_sides`) is built only with `tdepth_counts` set,
@@ -2200,12 +2201,55 @@ their counts and bytes need; `video_same_bytes_every_cpu` uses `Prune::OFF` and 
   above a pre-pass change bound set from `tcut`, with a rotating refresh. INTRAPARENT, no intra
   search in a block whose own parent square's `PARTITION_NONE` was inter, unless the block above
   or to the left is intra.
-- Test: `video_tdepth_counters` (`frac_noise` at 128x96, K and 5 P: the counters change no
+- Test: `video_tdepth_counters` (`frac` at 128x96, K and 5 P: the counters change no
   unit, squares and intra blocks are counted, the counts stay within their totals).
 
 (h) The rule mask `Prune::rules` is a `u32` from version 0.3.0 (it was a `u16`, whose last free
 bit was 32768): the next rules take bits from 32768 up, in the one mask, not in a preset field.
 The values of the existing bits and of `Prune::DEFAULT` (31673) do not change.
+
+(i) A block inside a square whose `PARTITION_NONE` block is inter takes no intra search (gated):
+- Rule: in an inter frame, a block searched inside a partition other than `PARTITION_NONE` of a
+  square whose `PARTITION_NONE` block is inter skips the intra search and codes its inter
+  winner, unless the block above or to the left in the tile is intra or its inter cost is not
+  below `INTRAPARENT_MBPP`, 2048 thousandths of a bit per luma sample. The test is the one of
+  `iparent_counts` (`TileEncoder::code_block`), made before the intra search; the block is
+  coded as one whose inter winner ends the search.
+- The cost cap: without it the rule cost the slide clips -0.55 min / -0.87 p1 at 8-bit and
+  -0.84 / -0.73 at 10-bit at matched bytes. A histogram of the intra search under an inter
+  parent `PARTITION_NONE` (blocks, intra wins, gain, time, by the block's inter cost per
+  luma sample, with the bit off) puts 91% (8-bit) and 92% (10-bit) of the slide clips' gain
+  at or above 2048, in 2.6% of the blocks and 3.2% to 3.5% of the time of that intra search on the
+  bench clip; the slide clips hold 87% of the gain of all clips.
+- Why (measured before the cost cap, with a finite inter cost as the only cost test): the
+  counts of `DebugHooks::iparent_counts` on the bench clip. At `Default` 3,284,990 of
+  the 3,317,566 blocks that reach the intra search are eligible and the intra search won in
+  2,067 of them; the intra
+  search is 9.1% of the `Default` time, 7.9% in the eligible blocks. At `Fast` 608,865 blocks
+  are eligible and the intra search won 20; it is 6.0% of the time.
+- Bit: `Prune::INTRAPARENT` = 32768, in `Prune::ALL` and `Prune::DEFAULT`, both 64441 (31673 is
+  the default without it). `Speed::Slow` takes no rule. With the bit off the stream does not
+  change.
+- Counters: with the bit on `iparent_counts` counts the eligible blocks in `[0]` and `[2]`;
+  `[1]` stays 0 and `part_ns` `[62]` and `[63]` get no time from them.
+- Tests: `prune_spec_parses` (64441 is `Prune::DEFAULT`, 31673 the default without
+  `INTRAPARENT`; 32768 alone is accepted, 65536 refused), `video_intraparent` (`frac` at
+  128x96, K and 5 P: the counter changes no unit with the bit off, blocks are eligible, with
+  the bit on the units decode and the intra search won none); `video_tdepth_counters` measures
+  with the bit off.
+- A/B and gates: as (f), with 31673 for the rule off; per-clip counts of the quality jobs
+  (`ENCQ_COUNTS`, `counts` lines, `counts.txt` of the gate mode).
+- Results (with the cost cap; the bound read on all clips, so the odd half is checked alone):
+  - `Default` time per inter frame, 64441 against 31673 in one process: Neoverse-N2 1 thread
+    -9.9%, 4 threads -11.7%; Xeon 6975P-C 1 thread -8.4%. Bench clip bytes +0.28% (+0.47%
+    without the cap). `Fast` (6975P-C, 4 threads): -4.3%, the same bytes. No `Default` cell
+    of the 6975P-C at 4 threads: that runner was not reached (nor in 3 tries before the cap);
+    the gap is accepted, the three cells measured being at -8% or better.
+  - Quality at matched bytes against 31673 (64441 at 84, 85 and 86, ci.yml run 50537941907),
+    the slide clips, minimum / 1st percentile: 8 bit all -0.09 / -0.20, even -0.25 / -0.11,
+    odd -0.06 / -0.20; 10 bit all -0.28 / -0.16, even 0.00 / +0.30, odd -0.31 / -0.06
+    (without the cap: 8 bit -0.55 / -0.87, 10 bit -0.84 / -0.73). The other sets, each half,
+    both bit depths: within 0.26 (the worst 8 bit cut, -0.22 / -0.22).
 
 **Step 11. Tuning and release.**
 Scope: the qindex offsets of 4.7 and the early-exit thresholds by the quality job; the tile

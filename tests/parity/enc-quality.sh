@@ -126,19 +126,22 @@ if [ "${1:-}" = job ]; then
     vclip) # <bit depth> <w> <h> <motion> <png a> <png b> <photo name> <key interval>
       # Prints `vclip <bit depth> <clip> <key interval> <quality> <hash>`, then per frame
       # `video <bit depth> <w>x<h> <motion> <photo> <key interval> <frame> <key 0|1> <bytes>
-      # <pixels> <score> <base_q_idx>`.
+      # <pixels> <score> <base_q_idx>`, then `counts <bit depth> <clip> <key interval> <eligible>
+      # <intra won> <searched> <s intra> <s intra eligible> <s sub-pixel> <s encode>` (the
+      # `iparent` and `itime` lines of `encq vclip` with ENCQ_COUNTS).
       bd=$1 w=$2 h=$3 m=$4 a=$5 b=$6 n=$7 ki=$8
       c=${w}x$h-$m-$n
       o=$W/v.$c.k$ki
       # The clips read whole photographs.
       unset ENCQ_CROP
-      "$ENCQ" vclip "$m" "$w" "$h" $VFRAMES "$a" "$b" "$VQUAL" "$ki" "$o" > "$o.txt" \
+      ENCQ_COUNTS=1 "$ENCQ" vclip "$m" "$w" "$h" $VFRAMES "$a" "$b" "$VQUAL" "$ki" "$o" > "$o.txt" \
         || { echo "FAIL video $c $ki: vclip"; rm -f "$o".*; exit 0; }
       dav1d -q --threads 1 --demuxer section5 -i "$o.obu" -o "$o.yuv" 2>/dev/null \
         || { echo "FAIL video $c $ki: dav1d"; rm -f "$o".*; exit 0; }
       "$ENCQ" torgbn "$o.yuv" "$w" "$h" "$bd" $VFRAMES "$o" \
         || { echo "FAIL video $c $ki: torgbn"; rm -f "$o".*; exit 0; }
       echo "vclip $bd $c $ki $(sed -n 's/^quality //p' "$o.txt") $(sed -n 's/^hash //p' "$o.txt")"
+      echo "counts $bd $c $ki $(sed -n 's/^iparent //p' "$o.txt") $(sed -n 's/^itime //p' "$o.txt")"
       while read -r tag f key bytes qi; do
         [ "$tag" = frame ] || continue
         s=$(ssimulacra2 "$o.$f.ref.ppm" "$o.$f.ppm" 2>/dev/null) && [ -n "$s" ] \

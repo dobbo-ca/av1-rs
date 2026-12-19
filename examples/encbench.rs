@@ -41,10 +41,11 @@
 //! `video` with prune specs (feature `fuzzing` too; the ablation of docs/inter-encoder.md step
 //! 5b): each spec is `default`, `<rules>`, `<rules>-<intra_margin>` or
 //! `<rules>-<intra_margin>-<new_refs>` (`av1::fuzzing::prune_spec`; `default` is
-//! `Prune::DEFAULT`, `31673-8-3`, `15289-8-3` without `REFRANK`, `7097-8-3` without that and
-//! `RECT16`, `3001-8-3` without those and `MFMV`, `2489-8-3` without those and `CDFS` and
-//! `441-8-3` without those and the filters, whose bounds a spec of rules alone takes, so `25`
-//! is `NEWREFS`, `COMPREFS`, `MODEL`, `CDFS`, `FILTERS`, `MFMV`, `RECT16` and `REFRANK` off),
+//! `Prune::DEFAULT`, `64441-8-3`, `31673-8-3` without `INTRAPARENT`, `15289-8-3` without that
+//! and `REFRANK`, `7097-8-3` without those and `RECT16`, `3001-8-3` without those and `MFMV`,
+//! `2489-8-3` without those and `CDFS` and `441-8-3` without those and the filters, whose
+//! bounds a spec of rules alone takes, so `25` is `NEWREFS`, `COMPREFS`, `MODEL`, `CDFS`,
+//! `FILTERS`, `MFMV`, `RECT16`, `REFRANK` and `INTRAPARENT` off),
 //! the pruning rules
 //! of one variant (`DebugHooks::prune`); the prefix `scalar:` also puts the variant's inter frames
 //! on the scalar motion compensation and SATD (`DebugHooks::scalar_inter`; step 5c, the same bytes
@@ -82,9 +83,12 @@
 //! 6: the squares where the previous frame's side is at most half, and of them where
 //! `PARTITION_NONE` won, `DebugHooks::tdepth_cut`), `iparent <spec> <eligible> <intra won>
 //! <intra searched>` (the blocks of the intra search of the inter frames whose square's
-//! `PARTITION_NONE` block is inter with no intra block above or left, of them those where the
+//! `PARTITION_NONE` block is inter with an inter cost below 2048 thousandths of a bit per luma
+//! sample and no intra block above or left, of them those where the
 //! intra cost is not above the inter cost, and all the blocks of the intra search,
-//! `DebugHooks::iparent_counts`), `trials <spec> <trials> <coded> <settled> <shared> <blocks>
+//! `DebugHooks::iparent_counts`; with `INTRAPARENT` on the first are not searched, so the
+//! second is 0 and they add no time to the eligible-intra `ptime` slot),
+//! `trials <spec> <trials> <coded> <settled> <shared> <blocks>
 //! <1> <2> <3-4> <5-8> <9-16> <over 16>` (the residual
 //! trials of the inter search, `DebugHooks::trial_counts`: trials run, of them with a residual
 //! coded and with skip settled, candidates that took another's trial, blocks searched, then
