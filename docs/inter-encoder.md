@@ -1052,6 +1052,14 @@ Dropped:
   between its cut and the existing cut at 1.5 times `NONE`, and detail in the first quarters in
   raster order wrongly cuts a split that would win.
 - A lower `RECT_MARGIN`. It is shared with key frames and stills, whose bytes would move.
+- A depth bound per 64x64 and 32x32 square from a SAD pass before the search. Measured with
+  `DebugHooks::part_counts` and `part_ns` (enc-bench input `ptime`, docs/benchmarks.md): at
+  `Default` only 9.3% of the 64x64 and 11.7% of the 32x32 squares of the bench clip end
+  unsplit (28.3% and 32.5% at `Fast`), so even an exact bound gains at most about 1.1 to 1.18
+  times at `Default`. HORZ and VERT at 16x16, tried on about every 16x16, take 37% of the
+  search time instead.
+- A cache of the integer SAD on `LAST_FRAME`: the integer search on `LAST_FRAME` is 4.2% of
+  the search time at `Default`, that on the other references 12.7%.
 Deleted with `SPLIT`:
 - `Prune::SPLIT` and `split_spread`, with their docs.
 - `partition::even_error`.
@@ -2090,7 +2098,10 @@ Grain loss on noisy content at the default quality (step 7: the 10-bit noise set
 at the same qindex the average of two references cancels part of the grain, so the prediction
 is smooth and the residual of the grain falls under the quantizer. Fix option: a qindex offset
 by content for inter frames, gated on the noise set at the default quality, with the bytes of
-the bench clip.
+the bench clip. A flat offset (the `base_q_idx` of every inter frame raised by 8, 16 and 24 at
+quality 85) was measured on the natural clips and is not kept: on riverbed the bytes at the
+same mean score moved by +0.3%, +0.1% and -0.3%, and pedestrian-area was as flat; its debug
+hook is removed.
 The default quality stays 85 (`DEFAULT_QUALITY` in `src/enc/api.rs`): it sets the size and the
 look of every stream, so changing it is a product decision outside these steps, not a tuning
 item.
