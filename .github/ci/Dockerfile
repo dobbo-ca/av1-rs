@@ -427,6 +427,9 @@ ARG BENCH_RUN=0
 ARG ENC_THREADS=1
 # ENC_CLIPS (enc-bench.yml input `clips`): the clips of the job, names separated by commas; empty = all.
 ARG ENC_CLIPS=
+# ENC_MASKS (enc-bench.yml input `masks`): prune specs; set, the job is the gate mode of a pruning
+# rule on these clips (tests/parity/ext-baseline.sh): nothing timed, no external encoder.
+ARG ENC_MASKS=
 RUN --mount=type=cache,id=av1-rs-data,target=/data,sharing=locked \
     echo "run $BENCH_RUN" \
     && grep -m 1 ' enc/16/' tests/parity/enc-corpus.txt > /enc-list.txt \

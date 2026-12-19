@@ -635,6 +635,14 @@ whether it is a reference CPU) and ends with the topology of the runner: the who
 nodes) is read from every cell. The video bench of `bench.sh enc video` ends its summary with
 the same two listings.
 
+Gate mode: with the input `masks` (build-arg `ENC_MASKS`, prune specs as for the video bench)
+the job times nothing and runs no external encoder. Each clip is coded at the default (its
+reference frames), then with each spec at `Default` and `Fast`, qualities 84, 85 and 86
+(`encq vclip` with `ENCQ_PRUNE`; rate control `q85@<spec>` in the tables), and every stream is
+scored. A pruning rule is gated on the natural clips this way: the A/B lists the spec without
+the rule and the spec with it. The external encoders stay CI-only oracles: built in the image,
+never linked.
+
 The clips (the input `clips` of the workflow, or `ENC_CLIPS`, picks some; empty = all, in this
 order, each done and cleaned up before the next):
 

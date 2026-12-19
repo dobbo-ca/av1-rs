@@ -12,7 +12,7 @@ on:
         description: 'Speeds to run, comma separated (default,quick,fast,slow, video: the 1080p 10-bit video clip, which ignores base, or baseline: SVT-AV1, aomenc and rav1e against av1-rs on the video clip, docs/benchmarks.md External encoders, which ignores base and masks); empty = default, fast, slow and video'
         default: ''
       masks:
-        description: 'Video bench only: prune specs to time in one process (the ablation, examples/encbench.rs), comma separated, for example 409,408,401,393,281,153,0,scalar:409 (scalar: = scalar MC and SATD in inter frames); empty = no ablation'
+        description: 'Video bench only: prune specs to time in one process (the ablation, examples/encbench.rs), comma separated, for example 409,408,401,393,281,153,0,scalar:409 (scalar: = scalar MC and SATD in inter frames); with speed baseline, the gate mode of a pruning rule on the baseline clips (tests/parity/ext-baseline.sh: each spec at Default and Fast, qualities 84 to 86, scored; nothing timed); empty = no ablation'
         default: ''
       video_speed:
         description: 'Video bench only: the speed of the encoder (default, quick, fast or slow); empty = default'

@@ -25,8 +25,22 @@ CLIPS="pan-noise pan"
 # the reference frames of a clip; the other qualities and Fast give the curves).
 OURS="default:default default:60 default:65 default:70 default:75 default:80 default:90 default:95
   fast:default fast:70 fast:95 quick:default"
-# Inter-frame qindex offsets of our Default at quality 85 (the pan-noise clip only).
+# Inter-frame qindex offsets of our Default at quality 85.
 QOFFS="8 16 24"
+# ENC_MASKS (environment, prune specs separated by commas or blanks, as enc-bench.yml input
+# `masks`; empty = off): the gate mode of a pruning rule on these clips. Nothing is timed and no
+# external encoder runs; each clip is coded at the default (the reference frames), then with
+# each spec (`ENCQ_PRUNE`) at Default and Fast, qualities 84, 85 and 86 (tag
+# `<speed>.<quality>@<spec>`), and scored.
+MASKS=$(echo "${ENC_MASKS:-}" | tr ',' ' ')
+if [ -n "$MASKS" ]; then
+  OURS="default:default" QOFFS=
+  for m in $MASKS; do
+    for sp in default fast; do
+      for q in 84 85 86; do OURS="$OURS $sp:$q@$m"; done
+    done
+  done
+fi
 # The rate control points of the external encoders.
 SVT_PRESETS="4 6 8 10" SVT_CRFS="20 30"
 AOM_SPEEDS="4 6 rt8" AOM_CQS="16 24"
@@ -35,9 +49,10 @@ RAV_SPEEDS="6 10" RAV_QS="64 96"
 if [ "${1:-}" = job ]; then
   shift
   case $1 in
-    vclip) # <clip> <speed> <quality> <qindex offset> <tag> <photograph> [<motion, default the clip>]
-      c=$2 sp=$3 q=$4 off=$5 tag=$6 vp=$7 p=$E/$2/v.$6
-      ENCQ_SPEED=$sp ENCQ_INTER_QOFF=$off av1-encq vclip "${8:-$c}" $FW $FH $N "$vp" "$vp" "$q" 60 "$p" > "$p.txt" \
+    vclip) # <clip> <speed> <quality>[@<prune spec>] <qindex offset> <tag> <photograph> [<motion, default the clip>]
+      c=$2 sp=$3 q=${4%@*} off=$5 tag=$6 vp=$7 p=$E/$2/v.$6
+      pr=default; case $4 in *@*) pr=${4#*@} ;; esac
+      ENCQ_PRUNE=$pr ENCQ_SPEED=$sp ENCQ_INTER_QOFF=$off av1-encq vclip "${8:-$c}" $FW $FH $N "$vp" "$vp" "$q" 60 "$p" > "$p.txt" \
         || { echo "FAIL vclip $c $tag"; exit 0; }
       [ "$tag" = default.default ] || rm -f "$p".*.ref.ppm ;;
     score) # <name> <stream> <reference frames' prefix>: prints `frame <name> <frame> <score>` per frame
@@ -151,7 +166,8 @@ while read -r cl kind src <&3; do
   fi
 
   # 1. Timed, one at a time, nothing else running: ours first (the video bench binary, each
-  # speed), then each external encoder.
+  # speed), then each external encoder. Not in the gate mode (ENC_MASKS).
+  if [ -z "$MASKS" ]; then
   for sp in default fast quick; do
     a=; [ $sp = default ] || a=$sp
     a0=$(date +%s%N)
@@ -179,6 +195,7 @@ while read -r cl kind src <&3; do
   aom 6 24 "+tf=0" --enable-keyframe-filtering=0 --arnr-strength=0
   aom 6 24 "+lag-in-frames=0" --lag-in-frames=0
   svt 8 30 "+enable-tf=0" --enable-tf 0
+  fi
 
   # 2. Untimed: our quality sweep and the inter qindex offsets, one clip per CPU,
   # then every stream decoded and scored, one per CPU. A natural clip is swept on its converted
@@ -202,7 +219,8 @@ while read -r cl kind src <&3; do
   if [ "$kind" != natural ]; then
     h1=$(sed -n 's/^hash //p' "$E/$cl/v.default.default.txt" 2>/dev/null)
     [ "$h0" = "$h1" ] || echo "$cl: clip hash differs: y4m '$h0', vclip '$h1'" >> "$REP/failures.txt"
-    for sp in default fast quick; do
+    # Nothing is timed in the gate mode (ENC_MASKS), so there is no encbench output to match.
+    [ -n "$MASKS" ] || for sp in default fast quick; do
       db=$(awk '$1 == "frame" { s += $4 } END { print s + 0 }' "$E/$cl/v.$sp.default.txt" 2>/dev/null)
       eb=$(awk '$1 == "video" { print $10 }' "$E/$cl/eb.$sp")
       [ "$db" = "$eb" ] || echo "$cl: av1-rs $sp bytes differ: vclip '$db', encbench '$eb'" >> "$REP/failures.txt"
@@ -224,6 +242,8 @@ while read -r cl kind src <&3; do
     case $rest in *+*) off=${rest#*+} ;; esac
     q=$(sed -n 's/^quality //p' "$f")
     rc=q$q; [ "$off" = 0 ] || rc=$rc+$off
+    # The gate mode's rows carry their prune spec: `q85@<spec>`.
+    case $rest in *@*) rc=$rc@${rest#*@} ;; esac
     echo "$sp $rc $tag $q $off $(awk '$1 == "frame" { s += $4; if ($3 == 1 && !a) { kq = $5; a = 1 }
       if ($3 == 0 && !b) { iq = $5; b = 1 } } END { print s + 0, kq + 0, iq + 0 }' "$f")" >> "$E/$cl/ours"
   done
@@ -250,7 +270,7 @@ while read -r cl kind src <&3; do
       m = C "." $3
       if (!(m in mean)) next
       n++; sp[n] = $1; rc[n] = $2; tg[n] = $3; off[n] = $5; by[n] = $6; kq[n] = $7; iq[n] = $8; sc[n] = mean[m]; lo[n] = mn[m]
-      if ($1 == "default" && $5 == 0) { k++; b[k] = $6; s[k] = mean[m] }
+      if ($1 == "default" && $5 == 0 && $2 !~ /@/) { k++; b[k] = $6; s[k] = mean[m] }
       next }
     { name = C "." $2 "-" $3 "-" $4
       if (!(name in mean)) next
@@ -275,6 +295,7 @@ done 3< "$E/clips"
   echo "$ARCH, ${CPU:-unknown CPU}, $NT vCPU (nproc). Reference CPU (docs/inter-encoder.md 6.2): $REF. $T thread(s), 10-bit, one key frame per 60 frames; every encode on the first $C CPU(s) (taskset). Pins: $(awk '$1 == "pin" { printf "%s%s %s %s", (k++ ? "; " : ""), $2, $3, substr($4, 1, 12) }' "$REP/results.txt")."
   echo "Clips: 1920x1080 10-bit 4:2:0, $N frames at 30 fps (2 s): \`pan-noise\` is a pan with noise over $(basename "$vp") (\`encq vy4m pan-noise\`, the clip of the video bench), \`pan\` the same pan with no noise (\`encq vy4m pan\`), others the natural clips of tests/parity/ext-clips.txt (the first $N frames, converted to 10-bit 30 fps; a 25 fps source is timed and reported as 30 fps frames, so minutes per minute count frames)."
   echo "Time: wall time of the encoder process, Y4M read and output included (av1-rs: the whole \`av1-encbench-video\` process); minutes per minute is the time over the clip's 2 s. Bytes: the IVF file (av1-rs: the OBU units). SSIMULACRA2: dav1d, \`encq torgbn\`, ssimulacra2 (tests/parity/enc-quality.sh) against the clip's frames, mean and minimum over the $N frames. \`av1-rs Fast\` and \`Quick\` are timed at the default quality. A rate control of \`q85+8\` is our Default at quality 85 with the base_q_idx of every inter frame raised by 8 (\`DebugHooks::inter_q_offset\`, untimed); the qindex column is that of the first key frame and the first inter frame. A setting with \`+\` is the encoder with that option (aomenc \`+tf=0\`: \`--enable-keyframe-filtering=0 --arnr-strength=0\`; \`--lag-in-frames=0\`; SVT-AV1 \`--enable-tf 0\`). The last two columns interpolate our Default sweep (the second table of the clip) in log bytes at the score of the row, and compare: negative = we need fewer bytes at that score. Differences of prediction structure, tiles and rate control: docs/benchmarks.md, External encoders."
+  [ -z "$MASKS" ] || echo "Gate mode (ENC_MASKS: $MASKS): nothing timed, no external encoder; a rate control \`q85@<spec>\` is our encoder at quality 85 with the pruning rules of that spec (\`ENCQ_PRUNE\`), at the speed of its row; the per-frame scores are in frames.txt."
   grep '^clip ' "$REP/results.txt" | while read -r _ c kind h n fps src; do
     echo
     echo "### Clip $c ($kind, $h, $src)"
