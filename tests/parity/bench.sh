@@ -81,12 +81,12 @@ if [ "${2:-}" = enc ]; then
         # variant <spec> <frames> <s> <keys> <s per key> <inters> <s per inter> <bytes>
         # <min per min> <hash> <last> <last2> <last3> <golden> <single> <compound> <skip mode> <blocks>
         # A `scalar:` prefix is stripped before the mask is read ("scalar:25" + 0 is 0 in awk).
-        awk 'function rules(s,   r, i, o, sc) {
+        awk 'function rules(s,   r, i, n, o, sc) {
             sc = sub(/^scalar:/, "", s) ? "; scalar MC and SATD" : ""
             if (s == "default") return "intra, chroma, reuse, model, newrefs, comprefs, cdfs, filters, mfmv, rect16, refrank (default)" sc
             split(s, f, "-"); r = f[1] + 0; o = ""
-            split("intra - - chroma reuse model - newrefs comprefs cdfs - filters mfmv rect16 refrank", nm, " ")
-            for (i = 1; i <= 15; i++) if (int(r / 2 ^ (i - 1)) % 2) o = o (o == "" ? "" : ", ") nm[i]
+            n = split("intra - - chroma reuse model - newrefs comprefs cdfs - filters mfmv rect16 refrank", nm, " ")
+            for (i = 1; i <= n; i++) if (int(r / 2 ^ (i - 1)) % 2) o = o (o == "" ? "" : ", ") nm[i]
             return (o == "" ? "none" : o) sc }
           # Candidates per block searched (field 19).
           function per(n) { return ($19 > 0 ? sprintf("%.2f", n / $19) : "-") }

@@ -1154,7 +1154,7 @@ fn prune_spec_parses() {
         assert_eq!(parse(bad), None, "{bad}");
     }
     assert_eq!(parse("128-8-65536"), None);
-    // The mask is a `u32`: bits above `u16` parse, and those with no rule are refused.
+    // The mask is a `u32`: 65536 parses but no rule has it; 2^32 overflows.
     assert_eq!(parse("65536"), None);
     assert_eq!(parse("4294967296"), None);
 }
