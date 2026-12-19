@@ -1,0 +1,11 @@
+# Natural clips of the baseline job (tests/parity/ext-baseline.sh, docs/benchmarks.md, External
+# encoders). One file per line, as enc-corpus.txt (fetch.sh reads it): <kind> <sum> <url> <local
+# name> <licence> <page that states the licence>. Xiph publishes MD5 only, so the kind is md5.
+# Licences allowed here: CC0-1.0, public-domain, no-copyright and CC-BY-SA-4.0 (used in CI
+# only, never redistributed). A source is a 4:2:0 Y4M, 8 or 10 bit, of any frame count >= 60
+# and any frame rate; the job converts it (`encq y4mclip`: the first 60 frames, 10-bit, 30 fps)
+# and times and scores the 60 frames. The local name ends in .y4m, the clip's name is its file
+# name without the extension. Each clip is timed and scored with every encoder of the job.
+md5 2ded1b2064ee0c32ec07aa8bf6b3abf1 https://media.xiph.org/video/aomctc/test_set/a2_2k/PedestrianArea_1920x1080p25.y4m vid/8/pedestrian-area.y4m no-copyright https://media.xiph.org/video/aomctc/test_set/a2_2k/PedestrianArea_1920x1080p25_Copyright.txt
+md5 e4170a0ade450fb9b6d06d74c7656cf8 https://media.xiph.org/video/aomctc/test_set/a2_2k/Riverbed_1920x1080p25.y4m vid/8/riverbed.y4m no-copyright https://media.xiph.org/video/aomctc/test_set/a2_2k/Riverbed_1920x1080p25_Copyright.txt
+md5 dce66dd6db8e9bf51782396f40e975a5 https://media.xiph.org/video/aomctc/test_set/a2_2k/Skater227_1920x1080_30fps.y4m vid/10/skater227.y4m CC-BY-SA-4.0 https://media.xiph.org/video/aomctc/test_set/a2_2k/Skater227_1920x1080_30fps_Copyright.txt

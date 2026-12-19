@@ -617,6 +617,148 @@ on the Xeon 6975P-C and 110 on the Neoverse-N2; the sixth adds about a fifth, st
 355-minute limit; `scalar:153` adds one slower variant, not timed yet. The eight specs of step 7,
 with compound and skip mode in every variant, are not timed yet either.
 
+### External encoders (baseline)
+
+The speed value `baseline` (dispatch only: `gh workflow run enc-bench.yml -f speeds=baseline`;
+`base` does not apply; `masks` selects the gate mode below) runs `tests/parity/ext-baseline.sh` in the Dockerfile stage
+`ext-baseline` instead of `bench.sh`: 4 jobs (both architectures, 1 and 4 threads), artifacts
+`enc-<arch>-baseline-<threads>` with `summary.md` (the tables, one pair per clip), `results.txt`
+(machine readable: `cpu`, `pin` and `clip <name> <kind> <hash> <frames> <fps> <source>` lines (a
+natural clip also has a `source <name> <SHA-256> y4mclip <frames> <bits> <share>` line),
+and `enc <clip> <encoder> <setting> <rate control> <threads> <s> <min per min> <bytes> <mean>
+<min> <av1-rs Default bytes at the mean> <key base_q_idx> <inter base_q_idx>` lines, `-` where
+a column does not apply), `frames.txt` (one SSIMULACRA2 score per frame and stream),
+`encbench.txt` (one `run <clip> <speed>` line before each encode) and `failures.txt`. The
+summary starts with the CPU line of the video bench (`x86_64, <model>, N vCPU (nproc)`, and
+whether it is a reference CPU) and ends with the topology of the runner: the whole `lscpu` and
+`lscpu -e=CPU,CORE,SOCKET,NODE`, so the vCPU to core layout (threads per core, sockets, NUMA
+nodes) is read from every cell. The video bench of `bench.sh enc video` ends its summary with
+the same two listings.
+
+Gate mode: with the input `masks` (build-arg `ENC_MASKS`, prune specs as for the video bench)
+the job times nothing and runs no external encoder. Each clip is coded at the default (its
+reference frames), then with each spec at `Default` and `Fast`, qualities 84, 85 and 86
+(`encq vclip` with `ENCQ_PRUNE`; rate control `q85@<spec>` in the tables), and every stream is
+scored. A pruning rule is gated on the natural clips this way: the A/B lists the spec without
+the rule and the spec with it. The external encoders stay CI-only oracles: built in the image,
+never linked.
+
+The clips (the input `clips` of the workflow, or `ENC_CLIPS`, picks some; empty = `pan-noise,pan` in the workflow, all in the script; in this
+order, each done and cleaned up before the next):
+
+- `pan-noise`: the clip of the `video` speed (`encq vy4m pan-noise`, 60 frames of 1920x1080
+  10-bit 4:2:0 at 30 fps, its hash printed), the one the 1-thread bench times.
+- `pan`: the same pan with no noise (`encq vy4m pan`): clean content, where a temporal
+  filter has nothing to remove. Same encoders and settings; the table is per clip.
+- The natural clips of `tests/parity/ext-clips.txt` (fetched by `fetch.sh`; Xiph AOM CTC
+  `a2_2k`, `https://media.xiph.org/video/aomctc/test_set/a2_2k/`, which publishes MD5 only, so
+  the lines pin `md5`; the report gives the SHA-256 of each source, so a later change can pin
+  `sha256`). Each is a 4:2:0 Y4M of 130 frames of 1920x1080; `encq y4mclip` converts the first
+  60 frames to `C420p10` at 30 fps (8-bit samples shifted left by 2) and prints the source
+  depth and the share of luma samples with a nonzero low 2 bits, which shows whether a 10-bit
+  source is true 10-bit. The 60 frames are the input of every encoder and are timed as 1080p30:
+  the 25 fps sources are timed and reported as 30 fps frames, so min per min stays
+  frames-based. They get every encoder and setting and the same av1-rs sweep (60 to 95, with
+  the `base_q_idx` columns) as `pan`, scored against the decoded-style RGB of the converted
+  frames (`encq vclip y4m:<path>`):
+
+  | clip | source file | format | MD5 | licence |
+  |---|---|---|---|---|
+  | `pedestrian-area` | `PedestrianArea_1920x1080p25.y4m` | 25 fps, 8-bit | `2ded1b2064ee0c32ec07aa8bf6b3abf1` | no-copyright (`PedestrianArea_1920x1080p25_Copyright.txt`) |
+  | `riverbed` | `Riverbed_1920x1080p25.y4m` | 25 fps, 8-bit | `e4170a0ade450fb9b6d06d74c7656cf8` | no-copyright (`Riverbed_1920x1080p25_Copyright.txt`) |
+  | `skater227` | `Skater227_1920x1080_30fps.y4m` | 30 fps, 10-bit | `dce66dd6db8e9bf51782396f40e975a5` | CC-BY-SA-4.0, Copyright James Leslie Skinner (`Skater227_1920x1080_30fps_Copyright.txt`) |
+
+  The CC-BY-SA-4.0 clip is used in CI only and never redistributed. Each natural clip takes
+  about 2.5 h at 1 thread and the job limit is 355 min, so dispatch 1-thread runs one clip per
+  run (`-f clips=riverbed`).
+
+The encoders are built in the image (stage `ext-encoders`,
+never linked into the crate), each a git tag checked against its full commit, installed under
+`/opt/ext/bin` (bookworm's aomenc 3.6.0 of the photograph bench is untouched):
+
+| tool | tag | commit | source |
+|---|---|---|---|
+| SVT-AV1 | v4.3.1 | `462771f87694e959cc1d3f9addde23d7015662e3` | `github.com/AOMediaCodec/SVT-AV1` |
+| libaom (aomenc) | v3.15.3 | `b141d9c45db236335351c8a4b2a14b3ade27c937` | `aomedia.googlesource.com/aom` |
+| rav1e | v0.8.1 | `1fe82de02510767539e89b2ee6fa846920ae2686` | `github.com/xiph/rav1e` |
+
+Each timed encode runs alone on the first `min(threads, nproc)` CPUs (`taskset`), at most 3600 s (`timeout`):
+
+- av1-rs: `av1-encbench-video video clip.y4m <threads> [quick|fast]`, as the video bench
+  (default quality, `key_interval` 60), at `Speed::Default` (no argument), `Speed::Quick` and
+  `Speed::Fast`: the rows `av1-rs default`, `quick` and `fast`, each scored (the argument is
+  `slow`, `quick` or `fast`; `default` is the omitted argument, since a lone `default` is the
+  prune spec of the ablation).
+- SVT-AV1 presets 4, 6, 8, 10 at `--crf 20` and `30`: `SvtAv1EncApp -i clip.y4m --preset <p>
+  --crf <c> --keyint 60 --input-depth 10 -n 60 --progress 0`, plus `--lp 1` at 1 thread (it
+  sizes its threads from the online CPUs, not the affinity).
+- aomenc `cpu-used` 4 and 6 (good mode) and 8 (`--rt`: good mode stops at 6) at `--cq-level` 16
+  and 24: `aomenc --good|--rt --cpu-used=<s> --passes=1 --end-usage=q --cq-level=<c> --profile=0
+  --bit-depth=10 --input-bit-depth=10 --threads=<threads> --kf-min-dist=60 --kf-max-dist=60
+  --limit=60 --ivf`.
+- rav1e speed 6 and 10 at `--quantizer` 64 and 96: `rav1e clip.y4m --speed <s> --quantizer <q>
+  --threads <threads> --tile-cols 2 --tile-rows 2 --keyint 60 --min-keyint 60 --limit 60`
+  (its default is one tile at 1080p, which barely scales with threads, so it gets our 2x2).
+- On every clip, three more rows to see what the temporal filter and the
+  lookahead do to the score (settings marked with `+`): aomenc `cpu-used` 6 at `--cq-level` 24
+  with `--enable-keyframe-filtering=0 --arnr-strength=0` (no key frame or ALTREF filtering) and
+  with `--lag-in-frames=0`, and SVT-AV1 preset 8 at `--crf 30` with `--enable-tf 0`.
+
+Our curves: `encq vclip` codes each synthetic clip at `Speed::Default` at qualities default, 60,
+65, 70, 75, 80, 90 and 95, at `Speed::Fast` (`ENCQ_SPEED=fast`) at default, 70 and 95, and at
+`Speed::Quick` at the default (one thread, untimed, one per CPU). The tables of a clip show the
+`base_q_idx` of the first key frame and of the first inter frame of every point (the `frame`
+lines of `vclip`), so the quality to qindex map is on record. Every stream is decoded by dav1d
+(IVF or Section 5), converted by `encq torgbn` and scored frame by frame with ssimulacra2
+against the frames of `vclip`, as `enc-quality.sh` scores video; the table gives the mean and
+minimum over the 60 frames. The last columns give our Default bytes at the mean score of each
+row (the external points, our Quick and Fast rows and the offset rows), interpolated linearly
+in log bytes between neighbouring points of our Default curve (never extrapolated: "outside our
+curve" when the score is above or below it), and our Default bytes against it. The quantizer
+points are first guesses: when a run shows both points of a setting outside our curve, move
+them in the script header. Checks that fail the job: the clip hash of `vclip` and of `vy4m`
+must be equal, the bytes of the default-quality `vclip` of each speed must equal those of the
+timed encode of that speed, and each stream must have 60 scores.
+
+On every clip: our Default at quality 85 with `base_q_idx` of every inter frame
+raised by 8, 16 and 24 (rate controls `q85+8`, `q85+16`, `q85+24`; scored, untimed). The hook is
+`DebugHooks::inter_q_offset` (crate, feature `fuzzing` only; 0 by default, which leaves the
+bytes as they are; the sum is clamped to 1..255, key frames and the frame header's `delta_q`
+are untouched), set by `encq vclip` from the environment variable `ENCQ_INTER_QOFF`. The frame
+header carries the offset base: `base_q_idx` is set once per frame in `encode_frame_in`
+(`src/enc/api.rs`) and written as is; every later use (lambda, filters, quantizers) reads that
+field. The `encq` of this job is built with `fuzzing` for it; `encbench`, the timed binary, is
+not.
+
+Differences from our encoder, so the table is not like for like:
+
+- Key frames: one per 60 frames in every tool. For aomenc and rav1e the minimum interval blocks
+  scene-cut key frames; SVT-AV1's scene change detection is off by default.
+- Prediction structure: SVT-AV1 random access (mini-GOP 32, temporally filtered alt-refs);
+  aomenc good mode lag 35 with alt-refs; rav1e RDO lookahead (20 frames at speed 6, 10 at
+  speed 10); av1-rs forward references only; aomenc `--rt` low delay. Each tool at its default.
+- aomenc runs one pass (good mode defaults to two), as our single pass and `enc-quality.sh`.
+- Tiles: ours 2x2 at 1080p and rav1e set to 2x2 (`--tile-cols 2 --tile-rows 2`; its default is
+  one tile); SVT-AV1 and aomenc at their default, one tile column. SVT-AV1 `--tune` stays at its default; colour range and matrix are not signalled
+  for the external streams (`torgbn` reads the raw planes the same way for every stream).
+- Time: the wall time of the process for every tool, with the Y4M read, encoder setup and
+  output (av1-rs: `av1-encbench-video`, built without `fuzzing`). Bytes: the IVF file; for av1-rs the OBU units.
+- Rate control: fixed quantizer points per setting, not matched to a score; the table compares
+  at equal score through the interpolation.
+
+Time, from run 50130499337 (one clip, `pan-noise`, commit 9693fb5). At 1 thread the script took 63
+minutes on arm64 and 66 minutes on x86 (Xeon); at 4 threads on an EPYC 7763 it took 79 minutes,
+because the untimed 1-thread sweep of our encoder dominates there. The timed av1-rs encodes (Default,
+Fast, Quick) took 853 s on arm64, 676 s on the Xeon and 415 s at 4 threads on the 7763. The 18
+external encodes took 633 s on arm64 and 476 s on x86 at 1 thread; SVT-AV1 preset 4 took 12 to 13
+s and aomenc `cpu-used` 4 81 to 113 s each on arm64, so no external setting is dropped. Both
+clips in one job (15 sweep encodes on each, the timed encodes and the
+external encoders on each) are projected at about 3.5 to 4 hours at 1 thread, and about 4.5 to 5
+hours on the slowest cell (probably an EPYC 7763), under the 355-minute limit. A natural clip
+adds about 2.5 hours each at 1 thread (dispatch them one per run). The jobs need about 5 GB of
+disk at the peak (reference frames and
+decoded streams as PPM files; the files of a clip are removed before the next).
+
 ### First run
 
 Bench run 47413733369 and profile run 47413738212 (dispatch, branch of plan Task 11 step 1,

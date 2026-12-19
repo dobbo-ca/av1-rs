@@ -9,13 +9,16 @@ on:
         description: 'The speed of the base build in an A/B (for example default, to time quick against it); empty = the same speed'
         default: ''
       speeds:
-        description: 'Speeds to run, comma separated (default,quick,fast,slow, or video: the 1080p 10-bit video clip, which ignores base); empty = default, fast, slow and video'
+        description: 'Speeds to run, comma separated (default,quick,fast,slow, video: the 1080p 10-bit video clip, which ignores base, or baseline: SVT-AV1, aomenc and rav1e against av1-rs on the video clip, docs/benchmarks.md External encoders, which ignores base; masks selects its gate mode); empty = default, fast, slow and video'
         default: ''
       masks:
-        description: 'Video bench only: prune specs to time in one process (the ablation, examples/encbench.rs), comma separated, for example 409,408,401,393,281,153,0,scalar:409 (scalar: = scalar MC and SATD in inter frames); empty = no ablation'
+        description: 'Video bench and baseline: prune specs to time in one process (the ablation, examples/encbench.rs), comma separated, for example 409,408,401,393,281,153,0,scalar:409 (scalar: = scalar MC and SATD in inter frames); with speed baseline, the gate mode of a pruning rule on the baseline clips (tests/parity/ext-baseline.sh: each spec at Default and Fast, qualities 84 to 86, scored; nothing timed); empty = no ablation'
         default: ''
       video_speed:
         description: 'Video bench only: the speed of the encoder (default, quick, fast or slow); empty = default'
+        default: ''
+      clips:
+        description: 'Baseline only: clips to run, comma separated (pan-noise, pan, and the natural clips of tests/parity/ext-clips.txt: pedestrian-area, riverbed, skater227); empty = pan-noise,pan. Dispatch a natural clip alone (about 2.5 h each at 1 thread).'
         default: ''
       threads:
         description: 'Thread counts to run, comma separated (for example 1,2,4,8; above the 4 vCPU of a runner the threads share cores); empty = 1,4'
@@ -50,7 +53,8 @@ jobs:
   # runner CPU is in the summary; `masks` times every listed prune spec of step 5b in each video
   # job, in one process, so the variants share the runner). No cache export: the repository's
   # Actions cache is full, so the jobs only read the layers that bench.yml's `bench` and ci.yml's
-  # `quality` (ssimulacra2) export.
+  # `quality` (ssimulacra2) export. `baseline` (dispatch only) is the table of docs/benchmarks.md,
+  # External encoders (Dockerfile stages ext-baseline and ext-baseline-report).
   enc:
     strategy:
       fail-fast: false
@@ -78,7 +82,7 @@ jobs:
         with:
           context: .
           file: .github/ci/Dockerfile
-          target: enc-bench-report
+          target: ${{ matrix.speed == 'baseline' && 'ext-baseline-report' || 'enc-bench-report' }}
           push: false
           outputs: type=local,dest=bench-out
           build-args: |
@@ -88,6 +92,7 @@ jobs:
             ENC_BASE_SPEED=${{ inputs.base_speed }}
             ENC_MASKS=${{ inputs.masks }}
             ENCBENCH_SPEED=${{ inputs.video_speed }}
+            ENC_CLIPS=${{ inputs.clips || 'pan-noise,pan' }}
           cache-from: |
             type=gha,scope=${{ matrix.arch == 'arm64' && 'av1-rs-bench-arm64' || 'av1-rs-bench' }}
             type=gha,scope=av1-rs-quality
