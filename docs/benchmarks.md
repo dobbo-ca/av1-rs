@@ -593,9 +593,9 @@ sub-pixel motion searches per reference (LAST / LAST2 / LAST3 / GOLDEN,
 inter search per block searched (single reference / compound / skip mode,
 `DebugHooks::cand_counts`, step 7). The `variant` lines of `encbench.txt` end with the blocks
 coded with each interpolation filter (`DebugHooks::filter_counts`, step 10), which the table
-does not show. Two more lines follow each `variant` line, also not in the table. `trials <spec>
-<trials> <coded> <settled> <shared> <blocks> <1> <2> <3-4> <5-8> <9-16> <over 16>` counts the
-residual trials of the inter search (`DebugHooks::trial_counts`): the trials run (one per
+does not show. Two or three more lines follow each `variant` line, also not in the table.
+`trials <spec> <trials> <coded> <settled> <shared> <blocks> <1> <2> <3-4> <5-8> <9-16> <over 16>`
+counts the residual trials of the inter search (`DebugHooks::trial_counts`): the trials run (one per
 distinct mode, reference, vector and filter that reaches the residual pass; with `Prune::MODEL`
 they predict and measure skip, and a second trial codes the residual of the 2 keys of least SATD
 score, which the count does not add again, so coded residuals are at most 2 per block plus the
@@ -603,13 +603,21 @@ filter re-trial), of them those that coded a residual and those where skip was s
 residual coded; `trials - coded - settled` is then the keys the model dropped plus the keys
 only skip mode uses), the candidates answered
 from another candidate's shared trial, the blocks searched, and how many blocks ran 1, 2, 3 to 4,
-5 to 8, 9 to 16 and more than 16 trials. `ptime <spec> <s64> <s32> <s16> <s8> <s4> <b64> <b32>
-<b16> <b8> <b4>` is the wall time in seconds of the partition search (`DebugHooks::part_ns`): the
-search of the blocks of side 64, 32, 16, 8 and 4 with the searches inside them, then the coding
-of the blocks of the partitions other than split (square and rectangular) by the side of their
-parent square, without the smaller searches. The clock is read only when the counter is set, which
+5 to 8, 9 to 16 and more than 16 trials. `ptime <spec>` and 62 times give the wall time in
+seconds of the partition search (`DebugHooks::part_ns`): the search of the blocks of side 64, 32,
+16, 8 and 4 with the searches inside them, then the coding of the blocks of the partitions other
+than split (square and rectangular) by the side of their parent square, without the smaller
+searches, then for each side (64 first) the trials of each of the 10 partitions (`PARTITION_NONE`
+to `PARTITION_VERT_4`, the searches inside a split included), then the integer motion search on
+`LAST_FRAME` and on the other references. The clock is read only when the counter is set, which
 encbench does only with `ENCBENCH_PTIME` set (the line is printed then), so the variant times
-carry no clock cost otherwise. No one-tile encode in this mode. The key frame is the same in
+carry no clock cost otherwise; the dispatch input `ptime` (any text; build-arg
+`ENCBENCH_PTIME`) sets it. `pcount <spec>` and 110 counts (`DebugHooks::part_counts`, every
+frame, always printed) give the work of the partition search by depth: the squares searched of
+side 64, 32, 16, 8 and 4, the blocks coded for the partitions other than split by the side of
+their parent square, then for each side the trials of each of the 10 partitions (a trial that a
+rule skips is not counted), then the squares won by each partition at each side. No one-tile
+encode in this mode. The key frame is the same in
 every variant, so the spread of its time is the noise of the run. The standard list is
 `409,408,401,393,281,153,0,scalar:409` (all on, each rule off in turn, all off, all on with the
 scalar tier; all without the filters, the cdfs and mfmv, which `7065` adds). Before step 6b the five specs `25,24,17,9,0` took at most about 80 minutes at 1 thread

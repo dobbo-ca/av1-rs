@@ -247,9 +247,13 @@ pub(crate) struct TileEncoder<'a> {
     /// `DebugHooks::trial_counts`: the residual trials of the inter search, added to by
     /// `crate::enc::inter`.
     pub trial_counts: Option<&'a [AtomicU64; 11]>,
-    /// `DebugHooks::part_ns`: the wall time of the partition search by block side, added to by
-    /// `crate::enc::partition`.
-    pub part_ns: Option<&'a [AtomicU64; 10]>,
+    /// `DebugHooks::part_ns`: the wall time of the partition search by block side and type and
+    /// of the integer motion search, added to by `crate::enc::partition` and
+    /// `crate::enc::inter`.
+    pub part_ns: Option<&'a [AtomicU64; 62]>,
+    /// `DebugHooks::part_counts`: the squares searched, the blocks coded, the trials and the
+    /// winners of the partition search by depth and type, added to by `crate::enc::partition`.
+    pub part_counts: Option<&'a [AtomicU64; 110]>,
     /// [`TileEncoder::encode_tile`] returns the exit CDFs, still booked, for the frame end
     /// update (`Prune::CDFS`, docs/inter-encoder.md step 10).
     pub keep_cdf: bool,
@@ -388,6 +392,7 @@ impl<'a> TileEncoder<'a> {
             mfmv_counts: None,
             trial_counts: None,
             part_ns: None,
+            part_counts: None,
             keep_cdf: false,
             out_charged: itx_bytes,
             _charged: charged,

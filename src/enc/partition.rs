@@ -94,6 +94,7 @@ fn search(te: &mut TileEncoder<'_>, r: usize, c: usize, b_size: usize) -> Result
         return Ok(0);
     }
     let t0 = te.part_ns.map(|_| Instant::now());
+    add_count(te, depth(b_size));
     let half = NUM_4X4_BLOCKS_WIDE[b_size] >> 1;
     let has_rows = r + half < te.fs.mi_rows;
     let has_cols = c + half < te.fs.mi_cols;
@@ -173,7 +174,10 @@ fn search(te: &mut TileEncoder<'_>, r: usize, c: usize, b_size: usize) -> Result
         } else {
             u64::MAX
         };
+        let tp = te.part_ns.map(|_| Instant::now());
         let cost = try_partition(te, r, c, b_size, p, limit)?;
+        add_ns(te, 10 + 10 * depth(b_size) + p, tp);
+        add_count(te, 10 + 10 * depth(b_size) + p);
         last = i;
         if i == 0 && p == PARTITION_NONE && te.speed != Speed::Slow {
             let inter = match te.steps.get(mark + 1) {
@@ -221,6 +225,9 @@ fn search(te: &mut TileEncoder<'_>, r: usize, c: usize, b_size: usize) -> Result
         w.restore(te);
     }
     add_ns(te, depth(b_size), t0);
+    if let Some(&p) = parts.get(best.2) {
+        add_count(te, 60 + 10 * depth(b_size) + p);
+    }
     Ok(best.0)
 }
 
@@ -230,12 +237,19 @@ fn depth(b_size: usize) -> usize {
 }
 
 /// Adds the time since `t0` to `DebugHooks::part_ns` slot `slot` (`t0` is `None` when unset).
-fn add_ns(te: &TileEncoder<'_>, slot: usize, t0: Option<Instant>) {
+pub(crate) fn add_ns(te: &TileEncoder<'_>, slot: usize, t0: Option<Instant>) {
     if let (Some(a), Some(t)) = (te.part_ns, t0)
         && let Some(x) = a.get(slot)
     {
         let ns = u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX);
         x.fetch_add(ns, Ordering::Relaxed);
+    }
+}
+
+/// Adds 1 to `DebugHooks::part_counts` slot `slot` (nothing when unset).
+fn add_count(te: &TileEncoder<'_>, slot: usize) {
+    if let Some(x) = te.part_counts.and_then(|a| a.get(slot)) {
+        x.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -260,6 +274,7 @@ fn try_partition(
             let t0 = te.part_ns.map(|_| Instant::now());
             let (b, dec) = te.code_block(br, bc, bs, None, false)?;
             add_ns(te, 5 + depth(b_size), t0);
+            add_count(te, 5 + depth(b_size));
             push(te, Step::Block(dec))?;
             b
         };

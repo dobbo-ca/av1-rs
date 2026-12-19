@@ -376,6 +376,8 @@ ARG ENC_BASE_SPEED=
 ARG ENC_MASKS=
 # ENCBENCH_SPEED (enc-bench.yml input `video_speed`): the speed of the video bench (examples/encbench.rs).
 ARG ENCBENCH_SPEED=
+# ENCBENCH_PTIME (enc-bench.yml input `ptime`, not empty): the ablation times the partition search (examples/encbench.rs).
+ARG ENCBENCH_PTIME=
 RUN --mount=type=cache,id=av1-rs-data,target=/data,sharing=locked \
     echo "run $BENCH_RUN" \
     && if [ "$ENC_SPEED" = video ]; then grep -m 1 ' enc/16/' tests/parity/enc-corpus.txt; else grep -v ' enc/16/' tests/parity/enc-corpus.txt; fi > /enc-list.txt \
