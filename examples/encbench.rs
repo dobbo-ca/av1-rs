@@ -620,8 +620,9 @@ mod video {
             .collect();
         let tcuts: Vec<[AtomicU64; 14]> = specs.iter().map(|_| Default::default()).collect();
         let iparents: Vec<[AtomicU64; 3]> = specs.iter().map(|_| Default::default()).collect();
-        // ENCBENCH_PTIME (set and not empty): time the partition search; the clock reads would
-        // otherwise add to the variants' times.
+        // ENCBENCH_PTIME (set and not empty): time the partition search; its clock reads add to
+        // the variants' times. `tdepth` reads the clock around the NONE, HORZ and VERT trials
+        // of the squares it counts in every run.
         let ptime = std::env::var_os("ENCBENCH_PTIME").is_some_and(|v| !v.is_empty());
         let mut hooks = Vec::with_capacity(specs.len());
         let all = specs.iter().zip(&counts).zip(&cands);

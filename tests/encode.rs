@@ -2109,9 +2109,11 @@ mod video {
         for s in tc.chunks(2) {
             assert!(s[1] <= s[0], "fired {tc:?}");
         }
+        assert!(tc.chunks(2).any(|s| s[0] > 0), "fired {tc:?}");
         let ip = ip.map(AtomicU64::into_inner);
         assert!(ip[1] <= ip[0] && ip[0] <= ip[2], "intra {ip:?}");
-        assert!(ip[2] > 0, "intra searched {ip:?}");
+        assert!(ip[0] > 0, "intra eligible {ip:?}");
+        assert!(ns[63].load(Ordering::Relaxed) > 0, "eligible intra time");
         assert!(ns[64].load(Ordering::Relaxed) > 0, "sub-pixel search time");
     }
 
