@@ -578,9 +578,16 @@ mod video {
         // The residual trials and the partition search time of each variant
         // (`DebugHooks::trial_counts`, `DebugHooks::part_ns`).
         let trials: Vec<[AtomicU64; 11]> = specs.iter().map(|_| Default::default()).collect();
-        let times: Vec<[AtomicU64; 62]> = specs.iter().map(|_| Default::default()).collect();
+        // (`Default` covers arrays of at most 32.)
+        let times: Vec<[AtomicU64; 62]> = specs
+            .iter()
+            .map(|_| std::array::from_fn(|_| AtomicU64::new(0)))
+            .collect();
         // The work of each variant's partition search by depth (`DebugHooks::part_counts`).
-        let parts: Vec<[AtomicU64; 110]> = specs.iter().map(|_| Default::default()).collect();
+        let parts: Vec<[AtomicU64; 110]> = specs
+            .iter()
+            .map(|_| std::array::from_fn(|_| AtomicU64::new(0)))
+            .collect();
         // ENCBENCH_PTIME (set and not empty): time the partition search; the clock reads would
         // otherwise add to the variants' times.
         let ptime = std::env::var_os("ENCBENCH_PTIME").is_some_and(|v| !v.is_empty());

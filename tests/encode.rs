@@ -1951,8 +1951,8 @@ mod video {
         let off = run(&DebugHooks::default());
         let cands: [AtomicU64; 4] = Default::default();
         let trials: [AtomicU64; 11] = Default::default();
-        let ns: [AtomicU64; 62] = Default::default();
-        let parts: [AtomicU64; 110] = Default::default();
+        let ns: [AtomicU64; 62] = std::array::from_fn(|_| AtomicU64::new(0));
+        let parts: [AtomicU64; 110] = std::array::from_fn(|_| AtomicU64::new(0));
         let on = run(&DebugHooks {
             cand_counts: Some(&cands),
             trial_counts: Some(&trials),
