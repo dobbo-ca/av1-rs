@@ -448,7 +448,10 @@ pub(crate) fn finish_consts(p: &Plan) -> (u32, u32) {
 /// kernels divide by 2896 with one 32 x 32 -> 64 bit multiply per lane, after clamping `a` to
 /// `lim * 2896 < 2^31` (`floor( min( a, lim * 2896 ) / 2896 ) = min( floor( a / 2896 ), lim )`,
 /// and `lim * 2896 / 16 < 2^28`).
-#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+#[cfg_attr(
+    not(any(target_arch = "x86_64", target_arch = "aarch64")),
+    allow(dead_code)
+)]
 pub(crate) const DIV181_MAGIC: u32 = 379_665_618;
 
 /// The scale and clamp of one row pass output `y` (scale `2^F`, see the module doc): `D = y *
