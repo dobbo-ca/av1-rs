@@ -1032,9 +1032,9 @@ fn same_bytes_every_cpu() {
 /// `prune_spec`: `default`, a mask alone, a mask with one or both bounds, the prefix `scalar:`,
 /// the rule `MODEL` (32), the tool bits `CDFS` (512), `FILTERS` (2048) and `MFMV` (4096) of
 /// docs/inter-encoder.md step 10, the rules `RECT16` (8192), `REFRANK` (16384) and
-/// `INTRAPARENT` (32768), and what it refuses (bits 2, 4, 64, 1024 and 65536, which no rule
-/// has, a `new_refs` outside 1 to 4, a spec of four fields, an overflow and an unknown prefix,
-/// among them).
+/// `INTRAPARENT` (32768) and `SUBPEL5` (65536, gated, in `ALL` not `DEFAULT`), and what it
+/// refuses (bits 2, 4, 64, 1024 and 131072, which no rule has, a `new_refs` outside 1 to 4, a
+/// spec of four fields, an overflow and an unknown prefix, among them).
 #[test]
 fn prune_spec_parses() {
     let parse = |s: &str| prune_spec(s).map(|h| (h.prune, h.scalar_inter));
@@ -1156,8 +1156,8 @@ fn prune_spec_parses() {
         ..no_mfmv
     };
     assert_eq!(parse("3001-8-4"), Some((Some(no_mfmv4), false)));
-    // `ALL` is the default.
-    assert_eq!(Prune::ALL, Prune::DEFAULT.rules);
+    // `ALL` is the default and `SUBPEL5`.
+    assert_eq!(Prune::ALL, Prune::DEFAULT.rules | Prune::SUBPEL5);
     for bad in [
         "", "2", "4", "31", "64", "89", "89-8-24", "57-8-8", "27-8-2", "1-4-48", "153-8-0",
         "153-8-5", "409-8-0", "409-8-5", "1024", "3993", "3993-8-4", "1-4-1-2", "1-4-", "1-", "x",
@@ -1166,8 +1166,19 @@ fn prune_spec_parses() {
         assert_eq!(parse(bad), None, "{bad}");
     }
     assert_eq!(parse("128-8-65536"), None);
-    // The mask is a `u32`: 65536 parses but no rule has it; 2^32 overflows.
-    assert_eq!(parse("65536"), None);
+    // The mask is a `u32`: 131072 parses but no rule has it; 2^32 overflows.
+    assert_eq!(parse("131072"), None);
+    let subpel5 = Prune {
+        rules: Prune::SUBPEL5,
+        ..Prune::DEFAULT
+    };
+    assert_eq!(parse("65536"), Some((Some(subpel5), false)));
+    let with_subpel5 = Prune {
+        rules: Prune::DEFAULT.rules | Prune::SUBPEL5,
+        ..Prune::DEFAULT
+    };
+    assert_eq!(parse("129977"), Some((Some(with_subpel5), false)));
+    assert_eq!(parse("129977-8-3"), Some((Some(with_subpel5), false)));
     assert_eq!(parse("32768"), Some((Some(iparent), false)));
     assert_eq!(parse("4294967296"), None);
 }
@@ -2038,14 +2049,14 @@ mod video {
             });
             (units, rect.map(AtomicU64::into_inner))
         };
-        let off = Prune::ALL & !Prune::RECT16;
+        let off = Prune::DEFAULT.rules & !Prune::RECT16;
         let (plain, _) = run(off, false);
         let (counted, r) = run(off, true);
         assert_eq!(counted, plain, "same units");
         assert!(r[0] > 0, "tested {r:?}");
         assert!(r[1] <= r[0] && r[3] <= r[0], "skips {r:?}");
         assert!(r[2] <= r[1] && r[4] <= r[3], "lost {r:?}");
-        let (on, r) = run(Prune::ALL, true);
+        let (on, r) = run(Prune::DEFAULT.rules, true);
         check(&on, &[true, false, false, false], "rect16");
         assert_eq!((r[2], r[4]), (0, 0), "a skipped rectangle won {r:?}");
     }
@@ -2074,13 +2085,13 @@ mod video {
             });
             (units, rank.map(AtomicU64::into_inner))
         };
-        let off = Prune::ALL & !Prune::REFRANK;
+        let off = Prune::DEFAULT.rules & !Prune::REFRANK;
         let (plain, _) = run(off, false);
         let (counted, r) = run(off, true);
         assert_eq!(counted, plain, "same units");
         assert!(r[0] > 0, "tested {r:?}");
         assert!(r[2] <= r[1] && r[1] <= r[0], "kept {r:?}");
-        let (on, r) = run(Prune::ALL, true);
+        let (on, r) = run(Prune::DEFAULT.rules, true);
         check(&on, &[true, false, false, false, false, false], "refrank");
         assert!(r[0] > 0, "tested {r:?}");
         assert_eq!((r[1], r[2]), (0, 0), "a reference taken out was kept {r:?}");
@@ -2111,14 +2122,14 @@ mod video {
             });
             (units, ip.map(AtomicU64::into_inner))
         };
-        let off = Prune::ALL & !Prune::INTRAPARENT;
+        let off = Prune::DEFAULT.rules & !Prune::INTRAPARENT;
         let (plain, _) = run(off, false, frac);
         let (counted, r) = run(off, true, frac);
         assert_eq!(counted, plain, "same units");
         assert!(r[0] > 0, "eligible {r:?}");
-        let (_, r) = run(Prune::ALL, true, frac_noise);
+        let (_, r) = run(Prune::DEFAULT.rules, true, frac_noise);
         assert!(r[0] == 0 && r[2] > 0, "above the cap {r:?}");
-        let (on, r) = run(Prune::ALL, true, frac);
+        let (on, r) = run(Prune::DEFAULT.rules, true, frac);
         check(
             &on,
             &[true, false, false, false, false, false],
@@ -2126,6 +2137,29 @@ mod video {
         );
         assert!(r[0] > 0, "eligible {r:?}");
         assert_eq!(r[1], 0, "intra won {r:?}");
+    }
+
+    /// `Prune::SUBPEL5`, K and 3 P of `frac_noise` at 128x96 4:2:0 8-bit, `Default` and `Fast`:
+    /// with the bit on the units decode; at `Default` they differ from the default's (5 points
+    /// per step find other vectors on the fractional shift). `video_prune_off_at_slow` has the
+    /// bit in `Prune::ALL`: `Slow` ignores it.
+    #[test]
+    fn video_subpel5() {
+        let fmt = (128, 96, 8, Layout::Yuv420);
+        for speed in [Speed::Default, Speed::Fast] {
+            let at = |rules| {
+                let p = Prune {
+                    rules,
+                    ..Prune::DEFAULT
+                };
+                pruned(fmt, speed, frac_noise, 4, Some(p))
+            };
+            let on = at(Prune::DEFAULT.rules | Prune::SUBPEL5);
+            check(&on, &[true, false, false, false], "subpel5");
+            if speed == Speed::Default {
+                assert_ne!(on, at(Prune::DEFAULT.rules), "subpel5 changed nothing");
+            }
+        }
     }
 
     /// `DebugHooks::tdepth_counts`, `tdepth_cut` and `iparent_counts`, K and 5 P of `frac`
@@ -2211,7 +2245,7 @@ mod video {
             });
             (units, trials.map(AtomicU64::into_inner))
         };
-        let rules = Prune::ALL & !Prune::FILTERS;
+        let rules = Prune::DEFAULT.rules & !Prune::FILTERS;
         let (on, t_on) = run(rules);
         let (_, t_off) = run(rules & !Prune::MODEL);
         check(&on, &[true, false], "model");

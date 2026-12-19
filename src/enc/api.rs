@@ -334,7 +334,7 @@ pub struct DebugHooks<'a> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Prune {
     /// The rules on, a sum of `INTRA`, `CHROMA`, `REUSE`, `NEWREFS`, `COMPREFS`, `CDFS`,
-    /// `FILTERS`, `MFMV`, `MODEL`, `RECT16`, `REFRANK` and `INTRAPARENT`.
+    /// `FILTERS`, `MFMV`, `MODEL`, `RECT16`, `REFRANK`, `INTRAPARENT` and `SUBPEL5`.
     pub rules: u32,
     /// `INTRA`: the margin in 1/16 by which the best intra score must lose to the inter one.
     pub intra_margin: u16,
@@ -392,9 +392,13 @@ impl Prune {
     /// winner, unless the block above or to the left in the tile is intra or its inter cost is
     /// not below 2048 thousandths of a bit per luma sample (gated).
     pub const INTRAPARENT: u32 = 32768;
+    /// The sub-pixel motion search scores 5 points per step, not 8: the neighbours above, left,
+    /// right and below, then the one diagonal between the cheaper of above and below and the
+    /// cheaper of left and right, ties to above and to left (gated, not in `DEFAULT`).
+    pub const SUBPEL5: u32 = 65536;
     /// Every rule (2, 4, 64 and 1024 are free: `SPLIT` of step 5b, `KEEP`, `REFS` of step 6 and
     /// the split bit of step 10 (a1); 32, once `FLOOR` of step 5c, is `MODEL`; the bits from
-    /// 65536 up have no rule).
+    /// 131072 up have no rule).
     #[cfg_attr(not(feature = "fuzzing"), allow(dead_code))]
     pub const ALL: u32 = Prune::INTRA
         | Prune::CHROMA
@@ -407,14 +411,16 @@ impl Prune {
         | Prune::MODEL
         | Prune::RECT16
         | Prune::REFRANK
-        | Prune::INTRAPARENT;
+        | Prune::INTRAPARENT
+        | Prune::SUBPEL5;
     /// The rules that passed their review: no split prune did (`SPLIT` in step 5b, the one of
     /// step 5c); `NEWREFS` passed its gate at `new_refs` 3 (docs/inter-encoder.md step 6b);
     /// `COMPREFS` bounds the compound pairs of step 7 from the start, at the same `new_refs`.
     /// `FILTERS`, `CDFS`, `MFMV` (step 10), `MODEL`, `RECT16`, `REFRANK` and `INTRAPARENT` are
-    /// kept, so the mask is 64441, `ALL`; 31673 is the same without `INTRAPARENT`, 15289
-    /// without that and `REFRANK`, 7097 without those and `RECT16`, 3001 without those and
-    /// `MFMV`, 2489 without those and `CDFS`, and 441 without those and `FILTERS`.
+    /// kept, so the mask is 64441, `ALL` without `SUBPEL5` (gated; 129977 is the default with
+    /// it); 31673 is the same without `INTRAPARENT`, 15289 without that and `REFRANK`, 7097
+    /// without those and `RECT16`, 3001 without those and `MFMV`, 2489 without those and
+    /// `CDFS`, and 441 without those and `FILTERS`.
     pub const DEFAULT: Prune = Prune {
         rules: Prune::INTRA
             | Prune::CHROMA

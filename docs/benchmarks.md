@@ -579,8 +579,10 @@ the seeds not run on the reference other than LAST whose best seed scores highes
 default), 32768 intraparent (no intra search for a block of a partition other than
 `PARTITION_NONE` of a square whose `PARTITION_NONE` block is inter, unless the block above or to
 the left is intra or its inter cost is 2048 thousandths of a bit per luma sample or more, in the
-default); `default` is `Prune::DEFAULT`, `64441-8-3`, whose bounds a
-spec of rules alone takes (`31673` is the default without intraparent, `15289` without that
+default), 65536 subpel5 (the sub-pixel motion search scores 5 points per step, not 8: the 4
+axis neighbours, then the diagonal between the cheaper of each pair; not in the default);
+`default` is `Prune::DEFAULT`, `64441-8-3`, whose bounds a spec of rules alone takes (`129977` is
+the default with subpel5, `31673` is the default without intraparent, `15289` without that
 and refrank, `7097` without those and rect16, `3001` without those
 and mfmv, `2489` without those and the cdfs, `441` without those and the filters, `7065`
 without intraparent, refrank, rect16 and model), so `25` is model, newrefs, comprefs, cdfs,

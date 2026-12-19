@@ -310,6 +310,8 @@ pub(crate) struct Search<'a> {
     pub speed: Speed,
     /// `force_integer_mv`: no sub-pixel steps.
     pub integer: bool,
+    /// `Prune::SUBPEL5`: 5 points per sub-pixel step, not 8 ([`sub_step`]).
+    pub subpel5: bool,
     pub simd: Simd,
 }
 
@@ -435,10 +437,50 @@ fn sad_score(s: &Search<'_>, v: [i32; 2], best: u64) -> Option<u64> {
     Some(satd_cost(sum.saturating_mul(8), rate, s.satd_mult))
 }
 
+/// One step of [`search_sub`] from `start` at `step` (1/8 samples), each point scored by
+/// `score` (`None` for a vector out of range, which never wins): without `five` the 8
+/// neighbours in raster order; with it (`Prune::SUBPEL5`) the neighbours above, left, right and
+/// below, then the one diagonal between the cheaper of above and below and the cheaper of left
+/// and right (ties to above and to left). A point replaces the best only when strictly cheaper.
+fn sub_step<F>(start: Scored, step: i32, five: bool, score: &mut F) -> Scored
+where
+    F: FnMut([i32; 2]) -> Option<u64>,
+{
+    let from = start.0;
+    let mut best = start;
+    let mut at = |d: [i32; 2], best: &mut Scored| {
+        let v = [from[0] + d[0] * step, from[1] + d[1] * step];
+        let c = score(v).unwrap_or(u64::MAX);
+        if c < best.1 {
+            *best = (v, c);
+        }
+        c
+    };
+    if five {
+        let axes = [[-1, 0], [0, -1], [0, 1], [1, 0]];
+        let [up, left, right, down] = axes.map(|d| at(d, &mut best));
+        let diag = [
+            if up <= down { -1 } else { 1 },
+            if left <= right { -1 } else { 1 },
+        ];
+        at(diag, &mut best);
+        return best;
+    }
+    for dy in -1..=1 {
+        for dx in -1..=1 {
+            if dy != 0 || dx != 0 {
+                at([dy, dx], &mut best);
+            }
+        }
+    }
+    best
+}
+
 /// Step 4 of docs/inter-encoder.md 4.5 for the block of `s` from the whole-sample vector `int`
 /// of `search_int`: without `integer`, the 8 neighbours at half a sample, then (not at
-/// `Fast`) at a quarter, in raster order around the best, each scored by `satd_cost( SATD,
-/// rate, satd_mult )` of the decoder's prediction ([`pred_satd`]); a neighbour replaces the best
+/// `Fast`) at a quarter, in raster order around the best (with `subpel5` the 5 points of
+/// [`sub_step`]), each scored by `satd_cost( SATD, rate, satd_mult )` of the decoder's
+/// prediction ([`pred_satd`]); a neighbour replaces the best
 /// only when strictly cheaper. Returns the vector and whether this sub-pixel search ran (not
 /// with `integer`, a block over 64 samples, short scratch or `int` out of range, which keep
 /// `int`).
@@ -473,19 +515,7 @@ pub(crate) fn search_sub(
     let mut best = (int, c);
     let halves = if s.speed == Speed::Fast { 1 } else { 2 };
     for step in [4, 2].into_iter().take(halves) {
-        let from = best.0;
-        for dy in -1..=1 {
-            for dx in -1..=1 {
-                if dy == 0 && dx == 0 {
-                    continue;
-                }
-                let v = [from[0] + dy * step, from[1] + dx * step];
-                let b = best.1;
-                if let Some(c) = satd_score(v).filter(|&c| c < b) {
-                    best = (v, c);
-                }
-            }
-        }
+        best = sub_step(best, step, s.subpel5, &mut satd_score);
     }
     narrow_mv(best.0).ok().map(|v| (v, true))
 }
@@ -705,6 +735,7 @@ mod tests {
                 satd_mult: satd_mult(lambda(1, self.bd)),
                 speed,
                 integer: false,
+                subpel5: false,
                 simd,
             }
         }
@@ -855,5 +886,42 @@ mod tests {
         let integer = Search { integer: true, ..s };
         let got = search_sub(&integer, int, &mut pred, &mut tmp);
         assert_eq!(got, Some((whole, false)));
+    }
+
+    /// `sub_step` scores the 8 neighbours, or 5 with `five`; on a bowl whose minimum is the
+    /// centre or one of the 8 neighbours both find it, and a point out of range never wins.
+    #[test]
+    fn sub_step_five_points() {
+        for five in [false, true] {
+            for dy in -1..=1 {
+                for dx in -1..=1 {
+                    let t = [16 + 4 * dy, -8 + 4 * dx];
+                    let mut n = 0;
+                    let mut bowl = |v: [i32; 2]| {
+                        n += 1;
+                        let d = [v[0] - t[0], v[1] - t[1]];
+                        Some((d[0] * d[0] + d[1] * d[1]) as u64)
+                    };
+                    let start = ([16, -8], 16 * (dy * dy + dx * dx) as u64);
+                    let got = sub_step(start, 4, five, &mut bowl);
+                    assert_eq!(got.0, t, "{five} {dy} {dx}");
+                    assert_eq!(n, if five { 5 } else { 8 }, "{five} {dy} {dx}");
+                }
+            }
+            // The minimum below right; every point right of the start is out of range.
+            let mut edge = |v: [i32; 2]| {
+                if v[1] > -8 {
+                    None
+                } else {
+                    let d = [v[0] - 20, v[1] + 4];
+                    Some((d[0] * d[0] + d[1] * d[1]) as u64)
+                }
+            };
+            assert_eq!(
+                sub_step(([16, -8], 32), 4, five, &mut edge).0,
+                [20, -8],
+                "{five}"
+            );
+        }
     }
 }

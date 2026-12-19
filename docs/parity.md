@@ -218,7 +218,9 @@ Two dispatch inputs of `ci` tune and check the pruning rules of docs/inter-encod
 a dispatch that sets either skips `parity`, `parity-arm64`, `enc-oracle`, `quality` and
 `quality-quick`. `video_prune` is a comma-separated list of prune specs (`default`, `<rules>`,
 `<rules>-<intra_margin>` or `<rules>-<intra_margin>-<new_refs>`, `av1::fuzzing::prune_spec`;
-`default` is `Prune::DEFAULT`, `64441-8-3` (`31673` without `INTRAPARENT`, `15289` without that
+`default` is `Prune::DEFAULT`, `64441-8-3` (`129977` is the default with `SUBPEL5`, 65536: the
+sub-pixel motion search scores 5 points per step, not 8, gated; `31673` without `INTRAPARENT`,
+`15289` without that
 and `REFRANK`, `7097` without those and `RECT16`, `3001` without those and `MFMV`, `2489`
 without those and `CDFS`, `441` without those and the filters, `7065` without `INTRAPARENT`,
 `REFRANK`, `RECT16` and `MODEL`), whose bounds a spec of rules alone takes, so `25` is `MODEL`,

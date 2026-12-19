@@ -321,7 +321,8 @@ candidate), so every SIMD tier and CPU picks the same vector.
    `Quick` 8, `Fast` 4 full samples around the seed, stopping when the centre wins.
 4. **Sub-pixel.** Half then quarter sample: the 8 neighbours at each step, each predicted with
    `block_inter_prediction` and the frame's filter, costed by SATD (`crate::simd::satd`) plus the
-   MV rate. `Fast` stops at half sample.
+   MV rate. `Fast` stops at half sample. With `Prune::SUBPEL5` (step 10 (j), gated) 5 points per
+   step: the 4 axis neighbours, then the diagonal between the cheaper of each pair.
 
 Range: the reference block stays within the frame plus 128 luma samples on each side, and every
 component within the spec's range; beyond that the decoder clamps the reference position, so
@@ -2250,6 +2251,30 @@ The values of the existing bits and of `Prune::DEFAULT` (31673) do not change.
     odd -0.06 / -0.20; 10 bit all -0.28 / -0.16, even 0.00 / +0.30, odd -0.31 / -0.06
     (without the cap: 8 bit -0.55 / -0.87, 10 bit -0.84 / -0.73). The other sets, each half,
     both bit depths: within 0.26 (the worst 8 bit cut, -0.22 / -0.22).
+
+(j) The sub-pixel motion search scores 5 points per step, not 8 (gated):
+- Rule: at each sub-pixel step `search_sub` (`sub_step`) scores the neighbours above, left,
+  right and below, then the one diagonal between the cheaper of above and below and the
+  cheaper of left and right. Ties go to above and to left, a vector out of range counts as the
+  largest cost and never wins, and the diagonal is scored even when no axis point beat the
+  centre. The best moves only on a strictly lower cost. Both steps at `Default` and `Quick`,
+  the half step at `Fast`; `Speed::Slow` takes no rule.
+- Why: the sub-pixel search is 31.3% of the `Default` time; 17 points per search become 11
+  (-35.3%), a bound of 11.0% at `Default`; at `Fast` 9 become 6. It is libaom's per-step
+  pattern, with the axis points in raster order (libaom scores left, right, up, down, so a tie
+  between two axis points can pick another one) and without its optional second-level check.
+- Bit: `Prune::SUBPEL5` = 65536, in `Prune::ALL` (129977 is the default with it), not in
+  `Prune::DEFAULT` (64441). `Speed::Slow` takes no rule. With the bit off the stream does not
+  change.
+- Counters: none new; `part_ns` `[64]` times every `search_sub` call, `itime` field 3 of
+  the quality jobs, `ptime` of encbench.
+- Tests: `sub_step_five_points` (the 8 or 5 points find the minimum of a bowl at the centre or
+  a neighbour, a point out of range never wins), `prune_spec_parses` (65536 and 129977
+  accepted, 131072 refused), `video_subpel5` (K and 3 P of `frac_noise` at 128x96 at
+  `Default` and `Fast`: the units decode, and at `Default` they differ from the default's).
+- A/B and gates: as (i), with 64441 for the rule off.
+- Results: not yet measured (129977 against 64441, time and bytes at `Default` and `Fast`;
+  quality at matched bytes at 84, 85 and 86).
 
 **Step 11. Tuning and release.**
 Scope: the qindex offsets of 4.7 and the early-exit thresholds by the quality job; the tile
