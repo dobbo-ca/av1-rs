@@ -2093,8 +2093,9 @@ their counts and bytes need; `video_same_bytes_every_cpu` uses `Prune::OFF` and 
   and `VERT` at 16x16 took 37% of the partition search, tried on about every 16x16 since the
   8x8 children are single blocks and `rect_gate` stays open; they won 22.7% and 19.1% of them.
 - Bit: `Prune::RECT16` = 8192, in `Prune::ALL` and `Prune::DEFAULT`, both 15289 (7097 is the
-  default without it). `Speed::Slow` takes no rule; `Fast` tries no rectangle inside the frame,
-  so its stream does not change (bench clip hash 6a73309cc625f7ab with and without the bit).
+  default without it). `Speed::Slow` takes no rule; `Quick` runs the gated search of `Default`,
+  so the rule applies there too; `Fast` tries no rectangle inside the frame, so its stream does
+  not change (bench clip hash 6a73309cc625f7ab with and without the bit).
 - Counters: `DebugHooks::rect_counts` (measure mode, also with the bit off): the 16x16 squares
   tested, the `HORZ` skips, of them the squares `HORZ` won, then the same for `VERT`; encbench
   prints them as `rect`. With the bit off on the bench clip: 472,831 tested, 306,125 `HORZ`
@@ -2117,7 +2118,8 @@ their counts and bytes need; `video_same_bytes_every_cpu` uses `Prune::OFF` and 
   - Bench clip 3,724,408 to 3,508,045 bytes (-5.81%). Time per inter frame: Xeon 6975P-C
     1 thread -21.3% (6.898 to 5.427 s), 4 threads -20.5% (3.142 to 2.499 s); Neoverse-N2 1
     thread -21.1% (8.049 to 6.349 s), 4 threads -19.3% (2.327 to 1.879 s); docs/benchmarks.md
-    gives min per min. The 16x16 rectangle trials took 170 s of the search, 65 s with the bit.
+    gives min per min. The 16x16 rectangle trials took 170 s of the search, 65 s with the bit
+    (Neoverse-N2, 1 thread).
 - Not kept: vectors within two samples. It skipped about as many rectangles (306,113 `HORZ`),
   so the time and the zoom bytes at the same mean score stayed where they were.
 

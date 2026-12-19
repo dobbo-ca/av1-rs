@@ -1031,9 +1031,9 @@ fn same_bytes_every_cpu() {
 
 /// `prune_spec`: `default`, a mask alone, a mask with one or both bounds, the prefix `scalar:`,
 /// the rule `MODEL` (32), the tool bits `CDFS` (512), `FILTERS` (2048) and `MFMV` (4096) of
-/// docs/inter-encoder.md step 10, and what it refuses (bits 2, 4, 64, 1024 and 8192, which no
-/// rule has, a `new_refs` outside 1 to 4, a spec of four fields, an overflow and an unknown
-/// prefix, among them).
+/// docs/inter-encoder.md step 10, the rule `RECT16` (8192), and what it refuses (bits 2, 4, 64,
+/// 1024 and 16384, which no rule has, a `new_refs` outside 1 to 4, a spec of four fields, an
+/// overflow and an unknown prefix, among them).
 #[test]
 fn prune_spec_parses() {
     let parse = |s: &str| prune_spec(s).map(|h| (h.prune, h.scalar_inter));
@@ -1750,7 +1750,7 @@ mod video {
         assert_eq!(at(2), one, "two tile columns, 2 threads");
     }
 
-    /// docs/inter-encoder.md step 10 (b), `Prune::MFMV` on the default rules (7097): the stream
+    /// docs/inter-encoder.md step 10 (b), `Prune::MFMV` on the default rules (15289): the stream
     /// has `enable_ref_frame_mvs` and every inter frame codes `use_ref_frame_mvs` 1. K and 17 P
     /// (frame 17 is where LAST first projects) of the fractional shift (8 bit) and the pan (10
     /// bit) at 128x96 decode to the reconstructions, 17 frames code the tool, and the
