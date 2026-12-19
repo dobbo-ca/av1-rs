@@ -254,6 +254,9 @@ pub(crate) struct TileEncoder<'a> {
     /// `DebugHooks::part_counts`: the squares searched, the blocks coded, the trials and the
     /// winners of the partition search by depth and type, added to by `crate::enc::partition`.
     pub part_counts: Option<&'a [AtomicU64; 110]>,
+    /// `DebugHooks::rect_counts`: the squares of the `Prune::RECT16` test, added to by
+    /// `crate::enc::partition`.
+    pub rect_counts: Option<&'a [AtomicU64; 5]>,
     /// [`TileEncoder::encode_tile`] returns the exit CDFs, still booked, for the frame end
     /// update (`Prune::CDFS`, docs/inter-encoder.md step 10).
     pub keep_cdf: bool,
@@ -393,6 +396,7 @@ impl<'a> TileEncoder<'a> {
             trial_counts: None,
             part_ns: None,
             part_counts: None,
+            rect_counts: None,
             keep_cdf: false,
             out_charged: itx_bytes,
             _charged: charged,
