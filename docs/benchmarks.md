@@ -1141,6 +1141,21 @@ included):
 |---|---|---|---|---|
 | `Default` | 6.898 to 5.427 (-21.3%) [207.09 to 163.69] | 3.142 to 2.499 (-20.5%) [94.19 to 75.25] | 8.049 to 6.349 (-21.1%) [241.51 to 191.37] | 2.327 to 1.879 (-19.3%) [69.72 to 56.50] |
 
+### Reference pre-rank
+
+`Prune::REFRANK` (docs/inter-encoder.md step 10 (f)) skips the integer search past the seeds on
+the reference other than LAST whose best seed scores highest, when a block has more references
+than `new_refs`. It changes the stream (bench clip -0.14% bytes at `Default`, +0.29% at `Fast`)
+and passes the gates. Video bench, 15289 (the rule off) against 31673 (on) in one process: s
+per inter frame (mean), and in brackets min per min of 1080p30 (key frame included). The 4
+thread cells ran on no reference CPU in 3 tries (`Default`: Neoverse-V3 -2.4% each time, Xeon
+8573C -3.2%, EPYC 9V45 -3.6%, EPYC 7763 -3.0%):
+
+| speed | Xeon 6975P-C 1t | Neoverse-N2 1t |
+|---|---|---|
+| `Default` | 5.456 to 5.225 (-4.2%) [164.59 to 157.78] | 6.388 to 6.160 (-3.6%) [192.52 to 185.79] |
+| `Fast` | not on it (EPYC 7763 2.672 to 2.599, -2.7%) | 2.408 to 2.348 (-2.5%) [71.99 to 70.22] |
+
 ## Earlier runs
 
 2026-11-23, main 49f2864 (old bench, 24 streams, 100 frames, `.yuv` written by av1-rs only):

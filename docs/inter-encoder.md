@@ -2149,6 +2149,32 @@ their counts and bytes need; `video_same_bytes_every_cpu` uses `Prune::OFF` and 
 - A/B and gates: as (e), with 15289 for the rule off: video bench 15289 against 31673 at
   `Default` and `Fast` (with `ptime`), quality-video at both depths (matched bytes against
   15289 at 84, 85 and 86), and the natural clips by the baseline gate mode.
+- Keep rule of a speed lever (from this step on): it passes the gates and saves at least 3%
+  of the encode time at `Default` on the reference cells measured; 2% is enough when it also
+  lowers the bytes at the same mean score on all clips at both depths. Otherwise the PR is
+  closed without merge and recorded here.
+- Results, `Default` (ci run 50477512693, enc-bench runs 50473865653, 50476261625 and
+  50490045208):
+  - Bit off (15289) keeps the bench clip's 3,508,045 bytes and stream hash 194133add64f6eaa.
+  - Gate: the even clips' worst -0.36 (8-bit zoom minimum), the odd clips' worst -0.13 (8-bit
+    zoom p1). At quality 85, quality clip bytes -0.29% (8-bit), -0.32% (10-bit).
+  - Matched bytes against 15289 (quality 84, 85 and 86 interpolated in log bytes): no set
+    more than 0.35 below at the minimum or 0.21 at p1; bytes at the same mean score -0.29%
+    (8-bit), -0.60% (10-bit).
+  - Natural clips (enc-bench run 50475431716, gate mode): bytes at the same mean score
+    pan-noise +0.29%, pan -0.24%, pedestrian-area +0.21%, riverbed +0.13%, skater227 +0.23%;
+    the minimum at that score at most 0.05 below. At `Fast` -0.41% to +0.29%.
+  - Bench clip 3,508,045 to 3,502,995 bytes (-0.14%). Time per inter frame: Xeon 6975P-C 1
+    thread -4.2% (5.456 to 5.225 s), Neoverse-N2 1 thread -3.6% (6.388 to 6.160 s). The 4
+    thread cells did not run on a reference CPU in 3 tries: Neoverse-V3 -2.4% each time,
+    Xeon 8573C -3.2%, EPYC 9V45 -3.6%, EPYC 7763 -3.0%.
+  - `rank` with the bit off: 2,585,408 blocks tested; in 199,073 (7.7%) the reference taken
+    out is one of the 3 kept, in 6,365 (0.25%) the first.
+  - Kept under the 2% rule: the time on the reference cells measured and lower bytes at the
+    same mean score on the quality clips.
+- Results, `Fast` (enc-bench run 50473876591): bench clip 3,213,384 to 3,222,784 bytes
+  (+0.29%); time per inter frame Neoverse-N2 1 thread -2.5% (2.408 to 2.348 s), EPYC 7763 1
+  thread -2.7%.
 
 **Step 11. Tuning and release.**
 Scope: the qindex offsets of 4.7 and the early-exit thresholds by the quality job; the tile
