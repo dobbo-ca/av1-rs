@@ -448,7 +448,7 @@ impl<'a> TileEncoder<'a> {
     }
 
     /// Whether the pruning rule `bit` (`Prune::INTRA` ...) is on in this tile.
-    pub(crate) fn rule(&self, bit: u16) -> bool {
+    pub(crate) fn rule(&self, bit: u32) -> bool {
         self.prune.rules & bit != 0
     }
 

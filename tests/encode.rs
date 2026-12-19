@@ -1032,8 +1032,8 @@ fn same_bytes_every_cpu() {
 /// `prune_spec`: `default`, a mask alone, a mask with one or both bounds, the prefix `scalar:`,
 /// the rule `MODEL` (32), the tool bits `CDFS` (512), `FILTERS` (2048) and `MFMV` (4096) of
 /// docs/inter-encoder.md step 10, the rules `RECT16` (8192) and `REFRANK` (16384), and what it
-/// refuses (bits 2, 4, 64, 1024 and 32768, which no rule has, a `new_refs` outside 1 to 4, a
-/// spec of four fields, an overflow and an unknown prefix, among them).
+/// refuses (bits 2, 4, 64, 1024, 32768 and 65536, which no rule has, a `new_refs` outside 1 to
+/// 4, a spec of four fields, an overflow and an unknown prefix, among them).
 #[test]
 fn prune_spec_parses() {
     let parse = |s: &str| prune_spec(s).map(|h| (h.prune, h.scalar_inter));
@@ -1154,6 +1154,9 @@ fn prune_spec_parses() {
         assert_eq!(parse(bad), None, "{bad}");
     }
     assert_eq!(parse("128-8-65536"), None);
+    // The mask is a `u32`: 65536 parses but no rule has it; 2^32 overflows.
+    assert_eq!(parse("65536"), None);
+    assert_eq!(parse("4294967296"), None);
 }
 
 /// With `video`, every frame of a stream gets the same sequence header OBU and `av1C`, at the
@@ -1815,7 +1818,7 @@ mod video {
     /// (`cdfs_decides_as_without`).
     #[test]
     fn video_cdfs_decides_as_without() {
-        let at = |rules: u16, fmt: (u32, u32, u8, Layout), f: Moving| {
+        let at = |rules: u32, fmt: (u32, u32, u8, Layout), f: Moving| {
             let subpel: [AtomicU64; 4] = Default::default();
             let cands: [AtomicU64; 4] = Default::default();
             let hooks = DebugHooks {
