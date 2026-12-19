@@ -1031,20 +1031,27 @@ fn same_bytes_every_cpu() {
 
 /// `prune_spec`: `default`, a mask alone, a mask with one or both bounds, the prefix `scalar:`,
 /// the rule `MODEL` (32), the tool bits `CDFS` (512), `FILTERS` (2048) and `MFMV` (4096) of
-/// docs/inter-encoder.md step 10, the rule `RECT16` (8192), and what it refuses (bits 2, 4, 64,
-/// 1024 and 16384, which no rule has, a `new_refs` outside 1 to 4, a spec of four fields, an
-/// overflow and an unknown prefix, among them).
+/// docs/inter-encoder.md step 10, the rules `RECT16` (8192) and `REFRANK` (16384), and what it
+/// refuses (bits 2, 4, 64, 1024 and 32768, which no rule has, a `new_refs` outside 1 to 4, a
+/// spec of four fields, an overflow and an unknown prefix, among them).
 #[test]
 fn prune_spec_parses() {
     let parse = |s: &str| prune_spec(s).map(|h| (h.prune, h.scalar_inter));
     assert_eq!(parse("default"), Some((None, false)));
     assert_eq!(parse("0"), Some((Some(Prune::OFF), false)));
-    assert_eq!(parse("15289"), Some((Some(Prune::DEFAULT), false)));
-    assert_eq!(parse("15289-8-3"), Some((Some(Prune::DEFAULT), false)));
-    assert_eq!(parse("scalar:15289"), Some((Some(Prune::DEFAULT), true)));
-    // 7097 is the default without `RECT16`.
+    assert_eq!(parse("31673"), Some((Some(Prune::DEFAULT), false)));
+    assert_eq!(parse("31673-8-3"), Some((Some(Prune::DEFAULT), false)));
+    assert_eq!(parse("scalar:31673"), Some((Some(Prune::DEFAULT), true)));
+    // 15289 is the default without `REFRANK`.
+    let no_rank = Prune {
+        rules: Prune::DEFAULT.rules & !Prune::REFRANK,
+        ..Prune::DEFAULT
+    };
+    assert_eq!(parse("15289"), Some((Some(no_rank), false)));
+    assert_eq!(parse("15289-8-3"), Some((Some(no_rank), false)));
+    // 7097 is that without `RECT16`.
     let no_rect = Prune {
-        rules: Prune::DEFAULT.rules & !Prune::RECT16,
+        rules: no_rank.rules & !Prune::RECT16,
         ..Prune::DEFAULT
     };
     assert_eq!(parse("7097"), Some((Some(no_rect), false)));
@@ -1130,8 +1137,8 @@ fn prune_spec_parses() {
         new_refs: 4,
         ..Prune::DEFAULT
     };
-    assert_eq!(parse("15289-8-4"), Some((Some(default4), false)));
-    assert_eq!(parse("scalar:15289-8-4"), Some((Some(default4), true)));
+    assert_eq!(parse("31673-8-4"), Some((Some(default4), false)));
+    assert_eq!(parse("scalar:31673-8-4"), Some((Some(default4), true)));
     let no_mfmv4 = Prune {
         new_refs: 4,
         ..no_mfmv
@@ -1141,7 +1148,7 @@ fn prune_spec_parses() {
     assert_eq!(Prune::ALL, Prune::DEFAULT.rules);
     for bad in [
         "", "2", "4", "31", "64", "89", "89-8-24", "57-8-8", "27-8-2", "1-4-48", "153-8-0",
-        "153-8-5", "409-8-0", "409-8-5", "1024", "3993", "3993-8-4", "16384", "1-4-1-2", "1-4-",
+        "153-8-5", "409-8-0", "409-8-5", "1024", "3993", "3993-8-4", "32768", "1-4-1-2", "1-4-",
         "1-", "x", "x:25", "1-65536", "-1", "4-0", "scalar:", "scalar:2", "scalar25", "Scalar:1",
     ] {
         assert_eq!(parse(bad), None, "{bad}");
@@ -1750,7 +1757,7 @@ mod video {
         assert_eq!(at(2), one, "two tile columns, 2 threads");
     }
 
-    /// docs/inter-encoder.md step 10 (b), `Prune::MFMV` on the default rules (15289): the stream
+    /// docs/inter-encoder.md step 10 (b), `Prune::MFMV` on the default rules (31673): the stream
     /// has `enable_ref_frame_mvs` and every inter frame codes `use_ref_frame_mvs` 1. K and 17 P
     /// (frame 17 is where LAST first projects) of the fractional shift (8 bit) and the pan (10
     /// bit) at 128x96 decode to the reconstructions, 17 frames code the tool, and the
@@ -2027,6 +2034,42 @@ mod video {
         assert_eq!((r[2], r[4]), (0, 0), "a skipped rectangle won {r:?}");
     }
 
+    /// `Prune::REFRANK`, K and 5 P of `frac_noise` at 128x96 4:2:0 8-bit `Default` (from the
+    /// fifth frame on, four distinct references, more than `new_refs` 3): with the bit off,
+    /// `DebugHooks::rank_counts` changes no unit, the test runs, and the reference it would
+    /// take out ranks first no more often than it is kept; with it on the units decode and the
+    /// reference taken out is never kept.
+    #[test]
+    fn video_refrank() {
+        let fmt = (128, 96, 8, Layout::Yuv420);
+        let limits = [Limits::default()];
+        let run = |rules, counted: bool| {
+            let rank: [AtomicU64; 3] = Default::default();
+            let hooks = DebugHooks {
+                prune: Some(Prune {
+                    rules,
+                    ..Prune::DEFAULT
+                }),
+                rank_counts: if counted { Some(&rank) } else { None },
+                ..DebugHooks::default()
+            };
+            let units = encode_frames(fmt, (Speed::Default, 0), &hooks, &limits, 6, |t| {
+                moving_frame(frac_noise, t, fmt)
+            });
+            (units, rank.map(AtomicU64::into_inner))
+        };
+        let off = Prune::ALL & !Prune::REFRANK;
+        let (plain, _) = run(off, false);
+        let (counted, r) = run(off, true);
+        assert_eq!(counted, plain, "same units");
+        assert!(r[0] > 0, "tested {r:?}");
+        assert!(r[2] <= r[1] && r[1] <= r[0], "kept {r:?}");
+        let (on, r) = run(Prune::ALL, true);
+        check(&on, &[true, false, false, false, false, false], "refrank");
+        assert!(r[0] > 0, "tested {r:?}");
+        assert_eq!((r[1], r[2]), (0, 0), "a reference taken out was kept {r:?}");
+    }
+
     /// docs/inter-encoder.md step 10 (d), `Prune::MODEL`: two frames (K and P) of `frac_noise`
     /// at 128x96 4:2:0 8-bit `Default`, the partition fixed, with every rule but `FILTERS` (its
     /// re-trial depends on the costs). The units decode (on this clip they can equal those
@@ -2104,10 +2147,10 @@ mod video {
         )
     }
 
-    /// `Prune::DEFAULT` without `NEWREFS` and `COMPREFS`: both read `new_refs`; and without
-    /// `FILTERS` and `MFMV`, which the counts of steps 6 and 7 are taken without.
+    /// `Prune::DEFAULT` without `NEWREFS`, `COMPREFS` and `REFRANK`: all three read `new_refs`;
+    /// and without `FILTERS` and `MFMV`, which the counts of steps 6 and 7 are taken without.
     fn refs_off() -> Prune {
-        let refs = Prune::NEWREFS | Prune::COMPREFS;
+        let refs = Prune::NEWREFS | Prune::COMPREFS | Prune::REFRANK;
         Prune {
             rules: Prune::DEFAULT.rules & !(refs | Prune::FILTERS | Prune::MFMV),
             ..Prune::DEFAULT

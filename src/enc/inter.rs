@@ -709,7 +709,7 @@ type NewVectors = ([Option<[i16; 2]>; SEARCHED.len()], [bool; SEARCHED.len()]);
 
 /// The `NEWMV` vector of the current block of `te` on each reference of `refs` (stacks
 /// `stacks`), docs/inter-encoder.md 4.5: first the integer search of every reference
-/// ([`motion::search_int`], from [`seeds`], the MV rate to the predictor of `RefMvIdx` 0), then
+/// (`motion::search_int`, from [`seeds`], the MV rate to the predictor of `RefMvIdx` 0), then
 /// the sub-pixel search ([`motion::search_sub`]) of each, counted in
 /// `TileEncoder::subpel_counts`. The references rank by integer cost (SAD plus MV rate; ties to
 /// the earlier one in `refs`), a reference where no seed is in range after every one with a
@@ -718,14 +718,35 @@ type NewVectors = ([Option<[i16; 2]>; SEARCHED.len()], [bool; SEARCHED.len()]);
 /// kept when it ranks among the first `new_refs`, whether the rule is on or not
 /// (`Prune::COMPREFS` reads it; with `new_refs` 4 or more every reference is kept). `None` for a
 /// reference where no seed is in range (or without its luma or the scratch).
+///
+/// The integer search runs in two passes: the seeds of every reference
+/// ([`motion::search_seed`]), then the rest ([`motion::search_refine`]). With `Prune::REFRANK`
+/// and more references than `new_refs`, the reference of [`worst_seed`] skips the second pass
+/// and has no result, so it ranks last.
 fn new_vectors(te: &mut TileEncoder<'_>, refs: &[usize], stacks: &[MvStack]) -> NewVectors {
-    let mut ints: [Option<([i32; 2], u64)>; SEARCHED.len()] = [None; SEARCHED.len()];
+    let mut ints: [Option<motion::Scored>; SEARCHED.len()] = [None; SEARCHED.len()];
     for ((int, &r), st) in ints.iter_mut().zip(refs).zip(stacks) {
         let (list, n) = seeds(te, st, r);
         let pred = pred_mv(st, NEWMV, 0, 0);
         let from = list.get(..n).unwrap_or_default();
         let t0 = te.part_ns.map(|_| Instant::now());
-        *int = with_search(te, r, pred, |s, _, _| motion::search_int(s, from));
+        *int = with_search(te, r, pred, |s, _, _| motion::search_seed(s, from));
+        partition::add_ns(te, if r == LAST_FRAME { 60 } else { 61 }, t0);
+    }
+    let kept_refs = usize::from(te.prune.new_refs);
+    let ranked = (te.rule(Prune::REFRANK) || te.rank_counts.is_some()) && refs.len() > kept_refs;
+    let worst = worst_seed(refs, &ints).filter(|_| ranked);
+    for (k, ((int, &r), st)) in ints.iter_mut().zip(refs).zip(stacks).enumerate() {
+        let Some(seed) = *int else {
+            continue;
+        };
+        if worst == Some(k) && te.rule(Prune::REFRANK) {
+            *int = None;
+            continue;
+        }
+        let pred = pred_mv(st, NEWMV, 0, 0);
+        let t0 = te.part_ns.map(|_| Instant::now());
+        *int = with_search(te, r, pred, |s, _, _| Some(motion::search_refine(s, seed)));
         partition::add_ns(te, if r == LAST_FRAME { 60 } else { 61 }, t0);
     }
     // Without the rule every reference ranks below `keep` (at most 3 others rank before it).
@@ -734,7 +755,6 @@ fn new_vectors(te: &mut TileEncoder<'_>, refs: &[usize], stacks: &[MvStack]) -> 
     } else {
         SEARCHED.len()
     };
-    let kept_refs = usize::from(te.prune.new_refs);
     let mut out = [None; SEARCHED.len()];
     let mut kept = [false; SEARCHED.len()];
     let lists = out.iter_mut().zip(&mut kept).zip(refs).zip(stacks);
@@ -754,6 +774,12 @@ fn new_vectors(te: &mut TileEncoder<'_>, refs: &[usize], stacks: &[MvStack]) -> 
             before += usize::from(first);
         }
         *is_kept = before < kept_refs;
+        if let (Some(a), true) = (te.rank_counts, worst == Some(k)) {
+            let hit = [true, *is_kept, before == 0];
+            for (c, h) in a.iter().zip(hit) {
+                c.fetch_add(u64::from(h), Ordering::Relaxed);
+            }
+        }
         let Some((v, _)) = int else {
             continue;
         };
@@ -770,6 +796,24 @@ fn new_vectors(te: &mut TileEncoder<'_>, refs: &[usize], stacks: &[MvStack]) -> 
         *new = found.map(|(v, _)| v);
     }
     (out, kept)
+}
+
+/// The reference of `refs` that `Prune::REFRANK` takes out of the second pass of
+/// [`new_vectors`]: of those other than `LAST_FRAME`, the one whose best seed (`starts`, from
+/// [`motion::search_seed`]) scores highest, ties to the later one. `None` when one of them has
+/// no seed in range (it has no result already) or there is none.
+fn worst_seed(refs: &[usize], starts: &[Option<motion::Scored>]) -> Option<usize> {
+    let mut worst: Option<(usize, u64)> = None;
+    for (k, (&r, s)) in refs.iter().zip(starts).enumerate() {
+        if r == LAST_FRAME {
+            continue;
+        }
+        let (_, c) = (*s)?;
+        if worst.is_none_or(|(_, w)| c >= w) {
+            worst = Some((k, c));
+        }
+    }
+    worst.map(|(k, _)| k)
 }
 
 /// The early exit of docs/inter-encoder.md 4.6, not at `Slow`: whether a candidate of the

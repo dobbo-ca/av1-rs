@@ -2123,6 +2123,61 @@ their counts and bytes need; `video_same_bytes_every_cpu` uses `Prune::OFF` and 
 - Not kept: vectors within two samples. It skipped about as many rectangles (306,113 `HORZ`),
   so the time and the zoom bytes at the same mean score stayed where they were.
 
+(f) The reference other than LAST of the worst seed takes no full integer search (gated):
+- Rule: the integer search of `new_vectors` (`src/enc/inter.rs`) runs in two passes, the seeds
+  of every reference (`motion::search_seed`), then the window and the diamond
+  (`motion::search_refine`). With more references than `new_refs` (four distinct ones against
+  3 at the default), the reference other than `LAST_FRAME` whose best seed scores highest
+  (ties to the later one) skips the second pass: it has no integer result, so it ranks last,
+  keeps no `NEWMV` and is not kept for `Prune::COMPREFS`. Where one of them has no seed in
+  range, it has no result already and nothing more is taken out.
+- Why: `DebugHooks::part_ns` at `Default` on the bench clip: the integer search on the
+  references other than LAST is 12.7% of the partition search (LAST 4.2%), and the seeds are
+  about 10 of the 90 or more SADs of a search, so the rule gains at most about a third of the
+  12.7%. With `NEWREFS` at 3 the reference that ranks last already gets no `NEWMV`; the rule
+  guesses it from the seeds.
+- Bit: `Prune::REFRANK` = 16384, in `Prune::ALL` and `Prune::DEFAULT`, both 31673 (15289 is
+  the default without it). `Speed::Slow` takes no rule. With the bit off the two passes give
+  the result of the one search before, so the stream does not change.
+- Counters: `DebugHooks::rank_counts` (measure mode, also with the bit off): the blocks tested,
+  of them those where the reference taken out ranks among the `new_refs` kept and those where
+  it ranks first; encbench prints them as `rank`.
+- Tests: `prune_spec_parses` (31673 is `Prune::DEFAULT`, 15289 the default without `REFRANK`;
+  32768 is refused), `video_refrank` (`frac_noise` at 128x96, K and 5 P: the counter changes
+  no unit, blocks are tested, with the bit on the units decode and no reference taken out is
+  kept).
+- A/B and gates: as (e), with 15289 for the rule off: video bench 15289 against 31673 at
+  `Default` and `Fast` (with `ptime`), quality-video at both depths (matched bytes against
+  15289 at 84, 85 and 86), and the natural clips by the baseline gate mode.
+- Keep rule of a speed lever (from this step on): it passes the gates and saves at least 3%
+  of the encode time at `Default` on the reference cells measured; 2% is enough when it also
+  lowers the bytes at the same mean score of the set of all quality clips (`all/all`) at both
+  depths. Otherwise the PR is closed without merge and recorded here.
+- Results, `Default` (ci run 50477512693, enc-bench runs 50473865653, 50476261625 and
+  50490045208):
+  - Bit off (15289) keeps the bench clip's 3,508,045 bytes and stream hash 194133add64f6eaa.
+  - Gate: the even clips' worst -0.36 (8-bit zoom minimum), the odd clips' worst -0.13 (8-bit
+    zoom p1). At quality 85, quality clip bytes -0.29% (8-bit), -0.32% (10-bit).
+  - Matched bytes against 15289 (quality 84, 85 and 86 interpolated in log bytes): no set
+    more than 0.35 below at the minimum or 0.21 at p1; bytes at the same mean score -0.29%
+    (8-bit), -0.60% (10-bit).
+  - Natural clips (enc-bench run 50475431716, gate mode): bytes at the same mean score
+    pan-noise +0.29%, pan -0.24%, pedestrian-area +0.21%, riverbed +0.13%, skater227 +0.23%;
+    the minimum at that score at most 0.05 below. At `Fast` -0.41% to +0.29%.
+  - Bench clip 3,508,045 to 3,502,995 bytes (-0.14%). Time per inter frame: Xeon 6975P-C 1
+    thread -4.2% (5.456 to 5.225 s), Neoverse-N2 1 thread -3.6% (6.388 to 6.160 s). The 4
+    thread cells did not run on a reference CPU in 3 tries: Neoverse-V3 -2.4% each time,
+    Xeon 8573C -3.2%, EPYC 9V45 -3.6%, EPYC 7763 -3.0%.
+  - `rank` with the bit off: 2,585,408 blocks tested; in 199,073 (7.7%) the reference taken
+    out is one of the 3 kept, in 6,365 (0.25%) the first.
+  - Kept: the two reference cells measured save more than 3%; the 4 thread reference cells
+    were not measured, and the non-reference ones lie from -2.4% to -3.6%, within the 2% rule,
+    whose bytes condition holds (`all/all` -0.29% and -0.60%; single sets move from -1.68% to
+    +0.73%).
+- Results, `Fast` (enc-bench run 50473876591): bench clip 3,213,384 to 3,222,784 bytes
+  (+0.29%); time per inter frame Neoverse-N2 1 thread -2.5% (2.408 to 2.348 s), EPYC 7763 1
+  thread -2.7%.
+
 **Step 11. Tuning and release.**
 Scope: the qindex offsets of 4.7 and the early-exit thresholds by the quality job; the tile
 layout by the bench (section 4.9); a fuzz target `encode_video` (a few small frames from fuzz
