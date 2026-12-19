@@ -574,11 +574,14 @@ not a prune: code with LAST's CDFs, decide on the default ones, in the default),
 (the switchable filters of docs/inter-encoder.md step 10, a tool bit, in the default), 4096 mfmv
 (the temporal motion vector projection of step 10 (b), a tool bit, in the default), 8192 rect16
 (at 16x16 a rectangle only where the 8x8 inter blocks of the split merge in pairs, in the
-default); `default` is `Prune::DEFAULT`, `15289-8-3`, whose bounds a spec of rules alone takes
-(`7097` is the default without rect16, `3001` without that and mfmv, `2489` without those and
-the cdfs, `441` without those and the filters, `7065` without rect16 and model), so `25` is
-model, newrefs, comprefs, cdfs, filters, mfmv and rect16 off and `153` model, comprefs, cdfs,
-filters, mfmv and rect16 off; a `scalar:` prefix also runs
+default), 16384 refrank (with more references than `new_refs`, the integer motion search past
+the seeds not run on the reference other than LAST whose best seed scores highest, in the
+default); `default` is `Prune::DEFAULT`, `31673-8-3`, whose bounds a spec of rules alone takes
+(`15289` is the default without refrank, `7097` without that and rect16, `3001` without those
+and mfmv, `2489` without those and the cdfs, `441` without those and the filters, `7065`
+without refrank, rect16 and model), so `25` is model, newrefs, comprefs, cdfs, filters, mfmv,
+rect16 and refrank off and `153` model, comprefs, cdfs, filters, mfmv, rect16 and refrank off;
+a `scalar:` prefix also runs
 the motion compensation and SATD of the inter frames on the scalar tier, step 5c, and must
 print the stream hash of the spec without it) turns the video jobs into the ablation of
 docs/inter-encoder.md step 5b (build-arg `ENC_MASKS`). The input `video_speed` (`default`,
@@ -621,7 +624,11 @@ their parent square, then for each side the trials of each of the 10 partitions 
 rule skips is not counted), then the squares won by each partition at each side. `rect <spec>`
 and 5 counts (`DebugHooks::rect_counts`, always printed) give the 16x16 squares the `RECT16`
 rule tested, the `HORZ` skips and of them the squares `HORZ` won, then the same for `VERT` (with
-the bit on nothing skipped is tried, so the two won counts are 0). No one-tile
+the bit on nothing skipped is tried, so the two won counts are 0). `rank <spec>` and 3 counts
+(`DebugHooks::rank_counts`, always printed) give the blocks the `REFRANK` rule tested, of them
+those where the reference it takes out ranks among the `new_refs` kept by integer cost and
+those where it ranks first (with the bit on that reference has no integer result and ranks
+last, so both are 0). No one-tile
 encode in this mode. The key frame is the same in
 every variant, so the spread of its time is the noise of the run. The standard list is
 `409,408,401,393,281,153,0,scalar:409` (all on, each rule off in turn, all off, all on with the

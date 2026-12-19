@@ -292,6 +292,12 @@ pub struct DebugHooks<'a> {
     /// skipped, so `[2]` and `[4]` count the winners the rule would lose. The output is the
     /// same.
     pub rect_counts: Option<&'a [AtomicU64; 5]>,
+    /// The blocks where the `Prune::REFRANK` test runs, whether the bit is on or not (more
+    /// references than `Prune::new_refs`, each other than `LAST_FRAME` with a seed in range):
+    /// `[0]` how many, `[1]` of them where the reference it takes out ranks among the `new_refs`
+    /// kept and `[2]` where it ranks first. With the bit off nothing is taken out, so `[1]` and
+    /// `[2]` count the blocks the rule would change. The output is the same.
+    pub rank_counts: Option<&'a [AtomicU64; 3]>,
 }
 
 /// The pruning rules of the inter mode decision (docs/inter-encoder.md steps 5b, 5c, 6b and 7)
@@ -300,7 +306,7 @@ pub struct DebugHooks<'a> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Prune {
     /// The rules on, a sum of `INTRA`, `CHROMA`, `REUSE`, `NEWREFS`, `COMPREFS`, `CDFS`,
-    /// `FILTERS`, `MFMV`, `MODEL` and `RECT16`.
+    /// `FILTERS`, `MFMV`, `MODEL`, `RECT16` and `REFRANK`.
     pub rules: u16,
     /// `INTRA`: the margin in 1/16 by which the best intra score must lose to the inter one.
     pub intra_margin: u16,
@@ -349,9 +355,13 @@ impl Prune {
     /// where the left pair and the right pair do: the same references and vectors within one
     /// sample (gated). A quarter coded intra keeps both.
     pub const RECT16: u16 = 8192;
+    /// With more references than `new_refs`, the integer motion search past the seeds is not
+    /// run on the reference other than `LAST_FRAME` whose best seed scores highest; it gets no
+    /// `NEWMV` and ranks last (gated).
+    pub const REFRANK: u16 = 16384;
     /// Every rule (2, 4, 64 and 1024 are free: `SPLIT` of step 5b, `KEEP`, `REFS` of step 6 and
-    /// the split bit of step 10 (a1); 32, once `FLOOR` of step 5c, is `MODEL`; 16384 is the first
-    /// bit no rule has).
+    /// the split bit of step 10 (a1); 32, once `FLOOR` of step 5c, is `MODEL`; 32768 is the only
+    /// bit above them that no rule has).
     #[cfg_attr(not(feature = "fuzzing"), allow(dead_code))]
     pub const ALL: u16 = Prune::INTRA
         | Prune::CHROMA
@@ -362,13 +372,15 @@ impl Prune {
         | Prune::FILTERS
         | Prune::MFMV
         | Prune::MODEL
-        | Prune::RECT16;
+        | Prune::RECT16
+        | Prune::REFRANK;
     /// The rules that passed their review: no split prune did (`SPLIT` in step 5b, the one of
     /// step 5c); `NEWREFS` passed its gate at `new_refs` 3 (docs/inter-encoder.md step 6b);
     /// `COMPREFS` bounds the compound pairs of step 7 from the start, at the same `new_refs`.
-    /// `FILTERS`, `CDFS`, `MFMV` (step 10), `MODEL` and `RECT16` are kept, so the mask is
-    /// 15289, `ALL`; 7097 is the same without `RECT16`, 3001 without that and `MFMV`, 2489
-    /// without those and `CDFS`, and 441 without those and `FILTERS`.
+    /// `FILTERS`, `CDFS`, `MFMV` (step 10), `MODEL`, `RECT16` and `REFRANK` are kept, so the
+    /// mask is 31673, `ALL`; 15289 is the same without `REFRANK`, 7097 without that and
+    /// `RECT16`, 3001 without those and `MFMV`, 2489 without those and `CDFS`, and 441 without
+    /// those and `FILTERS`.
     pub const DEFAULT: Prune = Prune {
         rules: Prune::INTRA
             | Prune::CHROMA
@@ -379,7 +391,8 @@ impl Prune {
             | Prune::FILTERS
             | Prune::MFMV
             | Prune::MODEL
-            | Prune::RECT16,
+            | Prune::RECT16
+            | Prune::REFRANK,
         intra_margin: 8,
         new_refs: 3,
     };
@@ -950,6 +963,7 @@ pub(crate) fn encode_frame_in(
         te.part_ns = hooks.part_ns;
         te.part_counts = hooks.part_counts;
         te.rect_counts = hooks.rect_counts;
+        te.rank_counts = hooks.rank_counts;
         te.keep_cdf = cdfs;
         if inter {
             te.start_inter(inter_skip)?;

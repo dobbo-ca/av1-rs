@@ -2123,6 +2123,33 @@ their counts and bytes need; `video_same_bytes_every_cpu` uses `Prune::OFF` and 
 - Not kept: vectors within two samples. It skipped about as many rectangles (306,113 `HORZ`),
   so the time and the zoom bytes at the same mean score stayed where they were.
 
+(f) The reference other than LAST of the worst seed takes no full integer search (gated):
+- Rule: the integer search of `new_vectors` (`src/enc/inter.rs`) runs in two passes, the seeds
+  of every reference (`motion::search_seed`), then the window and the diamond
+  (`motion::search_refine`). With more references than `new_refs` (four distinct ones against
+  3 at the default), the reference other than `LAST_FRAME` whose best seed scores highest
+  (ties to the later one) skips the second pass: it has no integer result, so it ranks last,
+  keeps no `NEWMV` and is not kept for `Prune::COMPREFS`. Where one of them has no seed in
+  range, it has no result already and nothing more is taken out.
+- Why: `DebugHooks::part_ns` at `Default` on the bench clip: the integer search on the
+  references other than LAST is 12.7% of the partition search (LAST 4.2%), and the seeds are
+  about 10 of the 90 or more SADs of a search, so the rule gains at most about a third of the
+  12.7%. With `NEWREFS` at 3 the reference that ranks last already gets no `NEWMV`; the rule
+  guesses it from the seeds.
+- Bit: `Prune::REFRANK` = 16384, in `Prune::ALL` and `Prune::DEFAULT`, both 31673 (15289 is
+  the default without it). `Speed::Slow` takes no rule. With the bit off the two passes give
+  the result of the one search before, so the stream does not change.
+- Counters: `DebugHooks::rank_counts` (measure mode, also with the bit off): the blocks tested,
+  of them those where the reference taken out ranks among the `new_refs` kept and those where
+  it ranks first; encbench prints them as `rank`.
+- Tests: `prune_spec_parses` (31673 is `Prune::DEFAULT`, 15289 the default without `REFRANK`;
+  32768 is refused), `video_refrank` (`frac_noise` at 128x96, K and 5 P: the counter changes
+  no unit, blocks are tested, with the bit on the units decode and no reference taken out is
+  kept).
+- A/B and gates: as (e), with 15289 for the rule off: video bench 15289 against 31673 at
+  `Default` and `Fast` (with `ptime`), quality-video at both depths (matched bytes against
+  15289 at 84, 85 and 86), and the natural clips by the baseline gate mode.
+
 **Step 11. Tuning and release.**
 Scope: the qindex offsets of 4.7 and the early-exit thresholds by the quality job; the tile
 layout by the bench (section 4.9); a fuzz target `encode_video` (a few small frames from fuzz

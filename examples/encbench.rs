@@ -41,10 +41,11 @@
 //! `video` with prune specs (feature `fuzzing` too; the ablation of docs/inter-encoder.md step
 //! 5b): each spec is `default`, `<rules>`, `<rules>-<intra_margin>` or
 //! `<rules>-<intra_margin>-<new_refs>` (`av1::fuzzing::prune_spec`; `default` is
-//! `Prune::DEFAULT`, `15289-8-3`, `7097-8-3` without `RECT16`, `3001-8-3` without that and
-//! `MFMV`, `2489-8-3` without those and `CDFS` and `441-8-3` without those and the filters,
-//! whose bounds a spec of rules alone takes, so `25` is `NEWREFS`, `COMPREFS`, `MODEL`, `CDFS`,
-//! `FILTERS`, `MFMV` and `RECT16` off), the pruning rules
+//! `Prune::DEFAULT`, `31673-8-3`, `15289-8-3` without `REFRANK`, `7097-8-3` without that and
+//! `RECT16`, `3001-8-3` without those and `MFMV`, `2489-8-3` without those and `CDFS` and
+//! `441-8-3` without those and the filters, whose bounds a spec of rules alone takes, so `25`
+//! is `NEWREFS`, `COMPREFS`, `MODEL`, `CDFS`, `FILTERS`, `MFMV`, `RECT16` and `REFRANK` off),
+//! the pruning rules
 //! of one variant (`DebugHooks::prune`); the prefix `scalar:` also puts the variant's inter frames
 //! on the scalar motion compensation and SATD (`DebugHooks::scalar_inter`; step 5c, the same bytes
 //! as the spec without it). Every variant
@@ -70,7 +71,9 @@
 //! trials and the winners of each of the 10 partitions for each side, every frame,
 //! `DebugHooks::part_counts`), `rect <spec> <tested> <horz skipped> <horz won of them> <vert
 //! skipped> <vert won of them>` (the 16x16 squares of the `Prune::RECT16` test, with the bit off
-//! the winners the rule would lose, `DebugHooks::rect_counts`), `trials <spec> <trials>
+//! the winners the rule would lose, `DebugHooks::rect_counts`), `rank <spec> <tested> <taken
+//! out but kept> <taken out but first>` (the blocks of the `Prune::REFRANK` test, with the bit
+//! off the blocks the rule would change, `DebugHooks::rank_counts`), `trials <spec> <trials>
 //! <coded> <settled> <shared> <blocks> <1> <2> <3-4> <5-8> <9-16> <over 16>` (the residual
 //! trials of the inter search, `DebugHooks::trial_counts`: trials run, of them with a residual
 //! coded and with skip settled, candidates that took another's trial, blocks searched, then
@@ -593,15 +596,18 @@ mod video {
             .collect();
         // The squares of each variant's `Prune::RECT16` test (`DebugHooks::rect_counts`).
         let rects: Vec<[AtomicU64; 5]> = specs.iter().map(|_| Default::default()).collect();
+        // The blocks of each variant's `Prune::REFRANK` test (`DebugHooks::rank_counts`).
+        let ranks: Vec<[AtomicU64; 3]> = specs.iter().map(|_| Default::default()).collect();
         // ENCBENCH_PTIME (set and not empty): time the partition search; the clock reads would
         // otherwise add to the variants' times.
         let ptime = std::env::var_os("ENCBENCH_PTIME").is_some_and(|v| !v.is_empty());
         let mut hooks = Vec::with_capacity(specs.len());
         let all = specs.iter().zip(&counts).zip(&cands);
         let all = all.zip(&filters).zip(&mfmvs);
-        let extra = trials.iter().zip(&times).zip(&parts).zip(&rects);
+        let tests = rects.iter().zip(&ranks);
+        let extra = trials.iter().zip(&times).zip(&parts).zip(tests);
         let all = all.zip(extra);
-        for (((((s, c), k), f), m), (((tr, tm), pc), rc)) in all {
+        for (((((s, c), k), f), m), (((tr, tm), pc), (rc, rk))) in all {
             let h = prune_spec(s).ok_or_else(|| format!("prune spec '{s}'"))?;
             hooks.push(DebugHooks {
                 subpel_counts: Some(c),
@@ -612,6 +618,7 @@ mod video {
                 part_ns: ptime.then_some(tm),
                 part_counts: Some(pc),
                 rect_counts: Some(rc),
+                rank_counts: Some(rk),
                 ..h
             });
         }
@@ -664,9 +671,10 @@ mod video {
         let mean = |(s, n): (f64, usize)| if n > 0 { s / n as f64 } else { 0.0 };
         let tallies = specs.iter().zip(&tally).zip(&counts);
         let tallies = tallies.zip(&cands).zip(&filters).zip(&mfmvs);
-        let extra = trials.iter().zip(&times).zip(&parts).zip(&rects);
+        let tests = rects.iter().zip(&ranks);
+        let extra = trials.iter().zip(&times).zip(&parts).zip(tests);
         let tallies = tallies.zip(extra);
-        for ((((((spec, sum), c), k), f), m), (((tr, tm), pc), rc)) in tallies {
+        for ((((((spec, sum), c), k), f), m), (((tr, tm), pc), (rc, rk))) in tallies {
             let total = sum.key.0 + sum.inter.0;
             let per_min = total / (t as f64 / f64::from(FPS));
             print!(
@@ -704,6 +712,10 @@ mod video {
             // won>` (`DebugHooks::rect_counts`).
             let [n, h, hw, v, vw] = rc.each_ref().map(|a| a.load(Ordering::Relaxed));
             println!("rect {spec} {n} {h} {hw} {v} {vw}");
+            // `rank <spec> <tested> <taken out but kept> <taken out but first>`
+            // (`DebugHooks::rank_counts`).
+            let [n, kept, first] = rk.each_ref().map(|a| a.load(Ordering::Relaxed));
+            println!("rank {spec} {n} {kept} {first}");
             // `ptime <spec> <s64..4> <b64..4> <tried 64..4 x 10> <int LAST> <int other>` seconds,
             // only with ENCBENCH_PTIME set (`DebugHooks::part_ns`).
             if !ptime {
