@@ -2114,7 +2114,11 @@ mod video {
         assert_eq!(counted, plain, "same units");
         assert!(r[0] > 0, "eligible {r:?}");
         let (on, r) = run(Prune::ALL, true);
-        check(&on, &[true, false, false, false, false, false], "intraparent");
+        check(
+            &on,
+            &[true, false, false, false, false, false],
+            "intraparent",
+        );
         assert!(r[0] > 0, "eligible {r:?}");
         assert_eq!(r[1], 0, "intra won {r:?}");
     }
