@@ -2200,7 +2200,7 @@ their counts and bytes need; `video_same_bytes_every_cpu` uses `Prune::OFF` and 
   above a pre-pass change bound set from `tcut`, with a rotating refresh. INTRAPARENT, no intra
   search in a block whose own parent square's `PARTITION_NONE` was inter, unless the block above
   or to the left is intra.
-- Test: `video_tdepth_counters` (`frac_noise` at 128x96, K and 5 P: the counters change no
+- Test: `video_tdepth_counters` (`frac` at 128x96, K and 5 P: the counters change no
   unit, squares and intra blocks are counted, the counts stay within their totals).
 
 (h) The rule mask `Prune::rules` is a `u32` from version 0.3.0 (it was a `u16`, whose last free
@@ -2231,7 +2231,7 @@ The values of the existing bits and of `Prune::DEFAULT` (31673) do not change.
 - Counters: with the bit on `iparent_counts` counts the eligible blocks in `[0]` and `[2]`;
   `[1]` stays 0 and `part_ns` `[62]` and `[63]` get no time from them.
 - Tests: `prune_spec_parses` (64441 is `Prune::DEFAULT`, 31673 the default without
-  `INTRAPARENT`; 32768 alone is accepted, 65536 refused), `video_intraparent` (`frac_noise` at
+  `INTRAPARENT`; 32768 alone is accepted, 65536 refused), `video_intraparent` (`frac` at
   128x96, K and 5 P: the counter changes no unit with the bit off, blocks are eligible, with
   the bit on the units decode and the intra search won none); `video_tdepth_counters` measures
   with the bit off.

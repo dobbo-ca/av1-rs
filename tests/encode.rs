@@ -2086,7 +2086,7 @@ mod video {
         assert_eq!((r[1], r[2]), (0, 0), "a reference taken out was kept {r:?}");
     }
 
-    /// `Prune::INTRAPARENT`, K and 5 P of `frac_noise` at 128x96 4:2:0 8-bit `Default`: with the
+    /// `Prune::INTRAPARENT`, K and 5 P of `frac` at 128x96 4:2:0 8-bit `Default`: with the
     /// bit off, `DebugHooks::iparent_counts` changes no unit and some blocks are eligible; with
     /// it on the units decode, some blocks are eligible and the intra search won none of them.
     #[test]
@@ -2104,7 +2104,7 @@ mod video {
                 ..DebugHooks::default()
             };
             let units = encode_frames(fmt, (Speed::Default, 0), &hooks, &limits, 6, |t| {
-                moving_frame(frac_noise, t, fmt)
+                moving_frame(MOVING[1].1, t, fmt)
             });
             (units, ip.map(AtomicU64::into_inner))
         };
@@ -2123,7 +2123,7 @@ mod video {
         assert_eq!(r[1], 0, "intra won {r:?}");
     }
 
-    /// `DebugHooks::tdepth_counts`, `tdepth_cut` and `iparent_counts`, K and 5 P of `frac_noise`
+    /// `DebugHooks::tdepth_counts`, `tdepth_cut` and `iparent_counts`, K and 5 P of `frac`
     /// at 128x96 4:2:0 8-bit `Default`: with them set (and `part_ns`) the units are those
     /// without, squares are counted, no more squares are won than counted, the squares of a
     /// class where the rule fires include those `PARTITION_NONE` won, the blocks of the intra
@@ -2140,7 +2140,7 @@ mod video {
         });
         let run = |hooks: &DebugHooks<'_>| {
             encode_frames(fmt, (Speed::Default, 0), hooks, &limits, 6, |t| {
-                moving_frame(frac_noise, t, fmt)
+                moving_frame(MOVING[1].1, t, fmt)
             })
         };
         let off = run(&DebugHooks {
