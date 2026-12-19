@@ -787,7 +787,9 @@ fn new_vectors(te: &mut TileEncoder<'_>, refs: &[usize], stacks: &[MvStack]) -> 
             continue;
         }
         let pred = pred_mv(st, NEWMV, 0, 0);
+        let t0 = te.part_ns.map(|_| Instant::now());
         let found = with_search(te, r, pred, |s, p, tmp| motion::search_sub(s, v, p, tmp));
+        partition::add_ns(te, 64, t0);
         let i = r.checked_sub(LAST_FRAME);
         let count = te.subpel_counts.zip(i).and_then(|(a, i)| a.get(i));
         if let (Some(a), Some((_, true))) = (count, found) {

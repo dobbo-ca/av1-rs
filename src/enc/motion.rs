@@ -242,11 +242,18 @@ where
 /// `last4` plus [`PREPASS_MARGIN`]: the best of the seeds zero, the left and the above
 /// superblock's result, then the diamond with steps of one quarter sample. Writes
 /// `out[ r * sb_cols + c ]` in 1/8 luma samples (the quarter-scale vector times 32). Serial, in
-/// integers and a fixed order: the same at every thread count.
-pub(crate) fn prepass(src4: Luma<'_>, last4: Luma<'_>, out: &mut [[i16; 2]], sb_cols: usize) {
+/// integers and a fixed order: the same at every thread count. Returns the sum over the
+/// superblocks of the SAD of the chosen vector (0 for a superblock with none).
+pub(crate) fn prepass(
+    src4: Luma<'_>,
+    last4: Luma<'_>,
+    out: &mut [[i16; 2]],
+    sb_cols: usize,
+) -> u64 {
     if sb_cols == 0 {
-        return;
+        return 0;
     }
+    let mut sad_sum = 0u64;
     for k in 0..out.len() {
         let (r, c) = (k / sb_cols, k % sb_cols);
         let at = (c * PREPASS_SB, r * PREPASS_SB);
@@ -274,7 +281,9 @@ pub(crate) fn prepass(src4: Luma<'_>, last4: Luma<'_>, out: &mut [[i16; 2]], sb_
         if let Some(o) = out.get_mut(k) {
             *o = best.map_or([0; 2], |(v, _)| v.map(|x| (x * 32) as i16));
         }
+        sad_sum = sad_sum.saturating_add(best.map_or(0, |(_, s)| s));
     }
+    sad_sum
 }
 
 /// The per-block search of docs/inter-encoder.md 4.5 steps 2 to 4 for one block against one

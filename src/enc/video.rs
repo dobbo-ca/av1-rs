@@ -14,10 +14,11 @@ use super::motion::{Luma, quarter_size, reduce4};
 use crate::cdf::CdfContext;
 use crate::consts::{NUM_REF_FRAMES, OBU_SEQUENCE_HEADER, REFS_PER_FRAME};
 use crate::error::Error;
-use crate::frame::RefFrame;
+use crate::frame::{FrameState, RefFrame};
 use crate::header::RefState;
 use crate::ledger::Ledger;
 use crate::seq::SequenceHeader;
+use crate::tables::{BLOCK_HEIGHT, BLOCK_WIDTH};
 use crate::{ColorInfo, Limits, Metadata};
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -129,6 +130,12 @@ pub struct VideoEncoder {
     /// The luma of the latest frame, `LAST_FRAME` of the next inter frame, reduced to a quarter
     /// each way (`motion::reduce4`) for the motion search's pre-pass; made at every commit.
     last_quarter: Vec<u16>,
+    /// The latest frame's partition by 32x32 cell, the largest block side in samples of any
+    /// block that overlaps it (`DebugHooks::tdepth_counts`); empty without that hook. For
+    /// measuring only: it is not booked on any ledger.
+    last_sides: Vec<u8>,
+    /// The latest frame was a key frame.
+    last_key: bool,
     /// Frames since the last key frame; `None` before the first frame.
     since_key: Option<u64>,
     /// The `pts` of the frames in the last `timescale` ticks, oldest first; the last frame's is
@@ -259,6 +266,8 @@ impl VideoEncoder {
             refs: RefState::default(),
             store: Default::default(),
             last_quarter,
+            last_sides: Vec::new(),
+            last_key: false,
             since_key: None,
             recent,
             capped,
@@ -386,6 +395,8 @@ impl VideoEncoder {
             preload,
             last_quarter: &self.last_quarter,
             ref_frame_mvs: self.seq.enable_ref_frame_mvs,
+            last_sides: &self.last_sides,
+            after_key: self.last_key,
         };
         // The rate cap (docs/inter-encoder.md 4.10): the units in (pts - window, pts], this one
         // included, hold at most `max_bytes`. A frame over it is coded again at `quality` minus
@@ -434,6 +445,15 @@ impl VideoEncoder {
             p.width = (fs.upscaled_width + sx) >> sx;
             p.height = (fs.frame_height + sy) >> sy;
         }
+        // The map of `DebugHooks::tdepth_counts` for the next frame; none (nothing held) without
+        // the hook.
+        let sides = if hooks.tdepth_counts.is_some() {
+            largest_sides(&fs)?
+        } else {
+            Vec::new()
+        };
+        self.last_sides = sides;
+        self.last_key = key;
         // The next inter frame's LAST is this frame (docs/inter-encoder.md 4.1).
         if let Some(p) = planes.first() {
             let luma = Luma {
@@ -588,6 +608,32 @@ fn stream_charge(format: &VideoFormat, opts: &VideoOptions) -> Option<usize> {
 /// (`Prune::DEFAULT` without one).
 fn mfmv(hooks: &DebugHooks) -> bool {
     hooks.prune.unwrap_or(Prune::DEFAULT).rules & Prune::MFMV != 0
+}
+
+/// The largest block side in samples of the frame state `fs` by 32x32 cell (8x8 units of 4x4),
+/// in raster order: the largest of the blocks that overlap the cell (`VideoEncoder::last_sides`).
+///
+/// # Errors
+/// `AllocLimit` / `OutOfMemory`.
+fn largest_sides(fs: &FrameState) -> Result<Vec<u8>, Error> {
+    let cols = fs.mi_cols.div_ceil(8);
+    let n = cols
+        .checked_mul(fs.mi_rows.div_ceil(8))
+        .ok_or(Error::AllocLimit)?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(n).map_err(|_| Error::OutOfMemory)?;
+    out.resize(n, 0u8);
+    let side_of = |b: usize| Some(*BLOCK_WIDTH.get(b)?.max(BLOCK_HEIGHT.get(b)?));
+    for y in 0..fs.mi_rows {
+        for x in 0..fs.mi_cols {
+            let size = fs.mi_sizes.get(y * fs.mi_cols + x);
+            let side = size.and_then(|&b| side_of(usize::from(b)));
+            if let (Some(side), Some(o)) = (side, out.get_mut((y >> 3) * cols + (x >> 3))) {
+                *o = (*o).max(u8::try_from(side).unwrap_or(u8::MAX));
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// Bytes of the CDFs and MV fields the slots `store` saved (`Prune::CDFS` and `Prune::MFMV`,

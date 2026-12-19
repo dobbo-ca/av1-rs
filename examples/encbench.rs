@@ -73,16 +73,29 @@
 //! skipped> <vert won of them>` (the 16x16 squares of the `Prune::RECT16` test, with the bit off
 //! the winners the rule would lose, `DebugHooks::rect_counts`), `rank <spec> <tested> <taken
 //! out but kept> <taken out but first>` (the blocks of the `Prune::REFRANK` test, with the bit
-//! off the blocks the rule would change, `DebugHooks::rank_counts`), `trials <spec> <trials>
-//! <coded> <settled> <shared> <blocks> <1> <2> <3-4> <5-8> <9-16> <over 16>` (the residual
+//! off the blocks the rule would change, `DebugHooks::rank_counts`), `tdepth <spec>` and 48
+//! values (the 64x64 and 32x32 squares of the inter frames by the largest block side the
+//! previous frame had there, 64, 32, 16 and at most 8: squares, won by `PARTITION_NONE`, won by
+//! a rectangle, `PARTITION_NONE` ended the search, then the seconds of the `PARTITION_NONE`
+//! trials and of the rectangle trials, six values for each of the 8 buckets,
+//! `DebugHooks::tdepth_counts`), `tcut <spec>` and 14 counts (by the frame's change class 0 to
+//! 6: the squares where the previous frame's side is at most half, and of them where
+//! `PARTITION_NONE` won, `DebugHooks::tdepth_cut`), `iparent <spec> <eligible> <intra won>
+//! <intra searched>` (the blocks of the intra search of the inter frames whose square's
+//! `PARTITION_NONE` block is inter with no intra block above or left, of them those where the
+//! intra cost is not above the inter cost, and all the blocks of the intra search,
+//! `DebugHooks::iparent_counts`), `trials <spec> <trials> <coded> <settled> <shared> <blocks>
+//! <1> <2> <3-4> <5-8> <9-16> <over 16>` (the residual
 //! trials of the inter search, `DebugHooks::trial_counts`: trials run, of them with a residual
 //! coded and with skip settled, candidates that took another's trial, blocks searched, then
-//! the blocks by trials per block) and `ptime <spec>` and 62 times (the seconds of the
+//! the blocks by trials per block) and `ptime <spec>` and 65 times (the seconds of the
 //! partition search, printed only with ENCBENCH_PTIME set: by block side, children included,
 //! the coding of the blocks of the partitions other than split by their parent square's side,
 //! the trials of each of the 10 partitions for each side, then the integer motion search on
-//! `LAST_FRAME` and on the other references, `DebugHooks::part_ns`). A bad spec, or a build
-//! without `fuzzing`, is an error (exit status 1). The `Prune::MFMV` bit (4096) of a spec is
+//! `LAST_FRAME` and on the other references, the intra search of the blocks of the inter
+//! frames, of that the blocks counted as eligible in `iparent`, and the sub-pixel search,
+//! `DebugHooks::part_ns`). A bad spec, or a build without `fuzzing`, is an error (exit status
+//! 1). The `Prune::MFMV` bit (4096) of a spec is
 //! that of the variant's stream, which is built from the spec's hooks.
 
 use av1::{ColorInfo, EncodeOptions, Image, Layout, Limits, Speed, encode};
@@ -585,7 +598,7 @@ mod video {
         // (`DebugHooks::trial_counts`, `DebugHooks::part_ns`).
         let trials: Vec<[AtomicU64; 11]> = specs.iter().map(|_| Default::default()).collect();
         // (`Default` covers arrays of at most 32.)
-        let times: Vec<[AtomicU64; 62]> = specs
+        let times: Vec<[AtomicU64; 65]> = specs
             .iter()
             .map(|_| std::array::from_fn(|_| AtomicU64::new(0)))
             .collect();
@@ -598,16 +611,30 @@ mod video {
         let rects: Vec<[AtomicU64; 5]> = specs.iter().map(|_| Default::default()).collect();
         // The blocks of each variant's `Prune::REFRANK` test (`DebugHooks::rank_counts`).
         let ranks: Vec<[AtomicU64; 3]> = specs.iter().map(|_| Default::default()).collect();
-        // ENCBENCH_PTIME (set and not empty): time the partition search; the clock reads would
-        // otherwise add to the variants' times.
+        // The squares of each variant by the previous frame's block side there
+        // (`DebugHooks::tdepth_counts`), by frame class (`DebugHooks::tdepth_cut`), and the
+        // blocks of the intra search (`DebugHooks::iparent_counts`).
+        let tdepths: Vec<[AtomicU64; 48]> = specs
+            .iter()
+            .map(|_| std::array::from_fn(|_| AtomicU64::new(0)))
+            .collect();
+        let tcuts: Vec<[AtomicU64; 14]> = specs.iter().map(|_| Default::default()).collect();
+        let iparents: Vec<[AtomicU64; 3]> = specs.iter().map(|_| Default::default()).collect();
+        // ENCBENCH_PTIME (set and not empty): time the partition search; its clock reads add to
+        // the variants' times. `tdepth` reads the clock around the NONE, HORZ and VERT trials
+        // of the squares it counts in every run.
         let ptime = std::env::var_os("ENCBENCH_PTIME").is_some_and(|v| !v.is_empty());
         let mut hooks = Vec::with_capacity(specs.len());
         let all = specs.iter().zip(&counts).zip(&cands);
         let all = all.zip(&filters).zip(&mfmvs);
         let tests = rects.iter().zip(&ranks);
+        let more = tdepths.iter().zip(&tcuts).zip(&iparents);
+        let tests = tests.zip(more);
         let extra = trials.iter().zip(&times).zip(&parts).zip(tests);
         let all = all.zip(extra);
-        for (((((s, c), k), f), m), (((tr, tm), pc), (rc, rk))) in all {
+        for (head, (((tr, tm), pc), tests)) in all {
+            let ((((s, c), k), f), m) = head;
+            let ((rc, rk), ((td, tc), ip)) = tests;
             let h = prune_spec(s).ok_or_else(|| format!("prune spec '{s}'"))?;
             hooks.push(DebugHooks {
                 subpel_counts: Some(c),
@@ -619,6 +646,9 @@ mod video {
                 part_counts: Some(pc),
                 rect_counts: Some(rc),
                 rank_counts: Some(rk),
+                tdepth_counts: Some(td),
+                tdepth_cut: Some(tc),
+                iparent_counts: Some(ip),
                 ..h
             });
         }
@@ -672,9 +702,13 @@ mod video {
         let tallies = specs.iter().zip(&tally).zip(&counts);
         let tallies = tallies.zip(&cands).zip(&filters).zip(&mfmvs);
         let tests = rects.iter().zip(&ranks);
+        let more = tdepths.iter().zip(&tcuts).zip(&iparents);
+        let tests = tests.zip(more);
         let extra = trials.iter().zip(&times).zip(&parts).zip(tests);
         let tallies = tallies.zip(extra);
-        for ((((((spec, sum), c), k), f), m), (((tr, tm), pc), (rc, rk))) in tallies {
+        for (head, (((tr, tm), pc), tests)) in tallies {
+            let (((((spec, sum), c), k), f), m) = head;
+            let ((rc, rk), ((td, tc), ip)) = tests;
             let total = sum.key.0 + sum.inter.0;
             let per_min = total / (t as f64 / f64::from(FPS));
             print!(
@@ -716,8 +750,36 @@ mod video {
             // (`DebugHooks::rank_counts`).
             let [n, kept, first] = rk.each_ref().map(|a| a.load(Ordering::Relaxed));
             println!("rank {spec} {n} {kept} {first}");
-            // `ptime <spec> <s64..4> <b64..4> <tried 64..4 x 10> <int LAST> <int other>` seconds,
-            // only with ENCBENCH_PTIME set (`DebugHooks::part_ns`).
+            // `tdepth <spec> <48 values>`: per (side, bucket) the squares, `PARTITION_NONE` won,
+            // a rectangle won, `PARTITION_NONE` ended the search, then the seconds of the
+            // `PARTITION_NONE` trials and of the rectangle trials (`DebugHooks::tdepth_counts`).
+            let d: Vec<String> = td
+                .iter()
+                .enumerate()
+                .map(|(i, a)| {
+                    let v = a.load(Ordering::Relaxed);
+                    if i % 6 >= 4 {
+                        format!("{:.3}", v as f64 / 1e9)
+                    } else {
+                        v.to_string()
+                    }
+                })
+                .collect();
+            println!("tdepth {spec} {}", d.join(" "));
+            // `tcut <spec> <14 counts>`: per class the squares and those `PARTITION_NONE` won
+            // (`DebugHooks::tdepth_cut`).
+            let d: Vec<String> = tc
+                .iter()
+                .map(|a| a.load(Ordering::Relaxed).to_string())
+                .collect();
+            println!("tcut {spec} {}", d.join(" "));
+            // `iparent <spec> <eligible> <intra won> <intra searched>`
+            // (`DebugHooks::iparent_counts`).
+            let [eligible, won, searched] = ip.each_ref().map(|a| a.load(Ordering::Relaxed));
+            println!("iparent {spec} {eligible} {won} {searched}");
+            // `ptime <spec> <s64..4> <b64..4> <tried 64..4 x 10> <int LAST> <int other> <intra>
+            // <intra eligible> <sub-pixel>` seconds, only with ENCBENCH_PTIME set
+            // (`DebugHooks::part_ns`).
             if !ptime {
                 continue;
             }

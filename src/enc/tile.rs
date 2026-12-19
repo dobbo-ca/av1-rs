@@ -62,6 +62,7 @@ use crate::tables::{
 };
 use crate::tile::fill_rows;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::time::Instant;
 
 /// The most symbols one coded level adds: a `coeff_base` (or `coeff_base_eob`), 4 `coeff_br`,
 /// the sign and a Golomb code of at most 39 bits (`golomb_length_bit` stops at 20).
@@ -247,10 +248,10 @@ pub(crate) struct TileEncoder<'a> {
     /// `DebugHooks::trial_counts`: the residual trials of the inter search, added to by
     /// `crate::enc::inter`.
     pub trial_counts: Option<&'a [AtomicU64; 11]>,
-    /// `DebugHooks::part_ns`: the wall time of the partition search by block side and type and
-    /// of the integer motion search, added to by `crate::enc::partition` and
-    /// `crate::enc::inter`.
-    pub part_ns: Option<&'a [AtomicU64; 62]>,
+    /// `DebugHooks::part_ns`: the wall time of the partition search by block side and type, of
+    /// the integer motion search, of the intra search and of the sub-pixel search, added to by
+    /// `crate::enc::partition`, `crate::enc::inter` and [`TileEncoder::code_block`].
+    pub part_ns: Option<&'a [AtomicU64; 65]>,
     /// `DebugHooks::part_counts`: the squares searched, the blocks coded, the trials and the
     /// winners of the partition search by depth and type, added to by `crate::enc::partition`.
     pub part_counts: Option<&'a [AtomicU64; 110]>,
@@ -260,6 +261,23 @@ pub(crate) struct TileEncoder<'a> {
     /// `DebugHooks::rank_counts`: the blocks of the `Prune::REFRANK` test, added to by
     /// `crate::enc::inter`.
     pub rank_counts: Option<&'a [AtomicU64; 3]>,
+    /// The partition of the previous frame by 32x32 cell (`VideoEncoder::last_sides`), for
+    /// `DebugHooks::tdepth_counts`; empty when there is none.
+    pub last_sides: &'a [u8],
+    /// The change class of this frame (0 to 6) for `DebugHooks::tdepth_cut`.
+    pub tdepth_class: usize,
+    /// `DebugHooks::tdepth_counts`: the 64x64 and 32x32 squares by the previous frame's block
+    /// side there, added to by `crate::enc::partition`.
+    pub tdepth_counts: Option<&'a [AtomicU64; 48]>,
+    /// `DebugHooks::tdepth_cut`: the squares the measured rule would skip, by frame class, added
+    /// to by `crate::enc::partition`.
+    pub tdepth_cut: Option<&'a [AtomicU64; 14]>,
+    /// `DebugHooks::iparent_counts`: the blocks of the intra search by whether the parent
+    /// square's `PARTITION_NONE` was inter, added to by [`TileEncoder::code_block`].
+    pub iparent_counts: Option<&'a [AtomicU64; 3]>,
+    /// Whether the `PARTITION_NONE` block of the square that holds the block being searched is
+    /// inter; kept only with `iparent_counts` set (`crate::enc::partition`).
+    pub parent_inter: bool,
     /// [`TileEncoder::encode_tile`] returns the exit CDFs, still booked, for the frame end
     /// update (`Prune::CDFS`, docs/inter-encoder.md step 10).
     pub keep_cdf: bool,
@@ -401,6 +419,12 @@ impl<'a> TileEncoder<'a> {
             part_counts: None,
             rect_counts: None,
             rank_counts: None,
+            last_sides: &[],
+            tdepth_class: 0,
+            tdepth_counts: None,
+            tdepth_cut: None,
+            iparent_counts: None,
+            parent_inter: false,
             keep_cdf: false,
             out_charged: itx_bytes,
             _charged: charged,
@@ -659,7 +683,25 @@ impl<'a> TileEncoder<'a> {
         // `Prune::INTRA` and `CHROMA` stop the intra search with the cost `u64::MAX` only below a
         // finite inter cost, so inter wins then.
         let bound = searched.filter(|b| b.cost < u64::MAX);
+        let eligible = self.iparent_counts.is_some()
+            && self.parent_inter
+            && bound.is_some()
+            && !self.neighbour_intra(r, c);
+        // Only a search counts (`dec` is `None`), not the coding of a decided block.
+        let searching = dec.is_none();
+        let t0 = self.part_ns.filter(|_| searching).map(|_| Instant::now());
         let (cost, d) = self.code_intra(dec, write, bound)?;
+        partition::add_ns(self, 62, t0);
+        if eligible {
+            partition::add_ns(self, 63, t0);
+        }
+        if let (Some(a), true) = (self.iparent_counts, searching) {
+            let won = bound.is_some_and(|b| b.cost >= cost);
+            let hit = [eligible, eligible && won, true];
+            for (x, n) in a.iter().zip(hit) {
+                x.fetch_add(u64::from(n), Ordering::Relaxed);
+            }
+        }
         match searched {
             Some(b) if b.cost < cost => {
                 self.block_coef_ctx(&mut saved, true);
@@ -671,6 +713,15 @@ impl<'a> TileEncoder<'a> {
             }
             _ => Ok((cost, d)),
         }
+    }
+
+    /// Whether the block above or the block to the left of (`r`, `c`), inside the tile, is
+    /// intra (`DebugHooks::iparent_counts`).
+    fn neighbour_intra(&self, r: usize, c: usize) -> bool {
+        let cols = self.fs.mi_cols;
+        let intra = |i: usize| self.fs.is_inters.get(i) == Some(&false);
+        (self.avail_u && r.checked_sub(1).is_some_and(|y| intra(y * cols + c)))
+            || (self.avail_l && c.checked_sub(1).is_some_and(|x| intra(r * cols + x)))
     }
 
     /// The intra block of spec 5.11.5 at the position `code_block` set up, for the decisions
