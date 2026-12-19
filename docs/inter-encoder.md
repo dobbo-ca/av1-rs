@@ -2038,7 +2038,7 @@ their counts and bytes need; `video_same_bytes_every_cpu` uses `Prune::OFF` and 
   `tests/encode.rs`, `tests/parity/bench.sh`, `docs/benchmarks.md`, `docs/parity.md`.
 - Tests: `prune_spec_parses` (7097 is `Prune::DEFAULT`, 3001 the default without `MFMV`, 7065
   the default without `MODEL`; 32 is no longer refused), `video_model_rd` (`frac_noise`
-  at 128x96, fixed partition: with the bit the units differ, decode, code fewer residuals per
+  at 128x96, fixed partition: with the bit the units decode, code fewer residuals per
   block, at most 2, and run about as many trials). With the bit off the stream equals main's:
   the A/B below, not a unit test.
 - A/B: quality `video_prune=7065@85` against main (byte identity), then
