@@ -645,9 +645,10 @@ the same two listings.
 
 Gate mode: with the input `masks` (build-arg `ENC_MASKS`, prune specs as for the video bench)
 the job times nothing and runs no external encoder. Each clip is coded at the default (its
-reference frames), then with each spec at `Default` and `Fast`, qualities 84, 85 and 86
-(`encq vclip` with `ENCQ_PRUNE`; rate control `q85@<spec>` in the tables), and every stream is
-scored. A pruning rule is gated on the natural clips this way: the A/B lists the spec without
+reference frames), then with each spec at `Default` and `Fast`, qualities 84, 85 and 86 or
+those of the input `gate_qs` (build-arg `ENC_GATE_QS`, comma separated) (`encq vclip` with
+`ENCQ_PRUNE`; rate control `q85@<spec>` in the tables), and every stream is scored. A pruning
+rule is gated on the natural clips this way: the A/B lists the spec without
 the rule and the spec with it. The external encoders stay CI-only oracles: built in the image,
 never linked.
 
@@ -720,23 +721,13 @@ lines of `vclip`), so the quality to qindex map is on record. Every stream is de
 (IVF or Section 5), converted by `encq torgbn` and scored frame by frame with ssimulacra2
 against the frames of `vclip`, as `enc-quality.sh` scores video; the table gives the mean and
 minimum over the 60 frames. The last columns give our Default bytes at the mean score of each
-row (the external points, our Quick and Fast rows and the offset rows), interpolated linearly
+row (the external points and our Quick and Fast rows), interpolated linearly
 in log bytes between neighbouring points of our Default curve (never extrapolated: "outside our
 curve" when the score is above or below it), and our Default bytes against it. The quantizer
 points are first guesses: when a run shows both points of a setting outside our curve, move
 them in the script header. Checks that fail the job: the clip hash of `vclip` and of `vy4m`
 must be equal, the bytes of the default-quality `vclip` of each speed must equal those of the
 timed encode of that speed, and each stream must have 60 scores.
-
-On every clip: our Default at quality 85 with `base_q_idx` of every inter frame
-raised by 8, 16 and 24 (rate controls `q85+8`, `q85+16`, `q85+24`; scored, untimed). The hook is
-`DebugHooks::inter_q_offset` (crate, feature `fuzzing` only; 0 by default, which leaves the
-bytes as they are; the sum is clamped to 1..255, key frames and the frame header's `delta_q`
-are untouched), set by `encq vclip` from the environment variable `ENCQ_INTER_QOFF`. The frame
-header carries the offset base: `base_q_idx` is set once per frame in `encode_frame_in`
-(`src/enc/api.rs`) and written as is; every later use (lambda, filters, quantizers) reads that
-field. The `encq` of this job is built with `fuzzing` for it; `encbench`, the timed binary, is
-not.
 
 Differences from our encoder, so the table is not like for like:
 
