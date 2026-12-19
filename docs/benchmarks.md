@@ -572,11 +572,13 @@ rules 1 intra, 8 chroma, 16 reuse, 32 model (only the 2 distinct residual trials
 score code a residual, in the default), 128 newrefs, 256 comprefs, 512 cdfs (a tool of step 10,
 not a prune: code with LAST's CDFs, decide on the default ones, in the default), 2048 filters
 (the switchable filters of docs/inter-encoder.md step 10, a tool bit, in the default), 4096 mfmv
-(the temporal motion vector projection of step 10 (b), a tool bit, in the default); `default` is
-`Prune::DEFAULT`, `7097-8-3`, whose bounds a spec of rules alone takes (`3001` is the default
-without mfmv, `2489` without mfmv and the cdfs, `441` without those and the filters, `7065`
-without model), so `25` is model, newrefs, comprefs, cdfs, filters and mfmv off and `153`
-model, comprefs, cdfs, filters and mfmv off; a `scalar:` prefix also runs
+(the temporal motion vector projection of step 10 (b), a tool bit, in the default), 8192 rect16
+(at 16x16 a rectangle only where the 8x8 inter blocks of the split merge in pairs, in the
+default); `default` is `Prune::DEFAULT`, `15289-8-3`, whose bounds a spec of rules alone takes
+(`7097` is the default without rect16, `3001` without that and mfmv, `2489` without those and
+the cdfs, `441` without those and the filters, `7065` without rect16 and model), so `25` is
+model, newrefs, comprefs, cdfs, filters, mfmv and rect16 off and `153` model, comprefs, cdfs,
+filters, mfmv and rect16 off; a `scalar:` prefix also runs
 the motion compensation and SATD of the inter frames on the scalar tier, step 5c, and must
 print the stream hash of the spec without it) turns the video jobs into the ablation of
 docs/inter-encoder.md step 5b (build-arg `ENC_MASKS`). The input `video_speed` (`default`,

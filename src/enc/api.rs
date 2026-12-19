@@ -289,6 +289,13 @@ pub struct DebugHooks<'a> {
     /// skips is not counted) and `[60 + 10 * d + p]` the squares whose winner is `p`. The
     /// output is the same.
     pub part_counts: Option<&'a [AtomicU64; 110]>,
+    /// The squares where the `Prune::RECT16` test runs, whether the bit is on or not (16x16,
+    /// gated search, a split into four 8x8 inter blocks): `[0]` how many, `[1]` of
+    /// them where it skips `PARTITION_HORZ` and `[2]` where `PARTITION_HORZ` won, `[3]` where it
+    /// skips `PARTITION_VERT` and `[4]` where `PARTITION_VERT` won. With the bit off nothing is
+    /// skipped, so `[2]` and `[4]` count the winners the rule would lose. The output is the
+    /// same.
+    pub rect_counts: Option<&'a [AtomicU64; 5]>,
 }
 
 /// The pruning rules of the inter mode decision (docs/inter-encoder.md steps 5b, 5c, 6b and 7)
@@ -297,7 +304,7 @@ pub struct DebugHooks<'a> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Prune {
     /// The rules on, a sum of `INTRA`, `CHROMA`, `REUSE`, `NEWREFS`, `COMPREFS`, `CDFS`,
-    /// `FILTERS`, `MFMV` and `MODEL`.
+    /// `FILTERS`, `MFMV`, `MODEL` and `RECT16`.
     pub rules: u16,
     /// `INTRA`: the margin in 1/16 by which the best intra score must lose to the inter one.
     pub intra_margin: u16,
@@ -341,8 +348,13 @@ impl Prune {
     pub const MFMV: u16 = 4096;
     /// Only the 2 distinct residual trials of least SATD score code a residual (gated).
     pub const MODEL: u16 = 32;
+    /// At 16x16 in the gated search, after a split into four 8x8 inter blocks, `PARTITION_HORZ`
+    /// is tried only where the top pair and the bottom pair each merge, `PARTITION_VERT` only
+    /// where the left pair and the right pair do: the same references and vectors within one
+    /// sample (gated). A quarter coded intra keeps both.
+    pub const RECT16: u16 = 8192;
     /// Every rule (2, 4, 64 and 1024 are free: `SPLIT` of step 5b, `KEEP`, `REFS` of step 6 and
-    /// the split bit of step 10 (a1); 32, once `FLOOR` of step 5c, is `MODEL`; 8192 is the first
+    /// the split bit of step 10 (a1); 32, once `FLOOR` of step 5c, is `MODEL`; 16384 is the first
     /// bit no rule has).
     #[cfg_attr(not(feature = "fuzzing"), allow(dead_code))]
     pub const ALL: u16 = Prune::INTRA
@@ -353,13 +365,14 @@ impl Prune {
         | Prune::CDFS
         | Prune::FILTERS
         | Prune::MFMV
-        | Prune::MODEL;
+        | Prune::MODEL
+        | Prune::RECT16;
     /// The rules that passed their review: no split prune did (`SPLIT` in step 5b, the one of
     /// step 5c); `NEWREFS` passed its gate at `new_refs` 3 (docs/inter-encoder.md step 6b);
     /// `COMPREFS` bounds the compound pairs of step 7 from the start, at the same `new_refs`.
-    /// `FILTERS`, `CDFS`, `MFMV` (step 10) and `MODEL` are kept, so the mask is 7097, `ALL`;
-    /// 3001 is the same without `MFMV`, 2489 without `MFMV` and `CDFS`, and 441 without those
-    /// and `FILTERS`.
+    /// `FILTERS`, `CDFS`, `MFMV` (step 10), `MODEL` and `RECT16` are kept, so the mask is
+    /// 15289, `ALL`; 7097 is the same without `RECT16`, 3001 without that and `MFMV`, 2489
+    /// without those and `CDFS`, and 441 without those and `FILTERS`.
     pub const DEFAULT: Prune = Prune {
         rules: Prune::INTRA
             | Prune::CHROMA
@@ -369,7 +382,8 @@ impl Prune {
             | Prune::CDFS
             | Prune::FILTERS
             | Prune::MFMV
-            | Prune::MODEL,
+            | Prune::MODEL
+            | Prune::RECT16,
         intra_margin: 8,
         new_refs: 3,
     };
@@ -952,6 +966,7 @@ pub(crate) fn encode_frame_in(
         te.trial_counts = hooks.trial_counts;
         te.part_ns = hooks.part_ns;
         te.part_counts = hooks.part_counts;
+        te.rect_counts = hooks.rect_counts;
         te.keep_cdf = cdfs;
         if inter {
             te.start_inter(inter_skip)?;

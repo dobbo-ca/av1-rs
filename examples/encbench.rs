@@ -41,9 +41,10 @@
 //! `video` with prune specs (feature `fuzzing` too; the ablation of docs/inter-encoder.md step
 //! 5b): each spec is `default`, `<rules>`, `<rules>-<intra_margin>` or
 //! `<rules>-<intra_margin>-<new_refs>` (`av1::fuzzing::prune_spec`; `default` is
-//! `Prune::DEFAULT`, `7097-8-3`, `3001-8-3` without `MFMV`, `2489-8-3` without that and `CDFS`
-//! and `441-8-3` without those and the filters, whose bounds a spec of rules alone takes, so
-//! `25` is `NEWREFS`, `COMPREFS`, `MODEL`, `CDFS`, `FILTERS` and `MFMV` off), the pruning rules
+//! `Prune::DEFAULT`, `15289-8-3`, `7097-8-3` without `RECT16`, `3001-8-3` without that and
+//! `MFMV`, `2489-8-3` without those and `CDFS` and `441-8-3` without those and the filters,
+//! whose bounds a spec of rules alone takes, so `25` is `NEWREFS`, `COMPREFS`, `MODEL`, `CDFS`,
+//! `FILTERS`, `MFMV` and `RECT16` off), the pruning rules
 //! of one variant (`DebugHooks::prune`); the prefix `scalar:` also puts the variant's inter frames
 //! on the scalar motion compensation and SATD (`DebugHooks::scalar_inter`; step 5c, the same bytes
 //! as the spec without it). Every variant
@@ -67,17 +68,19 @@
 //! follow each `variant` line: `pcount <spec>` and 110 counts (the squares searched and the
 //! blocks coded for partitions other than split, each for sides 64, 32, 16, 8 and 4, then the
 //! trials and the winners of each of the 10 partitions for each side, every frame,
-//! `DebugHooks::part_counts`), `trials <spec> <trials> <coded> <settled> <shared> <blocks> <1>
-//! <2> <3-4> <5-8> <9-16> <over 16>` (the residual trials of the inter search,
-//! `DebugHooks::trial_counts`: trials run, of them with a residual coded and with skip
-//! settled, candidates that took another's trial, blocks searched, then the blocks by trials
-//! per block) and `ptime <spec>` and 62 times (the seconds of the partition search, printed
-//! only with ENCBENCH_PTIME set: by block side, children included, the coding of the blocks
-//! of the partitions other than split by their parent square's side, the trials of each of
-//! the 10 partitions for each side, then the integer motion search on `LAST_FRAME` and on the
-//! other references, `DebugHooks::part_ns`). A bad spec, or a
-//! build without `fuzzing`, is an error (exit status 1). The `Prune::MFMV` bit (4096) of a spec
-//! is that of the variant's stream, which is built from the spec's hooks.
+//! `DebugHooks::part_counts`), `rect <spec> <tested> <horz skipped> <horz won of them> <vert
+//! skipped> <vert won of them>` (the 16x16 squares of the `Prune::RECT16` test, with the bit off
+//! the winners the rule would lose, `DebugHooks::rect_counts`), `trials <spec> <trials>
+//! <coded> <settled> <shared> <blocks> <1> <2> <3-4> <5-8> <9-16> <over 16>` (the residual
+//! trials of the inter search, `DebugHooks::trial_counts`: trials run, of them with a residual
+//! coded and with skip settled, candidates that took another's trial, blocks searched, then
+//! the blocks by trials per block) and `ptime <spec>` and 62 times (the seconds of the
+//! partition search, printed only with ENCBENCH_PTIME set: by block side, children included,
+//! the coding of the blocks of the partitions other than split by their parent square's side,
+//! the trials of each of the 10 partitions for each side, then the integer motion search on
+//! `LAST_FRAME` and on the other references, `DebugHooks::part_ns`). A bad spec, or a build
+//! without `fuzzing`, is an error (exit status 1). The `Prune::MFMV` bit (4096) of a spec is
+//! that of the variant's stream, which is built from the spec's hooks.
 
 use av1::{ColorInfo, EncodeOptions, Image, Layout, Limits, Speed, encode};
 use std::path::Path;
@@ -588,14 +591,17 @@ mod video {
             .iter()
             .map(|_| std::array::from_fn(|_| AtomicU64::new(0)))
             .collect();
+        // The squares of each variant's `Prune::RECT16` test (`DebugHooks::rect_counts`).
+        let rects: Vec<[AtomicU64; 5]> = specs.iter().map(|_| Default::default()).collect();
         // ENCBENCH_PTIME (set and not empty): time the partition search; the clock reads would
         // otherwise add to the variants' times.
         let ptime = std::env::var_os("ENCBENCH_PTIME").is_some_and(|v| !v.is_empty());
         let mut hooks = Vec::with_capacity(specs.len());
         let all = specs.iter().zip(&counts).zip(&cands);
         let all = all.zip(&filters).zip(&mfmvs);
-        let all = all.zip(trials.iter().zip(&times).zip(&parts));
-        for (((((s, c), k), f), m), ((tr, tm), pc)) in all {
+        let extra = trials.iter().zip(&times).zip(&parts).zip(&rects);
+        let all = all.zip(extra);
+        for (((((s, c), k), f), m), (((tr, tm), pc), rc)) in all {
             let h = prune_spec(s).ok_or_else(|| format!("prune spec '{s}'"))?;
             hooks.push(DebugHooks {
                 subpel_counts: Some(c),
@@ -605,6 +611,7 @@ mod video {
                 trial_counts: Some(tr),
                 part_ns: ptime.then_some(tm),
                 part_counts: Some(pc),
+                rect_counts: Some(rc),
                 ..h
             });
         }
@@ -657,8 +664,9 @@ mod video {
         let mean = |(s, n): (f64, usize)| if n > 0 { s / n as f64 } else { 0.0 };
         let tallies = specs.iter().zip(&tally).zip(&counts);
         let tallies = tallies.zip(&cands).zip(&filters).zip(&mfmvs);
-        let tallies = tallies.zip(trials.iter().zip(&times).zip(&parts));
-        for ((((((spec, sum), c), k), f), m), ((tr, tm), pc)) in tallies {
+        let extra = trials.iter().zip(&times).zip(&parts).zip(&rects);
+        let tallies = tallies.zip(extra);
+        for ((((((spec, sum), c), k), f), m), (((tr, tm), pc), rc)) in tallies {
             let total = sum.key.0 + sum.inter.0;
             let per_min = total / (t as f64 / f64::from(FPS));
             print!(
@@ -692,6 +700,10 @@ mod video {
                 .map(|a| a.load(Ordering::Relaxed).to_string())
                 .collect();
             println!("pcount {spec} {}", p.join(" "));
+            // `rect <spec> <tested> <horz skipped> <of them horz won> <vert skipped> <of them vert
+            // won>` (`DebugHooks::rect_counts`).
+            let [n, h, hw, v, vw] = rc.each_ref().map(|a| a.load(Ordering::Relaxed));
+            println!("rect {spec} {n} {h} {hw} {v} {vw}");
             // `ptime <spec> <s64..4> <b64..4> <tried 64..4 x 10> <int LAST> <int other>` seconds,
             // only with ENCBENCH_PTIME set (`DebugHooks::part_ns`).
             if !ptime {
