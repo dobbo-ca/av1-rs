@@ -28,7 +28,14 @@
 //! docs/inter-encoder.md step 5b); unset or `default` is the speed's default, and any other spec
 //! needs the feature `fuzzing` (else `vclip` panics). The spec is parsed before the stream is
 //! built, since its `Prune::MFMV` bit (4096) sets `enable_ref_frame_mvs` for the whole stream.
-//! `vy4m` writes the same frames as 4:2:0 Y4M
+//! With the feature `fuzzing` and `ENCQ_COUNTS` set and not empty, `vclip` also measures the
+//! clip (`DebugHooks::iparent_counts` and `part_ns`; the stream is the same) and prints after
+//! `hash` the lines `iparent <eligible> <intra won> <searched>` (the blocks
+//! `Prune::INTRAPARENT` skips or would skip, of them those where intra won, and all the blocks
+//! of the intra search; with the rule on, `<intra won>` is 0) and
+//! `itime <intra> <intra eligible> <sub-pixel> <encode>` (seconds, 3 decimals: the intra
+//! search, of it the eligible blocks, the sub-pixel search, and every `encode` call); without
+//! the feature or the variable nothing more is printed. `vy4m` writes the same frames as 4:2:0 Y4M
 //! and prints the hash.
 //! `vclip y4m:<path> <w> <h> <frames> <png-a> <png-b> ...` codes the first `<frames>` frames of
 //! a 4:2:0 Y4M (`C420p10` or 8-bit) instead of a synthetic clip (`<png-a>` and `<png-b>` are
@@ -58,6 +65,8 @@
 use av1::{ColorInfo, EncodeOptions, Image, Layout, Limits, Speed, encode};
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::sync::atomic::AtomicBool;
+#[cfg(all(feature = "unstable-video", feature = "fuzzing"))]
+use std::sync::atomic::{AtomicU64, Ordering};
 
 #[cfg(feature = "unstable-video")]
 use av1::{VideoEncoder, VideoFormat, VideoFrame, VideoOptions, VideoTiming};
@@ -695,8 +704,19 @@ fn new_encoder(format: &VideoFormat, opts: &VideoOptions, limits: &Limits) -> Vi
     VideoEncoder::new(format, opts, limits).expect("new")
 }
 
+/// `DebugHooks::iparent_counts` and `part_ns` of the whole `vclip` run (`ENCQ_COUNTS`), and the
+/// nanoseconds of its `encode_frame` calls.
+#[cfg(all(feature = "unstable-video", feature = "fuzzing"))]
+static IPARENT: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+#[cfg(all(feature = "unstable-video", feature = "fuzzing"))]
+static PART_NS: [AtomicU64; 65] = [const { AtomicU64::new(0) }; 65];
+#[cfg(all(feature = "unstable-video", feature = "fuzzing"))]
+static ENCODE_NS: AtomicU64 = AtomicU64::new(0);
+
 /// `e.encode` of one frame of `vclip` with the pruning rules of `ENCQ_PRUNE`, a spec of
-/// `av1::fuzzing::prune_spec` (`default` when unset).
+/// `av1::fuzzing::prune_spec` (`default` when unset). With `ENCQ_COUNTS` set and not empty it
+/// also counts into `IPARENT` and `PART_NS` and adds the call's time to `ENCODE_NS`; the stream
+/// is the same.
 #[cfg(all(feature = "unstable-video", feature = "fuzzing"))]
 fn encode_frame(
     e: &mut VideoEncoder,
@@ -706,10 +726,46 @@ fn encode_frame(
 ) -> av1::Unit {
     use av1::fuzzing::{encode_video_debug, prune_spec};
     let spec = std::env::var("ENCQ_PRUNE").unwrap_or_else(|_| "default".to_string());
-    let hooks = prune_spec(&spec).expect("ENCQ_PRUNE: a prune spec");
+    let mut hooks = prune_spec(&spec).expect("ENCQ_PRUNE: a prune spec");
+    let counts = std::env::var("ENCQ_COUNTS").is_ok_and(|s| !s.is_empty());
+    if counts {
+        hooks.iparent_counts = Some(&IPARENT);
+        hooks.part_ns = Some(&PART_NS);
+    }
+    let t0 = std::time::Instant::now();
     let (unit, _) = encode_video_debug(e, frame, limits, cancel, &hooks).expect("encode");
+    if counts {
+        let ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        ENCODE_NS.fetch_add(ns, Ordering::Relaxed);
+    }
     unit
 }
+
+/// The `iparent` and `itime` lines of `vclip` (`ENCQ_COUNTS` set and not empty): the blocks of
+/// `DebugHooks::iparent_counts` (eligible, intra won, searched), then the seconds of the intra
+/// search, of that in the eligible blocks, of the sub-pixel search and of the encode calls.
+#[cfg(all(feature = "unstable-video", feature = "fuzzing"))]
+fn print_counts() {
+    if !std::env::var("ENCQ_COUNTS").is_ok_and(|s| !s.is_empty()) {
+        return;
+    }
+    let [eligible, won, searched] = IPARENT.each_ref().map(|a| a.load(Ordering::Relaxed));
+    println!("iparent {eligible} {won} {searched}");
+    let s = |n: u64| n as f64 / 1e9;
+    let ns = |i: usize| PART_NS.get(i).map_or(0, |a| a.load(Ordering::Relaxed));
+    let encode = ENCODE_NS.load(Ordering::Relaxed);
+    println!(
+        "itime {:.3} {:.3} {:.3} {:.3}",
+        s(ns(62)),
+        s(ns(63)),
+        s(ns(64)),
+        s(encode)
+    );
+}
+
+/// No counts without the feature `fuzzing`.
+#[cfg(all(feature = "unstable-video", not(feature = "fuzzing")))]
+fn print_counts() {}
 
 /// `e.encode` of one frame of `vclip`; an `ENCQ_PRUNE` other than `default` needs the feature
 /// `fuzzing`.
@@ -780,6 +836,7 @@ fn vclip(
     let out = format!("{prefix}.obu");
     std::fs::write(out, obus).expect("write obu");
     println!("hash {hash:016x}");
+    print_counts();
 }
 
 fn main() {

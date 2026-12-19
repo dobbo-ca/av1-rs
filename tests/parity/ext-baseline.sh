@@ -13,7 +13,8 @@
 # video. The table gives, for each row, our Default bytes at its mean score (linear in log
 # bytes between our sweep points; never extrapolated). ENC_CLIPS (environment, names separated
 # by commas or blanks; empty = all) picks the clips.
-# Files: summary.md, results.txt, frames.txt, encbench.txt, failures.txt. Exit status: 1 when
+# Files: summary.md, results.txt, frames.txt, encbench.txt, failures.txt (and counts.txt in the
+# gate mode: per clip and tag, `iparent` and `itime` of `encq vclip`). Exit status: 1 when
 # failures.txt is not empty.
 set -u
 X=/opt/ext/bin E=/work-ext
@@ -51,7 +52,7 @@ if [ "${1:-}" = job ]; then
     vclip) # <clip> <speed> <quality>[@<prune spec>] <tag> <photograph> [<motion, default the clip>]
       c=$2 sp=$3 q=${4%@*} tag=$5 vp=$6 p=$E/$2/v.$5
       pr=default; case $4 in *@*) pr=${4#*@} ;; esac
-      ENCQ_PRUNE=$pr ENCQ_SPEED=$sp av1-encq vclip "${7:-$c}" $FW $FH $N "$vp" "$vp" "$q" 60 "$p" > "$p.txt" \
+      ENCQ_COUNTS=${MASKS:+1} ENCQ_PRUNE=$pr ENCQ_SPEED=$sp av1-encq vclip "${7:-$c}" $FW $FH $N "$vp" "$vp" "$q" 60 "$p" > "$p.txt" \
         || { echo "FAIL vclip $c $tag"; exit 0; }
       [ "$tag" = default.default ] || rm -f "$p".*.ref.ppm ;;
     score) # <name> <stream> <reference frames' prefix>: prints `frame <name> <frame> <score>` per frame
@@ -84,7 +85,7 @@ case "$ARCH:$CPU" in
 esac
 C=$((T < NT ? T : NT))
 rm -rf "$E"; mkdir -p "$E" "$REP"
-: > "$REP/failures.txt"; : > "$REP/results.txt"; : > "$REP/frames.txt"; : > "$REP/encbench.txt"
+: > "$REP/failures.txt"; : > "$REP/results.txt"; : > "$REP/frames.txt"; : > "$REP/encbench.txt"; : > "$REP/counts.txt"
 # The vCPU to core layout of the runner: the whole `lscpu` and its per-CPU table.
 { lscpu 2>&1; lscpu -e=CPU,CORE,SOCKET,NODE 2>&1; } > "$E/lscpu"
 {
@@ -211,6 +212,12 @@ while read -r cl kind src <&3; do
     | xargs -r -P "$NT" -L 1 sh "$0" job > "$E/scores"
   grep '^FAIL' "$E/scores" >> "$REP/failures.txt"
   grep '^frame ' "$E/scores" > "$E/$cl/frames"; cat "$E/$cl/frames" >> "$REP/frames.txt"
+  # Gate mode: the `iparent` and `itime` lines of each sweep (`ENCQ_COUNTS`), one per clip and tag.
+  [ -z "$MASKS" ] || for f in "$E/$cl"/v.*.txt; do
+    [ -s "$f" ] || continue
+    t=${f%.txt}; t=${t##*/v.}
+    echo "$cl $t $(grep '^iparent ' "$f") $(grep '^itime ' "$f")" >> "$REP/counts.txt"
+  done
 
   # 3. Checks. The clip of the sweep is the clip of the Y4M (the same hash), the sweep codes
   # the bytes of the timed encode of its speed, and every scored stream has $N scores.
@@ -307,7 +314,7 @@ fi
   echo "$ARCH, ${CPU:-unknown CPU}, $NT vCPU (nproc). Reference CPU (docs/inter-encoder.md 6.2): $REF. $T thread(s), 10-bit, one key frame per 60 frames; every encode on the first $C CPU(s) (taskset). Pins: $(awk '$1 == "pin" { printf "%s%s %s %s", (k++ ? "; " : ""), $2, $3, substr($4, 1, 12) }' "$REP/results.txt")."
   echo "Clips: 1920x1080 10-bit 4:2:0, $N frames at 30 fps (2 s): \`pan-noise\` is a pan with noise over $(basename "$vp") (\`encq vy4m pan-noise\`, the clip of the video bench), \`pan\` the same pan with no noise (\`encq vy4m pan\`), others the natural clips of tests/parity/ext-clips.txt (the first $N frames, converted to 10-bit 30 fps; a 25 fps source is timed and reported as 30 fps frames, so minutes per minute count frames)."
   echo "Time: wall time of the encoder process, Y4M read and output included (av1-rs: the whole \`av1-encbench-video\` process); minutes per minute is the time over the clip's 2 s. Bytes: the IVF file (av1-rs: the OBU units). SSIMULACRA2: dav1d, \`encq torgbn\`, ssimulacra2 (tests/parity/enc-quality.sh) against the clip's frames, mean and minimum over the $N frames. \`av1-rs Fast\` and \`Quick\` are timed at the default quality. The qindex column is that of the first key frame and the first inter frame. A setting with \`+\` is the encoder with that option (aomenc \`+tf=0\`: \`--enable-keyframe-filtering=0 --arnr-strength=0\`; \`--lag-in-frames=0\`; SVT-AV1 \`--enable-tf 0\`). The last two columns interpolate our Default sweep (the second table of the clip) in log bytes at the score of the row, and compare: negative = we need fewer bytes at that score. Differences of prediction structure, tiles and rate control: docs/benchmarks.md, External encoders."
-  [ -z "$MASKS" ] || echo "Gate mode (ENC_MASKS: $MASKS; qualities $GATE_QS): nothing timed, no external encoder; a rate control \`q85@<spec>\` is our encoder at quality 85 with the pruning rules of that spec (\`ENCQ_PRUNE\`), at the speed of its row; the per-frame scores are in frames.txt."
+  [ -z "$MASKS" ] || echo "Gate mode (ENC_MASKS: $MASKS; qualities $GATE_QS): nothing timed, no external encoder; a rate control \`q85@<spec>\` is our encoder at quality 85 with the pruning rules of that spec (\`ENCQ_PRUNE\`), at the speed of its row; the per-frame scores are in frames.txt and the intra-search counts and times of each sweep in counts.txt."
   if [ -n "$MASKS" ]; then
     echo
     echo "Floors (every clip's frames per stream; minimum >= 60, 1st percentile >= 70):"

@@ -1031,20 +1031,28 @@ fn same_bytes_every_cpu() {
 
 /// `prune_spec`: `default`, a mask alone, a mask with one or both bounds, the prefix `scalar:`,
 /// the rule `MODEL` (32), the tool bits `CDFS` (512), `FILTERS` (2048) and `MFMV` (4096) of
-/// docs/inter-encoder.md step 10, the rules `RECT16` (8192) and `REFRANK` (16384), and what it
-/// refuses (bits 2, 4, 64, 1024, 32768 and 65536, which no rule has, a `new_refs` outside 1 to
-/// 4, a spec of four fields, an overflow and an unknown prefix, among them).
+/// docs/inter-encoder.md step 10, the rules `RECT16` (8192), `REFRANK` (16384) and
+/// `INTRAPARENT` (32768), and what it refuses (bits 2, 4, 64, 1024 and 65536, which no rule
+/// has, a `new_refs` outside 1 to 4, a spec of four fields, an overflow and an unknown prefix,
+/// among them).
 #[test]
 fn prune_spec_parses() {
     let parse = |s: &str| prune_spec(s).map(|h| (h.prune, h.scalar_inter));
     assert_eq!(parse("default"), Some((None, false)));
     assert_eq!(parse("0"), Some((Some(Prune::OFF), false)));
-    assert_eq!(parse("31673"), Some((Some(Prune::DEFAULT), false)));
-    assert_eq!(parse("31673-8-3"), Some((Some(Prune::DEFAULT), false)));
-    assert_eq!(parse("scalar:31673"), Some((Some(Prune::DEFAULT), true)));
-    // 15289 is the default without `REFRANK`.
+    assert_eq!(parse("64441"), Some((Some(Prune::DEFAULT), false)));
+    assert_eq!(parse("64441-8-3"), Some((Some(Prune::DEFAULT), false)));
+    assert_eq!(parse("scalar:64441"), Some((Some(Prune::DEFAULT), true)));
+    // 31673 is the default without `INTRAPARENT`.
+    let no_iparent = Prune {
+        rules: Prune::DEFAULT.rules & !Prune::INTRAPARENT,
+        ..Prune::DEFAULT
+    };
+    assert_eq!(parse("31673"), Some((Some(no_iparent), false)));
+    assert_eq!(parse("31673-8-3"), Some((Some(no_iparent), false)));
+    // 15289 is that without `REFRANK`.
     let no_rank = Prune {
-        rules: Prune::DEFAULT.rules & !Prune::REFRANK,
+        rules: no_iparent.rules & !Prune::REFRANK,
         ..Prune::DEFAULT
     };
     assert_eq!(parse("15289"), Some((Some(no_rank), false)));
@@ -1133,12 +1141,16 @@ fn prune_spec_parses() {
         ..Prune::DEFAULT
     };
     assert_eq!(parse("4096"), Some((Some(mfmv), false)));
+    let iparent = Prune {
+        rules: Prune::INTRAPARENT,
+        ..Prune::DEFAULT
+    };
     let default4 = Prune {
         new_refs: 4,
         ..Prune::DEFAULT
     };
-    assert_eq!(parse("31673-8-4"), Some((Some(default4), false)));
-    assert_eq!(parse("scalar:31673-8-4"), Some((Some(default4), true)));
+    assert_eq!(parse("64441-8-4"), Some((Some(default4), false)));
+    assert_eq!(parse("scalar:64441-8-4"), Some((Some(default4), true)));
     let no_mfmv4 = Prune {
         new_refs: 4,
         ..no_mfmv
@@ -1148,14 +1160,15 @@ fn prune_spec_parses() {
     assert_eq!(Prune::ALL, Prune::DEFAULT.rules);
     for bad in [
         "", "2", "4", "31", "64", "89", "89-8-24", "57-8-8", "27-8-2", "1-4-48", "153-8-0",
-        "153-8-5", "409-8-0", "409-8-5", "1024", "3993", "3993-8-4", "32768", "1-4-1-2", "1-4-",
-        "1-", "x", "x:25", "1-65536", "-1", "4-0", "scalar:", "scalar:2", "scalar25", "Scalar:1",
+        "153-8-5", "409-8-0", "409-8-5", "1024", "3993", "3993-8-4", "1-4-1-2", "1-4-", "1-", "x",
+        "x:25", "1-65536", "-1", "4-0", "scalar:", "scalar:2", "scalar25", "Scalar:1",
     ] {
         assert_eq!(parse(bad), None, "{bad}");
     }
     assert_eq!(parse("128-8-65536"), None);
     // The mask is a `u32`: 65536 parses but no rule has it; 2^32 overflows.
     assert_eq!(parse("65536"), None);
+    assert_eq!(parse("32768"), Some((Some(iparent), false)));
     assert_eq!(parse("4294967296"), None);
 }
 
@@ -1760,7 +1773,7 @@ mod video {
         assert_eq!(at(2), one, "two tile columns, 2 threads");
     }
 
-    /// docs/inter-encoder.md step 10 (b), `Prune::MFMV` on the default rules (31673): the stream
+    /// docs/inter-encoder.md step 10 (b), `Prune::MFMV` on the default rules (64441): the stream
     /// has `enable_ref_frame_mvs` and every inter frame codes `use_ref_frame_mvs` 1. K and 17 P
     /// (frame 17 is where LAST first projects) of the fractional shift (8 bit) and the pan (10
     /// bit) at 128x96 decode to the reconstructions, 17 frames code the tool, and the
@@ -2073,26 +2086,69 @@ mod video {
         assert_eq!((r[1], r[2]), (0, 0), "a reference taken out was kept {r:?}");
     }
 
+    /// `Prune::INTRAPARENT`, K and 5 P of `frac_noise` at 128x96 4:2:0 8-bit `Default`: with the
+    /// bit off, `DebugHooks::iparent_counts` changes no unit and some blocks are eligible; with
+    /// it on the units decode, some blocks are eligible and the intra search won none of them.
+    #[test]
+    fn video_intraparent() {
+        let fmt = (128, 96, 8, Layout::Yuv420);
+        let limits = [Limits::default()];
+        let run = |rules, counted: bool| {
+            let ip: [AtomicU64; 3] = Default::default();
+            let hooks = DebugHooks {
+                prune: Some(Prune {
+                    rules,
+                    ..Prune::DEFAULT
+                }),
+                iparent_counts: if counted { Some(&ip) } else { None },
+                ..DebugHooks::default()
+            };
+            let units = encode_frames(fmt, (Speed::Default, 0), &hooks, &limits, 6, |t| {
+                moving_frame(frac_noise, t, fmt)
+            });
+            (units, ip.map(AtomicU64::into_inner))
+        };
+        let off = Prune::ALL & !Prune::INTRAPARENT;
+        let (plain, _) = run(off, false);
+        let (counted, r) = run(off, true);
+        assert_eq!(counted, plain, "same units");
+        assert!(r[0] > 0, "eligible {r:?}");
+        let (on, r) = run(Prune::ALL, true);
+        check(&on, &[true, false, false, false, false, false], "intraparent");
+        assert!(r[0] > 0, "eligible {r:?}");
+        assert_eq!(r[1], 0, "intra won {r:?}");
+    }
+
     /// `DebugHooks::tdepth_counts`, `tdepth_cut` and `iparent_counts`, K and 5 P of `frac_noise`
     /// at 128x96 4:2:0 8-bit `Default`: with them set (and `part_ns`) the units are those
     /// without, squares are counted, no more squares are won than counted, the squares of a
     /// class where the rule fires include those `PARTITION_NONE` won, the blocks of the intra
     /// search are counted with the eligible ones among them, and the sub-pixel search is timed.
+    /// The rules are the default without `INTRAPARENT`: with it on the eligible blocks skip the
+    /// intra search, so none is timed and none is won.
     #[test]
     fn video_tdepth_counters() {
         let fmt = (128, 96, 8, Layout::Yuv420);
         let limits = [Limits::default()];
+        let prune = Some(Prune {
+            rules: Prune::DEFAULT.rules & !Prune::INTRAPARENT,
+            ..Prune::DEFAULT
+        });
         let run = |hooks: &DebugHooks<'_>| {
             encode_frames(fmt, (Speed::Default, 0), hooks, &limits, 6, |t| {
                 moving_frame(frac_noise, t, fmt)
             })
         };
-        let off = run(&DebugHooks::default());
+        let off = run(&DebugHooks {
+            prune,
+            ..DebugHooks::default()
+        });
         let td: [AtomicU64; 48] = std::array::from_fn(|_| AtomicU64::new(0));
         let tc: [AtomicU64; 14] = Default::default();
         let ip: [AtomicU64; 3] = Default::default();
         let ns: [AtomicU64; 65] = std::array::from_fn(|_| AtomicU64::new(0));
         let on = run(&DebugHooks {
+            prune,
             tdepth_counts: Some(&td),
             tdepth_cut: Some(&tc),
             iparent_counts: Some(&ip),

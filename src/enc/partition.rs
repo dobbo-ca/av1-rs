@@ -206,7 +206,10 @@ fn search(te: &mut TileEncoder<'_>, r: usize, c: usize, b_size: usize) -> Result
             };
             ends = inter.is_some_and(|d| d.ends_search());
         }
-        if i == 0 && p == PARTITION_NONE && te.iparent_counts.is_some() {
+        if i == 0
+            && p == PARTITION_NONE
+            && (te.iparent_counts.is_some() || te.rule(Prune::INTRAPARENT))
+        {
             te.parent_inter = matches!(
                 te.steps.get(mark + 1),
                 Some(Step::Block(d)) if d.inter.is_some()
