@@ -2203,6 +2203,10 @@ their counts and bytes need; `video_same_bytes_every_cpu` uses `Prune::OFF` and 
 - Test: `video_tdepth_counters` (`frac_noise` at 128x96, K and 5 P: the counters change no
   unit, squares and intra blocks are counted, the counts stay within their totals).
 
+(h) The rule mask `Prune::rules` is a `u32` from version 0.3.0 (it was a `u16`, whose last free
+bit was 32768): the next rules take bits from 32768 up, in the one mask, not in a preset field.
+The values of the existing bits and of `Prune::DEFAULT` (31673) do not change.
+
 **Step 11. Tuning and release.**
 Scope: the qindex offsets of 4.7 and the early-exit thresholds by the quality job; the tile
 layout by the bench (section 4.9); a fuzz target `encode_video` (a few small frames from fuzz

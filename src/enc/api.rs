@@ -332,7 +332,7 @@ pub struct DebugHooks<'a> {
 pub struct Prune {
     /// The rules on, a sum of `INTRA`, `CHROMA`, `REUSE`, `NEWREFS`, `COMPREFS`, `CDFS`,
     /// `FILTERS`, `MFMV`, `MODEL`, `RECT16` and `REFRANK`.
-    pub rules: u16,
+    pub rules: u32,
     /// `INTRA`: the margin in 1/16 by which the best intra score must lose to the inter one.
     pub intra_margin: u16,
     /// `NEWREFS` and `COMPREFS`: how many references of a block, the least integer search
@@ -344,51 +344,51 @@ pub struct Prune {
 
 impl Prune {
     /// No intra search past its scoring stage when the inter score wins by `intra_margin`.
-    pub const INTRA: u16 = 1;
+    pub const INTRA: u32 = 1;
     /// No chroma intra search when the luma intra cost already loses to inter (RD-safe).
-    pub const CHROMA: u16 = 8;
+    pub const CHROMA: u32 = 8;
     /// The winning inter candidate's prediction is kept, not made again (exact).
-    pub const REUSE: u16 = 16;
+    pub const REUSE: u32 = 16;
     /// `NEWMV` and the sub-pixel search only for the `new_refs` references of least integer
     /// search cost; every reference keeps `GLOBALMV`, `NEARESTMV` and `NEARMV` (gated).
-    pub const NEWREFS: u16 = 128;
+    pub const NEWREFS: u32 = 128;
     /// A compound pair (docs/inter-encoder.md step 7) only when both its references are among
     /// the `new_refs` of least integer search cost; skip mode is not bounded (gated).
-    pub const COMPREFS: u16 = 256;
+    pub const COMPREFS: u32 = 256;
     /// Not a prune but a frame tool of docs/inter-encoder.md step 10 (a1), measured as a rule:
     /// every frame of a video stream saves its frame-end CDFs and an inter frame codes with
     /// LAST's (`primary_ref_frame` 0), but every rate and decision reads a second set that
     /// starts from the defaults and adapts over the same symbols, so the decisions and the
     /// reconstruction are those without `CDFS`; only the bytes change. Decided per frame from
     /// `DebugHooks::prune`, so it applies at `Speed::Slow` too; no effect without `video`.
-    pub const CDFS: u16 = 512;
+    pub const CDFS: u32 = 512;
     /// A tool of docs/inter-encoder.md step 10, not a prune: switchable interpolation filters
     /// in every inter frame (`is_filter_switchable` 1), each inter block that codes
     /// `interp_filter` choosing `EIGHTTAP`, `EIGHTTAP_SMOOTH` or `EIGHTTAP_SHARP` (measured).
     /// Read once per frame, so at every speed, `Slow` too.
-    pub const FILTERS: u16 = 2048;
+    pub const FILTERS: u32 = 2048;
     /// A tool of docs/inter-encoder.md step 10 (b), not a prune: the temporal motion vector
     /// projection. The sequence header sets `enable_ref_frame_mvs`, every inter frame saves its
     /// motion vectors and codes `use_ref_frame_mvs` 1, so the stacks of its blocks hold the
     /// projected candidates (measured). Decided once per stream, from `DebugHooks::prune` when
     /// the encoder is built, so it applies at every speed; no effect without `video`.
-    pub const MFMV: u16 = 4096;
+    pub const MFMV: u32 = 4096;
     /// Only the 2 distinct residual trials of least SATD score code a residual (gated).
-    pub const MODEL: u16 = 32;
+    pub const MODEL: u32 = 32;
     /// At 16x16 in the gated search, after a split into four 8x8 inter blocks, `PARTITION_HORZ`
     /// is tried only where the top pair and the bottom pair each merge, `PARTITION_VERT` only
     /// where the left pair and the right pair do: the same references and vectors within one
     /// sample (gated). A quarter coded intra keeps both.
-    pub const RECT16: u16 = 8192;
+    pub const RECT16: u32 = 8192;
     /// With more references than `new_refs`, the integer motion search past the seeds is not
     /// run on the reference other than `LAST_FRAME` whose best seed scores highest; it gets no
     /// `NEWMV` and ranks last (gated).
-    pub const REFRANK: u16 = 16384;
+    pub const REFRANK: u32 = 16384;
     /// Every rule (2, 4, 64 and 1024 are free: `SPLIT` of step 5b, `KEEP`, `REFS` of step 6 and
-    /// the split bit of step 10 (a1); 32, once `FLOOR` of step 5c, is `MODEL`; 32768 is the only
-    /// bit above them that no rule has).
+    /// the split bit of step 10 (a1); 32, once `FLOOR` of step 5c, is `MODEL`; the bits from
+    /// 32768 up have no rule).
     #[cfg_attr(not(feature = "fuzzing"), allow(dead_code))]
-    pub const ALL: u16 = Prune::INTRA
+    pub const ALL: u32 = Prune::INTRA
         | Prune::CHROMA
         | Prune::REUSE
         | Prune::NEWREFS

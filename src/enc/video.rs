@@ -1213,7 +1213,7 @@ mod tests {
         tiles: Option<(u8, u8)>,
         n: u64,
         content: &dyn Fn(u64) -> Vec<Vec<u16>>,
-        rules: u16,
+        rules: u32,
     ) -> Vec<Coded> {
         let hooks = DebugHooks {
             prune: Some(Prune {
