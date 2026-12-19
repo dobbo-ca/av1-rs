@@ -85,7 +85,9 @@
 //! <intra searched>` (the blocks of the intra search of the inter frames whose square's
 //! `PARTITION_NONE` block is inter with no intra block above or left, of them those where the
 //! intra cost is not above the inter cost, and all the blocks of the intra search,
-//! `DebugHooks::iparent_counts`), `trials <spec> <trials> <coded> <settled> <shared> <blocks>
+//! `DebugHooks::iparent_counts`; with `INTRAPARENT` on the first are not searched, so the
+//! second is 0 and they add no time to the eligible-intra `ptime` slot),
+//! `trials <spec> <trials> <coded> <settled> <shared> <blocks>
 //! <1> <2> <3-4> <5-8> <9-16> <over 16>` (the residual
 //! trials of the inter search, `DebugHooks::trial_counts`: trials run, of them with a residual
 //! coded and with skip settled, candidates that took another's trial, blocks searched, then

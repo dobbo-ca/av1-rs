@@ -225,7 +225,9 @@ n shard jobs (5 for one
 spec, 5 / k for k specs, at least 1) and one merge job per spec and bit depth (job `video-plan`
 makes the list and n; empty = `default`), each with the build-arg `ENCQ_PRUNE` (encq is built
 with `--features fuzzing,unstable-video`), the merge job's artifact
-`quality-video-<depth>-<spec>`. `video_half` (`even` or `odd`; empty = all) sets `ENCQ_HALF`:
+`quality-video-<depth>-<spec>`. Its `results.txt` also has one `counts` line per clip: the
+`iparent` and `itime` values of `encq vclip` with `ENCQ_COUNTS` (no byte changes, not gated).
+`video_half` (`even` or `odd`; empty = all) sets `ENCQ_HALF`:
 the job runs only the clips of that index parity (the clip index of docs/inter-encoder.md 6.1,
 the 0-based position in the job order: 1280x720 first, photographs in list order, motions pan,
 zoom, noise, cut, slide), wants 750 frames, and checks the hash pin only when the pinned clip

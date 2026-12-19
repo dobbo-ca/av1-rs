@@ -2214,7 +2214,8 @@ The values of the existing bits and of `Prune::DEFAULT` (31673) do not change.
   no finite cost. The test is the one of `iparent_counts` (`TileEncoder::code_block`), made
   before the intra search; the block is coded as one whose inter winner ends the search.
 - Why: the counts of `DebugHooks::iparent_counts` on the bench clip. At `Default` 3,284,990 of
-  3,317,566 searched blocks are eligible and the intra search won in 2,067 of them; the intra
+  the 3,317,566 blocks that reach the intra search are eligible and the intra search won in
+  2,067 of them; the intra
   search is 9.1% of the `Default` time, 7.9% in the eligible blocks. At `Fast` 608,865 blocks
   are eligible and the intra search won 20; it is 6.0% of the time.
 - Bit: `Prune::INTRAPARENT` = 32768, in `Prune::ALL` and `Prune::DEFAULT`, both 64441 (31673 is

@@ -679,9 +679,9 @@ Gate mode: with the input `masks` (build-arg `ENC_MASKS`, prune specs as for the
 the job times nothing and runs no external encoder. Each clip is coded at the default (its
 reference frames), then with each spec at `Default` and `Fast`, qualities 84, 85 and 86 or
 those of the input `gate_qs` (build-arg `ENC_GATE_QS`, comma separated) (`encq vclip` with
-`ENCQ_PRUNE`; rate control `q85@<spec>` in the tables), and every stream is scored. With
-`ENCQ_COUNTS` the clips also write their `iparent` and `itime` lines (`encq vclip`) to
-`counts.txt`, per clip and tag. A pruning
+`ENCQ_PRUNE`; rate control `q85@<spec>` in the tables), and every stream is scored. In this
+mode the script sets `ENCQ_COUNTS`, so the clips also write their `iparent` and `itime` lines
+(`encq vclip`) to `counts.txt`, per clip and tag (empty in the other modes). A pruning
 rule is gated on the natural clips this way: the A/B lists the spec without
 the rule and the spec with it. The gate mode also checks the floors of the video quality gate
 (`docs/inter-encoder.md` 6.1) per stream, over the frames of every clip of the run: the minimum

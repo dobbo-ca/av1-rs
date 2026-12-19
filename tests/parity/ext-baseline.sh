@@ -204,7 +204,7 @@ while read -r cl kind src <&3; do
   for s in $OURS; do echo "vclip $cl ${s%%:*} ${s#*:} ${s%%:*}.${s#*:} $sw${mo:+ $mo}"; done \
     | xargs -r -P "$NT" -L 1 sh "$0" job >> "$REP/failures.txt"
   { for f in "$E/$cl"/v.*.obu; do
-      [ -s "$f" ] || continue
+      [ -s "${f%.txt}.obu" ] || continue
       t=${f%.obu}; t=${t##*/v.}
       echo "score $cl.$t $f $ref"
     done
@@ -214,7 +214,7 @@ while read -r cl kind src <&3; do
   grep '^frame ' "$E/scores" > "$E/$cl/frames"; cat "$E/$cl/frames" >> "$REP/frames.txt"
   # Gate mode: the `iparent` and `itime` lines of each sweep (`ENCQ_COUNTS`), one per clip and tag.
   [ -z "$MASKS" ] || for f in "$E/$cl"/v.*.txt; do
-    [ -s "$f" ] || continue
+    [ -s "${f%.txt}.obu" ] || continue
     t=${f%.txt}; t=${t##*/v.}
     echo "$cl $t $(grep '^iparent ' "$f") $(grep '^itime ' "$f")" >> "$REP/counts.txt"
   done
