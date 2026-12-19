@@ -1,7 +1,7 @@
 //! The motion search of docs/inter-encoder.md 4.5, on luma: the per-frame pre-pass against
 //! `LAST_FRAME` on planes reduced to a quarter each way ([`reduce4`], [`prepass`]) and the
 //! per-block search against one reference: the best seed, a window and a small diamond of whole
-//! samples by SAD plus the MV rate ([`search_int`]), then half and quarter samples by the SATD
+//! samples by SAD plus the MV rate (`search_int`), then half and quarter samples by the SATD
 //! of the decoder's prediction (`mc::block_inter_prediction`, on the tier of `Search::simd`
 //! through `simd::mc::prep`) plus the MV rate ([`search_sub`]).
 //!
@@ -278,7 +278,7 @@ pub(crate) fn prepass(src4: Luma<'_>, last4: Luma<'_>, out: &mut [[i16; 2]], sb_
 }
 
 /// The per-block search of docs/inter-encoder.md 4.5 steps 2 to 4 for one block against one
-/// reference's luma ([`search_int`], [`search_sub`]).
+/// reference's luma (`search_int`, [`search_sub`]).
 pub(crate) struct Search<'a> {
     /// The source luma (a tile's image is fine) and the block's top-left in it.
     pub src: Luma<'a>,
@@ -379,11 +379,12 @@ fn pred_satd(s: &Search<'_>, v: [i32; 2], pred: &mut [i32], tmp: &mut [i32]) -> 
 ///
 /// The score is exact (a SAD is cut short only once it cannot win). `None` when no seed is in
 /// range or the block is empty. [`search_seed`] then [`search_refine`].
+#[cfg(test)]
 pub(crate) fn search_int(s: &Search<'_>, seeds: &[[i32; 2]]) -> Option<Scored> {
     search_seed(s, seeds).map(|start| search_refine(s, start))
 }
 
-/// The first part of [`search_int`]: the cheapest seed and its score. `None` when no seed is in
+/// The first part of `search_int`: the cheapest seed and its score. `None` when no seed is in
 /// range or the block is empty.
 pub(crate) fn search_seed(s: &Search<'_>, seeds: &[[i32; 2]]) -> Option<Scored> {
     let (w, h) = s.size;
@@ -394,7 +395,7 @@ pub(crate) fn search_seed(s: &Search<'_>, seeds: &[[i32; 2]]) -> Option<Scored> 
     best_seed(seeds, round, &mut |v, best| sad_score(s, v, best))
 }
 
-/// The rest of [`search_int`] from the seed `start` of [`search_seed`]: the window, then the
+/// The rest of `search_int` from the seed `start` of [`search_seed`]: the window, then the
 /// diamond.
 pub(crate) fn search_refine(s: &Search<'_>, start: Scored) -> Scored {
     let radius = match s.speed {
@@ -408,7 +409,7 @@ pub(crate) fn search_refine(s: &Search<'_>, start: Scored) -> Scored {
     diamond(from, 8, (start.0, radius * 8), &mut score)
 }
 
-/// The score of the whole-sample vector `v` of [`search_int`] for the block of `s`:
+/// The score of the whole-sample vector `v` of `search_int` for the block of `s`:
 /// `satd_cost( 8 * SAD, rate, satd_mult )`, or once it cannot be below `best` any value at least
 /// `best`. `None` for a vector out of range.
 fn sad_score(s: &Search<'_>, v: [i32; 2], best: u64) -> Option<u64> {
@@ -426,7 +427,7 @@ fn sad_score(s: &Search<'_>, v: [i32; 2], best: u64) -> Option<u64> {
 }
 
 /// Step 4 of docs/inter-encoder.md 4.5 for the block of `s` from the whole-sample vector `int`
-/// of [`search_int`]: without `integer`, the 8 neighbours at half a sample, then (not at
+/// of `search_int`: without `integer`, the 8 neighbours at half a sample, then (not at
 /// `Fast`) at a quarter, in raster order around the best, each scored by `satd_cost( SATD,
 /// rate, satd_mult )` of the decoder's prediction ([`pred_satd`]); a neighbour replaces the best
 /// only when strictly cheaper. Returns the vector and whether this sub-pixel search ran (not
@@ -481,7 +482,7 @@ pub(crate) fn search_sub(
 }
 
 /// The `NEWMV` vector of docs/inter-encoder.md 4.5 steps 2 to 4 for the block of `s`:
-/// [`search_int`] from `seeds`, then [`search_sub`].
+/// `search_int` from `seeds`, then [`search_sub`].
 #[cfg(test)]
 pub(crate) fn search_block(
     s: &Search<'_>,

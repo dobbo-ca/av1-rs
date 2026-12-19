@@ -709,7 +709,7 @@ type NewVectors = ([Option<[i16; 2]>; SEARCHED.len()], [bool; SEARCHED.len()]);
 
 /// The `NEWMV` vector of the current block of `te` on each reference of `refs` (stacks
 /// `stacks`), docs/inter-encoder.md 4.5: first the integer search of every reference
-/// ([`motion::search_int`], from [`seeds`], the MV rate to the predictor of `RefMvIdx` 0), then
+/// (`motion::search_int`, from [`seeds`], the MV rate to the predictor of `RefMvIdx` 0), then
 /// the sub-pixel search ([`motion::search_sub`]) of each, counted in
 /// `TileEncoder::subpel_counts`. The references rank by integer cost (SAD plus MV rate; ties to
 /// the earlier one in `refs`), a reference where no seed is in range after every one with a
