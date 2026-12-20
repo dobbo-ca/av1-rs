@@ -580,14 +580,16 @@ default), 32768 intraparent (no intra search for a block of a partition other th
 `PARTITION_NONE` of a square whose `PARTITION_NONE` block is inter, unless the block above or to
 the left is intra or its inter cost is 2048 thousandths of a bit per luma sample or more, in the
 default), 65536 subpel5 (the sub-pixel motion search scores 5 points per step, not 8: the 4
-axis neighbours, then the diagonal between the cheaper of each pair; in the default);
-`default` is `Prune::DEFAULT`, `129977-8-3`, whose bounds a spec of rules alone takes (`64441` is
-the default without subpel5, `31673` without that and intraparent, `15289` without those and
-refrank, `7097` without those and rect16, `3001` without those and mfmv, `2489` without those
-and the cdfs, `441` without those and the filters, `7065`
-without subpel5, intraparent, refrank, rect16 and model), so `25` is model, newrefs, comprefs,
-cdfs, filters, mfmv, rect16, refrank, intraparent and subpel5 off and `153` model, comprefs,
-cdfs, filters, mfmv, rect16, refrank, intraparent and subpel5 off;
+axis neighbours, then the diagonal between the cheaper of each pair; in the default), 131072
+bestsub (at `Fast` only the reference of least integer cost gets the sub-pixel search, with the
+quarter step, the others keep their integer vector; in the default); `default` is
+`Prune::DEFAULT`, `261049-8-3`, whose bounds a spec of rules alone takes (`129977` is the default
+without bestsub, `64441` without that and subpel5, `31673` without those and intraparent, `15289`
+without those and refrank, `7097` without those and rect16, `3001` without those and mfmv,
+`2489` without those and the cdfs, `441` without those and the filters, `7065` without bestsub,
+subpel5, intraparent, refrank, rect16 and model), so `25` is model, newrefs, comprefs, cdfs,
+filters, mfmv, rect16, refrank, intraparent, subpel5 and bestsub off and `153` model, comprefs,
+cdfs, filters, mfmv, rect16, refrank, intraparent, subpel5 and bestsub off;
 a `scalar:` prefix also runs
 the motion compensation and SATD of the inter frames on the scalar tier, step 5c, and must
 print the stream hash of the spec without it) turns the video jobs into the ablation of

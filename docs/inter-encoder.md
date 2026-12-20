@@ -323,6 +323,8 @@ candidate), so every SIMD tier and CPU picks the same vector.
    `block_inter_prediction` and the frame's filter, costed by SATD (`crate::simd::satd`) plus the
    MV rate. `Fast` stops at half sample. With `Prune::SUBPEL5` (step 10 (j), in the default) 5
    points per step: the 4 axis neighbours, then the diagonal between the cheaper of each pair.
+   With `Prune::BESTSUB` (step 10 (k), in the default) `Fast` instead searches the reference
+   ranked first by integer cost only, with the quarter step too.
 
 Range: the reference block stays within the frame plus 128 luma samples on each side, and every
 component within the spec's range; beyond that the decoder clamps the reference position, so
@@ -2300,6 +2302,65 @@ The values of the existing bits and of `Prune::DEFAULT` (31673) do not change.
     the least 8 bit slide odd +1.27 at the 1st percentile; the slide clips 8 bit even +2.00 /
     +2.44, odd +1.65 / +1.27, 10 bit even +2.69 / +2.57, odd +3.93 / +3.91.
 
+(k) At `Fast` the sub-pixel search runs on the first reference only, with the quarter step
+(gated, one trial of two parts):
+- Rule: at `Speed::Fast`, in `new_vectors`, the kept reference of least integer search cost
+  (rank 0) gets `search_sub` with both steps, half and quarter sample; the other kept references
+  get no sub-pixel search and code their integer vector as `NEWMV` (they keep the candidate and
+  their compound pairs; `NEWREFS` and `COMPREFS` do not change). `Default`, `Quick` and `Slow`
+  do not change.
+- Why: at `Fast` 66% of the sub-pixel searches are on references of rank 1 or more (one rank-0
+  search per searched block). With `SUBPEL5` a search scores 6 points at `Fast` (the centre and
+  one step of 5) and 11 with the quarter step: the quarter step on the first reference alone adds
+  about 28% of the sub-pixel work, and the two parts together leave about 62% of it. Bound: about
+  -38% of the sub-pixel share of `Fast` time (9.3 to 18.3% with `SUBPEL5` on the bench and
+  natural clips, step 10 (j)), so about -3.5 to -7%. The
+  quarter step was never measured at `Fast` (its half-sample stop is a design choice of 4.5), so
+  the bytes can fall on clean motion. Prior work: rule `REFS` of step 6 (sub-pixel search only
+  near the best integer cost, at `Default`, deleted in step 6b) halved the searches and saved
+  about 10% then.
+- Bit: `Prune::BESTSUB` = 131072, in `Prune::ALL` and `Prune::DEFAULT`, both 261049 (129977 is
+  the default without it). No effect at the other speeds. With the bit off the stream does not
+  change.
+- Tests: `prune_spec_parses` (261049 is `Prune::DEFAULT`, 129977 the default without `BESTSUB`;
+  131072 alone is accepted, 262144 refused), `video_bestsub` (K
+  and 3 P of `frac_noise` at 128x96: at `Fast` the units decode and differ from those without
+  the bit, at `Default` they are the same).
+- A/B and gates: as (j) at `Fast`, with 129977 for the rule off: enc-bench `masks=261049,129977`
+  at `Fast` (time and bench clip bytes), the gate mode on the natural clips at `Fast`, and
+  ci.yml `video_speed=fast` with 261049 at 84, 85 and 86 and 129977 at 85 (quality at matched
+  bytes, each half).
+- Results (`Fast`):
+  - Time, 261049 against 129977 in one process (enc-bench run 50584405924, min per min of
+    1080p30): Neoverse-N2 1 thread 61.98 to 57.60 (-7.1%), 4 threads 17.18 to 15.97 (-7.0%);
+    EPYC 9V74 1 thread 55.05 to 51.28 (-6.8%); Xeon 6973P-C 4 threads 26.02 to 24.20 (-7.0%).
+    Bench clip bytes 3,225,991 to 3,188,086 (-1.17%). Sub-pixel searches 1,884,420 to 638,970,
+    one per searched block, on LAST in 211,063 of them.
+  - Quality clips (ci.yml run 50584409889, 261049 at 84, 85 and 86 against 129977 at 85): at 85
+    the bytes fall 3.1% (8 bit) and 3.4% (10 bit) at the same minimum and 1st percentile (within
+    0.08). At matched bytes no set and no half is more than 0.15 below (10 bit noise odd p1); the
+    pan and cut sets fall 7 to 12% in bytes at 85, and at 86 they take fewer bytes than 129977 at
+    85 or within 1% more, with a minimum 0.5 to 1.9 higher.
+  - Natural clips (enc-bench gate mode, run 50584407954), bytes at the same mean score:
+    pedestrian-area +0.89%, riverbed +0.10%, skater227 -0.05%; the floors pass. `Default` rows
+    are those of 129977 (the bit has no effect there).
+  - Natural clips at `Fast` 75, the setting of the copies (enc-bench gate mode, run 50595312773,
+    60 frames per clip, so the 1st percentile is the minimum), 129977 to 261049: bytes
+    pedestrian-area 1,682,693 to 1,666,966 (-0.93%), riverbed 8,425,165 to 8,433,965 (+0.10%),
+    skater227 878,475 to 880,206 (+0.20%); minimum 72.12 to 72.03, 76.98 to 76.99, 78.21 to
+    78.19. Every clip above the floors (minimum 60, 1st percentile 70).
+  - Cumulative check against the `Fast` base (section 6.1; ci.yml runs 50595310430,
+    50584409889 and 50601475676). At 85, minimum / 1st percentile: 8 bit 75.64 / 75.99 (-0.04 /
+    -0.04), 10 bit 77.20 / 77.53 (-0.01 / -0.08): the trigger is not reached, so the check
+    passes. At matched bytes (for information; 261049 at 82 to 94) no set, half or bit depth is
+    more than 0.15 below (10 bit noise odd, 1st percentile); pan +0.66 to +2.11, cut +0.79 to
+    +2.01.
+  - Against step 5c at matched bytes, 129977 / 261049, minimum / 1st percentile: all clips 8 bit
+    +1.04 / +2.29 and +1.05 / +2.49, 10 bit +2.77 / +2.45 and +2.90 / +2.55. Below step 5c
+    before and after the bit, the worst half of each set: slide 8 bit odd -1.04 / -1.81 and
+    -0.90 / -1.39, 10 bit even -1.04 / -1.32 and -0.96 / -1.24; zoom 10 bit odd -0.63 / -0.70
+    and -0.54 / -0.61. So the loss against step 5c comes from `Fast` itself, not from this bit.
+
 **Step 11. Tuning and release.**
 Scope: the qindex offsets of 4.7 and the early-exit thresholds by the quality job; the tile
 layout by the bench (section 4.9); a fuzz target `encode_video` (a few small frames from fuzz
@@ -2383,6 +2444,15 @@ even and an odd run, is a lower bound (the lower of the two); and where the byte
 from one quality to the next, the values are linear estimates over a wide step. First use: step
 7 (PR #163). At the default quality its 10-bit minimum was 77.64 (the noise set, coded with 62%
 fewer bytes); at matched bytes every set was above step 5c and step 6b/T2.
+
+**The `Fast` cumulative base (fixed 2026-12-20).** Step 5c was measured at `Default`. `Fast`
+trades quality for time, so a `Fast` change is not judged against it: at matched bytes `Fast`
+was already below step 5c on most slide halves and the 10-bit zoom set before step 10 (k). A
+change that acts at `Fast` runs the same two-part check against `Fast` with `Prune::DEFAULT`
+129977 (the default just before step 10 (k); ci.yml run 50601475676, `video_speed=fast`, 129977
+at 82 to 90). At 85, all clips, minimum / 1st percentile: 8-bit 75.68 / 76.03 (10,386,024
+bytes), 10-bit 77.21 / 77.61 (12,675,943 bytes). The trigger and the per-set comparison are those
+above, with this base in place of step 5c.
 
 ### 6.2 Speed targets
 

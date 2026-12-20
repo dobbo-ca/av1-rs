@@ -676,6 +676,7 @@ fn with_search<T>(
         speed: te.speed,
         integer: te.fh.force_integer_mv,
         subpel5,
+        quarter: false,
         simd: te.simd,
     };
     let (p, tmp) = te.inter_pred.as_mut()?.split_at_mut_checked(PRED_LEN)?;
@@ -718,8 +719,10 @@ type NewVectors = ([Option<[i16; 2]>; SEARCHED.len()], [bool; SEARCHED.len()]);
 /// result. With `Prune::NEWREFS` (docs/inter-encoder.md step 6b) only the `new_refs` first get
 /// the sub-pixel search and a vector; the others get `None`, so no `NEWMV`. A reference is
 /// kept when it ranks among the first `new_refs`, whether the rule is on or not
-/// (`Prune::COMPREFS` reads it; with `new_refs` 4 or more every reference is kept). `None` for a
-/// reference where no seed is in range (or without its luma or the scratch).
+/// (`Prune::COMPREFS` reads it; with `new_refs` 4 or more every reference is kept). With
+/// `Prune::BESTSUB` at `Fast` only the first gets the sub-pixel search, with the quarter step,
+/// and the others of those get their integer vector. `None` for a reference where no seed is
+/// in range (or without its luma or the scratch).
 ///
 /// The integer search runs in two passes: the seeds of every reference
 /// ([`motion::search_seed`]), then the rest ([`motion::search_refine`]). With `Prune::REFRANK`
@@ -788,9 +791,22 @@ fn new_vectors(te: &mut TileEncoder<'_>, refs: &[usize], stacks: &[MvStack]) -> 
         if before >= keep {
             continue;
         }
+        // `Prune::BESTSUB` at `Fast`: only the reference ranked first gets the sub-pixel search,
+        // with the quarter step; the others keep their integer vector for `NEWMV`.
+        let best_only = te.speed == Speed::Fast && te.rule(Prune::BESTSUB);
+        if best_only && before > 0 {
+            *new = narrow_mv(v).ok();
+            continue;
+        }
         let pred = pred_mv(st, NEWMV, 0, 0);
         let t0 = te.part_ns.map(|_| Instant::now());
-        let found = with_search(te, r, pred, |s, p, tmp| motion::search_sub(s, v, p, tmp));
+        let found = with_search(te, r, pred, |s, p, tmp| {
+            let s = Search {
+                quarter: best_only,
+                ..*s
+            };
+            motion::search_sub(&s, v, p, tmp)
+        });
         partition::add_ns(te, 64, t0);
         let i = r.checked_sub(LAST_FRAME);
         let count = te.subpel_counts.zip(i).and_then(|(a, i)| a.get(i));

@@ -233,7 +233,8 @@ pub struct DebugHooks<'a> {
     pub scalar_inter: bool,
     /// Counts the sub-pixel motion searches per reference (`LAST_FRAME`, `LAST2_FRAME`,
     /// `LAST3_FRAME`, `GOLDEN_FRAME`; docs/inter-encoder.md steps 6 and 6b): one per block and
-    /// reference whose sub-pixel search ran (half sample, then quarter except at `Fast`). The
+    /// reference whose sub-pixel search ran (half sample, then quarter; at `Fast` only the
+    /// reference ranked first by integer cost with `Prune::BESTSUB`, else half sample only). The
     /// output is the same.
     pub subpel_counts: Option<&'a [AtomicU64; 4]>,
     /// Counts the candidates of the inter mode decision (docs/inter-encoder.md step 7):
@@ -334,7 +335,7 @@ pub struct DebugHooks<'a> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Prune {
     /// The rules on, a sum of `INTRA`, `CHROMA`, `REUSE`, `NEWREFS`, `COMPREFS`, `CDFS`,
-    /// `FILTERS`, `MFMV`, `MODEL`, `RECT16`, `REFRANK`, `INTRAPARENT` and `SUBPEL5`.
+    /// `FILTERS`, `MFMV`, `MODEL`, `RECT16`, `REFRANK`, `INTRAPARENT`, `SUBPEL5` and `BESTSUB`.
     pub rules: u32,
     /// `INTRA`: the margin in 1/16 by which the best intra score must lose to the inter one.
     pub intra_margin: u16,
@@ -396,9 +397,13 @@ impl Prune {
     /// right and below, then the one diagonal between the cheaper of above and below and the
     /// cheaper of left and right, ties to above and to left (gated).
     pub const SUBPEL5: u32 = 65536;
+    /// At `Speed::Fast` only the reference of least integer search cost gets the sub-pixel
+    /// search, with the quarter step too; the other searched references keep their integer
+    /// vector for `NEWMV` (gated; no effect at the other speeds).
+    pub const BESTSUB: u32 = 131072;
     /// Every rule (2, 4, 64 and 1024 are free: `SPLIT` of step 5b, `KEEP`, `REFS` of step 6 and
     /// the split bit of step 10 (a1); 32, once `FLOOR` of step 5c, is `MODEL`; the bits from
-    /// 131072 up have no rule).
+    /// 262144 up have no rule).
     #[cfg_attr(not(feature = "fuzzing"), allow(dead_code))]
     pub const ALL: u32 = Prune::INTRA
         | Prune::CHROMA
@@ -412,15 +417,16 @@ impl Prune {
         | Prune::RECT16
         | Prune::REFRANK
         | Prune::INTRAPARENT
-        | Prune::SUBPEL5;
+        | Prune::SUBPEL5
+        | Prune::BESTSUB;
     /// The rules that passed their review: no split prune did (`SPLIT` in step 5b, the one of
     /// step 5c); `NEWREFS` passed its gate at `new_refs` 3 (docs/inter-encoder.md step 6b);
     /// `COMPREFS` bounds the compound pairs of step 7 from the start, at the same `new_refs`.
-    /// `FILTERS`, `CDFS`, `MFMV` (step 10), `MODEL`, `RECT16`, `REFRANK`, `INTRAPARENT` and
-    /// `SUBPEL5` are kept, so the mask is 129977, `ALL`; 64441 is the same without `SUBPEL5`,
-    /// 31673 without that and `INTRAPARENT`, 15289 without those and `REFRANK`, 7097 without
-    /// those and `RECT16`, 3001 without those and `MFMV`, 2489 without those and `CDFS`, and 441
-    /// without those and `FILTERS`.
+    /// `FILTERS`, `CDFS`, `MFMV` (step 10), `MODEL`, `RECT16`, `REFRANK`, `INTRAPARENT`,
+    /// `SUBPEL5` and `BESTSUB` are kept, so the mask is 261049, `ALL`; 129977 is the same without
+    /// `BESTSUB`, 64441 without that and `SUBPEL5`, 31673 without those and `INTRAPARENT`, 15289
+    /// without those and `REFRANK`, 7097 without those and `RECT16`, 3001 without those and
+    /// `MFMV`, 2489 without those and `CDFS`, and 441 without those and `FILTERS`.
     pub const DEFAULT: Prune = Prune {
         rules: Prune::INTRA
             | Prune::CHROMA
@@ -434,7 +440,8 @@ impl Prune {
             | Prune::RECT16
             | Prune::REFRANK
             | Prune::INTRAPARENT
-            | Prune::SUBPEL5,
+            | Prune::SUBPEL5
+            | Prune::BESTSUB,
         intra_margin: 8,
         new_refs: 3,
     };
