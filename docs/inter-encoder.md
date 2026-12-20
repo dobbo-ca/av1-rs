@@ -2344,6 +2344,21 @@ The values of the existing bits and of `Prune::DEFAULT` (31673) do not change.
   - Natural clips (enc-bench gate mode, run 50584407954), bytes at the same mean score:
     pedestrian-area +0.89%, riverbed +0.10%, skater227 -0.05%; the floors pass. `Default` rows
     are those of 129977 (the bit has no effect there).
+  - Natural clips at `Fast` 75, the setting of the copies (enc-bench gate mode, run 50595312773,
+    60 frames per clip, so the 1st percentile is the minimum), 129977 to 261049: bytes
+    pedestrian-area 1,682,693 to 1,666,966 (-0.93%), riverbed 8,425,165 to 8,433,965 (+0.10%),
+    skater227 878,475 to 880,206 (+0.20%); minimum 72.12 to 72.03, 76.98 to 76.99, 78.21 to
+    78.19. Every clip above the floors (minimum 60, 1st percentile 70).
+  - Cumulative check against the `Fast` base (section 6.1; ci.yml runs 50595310430,
+    50584409889 and 50601475676). At 85, minimum / 1st percentile: 8 bit 75.64 / 75.99 (-0.04 /
+    -0.04), 10 bit 77.20 / 77.53 (-0.01 / -0.08), so the trigger is not reached. At matched
+    bytes (261049 at 82 to 94) no set, half or bit depth is more than 0.15 below the base (10 bit
+    noise odd, 1st percentile); pan +0.66 to +2.11, cut +0.79 to +2.01.
+  - Against step 5c at matched bytes, 129977 / 261049, minimum / 1st percentile: all clips 8 bit
+    +1.04 / +2.29 and +1.05 / +2.49, 10 bit +2.77 / +2.45 and +2.90 / +2.55. Below step 5c
+    before and after the bit: slide 8 bit odd -1.04 / -1.81 and -0.90 / -1.39, 10 bit even -1.04
+    / -1.32 and -0.96 / -1.24; zoom 10 bit odd -0.63 / -0.70 and -0.54 / -0.61. So the loss
+    against step 5c comes from `Fast` itself, not from this bit.
 
 **Step 11. Tuning and release.**
 Scope: the qindex offsets of 4.7 and the early-exit thresholds by the quality job; the tile
@@ -2428,6 +2443,15 @@ even and an odd run, is a lower bound (the lower of the two); and where the byte
 from one quality to the next, the values are linear estimates over a wide step. First use: step
 7 (PR #163). At the default quality its 10-bit minimum was 77.64 (the noise set, coded with 62%
 fewer bytes); at matched bytes every set was above step 5c and step 6b/T2.
+
+**The `Fast` cumulative base (fixed 2026-12-20).** Step 5c was measured at `Default`. `Fast`
+trades quality for time, so a `Fast` change is not judged against it: at matched bytes `Fast`
+was already below step 5c on the slide sets and the 10-bit zoom set before step 10 (k). A
+change that acts at `Fast` runs the same two-part check against `Fast` with `Prune::DEFAULT`
+129977 (the default just before step 10 (k); ci.yml run 50601475676, `video_speed=fast`, 129977
+at 82 to 90). At 85, all clips, minimum / 1st percentile: 8-bit 75.68 / 76.03 (10,386,024
+bytes), 10-bit 77.21 / 77.61 (12,675,943 bytes). The trigger and the per-set comparison are those
+above, with this base in place of step 5c.
 
 ### 6.2 Speed targets
 
