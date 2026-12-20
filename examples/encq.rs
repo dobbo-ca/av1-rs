@@ -31,7 +31,8 @@
 //! With `ENCQ_RATECAP=<kbit/s>` set and not empty, `vclip` codes with a `RateCap` of that many
 //! kbit over a 1 s window (`max_bytes` = 125 x kbit/s, as vidcopy sets it); a frame the encoder
 //! codes again under the cap shows a `<base_q_idx>` above the stream's, and a frame over the cap
-//! at every quality tried prints `ratecap <t>` and ends the stream there.
+//! at every quality tried prints `ratecap <t>` and ends the stream there. The `iparent` and
+//! `itime` counts below then include the attempts the cap dropped.
 //! With the feature `fuzzing` and `ENCQ_COUNTS` set and not empty, `vclip` also measures the
 //! clip (`DebugHooks::iparent_counts` and `part_ns`; the stream is the same) and prints after
 //! `hash` the lines `iparent <eligible> <intra won> <searched>` (the blocks

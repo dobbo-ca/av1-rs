@@ -18,7 +18,7 @@ on:
         description: 'Baseline gate mode only (masks set): the qualities, comma separated (for example 70,75,80,85); empty = 84,85,86'
         default: ''
       ratecap:
-        description: 'Baseline gate mode only (masks set): a rate cap in kbit/s over a 1 s window (for example 12000); counts.txt gets the bytes of each frame and any refused frame; empty = off'
+        description: 'Baseline gate mode only (masks set): a rate cap in kbit/s over a 1 s window (for example 12000); counts.txt gets the bytes of each frame and any refused frame; a refused stream fails its score, so the run is red; empty = off'
         default: ''
       video_speed:
         description: 'Video bench only: the speed of the encoder (default, quick, fast or slow); empty = default'

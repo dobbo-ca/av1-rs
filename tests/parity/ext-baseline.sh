@@ -16,8 +16,9 @@
 # Files: summary.md, results.txt, frames.txt, encbench.txt, failures.txt (and counts.txt in the
 # gate mode: per clip and tag, `iparent` and `itime` of `encq vclip`). Exit status: 1 when
 # failures.txt is not empty. ENC_RATECAP (environment, kbit/s, as enc-bench.yml input `ratecap`;
-# empty = off): the gate mode codes with that rate cap (`ENCQ_RATECAP`) and adds the bytes of
-# each frame, and any refused frame, to counts.txt.
+# empty = off; read in the gate mode only): the gate mode codes its spec sweeps with that rate
+# cap (`ENCQ_RATECAP`) and adds the bytes of each frame, and any refused frame, to counts.txt.
+# A refused stream ends early, so its score fails and the run is red; that failure is the record.
 set -u
 X=/opt/ext/bin E=/work-ext
 N=60 FW=1920 FH=1080
@@ -54,8 +55,9 @@ if [ "${1:-}" = job ]; then
     vclip) # <clip> <speed> <quality>[@<prune spec>] <tag> <photograph> [<motion, default the clip>]
       c=$2 sp=$3 q=${4%@*} tag=$5 vp=$6 p=$E/$2/v.$5
       pr=default; case $4 in *@*) pr=${4#*@} ;; esac
-      # The reference run writes the frames every score reads, so it is never capped.
-      rc=${ENC_RATECAP:-}; [ "$tag" != default.default ] || rc=
+      # Only the gate mode is capped, and never the reference run (it writes the frames every
+      # score reads).
+      rc=${ENC_RATECAP:-}; [ -n "$MASKS" ] && [ "$tag" != default.default ] || rc=
       ENCQ_RATECAP=$rc ENCQ_COUNTS=${MASKS:+1} ENCQ_PRUNE=$pr ENCQ_SPEED=$sp av1-encq vclip "${7:-$c}" $FW $FH $N "$vp" "$vp" "$q" 60 "$p" > "$p.txt" \
         || { echo "FAIL vclip $c $tag"; exit 0; }
       [ "$tag" = default.default ] || rm -f "$p".*.ref.ppm ;;
@@ -222,7 +224,8 @@ while read -r cl kind src <&3; do
     || echo "FAIL $cl: our sweep not scored" >> "$REP/failures.txt"
   # Gate mode: the `iparent` and `itime` lines of each sweep (`ENCQ_COUNTS`), one per clip and tag.
   [ -z "$MASKS" ] || for f in "$E/$cl"/v.*.txt; do
-    [ -s "${f%.txt}.obu" ] || continue
+    # A stream refused at its first frame has no bytes but keeps its `ratecap` line.
+    [ -s "${f%.txt}.obu" ] || grep -q '^ratecap ' "$f" || continue
     t=${f%.txt}; t=${t##*/v.}
     echo "$cl $t $(grep '^iparent ' "$f") $(grep '^itime ' "$f")" >> "$REP/counts.txt"
     # With ENC_RATECAP: `bytes <clip> <tag> <t> <key> <bytes> <base_q_idx>` per frame, and
