@@ -204,7 +204,7 @@ while read -r cl kind src <&3; do
   for s in $OURS; do echo "vclip $cl ${s%%:*} ${s#*:} ${s%%:*}.${s#*:} $sw${mo:+ $mo}"; done \
     | xargs -r -P "$NT" -L 1 sh "$0" job >> "$REP/failures.txt"
   { for f in "$E/$cl"/v.*.obu; do
-      [ -s "${f%.txt}.obu" ] || continue
+      [ -s "$f" ] || continue
       t=${f%.obu}; t=${t##*/v.}
       echo "score $cl.$t $f $ref"
     done
@@ -212,6 +212,8 @@ while read -r cl kind src <&3; do
     | xargs -r -P "$NT" -L 1 sh "$0" job > "$E/scores"
   grep '^FAIL' "$E/scores" >> "$REP/failures.txt"
   grep '^frame ' "$E/scores" > "$E/$cl/frames"; cat "$E/$cl/frames" >> "$REP/frames.txt"
+  # Our sweep is always scored, so a clip with no score is a failure, not an empty table.
+  [ -s "$E/$cl/frames" ] || echo "FAIL $cl: no stream scored" >> "$REP/failures.txt"
   # Gate mode: the `iparent` and `itime` lines of each sweep (`ENCQ_COUNTS`), one per clip and tag.
   [ -z "$MASKS" ] || for f in "$E/$cl"/v.*.txt; do
     [ -s "${f%.txt}.obu" ] || continue
