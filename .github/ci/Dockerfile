@@ -434,6 +434,8 @@ ARG ENC_CLIPS=
 ARG ENC_MASKS=
 # ENC_GATE_QS (enc-bench.yml input `gate_qs`): the qualities of the gate mode, separated by commas; empty = 84,85,86.
 ARG ENC_GATE_QS=
+# ENC_RATECAP (enc-bench.yml input `ratecap`): the rate cap of the gate mode in kbit/s; empty = off.
+ARG ENC_RATECAP=
 RUN --mount=type=cache,id=av1-rs-data,target=/data,sharing=locked \
     echo "run $BENCH_RUN" \
     && grep -m 1 ' enc/16/' tests/parity/enc-corpus.txt > /enc-list.txt \

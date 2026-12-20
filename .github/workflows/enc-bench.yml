@@ -17,6 +17,9 @@ on:
       gate_qs:
         description: 'Baseline gate mode only (masks set): the qualities, comma separated (for example 70,75,80,85); empty = 84,85,86'
         default: ''
+      ratecap:
+        description: 'Baseline gate mode only (masks set): a rate cap in kbit/s over a 1 s window (for example 12000); counts.txt gets the bytes of each frame and any refused frame; a refused stream fails its score, so the run is red; empty = off'
+        default: ''
       video_speed:
         description: 'Video bench only: the speed of the encoder (default, quick, fast or slow); empty = default'
         default: ''
@@ -98,6 +101,7 @@ jobs:
             ENC_BASE_SPEED=${{ inputs.base_speed }}
             ENC_MASKS=${{ inputs.masks }}
             ENC_GATE_QS=${{ inputs.gate_qs }}
+            ENC_RATECAP=${{ inputs.ratecap }}
             ENCBENCH_SPEED=${{ inputs.video_speed }}
             ENC_CLIPS=${{ inputs.clips || 'pan-noise,pan' }}
             ENCBENCH_PTIME=${{ inputs.ptime }}
