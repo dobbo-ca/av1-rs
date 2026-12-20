@@ -5,8 +5,8 @@ on:
   workflow_dispatch:
     inputs:
       max_total_time:
-        description: Seconds per target
-        default: '600'
+        description: Seconds per target (empty = 600, frames_threads 1200)
+        default: ''
       only:
         description: Run only this target (empty = all; a simd_* target runs on arm64 too)
         default: ''
@@ -54,7 +54,9 @@ jobs:
       matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
     timeout-minutes: 60
     env:
-      MAX_TOTAL_TIME: ${{ inputs.max_total_time || '600' }}
+      # frames_threads decodes each input five times: its seeds alone take about 600 s, so it gets
+      # 1200 s, about 600 s of mutation after them.
+      MAX_TOTAL_TIME: ${{ inputs.max_total_time || (matrix.target == 'frames_threads' && '1200') || '600' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { lfs: false }
@@ -97,12 +99,37 @@ jobs:
       # docker create + start, not a RUN layer: a BuildKit cache hit would skip the fuzzing.
       # Seeds: the parity corpus (tests/fuzz/seeds, copied in the image build) and the
       # fuzz-grown files; new inputs go to the first corpus dir.
-      - run: |
+      # The seconds from the start to INITED (every seed run once) and the run counts go to the
+      # job summary: a target whose seeds fill MAX_TOTAL_TIME mutates nothing, and stays green.
+      - shell: bash
+        run: |
           mkdir -p corpus/${{ matrix.target }}
           docker create --name fuzz -e MAX_TOTAL_TIME -e TARGET=${{ matrix.target }} av1-fuzz:local \
             sh -c 'mkdir -p tests/data/fuzz-grown && cargo +nightly fuzz run --fuzz-dir tests/fuzz $TARGET tests/fuzz/corpus/$TARGET tests/fuzz/seeds tests/data/fuzz-grown -- -max_total_time=$MAX_TOTAL_TIME -timeout=60 -rss_limit_mb=2048 -malloc_limit_mb=512'
           docker cp corpus fuzz:/src/tests/fuzz/
-          docker start -a fuzz
+          start=$EPOCHSECONDS
+          docker start -a fuzz 2>&1 | while IFS= read -r l; do
+            printf '%s\n' "$l"
+            case $l in
+              *INITED*) echo "$((EPOCHSECONDS - start)) ${l%%[[:space:]]*}" > init.txt ;;
+              Done\ *\ runs\ in*) echo "$l" > done.txt ;;
+            esac
+          done
+      - if: always()
+        shell: bash
+        env:
+          T: ${{ matrix.arch }} ${{ matrix.target }}
+        run: |
+          if read -r s n < init.txt 2>/dev/null; then
+            n=${n#\#} d=$(cut -d' ' -f2 done.txt 2>/dev/null)
+            m=?; [ -z "$d" ] || m=$((d - n))
+            line="$T: seeds run once (INITED) after $s s at run $n; then $m mutation runs ($MAX_TOTAL_TIME s in all)"
+            [ "$s" -lt 900 ] || echo "::warning title=Slow seeds::$line"
+          else
+            line="$T: INITED not reached in $MAX_TOTAL_TIME s (the seeds did not all run)"
+            echo "::warning title=Slow seeds::$line"
+          fi
+          echo "$line" | tee -a "$GITHUB_STEP_SUMMARY"
       - if: failure() || cancelled()
         run: docker cp fuzz:/src/tests/fuzz/artifacts/${{ matrix.target }} ./crashers
       - if: failure() || cancelled()
