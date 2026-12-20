@@ -28,6 +28,10 @@
 //! docs/inter-encoder.md step 5b); unset or `default` is the speed's default, and any other spec
 //! needs the feature `fuzzing` (else `vclip` panics). The spec is parsed before the stream is
 //! built, since its `Prune::MFMV` bit (4096) sets `enable_ref_frame_mvs` for the whole stream.
+//! With `ENCQ_RATECAP=<kbit/s>` set and not empty, `vclip` codes with a `RateCap` of that many
+//! kbit over a 1 s window (`max_bytes` = 125 x kbit/s, as vidcopy sets it); a frame the encoder
+//! codes again under the cap shows a `<base_q_idx>` above the stream's, and a frame over the cap
+//! at every quality tried prints `ratecap <t>` and ends the stream there.
 //! With the feature `fuzzing` and `ENCQ_COUNTS` set and not empty, `vclip` also measures the
 //! clip (`DebugHooks::iparent_counts` and `part_ns`; the stream is the same) and prints after
 //! `hash` the lines `iparent <eligible> <intra won> <searched>` (the blocks
@@ -69,7 +73,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 #[cfg(feature = "unstable-video")]
-use av1::{VideoEncoder, VideoFormat, VideoFrame, VideoOptions, VideoTiming};
+use av1::{RateCap, VideoEncoder, VideoFormat, VideoFrame, VideoOptions, VideoTiming};
 
 /// The colour description written for every encode: BT.709 primaries, sRGB transfer, BT.601
 /// matrix, full range.
@@ -723,7 +727,7 @@ fn encode_frame(
     frame: &VideoFrame<'_>,
     limits: &Limits,
     cancel: &AtomicBool,
-) -> av1::Unit {
+) -> Result<av1::Unit, av1::Error> {
     use av1::fuzzing::{encode_video_debug, prune_spec};
     let spec = std::env::var("ENCQ_PRUNE").unwrap_or_else(|_| "default".to_string());
     let mut hooks = prune_spec(&spec).expect("ENCQ_PRUNE: a prune spec");
@@ -733,12 +737,12 @@ fn encode_frame(
         hooks.part_ns = Some(&PART_NS);
     }
     let t0 = std::time::Instant::now();
-    let (unit, _) = encode_video_debug(e, frame, limits, cancel, &hooks).expect("encode");
+    let (unit, _) = encode_video_debug(e, frame, limits, cancel, &hooks)?;
     if counts {
         let ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
         ENCODE_NS.fetch_add(ns, Ordering::Relaxed);
     }
-    unit
+    Ok(unit)
 }
 
 /// The `iparent` and `itime` lines of `vclip` (`ENCQ_COUNTS` set and not empty): the blocks of
@@ -775,9 +779,9 @@ fn encode_frame(
     frame: &VideoFrame<'_>,
     limits: &Limits,
     cancel: &AtomicBool,
-) -> av1::Unit {
+) -> Result<av1::Unit, av1::Error> {
     match std::env::var("ENCQ_PRUNE").as_deref() {
-        Err(_) | Ok("default") => e.encode(frame, limits, cancel).expect("encode"),
+        Err(_) | Ok("default") => e.encode(frame, limits, cancel),
         Ok(s) => panic!("ENCQ_PRUNE {s}: needs the feature fuzzing"),
     }
 }
@@ -807,7 +811,14 @@ fn vclip(
             max_frames_per_second: 30,
         },
         key_interval,
-        rate_cap: None,
+        // `ENCQ_RATECAP=<kbit/s>`: the cap over a 1 s window (30 ticks), as vidcopy sets it.
+        rate_cap: std::env::var("ENCQ_RATECAP")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .map(|s| RateCap {
+                max_bytes: s.parse::<u64>().expect("ENCQ_RATECAP: kbit/s") * 125,
+                window: 30,
+            }),
     };
     // One thread: the quality job runs one clip per CPU, and the bytes do not depend on it.
     let limits = Limits {
@@ -828,7 +839,15 @@ fn vclip(
             force_key: false,
             metadata: &[],
         };
-        let unit = encode_frame(&mut e, &frame, &limits, &cancel);
+        let unit = match encode_frame(&mut e, &frame, &limits, &cancel) {
+            Ok(unit) => unit,
+            // Over the cap at every quality tried: vidcopy refuses the copy at this frame.
+            Err(av1::Error::RateCap) => {
+                println!("ratecap {t}");
+                break;
+            }
+            Err(err) => panic!("encode: {err:?}"),
+        };
         obus.extend_from_slice(&unit.obus);
         let (key, bytes) = (u8::from(unit.key), unit.obus.len());
         println!("frame {t} {key} {bytes} {}", unit.base_q_idx);

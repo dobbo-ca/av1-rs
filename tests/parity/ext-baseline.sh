@@ -15,7 +15,9 @@
 # by commas or blanks; empty = all) picks the clips.
 # Files: summary.md, results.txt, frames.txt, encbench.txt, failures.txt (and counts.txt in the
 # gate mode: per clip and tag, `iparent` and `itime` of `encq vclip`). Exit status: 1 when
-# failures.txt is not empty.
+# failures.txt is not empty. ENC_RATECAP (environment, kbit/s, as enc-bench.yml input `ratecap`;
+# empty = off): the gate mode codes with that rate cap (`ENCQ_RATECAP`) and adds the bytes of
+# each frame, and any refused frame, to counts.txt.
 set -u
 X=/opt/ext/bin E=/work-ext
 N=60 FW=1920 FH=1080
@@ -52,7 +54,9 @@ if [ "${1:-}" = job ]; then
     vclip) # <clip> <speed> <quality>[@<prune spec>] <tag> <photograph> [<motion, default the clip>]
       c=$2 sp=$3 q=${4%@*} tag=$5 vp=$6 p=$E/$2/v.$5
       pr=default; case $4 in *@*) pr=${4#*@} ;; esac
-      ENCQ_COUNTS=${MASKS:+1} ENCQ_PRUNE=$pr ENCQ_SPEED=$sp av1-encq vclip "${7:-$c}" $FW $FH $N "$vp" "$vp" "$q" 60 "$p" > "$p.txt" \
+      # The reference run writes the frames every score reads, so it is never capped.
+      rc=${ENC_RATECAP:-}; [ "$tag" != default.default ] || rc=
+      ENCQ_RATECAP=$rc ENCQ_COUNTS=${MASKS:+1} ENCQ_PRUNE=$pr ENCQ_SPEED=$sp av1-encq vclip "${7:-$c}" $FW $FH $N "$vp" "$vp" "$q" 60 "$p" > "$p.txt" \
         || { echo "FAIL vclip $c $tag"; exit 0; }
       [ "$tag" = default.default ] || rm -f "$p".*.ref.ppm ;;
     score) # <name> <stream> <reference frames' prefix>: prints `frame <name> <frame> <score>` per frame
@@ -221,6 +225,10 @@ while read -r cl kind src <&3; do
     [ -s "${f%.txt}.obu" ] || continue
     t=${f%.txt}; t=${t##*/v.}
     echo "$cl $t $(grep '^iparent ' "$f") $(grep '^itime ' "$f")" >> "$REP/counts.txt"
+    # With ENC_RATECAP: `bytes <clip> <tag> <t> <key> <bytes> <base_q_idx>` per frame, and
+    # `ratecap <clip> <tag> <t>` for a frame over the cap at every quality tried.
+    [ -z "${ENC_RATECAP:-}" ] || awk -v c="$cl" -v t="$t" '$1 == "frame" { print "bytes", c, t, $2, $3, $4, $5 }
+      $1 == "ratecap" { print "ratecap", c, t, $2 }' "$f" >> "$REP/counts.txt"
   done
 
   # 3. Checks. The clip of the sweep is the clip of the Y4M (the same hash), the sweep codes
