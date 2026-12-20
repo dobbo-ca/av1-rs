@@ -2328,7 +2328,20 @@ The values of the existing bits and of `Prune::DEFAULT` (31673) do not change.
   at `Fast` (time and bench clip bytes), the gate mode on the natural clips at `Fast`, and
   ci.yml `video_speed=fast` with 261049 at 84, 85 and 86 and 129977 at 85 (quality at matched
   bytes, each half).
-- Results: not yet measured.
+- Results (`Fast`):
+  - Time, 261049 against 129977 in one process (enc-bench run 50584405924, min per min of
+    1080p30): Neoverse-N2 1 thread 61.98 to 57.60 (-7.1%), 4 threads 17.18 to 15.97 (-7.0%);
+    EPYC 9V74 1 thread 55.05 to 51.28 (-6.8%); Xeon 6973P-C 4 threads 26.02 to 24.20 (-7.0%).
+    Bench clip bytes 3,225,991 to 3,188,086 (-1.17%). Sub-pixel searches 1,884,420 to 638,970,
+    one per searched block, on LAST in 211,063 of them.
+  - Quality clips (ci.yml run 50584409889, 261049 at 84, 85 and 86 against 129977 at 85): at 85
+    the bytes fall 3.1% (8 bit) and 3.4% (10 bit) at the same minimum and 1st percentile (within
+    0.08). At matched bytes no set and no half is more than 0.15 below (10 bit noise odd p1); the
+    pan and cut sets fall 7 to 12% in bytes at 85, and at 86 they take fewer bytes than 129977 at
+    85 or within 1% more, with a minimum 0.5 to 1.9 higher.
+  - Natural clips (enc-bench gate mode, run 50584407954), bytes at the same mean score:
+    pedestrian-area +0.89%, riverbed +0.10%, skater227 -0.05%; the floors pass. `Default` rows
+    are those of 129977 (the bit has no effect there).
 
 **Step 11. Tuning and release.**
 Scope: the qindex offsets of 4.7 and the early-exit thresholds by the quality job; the tile
