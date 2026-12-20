@@ -151,3 +151,27 @@ jobs:
           path: corpus/${{ matrix.target }}
           retention-days: 14
           if-no-files-found: ignore
+
+  # A failed, cancelled or timed-out scheduled run opens one issue, "Scheduled <workflow> run
+  # failed" (label scheduled-failure), or adds a comment to it while it is open. A green run or
+  # a manual run does nothing.
+  alert:
+    needs: [plan, fuzz]
+    if: always() && github.event_name == 'schedule' && (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled'))
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      issues: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      RUN_ID: ${{ github.run_id }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      TITLE: Scheduled ${{ github.workflow }} run failed
+    steps:
+      - run: |
+          failed=$(gh run view "$RUN_ID" --json jobs --jq '[.jobs[] | select(.conclusion == "failure" or .conclusion == "cancelled" or .conclusion == "timed_out") | .name] | join(", ")')
+          body="$RUN_URL ($(date -u +%F)) failed: ${failed:-see the run}"
+          gh label create scheduled-failure --force --description 'A scheduled workflow run failed'
+          n=$(gh issue list --label scheduled-failure --state open --json number,title --jq "[.[] | select(.title == \"$TITLE\")][0].number // empty")
+          if [ -n "$n" ]; then gh issue comment "$n" --body "$body"; else gh issue create --title "$TITLE" --label scheduled-failure --body "$body"; fi
