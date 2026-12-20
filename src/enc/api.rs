@@ -394,7 +394,7 @@ impl Prune {
     pub const INTRAPARENT: u32 = 32768;
     /// The sub-pixel motion search scores 5 points per step, not 8: the neighbours above, left,
     /// right and below, then the one diagonal between the cheaper of above and below and the
-    /// cheaper of left and right, ties to above and to left (gated, not in `DEFAULT`).
+    /// cheaper of left and right, ties to above and to left (gated).
     pub const SUBPEL5: u32 = 65536;
     /// Every rule (2, 4, 64 and 1024 are free: `SPLIT` of step 5b, `KEEP`, `REFS` of step 6 and
     /// the split bit of step 10 (a1); 32, once `FLOOR` of step 5c, is `MODEL`; the bits from
@@ -416,11 +416,11 @@ impl Prune {
     /// The rules that passed their review: no split prune did (`SPLIT` in step 5b, the one of
     /// step 5c); `NEWREFS` passed its gate at `new_refs` 3 (docs/inter-encoder.md step 6b);
     /// `COMPREFS` bounds the compound pairs of step 7 from the start, at the same `new_refs`.
-    /// `FILTERS`, `CDFS`, `MFMV` (step 10), `MODEL`, `RECT16`, `REFRANK` and `INTRAPARENT` are
-    /// kept, so the mask is 64441, `ALL` without `SUBPEL5` (gated; 129977 is the default with
-    /// it); 31673 is the same without `INTRAPARENT`, 15289 without that and `REFRANK`, 7097
-    /// without those and `RECT16`, 3001 without those and `MFMV`, 2489 without those and
-    /// `CDFS`, and 441 without those and `FILTERS`.
+    /// `FILTERS`, `CDFS`, `MFMV` (step 10), `MODEL`, `RECT16`, `REFRANK`, `INTRAPARENT` and
+    /// `SUBPEL5` are kept, so the mask is 129977, `ALL`; 64441 is the same without `SUBPEL5`,
+    /// 31673 without that and `INTRAPARENT`, 15289 without those and `REFRANK`, 7097 without
+    /// those and `RECT16`, 3001 without those and `MFMV`, 2489 without those and `CDFS`, and 441
+    /// without those and `FILTERS`.
     pub const DEFAULT: Prune = Prune {
         rules: Prune::INTRA
             | Prune::CHROMA
@@ -433,7 +433,8 @@ impl Prune {
             | Prune::MODEL
             | Prune::RECT16
             | Prune::REFRANK
-            | Prune::INTRAPARENT,
+            | Prune::INTRAPARENT
+            | Prune::SUBPEL5,
         intra_margin: 8,
         new_refs: 3,
     };

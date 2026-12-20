@@ -1032,7 +1032,7 @@ fn same_bytes_every_cpu() {
 /// `prune_spec`: `default`, a mask alone, a mask with one or both bounds, the prefix `scalar:`,
 /// the rule `MODEL` (32), the tool bits `CDFS` (512), `FILTERS` (2048) and `MFMV` (4096) of
 /// docs/inter-encoder.md step 10, the rules `RECT16` (8192), `REFRANK` (16384) and
-/// `INTRAPARENT` (32768) and `SUBPEL5` (65536, gated, in `ALL` not `DEFAULT`), and what it
+/// `INTRAPARENT` (32768) and `SUBPEL5` (65536; `DEFAULT` is 129977, `ALL`), and what it
 /// refuses (bits 2, 4, 64, 1024 and 131072, which no rule has, a `new_refs` outside 1 to 4, a
 /// spec of four fields, an overflow and an unknown prefix, among them).
 #[test]
@@ -1040,12 +1040,19 @@ fn prune_spec_parses() {
     let parse = |s: &str| prune_spec(s).map(|h| (h.prune, h.scalar_inter));
     assert_eq!(parse("default"), Some((None, false)));
     assert_eq!(parse("0"), Some((Some(Prune::OFF), false)));
-    assert_eq!(parse("64441"), Some((Some(Prune::DEFAULT), false)));
-    assert_eq!(parse("64441-8-3"), Some((Some(Prune::DEFAULT), false)));
-    assert_eq!(parse("scalar:64441"), Some((Some(Prune::DEFAULT), true)));
-    // 31673 is the default without `INTRAPARENT`.
+    assert_eq!(parse("129977"), Some((Some(Prune::DEFAULT), false)));
+    assert_eq!(parse("129977-8-3"), Some((Some(Prune::DEFAULT), false)));
+    assert_eq!(parse("scalar:129977"), Some((Some(Prune::DEFAULT), true)));
+    // 64441 is the default without `SUBPEL5`.
+    let no_subpel5 = Prune {
+        rules: Prune::DEFAULT.rules & !Prune::SUBPEL5,
+        ..Prune::DEFAULT
+    };
+    assert_eq!(parse("64441"), Some((Some(no_subpel5), false)));
+    assert_eq!(parse("64441-8-3"), Some((Some(no_subpel5), false)));
+    // 31673 is that without `INTRAPARENT`.
     let no_iparent = Prune {
-        rules: Prune::DEFAULT.rules & !Prune::INTRAPARENT,
+        rules: no_subpel5.rules & !Prune::INTRAPARENT,
         ..Prune::DEFAULT
     };
     assert_eq!(parse("31673"), Some((Some(no_iparent), false)));
@@ -1149,15 +1156,15 @@ fn prune_spec_parses() {
         new_refs: 4,
         ..Prune::DEFAULT
     };
-    assert_eq!(parse("64441-8-4"), Some((Some(default4), false)));
-    assert_eq!(parse("scalar:64441-8-4"), Some((Some(default4), true)));
+    assert_eq!(parse("129977-8-4"), Some((Some(default4), false)));
+    assert_eq!(parse("scalar:129977-8-4"), Some((Some(default4), true)));
     let no_mfmv4 = Prune {
         new_refs: 4,
         ..no_mfmv
     };
     assert_eq!(parse("3001-8-4"), Some((Some(no_mfmv4), false)));
-    // `ALL` is the default and `SUBPEL5`.
-    assert_eq!(Prune::ALL, Prune::DEFAULT.rules | Prune::SUBPEL5);
+    // `ALL` is the default.
+    assert_eq!(Prune::ALL, Prune::DEFAULT.rules);
     for bad in [
         "", "2", "4", "31", "64", "89", "89-8-24", "57-8-8", "27-8-2", "1-4-48", "153-8-0",
         "153-8-5", "409-8-0", "409-8-5", "1024", "3993", "3993-8-4", "1-4-1-2", "1-4-", "1-", "x",
@@ -1173,12 +1180,6 @@ fn prune_spec_parses() {
         ..Prune::DEFAULT
     };
     assert_eq!(parse("65536"), Some((Some(subpel5), false)));
-    let with_subpel5 = Prune {
-        rules: Prune::DEFAULT.rules | Prune::SUBPEL5,
-        ..Prune::DEFAULT
-    };
-    assert_eq!(parse("129977"), Some((Some(with_subpel5), false)));
-    assert_eq!(parse("129977-8-3"), Some((Some(with_subpel5), false)));
     assert_eq!(parse("32768"), Some((Some(iparent), false)));
     assert_eq!(parse("4294967296"), None);
 }
@@ -2140,7 +2141,7 @@ mod video {
     }
 
     /// `Prune::SUBPEL5`, K and 3 P of `frac_noise` at 128x96 4:2:0 8-bit, `Default` and `Fast`:
-    /// with the bit on the units decode; at `Default` they differ from the default's (5 points
+    /// with the bit on the units decode; at `Default` they differ from those without it (5 points
     /// per step find other vectors on the fractional shift). `video_prune_off_at_slow` has the
     /// bit in `Prune::ALL`: `Slow` ignores it.
     #[test]
@@ -2154,10 +2155,11 @@ mod video {
                 };
                 pruned(fmt, speed, frac_noise, 4, Some(p))
             };
-            let on = at(Prune::DEFAULT.rules | Prune::SUBPEL5);
+            let on = at(Prune::DEFAULT.rules);
             check(&on, &[true, false, false, false], "subpel5");
             if speed == Speed::Default {
-                assert_ne!(on, at(Prune::DEFAULT.rules), "subpel5 changed nothing");
+                let off = at(Prune::DEFAULT.rules & !Prune::SUBPEL5);
+                assert_ne!(on, off, "subpel5 changed nothing");
             }
         }
     }
