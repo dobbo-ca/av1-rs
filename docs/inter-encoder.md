@@ -321,7 +321,8 @@ candidate), so every SIMD tier and CPU picks the same vector.
    `Quick` 8, `Fast` 4 full samples around the seed, stopping when the centre wins.
 4. **Sub-pixel.** Half then quarter sample: the 8 neighbours at each step, each predicted with
    `block_inter_prediction` and the frame's filter, costed by SATD (`crate::simd::satd`) plus the
-   MV rate. `Fast` stops at half sample.
+   MV rate. `Fast` stops at half sample. With `Prune::SUBPEL5` (step 10 (j), in the default) 5
+   points per step: the 4 axis neighbours, then the diagonal between the cheaper of each pair.
 
 Range: the reference block stays within the frame plus 128 luma samples on each side, and every
 component within the spec's range; beyond that the decoder clamps the reference position, so
@@ -2227,13 +2228,13 @@ The values of the existing bits and of `Prune::DEFAULT` (31673) do not change.
   2,067 of them; the intra
   search is 9.1% of the `Default` time, 7.9% in the eligible blocks. At `Fast` 608,865 blocks
   are eligible and the intra search won 20; it is 6.0% of the time.
-- Bit: `Prune::INTRAPARENT` = 32768, in `Prune::ALL` and `Prune::DEFAULT`, both 64441 (31673 is
+- Bit: `Prune::INTRAPARENT` = 32768, in `Prune::ALL` and `Prune::DEFAULT`, both 64441 then (31673 is
   the default without it). `Speed::Slow` takes no rule. With the bit off the stream does not
   change.
 - Counters: with the bit on `iparent_counts` counts the eligible blocks in `[0]` and `[2]`;
   `[1]` stays 0 and `part_ns` `[62]` and `[63]` get no time from them.
-- Tests: `prune_spec_parses` (64441 is `Prune::DEFAULT`, 31673 the default without
-  `INTRAPARENT`; 32768 alone is accepted, 65536 refused), `video_intraparent` (`frac` at
+- Tests: `prune_spec_parses` (64441 was `Prune::DEFAULT`, 31673 the default without
+  `INTRAPARENT`; 32768 alone is accepted, 65536 then refused), `video_intraparent` (`frac` at
   128x96, K and 5 P: the counter changes no unit with the bit off, blocks are eligible, with
   the bit on the units decode and the intra search won none); `video_tdepth_counters` measures
   with the bit off.
@@ -2250,6 +2251,54 @@ The values of the existing bits and of `Prune::DEFAULT` (31673) do not change.
     odd -0.06 / -0.20; 10 bit all -0.28 / -0.16, even 0.00 / +0.30, odd -0.31 / -0.06
     (without the cap: 8 bit -0.55 / -0.87, 10 bit -0.84 / -0.73). The other sets, each half,
     both bit depths: within 0.26 (the worst 8 bit cut, -0.22 / -0.22).
+
+(j) The sub-pixel motion search scores 5 points per step, not 8 (gated):
+- Rule: at each sub-pixel step `search_sub` (`sub_step`) scores the neighbours above, left,
+  right and below, then the one diagonal between the cheaper of above and below and the
+  cheaper of left and right. Ties go to above and to left, a vector out of range counts as the
+  largest cost and never wins, and the diagonal is scored even when no axis point beat the
+  centre. The best moves only on a strictly lower cost. Both steps at `Default` and `Quick`,
+  the half step at `Fast`; `Speed::Slow` takes no rule.
+- Why: the sub-pixel search is 31.3% of the `Default` time; 17 points per search become 11
+  (-35.3%), a bound of 11.0% at `Default`; at `Fast` 9 become 6. It is libaom's per-step
+  pattern, with the axis points in raster order (libaom scores left, right, up, down, so a tie
+  between two axis points can pick another one) and without its optional second-level check.
+- Bit: `Prune::SUBPEL5` = 65536, in `Prune::ALL` and `Prune::DEFAULT`, both 129977 (64441 is
+  the default without it). `Speed::Slow` takes no rule. With the bit off the stream does not
+  change.
+- Counters: none new; `part_ns` `[64]` times every `search_sub` call, `itime` field 3 of
+  the quality jobs, `ptime` of encbench.
+- Tests: `sub_step_five_points` (the 8 or 5 points find the minimum of a bowl at the centre or
+  a neighbour, a point out of range never wins), `prune_spec_parses` (129977 is
+  `Prune::DEFAULT`, 64441 the default without `SUBPEL5`; 65536 alone is accepted, 131072
+  refused), `video_subpel5` (K and 3 P of `frac_noise` at 128x96 at `Default` and `Fast`: the
+  units decode, and at `Default` they differ from those without the bit).
+- A/B and gates: as (i), with 64441 for the rule off.
+- Results:
+  - Bit off (64441) equals main: the bench clip keeps stream hash e636abd610579b04.
+  - `Default` time per inter frame, 129977 against 64441 in one process: Neoverse-N2 1 thread
+    -11.5%, 4 threads -11.9%; EPYC 9V45 1 thread -10.5%; Xeon 6973P-C 4 threads
+    -11.6%. `Fast`: N2 1 thread -7.3%, 4 threads -7.1%; Xeon 8370C -6.7%; EPYC 9V45 4 threads -7.6%.
+    Bench clip bytes +0.09% (`Default`), +0.10% (`Fast`).
+  - Share of the encode time in the sub-pixel search (`itime`), 64441 to 129977, `Default` /
+    `Fast`: pan 35.5 to 26.4 / 25.1 to 18.3; pan-noise 30.1 to 21.9 / 21.4 to 15.4;
+    pedestrian-area 20.7 to 14.5 / 17.4 to 12.3; riverbed 15.6 to 10.7 / 13.3 to 9.3;
+    skater227 24.9 to 17.8 / 18.3 to 13.1.
+  - Natural clips (enc-bench gate mode, run 50567837819), bytes at the same mean score (129977
+    at 84, 85 and 86 interpolated in log bytes at 64441's score at 85): `Default`
+    pedestrian-area -0.10%, riverbed -0.02%, skater227 +0.30%; `Fast` -0.28%, +0.02%, +0.38%.
+    The minimum at 85 is the same or higher on every clip; the floors pass.
+  - Quality at matched bytes against 64441 (129977 at 84, 85 and 86, ci.yml run 50546415356),
+    the slide clips, minimum / 1st percentile: 8 bit all -0.07 / -0.07, even -0.06 / -0.06,
+    odd 0.00 / -0.08; 10 bit all +0.28 / +0.13, even +0.02 / -0.38, odd +0.27 / +0.04. The
+    other sets, each half, both bit depths: within 0.20 (the worst 8 bit noise, -0.20 / -0.12).
+  - Cumulative check against step 5c with `Prune::DEFAULT` 129977 (ci.yml run 50578881809; the
+    default at 85 gives the rows of 129977 at 85 above, 0 differing of 1500 per depth). At 85,
+    minimum / 1st percentile: 8 bit 76.33 / 76.73 (-0.68 / -1.44), 10 bit 77.54 / 78.02 (-1.94 /
+    -2.30), so the matched-bytes comparison decides. The default at 84 to 93 interpolated in log
+    bytes to step 5c's bytes of each set: every set, each half, both bit depths above step 5c,
+    the least 8 bit slide odd +1.27 at the 1st percentile; the slide clips 8 bit even +2.00 /
+    +2.44, odd +1.65 / +1.27, 10 bit even +2.69 / +2.57, odd +3.93 / +3.91.
 
 **Step 11. Tuning and release.**
 Scope: the qindex offsets of 4.7 and the early-exit thresholds by the quality job; the tile

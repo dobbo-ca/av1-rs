@@ -647,6 +647,7 @@ fn with_search<T>(
     let i = ref_frame.checked_sub(LAST_FRAME)?;
     let plane = te.fs.refs.get(i)?.as_ref()?.planes.first()?;
     let img = te.img;
+    let subpel5 = te.rule(Prune::SUBPEL5);
     let s = Search {
         src: Luma {
             px: img.planes[0],
@@ -674,6 +675,7 @@ fn with_search<T>(
         satd_mult: te.satd_mult,
         speed: te.speed,
         integer: te.fh.force_integer_mv,
+        subpel5,
         simd: te.simd,
     };
     let (p, tmp) = te.inter_pred.as_mut()?.split_at_mut_checked(PRED_LEN)?;

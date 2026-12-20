@@ -1032,20 +1032,27 @@ fn same_bytes_every_cpu() {
 /// `prune_spec`: `default`, a mask alone, a mask with one or both bounds, the prefix `scalar:`,
 /// the rule `MODEL` (32), the tool bits `CDFS` (512), `FILTERS` (2048) and `MFMV` (4096) of
 /// docs/inter-encoder.md step 10, the rules `RECT16` (8192), `REFRANK` (16384) and
-/// `INTRAPARENT` (32768), and what it refuses (bits 2, 4, 64, 1024 and 65536, which no rule
-/// has, a `new_refs` outside 1 to 4, a spec of four fields, an overflow and an unknown prefix,
-/// among them).
+/// `INTRAPARENT` (32768) and `SUBPEL5` (65536; `DEFAULT` is 129977, `ALL`), and what it
+/// refuses (bits 2, 4, 64, 1024 and 131072, which no rule has, a `new_refs` outside 1 to 4, a
+/// spec of four fields, an overflow and an unknown prefix, among them).
 #[test]
 fn prune_spec_parses() {
     let parse = |s: &str| prune_spec(s).map(|h| (h.prune, h.scalar_inter));
     assert_eq!(parse("default"), Some((None, false)));
     assert_eq!(parse("0"), Some((Some(Prune::OFF), false)));
-    assert_eq!(parse("64441"), Some((Some(Prune::DEFAULT), false)));
-    assert_eq!(parse("64441-8-3"), Some((Some(Prune::DEFAULT), false)));
-    assert_eq!(parse("scalar:64441"), Some((Some(Prune::DEFAULT), true)));
-    // 31673 is the default without `INTRAPARENT`.
+    assert_eq!(parse("129977"), Some((Some(Prune::DEFAULT), false)));
+    assert_eq!(parse("129977-8-3"), Some((Some(Prune::DEFAULT), false)));
+    assert_eq!(parse("scalar:129977"), Some((Some(Prune::DEFAULT), true)));
+    // 64441 is the default without `SUBPEL5`.
+    let no_subpel5 = Prune {
+        rules: Prune::DEFAULT.rules & !Prune::SUBPEL5,
+        ..Prune::DEFAULT
+    };
+    assert_eq!(parse("64441"), Some((Some(no_subpel5), false)));
+    assert_eq!(parse("64441-8-3"), Some((Some(no_subpel5), false)));
+    // 31673 is that without `INTRAPARENT`.
     let no_iparent = Prune {
-        rules: Prune::DEFAULT.rules & !Prune::INTRAPARENT,
+        rules: no_subpel5.rules & !Prune::INTRAPARENT,
         ..Prune::DEFAULT
     };
     assert_eq!(parse("31673"), Some((Some(no_iparent), false)));
@@ -1149,8 +1156,8 @@ fn prune_spec_parses() {
         new_refs: 4,
         ..Prune::DEFAULT
     };
-    assert_eq!(parse("64441-8-4"), Some((Some(default4), false)));
-    assert_eq!(parse("scalar:64441-8-4"), Some((Some(default4), true)));
+    assert_eq!(parse("129977-8-4"), Some((Some(default4), false)));
+    assert_eq!(parse("scalar:129977-8-4"), Some((Some(default4), true)));
     let no_mfmv4 = Prune {
         new_refs: 4,
         ..no_mfmv
@@ -1166,8 +1173,13 @@ fn prune_spec_parses() {
         assert_eq!(parse(bad), None, "{bad}");
     }
     assert_eq!(parse("128-8-65536"), None);
-    // The mask is a `u32`: 65536 parses but no rule has it; 2^32 overflows.
-    assert_eq!(parse("65536"), None);
+    // The mask is a `u32`: 131072 parses but no rule has it; 2^32 overflows.
+    assert_eq!(parse("131072"), None);
+    let subpel5 = Prune {
+        rules: Prune::SUBPEL5,
+        ..Prune::DEFAULT
+    };
+    assert_eq!(parse("65536"), Some((Some(subpel5), false)));
     assert_eq!(parse("32768"), Some((Some(iparent), false)));
     assert_eq!(parse("4294967296"), None);
 }
@@ -1773,7 +1785,7 @@ mod video {
         assert_eq!(at(2), one, "two tile columns, 2 threads");
     }
 
-    /// docs/inter-encoder.md step 10 (b), `Prune::MFMV` on the default rules (64441): the stream
+    /// docs/inter-encoder.md step 10 (b), `Prune::MFMV` on the default rules (129977): the stream
     /// has `enable_ref_frame_mvs` and every inter frame codes `use_ref_frame_mvs` 1. K and 17 P
     /// (frame 17 is where LAST first projects) of the fractional shift (8 bit) and the pan (10
     /// bit) at 128x96 decode to the reconstructions, 17 frames code the tool, and the
@@ -2038,14 +2050,14 @@ mod video {
             });
             (units, rect.map(AtomicU64::into_inner))
         };
-        let off = Prune::ALL & !Prune::RECT16;
+        let off = Prune::DEFAULT.rules & !Prune::RECT16;
         let (plain, _) = run(off, false);
         let (counted, r) = run(off, true);
         assert_eq!(counted, plain, "same units");
         assert!(r[0] > 0, "tested {r:?}");
         assert!(r[1] <= r[0] && r[3] <= r[0], "skips {r:?}");
         assert!(r[2] <= r[1] && r[4] <= r[3], "lost {r:?}");
-        let (on, r) = run(Prune::ALL, true);
+        let (on, r) = run(Prune::DEFAULT.rules, true);
         check(&on, &[true, false, false, false], "rect16");
         assert_eq!((r[2], r[4]), (0, 0), "a skipped rectangle won {r:?}");
     }
@@ -2074,13 +2086,13 @@ mod video {
             });
             (units, rank.map(AtomicU64::into_inner))
         };
-        let off = Prune::ALL & !Prune::REFRANK;
+        let off = Prune::DEFAULT.rules & !Prune::REFRANK;
         let (plain, _) = run(off, false);
         let (counted, r) = run(off, true);
         assert_eq!(counted, plain, "same units");
         assert!(r[0] > 0, "tested {r:?}");
         assert!(r[2] <= r[1] && r[1] <= r[0], "kept {r:?}");
-        let (on, r) = run(Prune::ALL, true);
+        let (on, r) = run(Prune::DEFAULT.rules, true);
         check(&on, &[true, false, false, false, false, false], "refrank");
         assert!(r[0] > 0, "tested {r:?}");
         assert_eq!((r[1], r[2]), (0, 0), "a reference taken out was kept {r:?}");
@@ -2111,14 +2123,14 @@ mod video {
             });
             (units, ip.map(AtomicU64::into_inner))
         };
-        let off = Prune::ALL & !Prune::INTRAPARENT;
+        let off = Prune::DEFAULT.rules & !Prune::INTRAPARENT;
         let (plain, _) = run(off, false, frac);
         let (counted, r) = run(off, true, frac);
         assert_eq!(counted, plain, "same units");
         assert!(r[0] > 0, "eligible {r:?}");
-        let (_, r) = run(Prune::ALL, true, frac_noise);
+        let (_, r) = run(Prune::DEFAULT.rules, true, frac_noise);
         assert!(r[0] == 0 && r[2] > 0, "above the cap {r:?}");
-        let (on, r) = run(Prune::ALL, true, frac);
+        let (on, r) = run(Prune::DEFAULT.rules, true, frac);
         check(
             &on,
             &[true, false, false, false, false, false],
@@ -2126,6 +2138,30 @@ mod video {
         );
         assert!(r[0] > 0, "eligible {r:?}");
         assert_eq!(r[1], 0, "intra won {r:?}");
+    }
+
+    /// `Prune::SUBPEL5`, K and 3 P of `frac_noise` at 128x96 4:2:0 8-bit, `Default` and `Fast`:
+    /// with the bit on the units decode; at `Default` they differ from those without it (5 points
+    /// per step find other vectors on the fractional shift). `video_prune_off_at_slow` has the
+    /// bit in `Prune::ALL`: `Slow` ignores it.
+    #[test]
+    fn video_subpel5() {
+        let fmt = (128, 96, 8, Layout::Yuv420);
+        for speed in [Speed::Default, Speed::Fast] {
+            let at = |rules| {
+                let p = Prune {
+                    rules,
+                    ..Prune::DEFAULT
+                };
+                pruned(fmt, speed, frac_noise, 4, Some(p))
+            };
+            let on = at(Prune::DEFAULT.rules);
+            check(&on, &[true, false, false, false], "subpel5");
+            if speed == Speed::Default {
+                let off = at(Prune::DEFAULT.rules & !Prune::SUBPEL5);
+                assert_ne!(on, off, "subpel5 changed nothing");
+            }
+        }
     }
 
     /// `DebugHooks::tdepth_counts`, `tdepth_cut` and `iparent_counts`, K and 5 P of `frac`
@@ -2211,7 +2247,7 @@ mod video {
             });
             (units, trials.map(AtomicU64::into_inner))
         };
-        let rules = Prune::ALL & !Prune::FILTERS;
+        let rules = Prune::DEFAULT.rules & !Prune::FILTERS;
         let (on, t_on) = run(rules);
         let (_, t_off) = run(rules & !Prune::MODEL);
         check(&on, &[true, false], "model");
