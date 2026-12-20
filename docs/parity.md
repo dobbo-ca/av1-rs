@@ -221,10 +221,10 @@ a dispatch that sets either skips `parity`, `parity-arm64`, `enc-oracle`, `quali
 `default` is `Prune::DEFAULT`, `129977-8-3` (`64441` is the default without `SUBPEL5`, 65536:
 the sub-pixel motion search scores 5 points per step, not 8; `31673` without that and
 `INTRAPARENT`, `15289` without those and `REFRANK`, `7097` without those and `RECT16`, `3001`
-without those and `MFMV`, `2489`
-without those and `CDFS`, `441` without those and the filters, `7065` without `INTRAPARENT`,
-`REFRANK`, `RECT16` and `MODEL`), whose bounds a spec of rules alone takes, so `25` is `MODEL`,
-`NEWREFS`, `COMPREFS`, `CDFS`, `FILTERS`, `MFMV`, `RECT16`, `REFRANK` and `INTRAPARENT` off):
+without those and `MFMV`, `2489` without those and `CDFS`, `441` without those and the filters,
+`7065` without `SUBPEL5`, `INTRAPARENT`, `REFRANK`, `RECT16` and `MODEL`), whose bounds a spec
+of rules alone takes, so `25` is `MODEL`, `NEWREFS`, `COMPREFS`, `CDFS`, `FILTERS`, `MFMV`,
+`RECT16`, `REFRANK`, `INTRAPARENT` and `SUBPEL5` off):
 n shard jobs (5 for one
 spec, 5 / k for k specs, at least 1) and one merge job per spec and bit depth (job `video-plan`
 makes the list and n; empty = `default`), each with the build-arg `ENCQ_PRUNE` (encq is built

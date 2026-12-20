@@ -46,7 +46,7 @@
 //! without those and `RECT16`, `3001-8-3` without those and `MFMV`,
 //! `2489-8-3` without those and `CDFS` and `441-8-3` without those and the filters, whose
 //! bounds a spec of rules alone takes, so `25` is `NEWREFS`, `COMPREFS`, `MODEL`, `CDFS`,
-//! `FILTERS`, `MFMV`, `RECT16`, `REFRANK` and `INTRAPARENT` off),
+//! `FILTERS`, `MFMV`, `RECT16`, `REFRANK`, `INTRAPARENT` and `SUBPEL5` off),
 //! the pruning rules
 //! of one variant (`DebugHooks::prune`); the prefix `scalar:` also puts the variant's inter frames
 //! on the scalar motion compensation and SATD (`DebugHooks::scalar_inter`; step 5c, the same bytes

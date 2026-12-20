@@ -1785,7 +1785,7 @@ mod video {
         assert_eq!(at(2), one, "two tile columns, 2 threads");
     }
 
-    /// docs/inter-encoder.md step 10 (b), `Prune::MFMV` on the default rules (64441): the stream
+    /// docs/inter-encoder.md step 10 (b), `Prune::MFMV` on the default rules (129977): the stream
     /// has `enable_ref_frame_mvs` and every inter frame codes `use_ref_frame_mvs` 1. K and 17 P
     /// (frame 17 is where LAST first projects) of the fractional shift (8 bit) and the pan (10
     /// bit) at 128x96 decode to the reconstructions, 17 frames code the tool, and the
