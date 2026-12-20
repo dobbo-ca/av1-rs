@@ -288,6 +288,7 @@ pub(crate) fn prepass(
 
 /// The per-block search of docs/inter-encoder.md 4.5 steps 2 to 4 for one block against one
 /// reference's luma (`search_int`, [`search_sub`]).
+#[derive(Clone, Copy)]
 pub(crate) struct Search<'a> {
     /// The source luma (a tile's image is fine) and the block's top-left in it.
     pub src: Luma<'a>,
@@ -312,6 +313,8 @@ pub(crate) struct Search<'a> {
     pub integer: bool,
     /// `Prune::SUBPEL5`: 5 points per sub-pixel step, not 8 ([`sub_step`]).
     pub subpel5: bool,
+    /// `Prune::BESTSUB`: the quarter step at `Fast` too.
+    pub quarter: bool,
     pub simd: Simd,
 }
 
@@ -478,10 +481,10 @@ where
 
 /// Step 4 of docs/inter-encoder.md 4.5 for the block of `s` from the whole-sample vector `int`
 /// of `search_int`: without `integer`, the 8 neighbours at half a sample, then (not at
-/// `Fast`) at a quarter, in raster order around the best (with `subpel5` the 5 points of
-/// [`sub_step`]), each scored by `satd_cost( SATD, rate, satd_mult )` of the decoder's
-/// prediction ([`pred_satd`]); a neighbour replaces the best
-/// only when strictly cheaper. Returns the vector and whether this sub-pixel search ran (not
+/// `Fast` without `quarter`) at a quarter, in raster order around the best (with `subpel5` the
+/// 5 points of [`sub_step`]), each scored by `satd_cost( SATD, rate, satd_mult )` of the
+/// decoder's prediction ([`pred_satd`]); a neighbour replaces the best only when strictly
+/// cheaper. Returns the vector and whether this sub-pixel search ran (not
 /// with `integer`, a block over 64 samples, short scratch or `int` out of range, which keep
 /// `int`).
 ///
@@ -513,7 +516,7 @@ pub(crate) fn search_sub(
         return whole;
     };
     let mut best = (int, c);
-    let halves = if s.speed == Speed::Fast { 1 } else { 2 };
+    let halves = if s.speed == Speed::Fast && !s.quarter { 1 } else { 2 };
     for step in [4, 2].into_iter().take(halves) {
         best = sub_step(best, step, s.subpel5, &mut satd_score);
     }
@@ -736,6 +739,7 @@ mod tests {
                 speed,
                 integer: false,
                 subpel5: false,
+                quarter: false,
                 simd,
             }
         }

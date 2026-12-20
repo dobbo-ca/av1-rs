@@ -323,6 +323,8 @@ candidate), so every SIMD tier and CPU picks the same vector.
    `block_inter_prediction` and the frame's filter, costed by SATD (`crate::simd::satd`) plus the
    MV rate. `Fast` stops at half sample. With `Prune::SUBPEL5` (step 10 (j), in the default) 5
    points per step: the 4 axis neighbours, then the diagonal between the cheaper of each pair.
+   With `Prune::BESTSUB` (step 10 (k), gated) `Fast` searches the first reference only, with
+   the quarter step.
 
 Range: the reference block stays within the frame plus 128 luma samples on each side, and every
 component within the spec's range; beyond that the decoder clamps the reference position, so
@@ -2299,6 +2301,32 @@ The values of the existing bits and of `Prune::DEFAULT` (31673) do not change.
     bytes to step 5c's bytes of each set: every set, each half, both bit depths above step 5c,
     the least 8 bit slide odd +1.27 at the 1st percentile; the slide clips 8 bit even +2.00 /
     +2.44, odd +1.65 / +1.27, 10 bit even +2.69 / +2.57, odd +3.93 / +3.91.
+
+(k) At `Fast` the sub-pixel search runs on the first reference only, with the quarter step
+(gated, one trial of two parts):
+- Rule: at `Speed::Fast`, in `new_vectors`, the kept reference of least integer search cost
+  (rank 0) gets `search_sub` with both steps, half and quarter sample; the other kept references
+  get no sub-pixel search and code their integer vector as `NEWMV` (they keep the candidate and
+  their compound pairs; `NEWREFS` and `COMPREFS` do not change). `Default`, `Quick` and `Slow`
+  do not change.
+- Why: at `Fast` 66% of the sub-pixel searches are on references of rank 1 or more (one rank-0
+  search per searched block). Without the first part the quarter step adds 30% of the sub-pixel
+  work; the two parts together leave about 64% of it. Bound: about -36% of the sub-pixel share of
+  `Fast` time (12 to 18% with `SUBPEL5` on the bench and natural clips), so about -4 to -7%. The
+  quarter step was never measured at `Fast` (its half-sample stop is a design choice of 4.5), so
+  the bytes can fall on clean motion. Prior work: rule `REFS` of step 6 (sub-pixel search only
+  near the best integer cost, at `Default`, deleted in step 6b) halved the searches and saved
+  about 10% then.
+- Bit: `Prune::BESTSUB` = 131072, in `Prune::ALL` (261049 is the default with it), not in
+  `Prune::DEFAULT`. No effect at the other speeds. With the bit off the stream does not change.
+- Tests: `prune_spec_parses` (131072 and 261049 accepted, 262144 refused), `video_bestsub` (K
+  and 3 P of `frac_noise` at 128x96: at `Fast` the units decode and differ from the default's,
+  at `Default` they are the same).
+- A/B and gates: as (j) at `Fast`, with 129977 for the rule off: enc-bench `masks=261049,129977`
+  at `Fast` (time and bench clip bytes), the gate mode on the natural clips at `Fast`, and
+  ci.yml `video_speed=fast` with 261049 at 84, 85 and 86 and 129977 at 85 (quality at matched
+  bytes, each half).
+- Results: not yet measured.
 
 **Step 11. Tuning and release.**
 Scope: the qindex offsets of 4.7 and the early-exit thresholds by the quality job; the tile

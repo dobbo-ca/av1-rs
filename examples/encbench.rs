@@ -41,7 +41,8 @@
 //! `video` with prune specs (feature `fuzzing` too; the ablation of docs/inter-encoder.md step
 //! 5b): each spec is `default`, `<rules>`, `<rules>-<intra_margin>` or
 //! `<rules>-<intra_margin>-<new_refs>` (`av1::fuzzing::prune_spec`; `default` is
-//! `Prune::DEFAULT`, `129977-8-3`, `64441-8-3` without `SUBPEL5`, `31673-8-3` without that
+//! `Prune::DEFAULT`, `129977-8-3`, `261049-8-3` with `BESTSUB` (gated, not in the default),
+//! `64441-8-3` without `SUBPEL5`, `31673-8-3` without that
 //! and `INTRAPARENT`, `15289-8-3` without those and `REFRANK`, `7097-8-3`
 //! without those and `RECT16`, `3001-8-3` without those and `MFMV`,
 //! `2489-8-3` without those and `CDFS` and `441-8-3` without those and the filters, whose
