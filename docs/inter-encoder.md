@@ -2292,6 +2292,13 @@ The values of the existing bits and of `Prune::DEFAULT` (31673) do not change.
     the slide clips, minimum / 1st percentile: 8 bit all -0.07 / -0.07, even -0.06 / -0.06,
     odd 0.00 / -0.08; 10 bit all +0.28 / +0.13, even +0.02 / -0.38, odd +0.27 / +0.04. The
     other sets, each half, both bit depths: within 0.20 (the worst 8 bit noise, -0.20 / -0.12).
+  - Cumulative check against step 5c with `Prune::DEFAULT` 129977 (ci.yml run 50578881809; the
+    default at 85 gives the rows of 129977 at 85 above, 0 differing of 1500 per depth). At 85,
+    minimum / 1st percentile: 8 bit 76.33 / 76.73 (-0.68 / -1.44), 10 bit 77.54 / 78.02 (-1.94 /
+    -2.30), so the matched-bytes comparison decides. The default at 84 to 93 interpolated in log
+    bytes to step 5c's bytes of each set: every set, each half, both bit depths above step 5c,
+    the least 8 bit slide odd +1.27 at the 1st percentile; the slide clips 8 bit even +2.00 /
+    +2.44, odd +1.65 / +1.27, 10 bit even +2.69 / +2.57, odd +3.93 / +3.91.
 
 **Step 11. Tuning and release.**
 Scope: the qindex offsets of 4.7 and the early-exit thresholds by the quality job; the tile
