@@ -516,7 +516,11 @@ pub(crate) fn search_sub(
         return whole;
     };
     let mut best = (int, c);
-    let halves = if s.speed == Speed::Fast && !s.quarter { 1 } else { 2 };
+    let halves = if s.speed == Speed::Fast && !s.quarter {
+        1
+    } else {
+        2
+    };
     for step in [4, 2].into_iter().take(halves) {
         best = sub_step(best, step, s.subpel5, &mut satd_score);
     }

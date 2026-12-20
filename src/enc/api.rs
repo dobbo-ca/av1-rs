@@ -397,7 +397,7 @@ impl Prune {
     /// cheaper of left and right, ties to above and to left (gated).
     pub const SUBPEL5: u32 = 65536;
     /// At `Speed::Fast` only the reference of least integer search cost gets the sub-pixel
-    /// search, with the quarter step too; the other references of `new_refs` keep their integer
+    /// search, with the quarter step too; the other searched references keep their integer
     /// vector for `NEWMV` (gated, not in `DEFAULT`; no effect at the other speeds).
     pub const BESTSUB: u32 = 131072;
     /// Every rule (2, 4, 64 and 1024 are free: `SPLIT` of step 5b, `KEEP`, `REFS` of step 6 and

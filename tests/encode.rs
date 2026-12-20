@@ -1164,7 +1164,7 @@ fn prune_spec_parses() {
         ..no_mfmv
     };
     assert_eq!(parse("3001-8-4"), Some((Some(no_mfmv4), false)));
-    // `ALL` is the default.
+    // `ALL` is the default and `BESTSUB`.
     assert_eq!(Prune::ALL, Prune::DEFAULT.rules | Prune::BESTSUB);
     for bad in [
         "", "2", "4", "31", "64", "89", "89-8-24", "57-8-8", "27-8-2", "1-4-48", "153-8-0",
@@ -2189,7 +2189,10 @@ mod video {
                 };
                 pruned(fmt, speed, frac_noise, 4, Some(p))
             };
-            let (on, off) = (at(Prune::DEFAULT.rules | Prune::BESTSUB), at(Prune::DEFAULT.rules));
+            let (on, off) = (
+                at(Prune::DEFAULT.rules | Prune::BESTSUB),
+                at(Prune::DEFAULT.rules),
+            );
             check(&on, &[true, false, false, false], "bestsub");
             if speed == Speed::Fast {
                 assert_ne!(on, off, "bestsub changed nothing at Fast");

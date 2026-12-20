@@ -2310,9 +2310,11 @@ The values of the existing bits and of `Prune::DEFAULT` (31673) do not change.
   their compound pairs; `NEWREFS` and `COMPREFS` do not change). `Default`, `Quick` and `Slow`
   do not change.
 - Why: at `Fast` 66% of the sub-pixel searches are on references of rank 1 or more (one rank-0
-  search per searched block). Without the first part the quarter step adds 30% of the sub-pixel
-  work; the two parts together leave about 64% of it. Bound: about -36% of the sub-pixel share of
-  `Fast` time (12 to 18% with `SUBPEL5` on the bench and natural clips), so about -4 to -7%. The
+  search per searched block). With `SUBPEL5` a search scores 6 points at `Fast` (the centre and
+  one step of 5) and 11 with the quarter step: the quarter step on the first reference alone adds
+  about 28% of the sub-pixel work, and the two parts together leave about 62% of it. Bound: about
+  -38% of the sub-pixel share of `Fast` time (9.3 to 18.3% with `SUBPEL5` on the bench and
+  natural clips, step 10 (j)), so about -3.5 to -7%. The
   quarter step was never measured at `Fast` (its half-sample stop is a design choice of 4.5), so
   the bytes can fall on clean motion. Prior work: rule `REFS` of step 6 (sub-pixel search only
   near the best integer cost, at `Default`, deleted in step 6b) halved the searches and saved
