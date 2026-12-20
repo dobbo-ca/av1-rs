@@ -41,14 +41,22 @@ fuzz_target!(|data: &[u8]| {
             }
         }
     };
-    // The work budget of the `decode` target, divided by the five decodes of one input.
+    // Work budget, so the five decodes of one input stay near half the 60 s timeout. Luma samples
+    // of every frame header; an inter or switch frame counts 12 times: in the fuzz build inter
+    // decode runs at 0.18 to 0.39 M samples/s (ASan and the compare hooks in motion
+    // compensation, about 160 times the release build), intra at least eight times faster. An aom
+    // two-layer stream (9.2 M samples, nearly all inter) took 147 s before the weight.
     let Ok(p) = av1::probe(whole, format, &limits) else {
         return;
     };
     let work: u64 = p
         .frames
         .iter()
-        .map(|f| u64::from(f.width) * u64::from(f.height))
+        .map(|f| {
+            // `frame_type` 1 is INTER_FRAME, 3 is SWITCH_FRAME.
+            let weight = if f.frame_type & 1 == 1 { 12 } else { 1 };
+            weight * u64::from(f.width) * u64::from(f.height)
+        })
         .sum();
     if work > 12 << 20 {
         return;
