@@ -323,8 +323,8 @@ candidate), so every SIMD tier and CPU picks the same vector.
    `block_inter_prediction` and the frame's filter, costed by SATD (`crate::simd::satd`) plus the
    MV rate. `Fast` stops at half sample. With `Prune::SUBPEL5` (step 10 (j), in the default) 5
    points per step: the 4 axis neighbours, then the diagonal between the cheaper of each pair.
-   With `Prune::BESTSUB` (step 10 (k), gated) `Fast` searches the first reference only, with
-   the quarter step.
+   With `Prune::BESTSUB` (step 10 (k), in the default) `Fast` searches the first reference
+   only, with the quarter step.
 
 Range: the reference block stays within the frame plus 128 luma samples on each side, and every
 component within the spec's range; beyond that the decoder clamps the reference position, so
@@ -2319,11 +2319,13 @@ The values of the existing bits and of `Prune::DEFAULT` (31673) do not change.
   the bytes can fall on clean motion. Prior work: rule `REFS` of step 6 (sub-pixel search only
   near the best integer cost, at `Default`, deleted in step 6b) halved the searches and saved
   about 10% then.
-- Bit: `Prune::BESTSUB` = 131072, in `Prune::ALL` (261049 is the default with it), not in
-  `Prune::DEFAULT`. No effect at the other speeds. With the bit off the stream does not change.
-- Tests: `prune_spec_parses` (131072 and 261049 accepted, 262144 refused), `video_bestsub` (K
-  and 3 P of `frac_noise` at 128x96: at `Fast` the units decode and differ from the default's,
-  at `Default` they are the same).
+- Bit: `Prune::BESTSUB` = 131072, in `Prune::ALL` and `Prune::DEFAULT`, both 261049 (129977 is
+  the default without it). No effect at the other speeds. With the bit off the stream does not
+  change.
+- Tests: `prune_spec_parses` (261049 is `Prune::DEFAULT`, 129977 the default without `BESTSUB`;
+  131072 alone is accepted, 262144 refused), `video_bestsub` (K
+  and 3 P of `frac_noise` at 128x96: at `Fast` the units decode and differ from those without
+  the bit, at `Default` they are the same).
 - A/B and gates: as (j) at `Fast`, with 129977 for the rule off: enc-bench `masks=261049,129977`
   at `Fast` (time and bench clip bytes), the gate mode on the natural clips at `Fast`, and
   ci.yml `video_speed=fast` with 261049 at 84, 85 and 86 and 129977 at 85 (quality at matched

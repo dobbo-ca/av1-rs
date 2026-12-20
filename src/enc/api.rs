@@ -398,7 +398,7 @@ impl Prune {
     pub const SUBPEL5: u32 = 65536;
     /// At `Speed::Fast` only the reference of least integer search cost gets the sub-pixel
     /// search, with the quarter step too; the other searched references keep their integer
-    /// vector for `NEWMV` (gated, not in `DEFAULT`; no effect at the other speeds).
+    /// vector for `NEWMV` (gated; no effect at the other speeds).
     pub const BESTSUB: u32 = 131072;
     /// Every rule (2, 4, 64 and 1024 are free: `SPLIT` of step 5b, `KEEP`, `REFS` of step 6 and
     /// the split bit of step 10 (a1); 32, once `FLOOR` of step 5c, is `MODEL`; the bits from
@@ -421,12 +421,11 @@ impl Prune {
     /// The rules that passed their review: no split prune did (`SPLIT` in step 5b, the one of
     /// step 5c); `NEWREFS` passed its gate at `new_refs` 3 (docs/inter-encoder.md step 6b);
     /// `COMPREFS` bounds the compound pairs of step 7 from the start, at the same `new_refs`.
-    /// `FILTERS`, `CDFS`, `MFMV` (step 10), `MODEL`, `RECT16`, `REFRANK`, `INTRAPARENT` and
-    /// `SUBPEL5` are kept, so the mask is 129977, `ALL` without `BESTSUB` (gated; 261049 is the
-    /// default with it); 64441 is the same without `SUBPEL5`,
-    /// 31673 without that and `INTRAPARENT`, 15289 without those and `REFRANK`, 7097 without
-    /// those and `RECT16`, 3001 without those and `MFMV`, 2489 without those and `CDFS`, and 441
-    /// without those and `FILTERS`.
+    /// `FILTERS`, `CDFS`, `MFMV` (step 10), `MODEL`, `RECT16`, `REFRANK`, `INTRAPARENT`,
+    /// `SUBPEL5` and `BESTSUB` are kept, so the mask is 261049, `ALL`; 129977 is the same without
+    /// `BESTSUB`, 64441 without that and `SUBPEL5`, 31673 without those and `INTRAPARENT`, 15289
+    /// without those and `REFRANK`, 7097 without those and `RECT16`, 3001 without those and
+    /// `MFMV`, 2489 without those and `CDFS`, and 441 without those and `FILTERS`.
     pub const DEFAULT: Prune = Prune {
         rules: Prune::INTRA
             | Prune::CHROMA
@@ -440,7 +439,8 @@ impl Prune {
             | Prune::RECT16
             | Prune::REFRANK
             | Prune::INTRAPARENT
-            | Prune::SUBPEL5,
+            | Prune::SUBPEL5
+            | Prune::BESTSUB,
         intra_margin: 8,
         new_refs: 3,
     };

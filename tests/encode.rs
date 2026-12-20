@@ -1032,8 +1032,8 @@ fn same_bytes_every_cpu() {
 /// `prune_spec`: `default`, a mask alone, a mask with one or both bounds, the prefix `scalar:`,
 /// the rule `MODEL` (32), the tool bits `CDFS` (512), `FILTERS` (2048) and `MFMV` (4096) of
 /// docs/inter-encoder.md step 10, the rules `RECT16` (8192), `REFRANK` (16384) and
-/// `INTRAPARENT` (32768), `SUBPEL5` (65536; `DEFAULT` is 129977) and `BESTSUB` (131072, gated,
-/// in `ALL` not `DEFAULT`), and what it refuses (bits 2, 4, 64, 1024 and 262144, which no rule
+/// `INTRAPARENT` (32768), `SUBPEL5` (65536) and `BESTSUB` (131072; `DEFAULT` is 261049, `ALL`),
+/// and what it refuses (bits 2, 4, 64, 1024 and 262144, which no rule
 /// has, a `new_refs` outside 1 to 4, a spec of four fields, an overflow and an unknown prefix,
 /// among them).
 #[test]
@@ -1041,12 +1041,19 @@ fn prune_spec_parses() {
     let parse = |s: &str| prune_spec(s).map(|h| (h.prune, h.scalar_inter));
     assert_eq!(parse("default"), Some((None, false)));
     assert_eq!(parse("0"), Some((Some(Prune::OFF), false)));
-    assert_eq!(parse("129977"), Some((Some(Prune::DEFAULT), false)));
-    assert_eq!(parse("129977-8-3"), Some((Some(Prune::DEFAULT), false)));
-    assert_eq!(parse("scalar:129977"), Some((Some(Prune::DEFAULT), true)));
-    // 64441 is the default without `SUBPEL5`.
+    assert_eq!(parse("261049"), Some((Some(Prune::DEFAULT), false)));
+    assert_eq!(parse("261049-8-3"), Some((Some(Prune::DEFAULT), false)));
+    assert_eq!(parse("scalar:261049"), Some((Some(Prune::DEFAULT), true)));
+    // 129977 is the default without `BESTSUB`.
+    let no_bestsub = Prune {
+        rules: Prune::DEFAULT.rules & !Prune::BESTSUB,
+        ..Prune::DEFAULT
+    };
+    assert_eq!(parse("129977"), Some((Some(no_bestsub), false)));
+    assert_eq!(parse("129977-8-3"), Some((Some(no_bestsub), false)));
+    // 64441 is that without `SUBPEL5`.
     let no_subpel5 = Prune {
-        rules: Prune::DEFAULT.rules & !Prune::SUBPEL5,
+        rules: no_bestsub.rules & !Prune::SUBPEL5,
         ..Prune::DEFAULT
     };
     assert_eq!(parse("64441"), Some((Some(no_subpel5), false)));
@@ -1157,15 +1164,15 @@ fn prune_spec_parses() {
         new_refs: 4,
         ..Prune::DEFAULT
     };
-    assert_eq!(parse("129977-8-4"), Some((Some(default4), false)));
-    assert_eq!(parse("scalar:129977-8-4"), Some((Some(default4), true)));
+    assert_eq!(parse("261049-8-4"), Some((Some(default4), false)));
+    assert_eq!(parse("scalar:261049-8-4"), Some((Some(default4), true)));
     let no_mfmv4 = Prune {
         new_refs: 4,
         ..no_mfmv
     };
     assert_eq!(parse("3001-8-4"), Some((Some(no_mfmv4), false)));
-    // `ALL` is the default and `BESTSUB`.
-    assert_eq!(Prune::ALL, Prune::DEFAULT.rules | Prune::BESTSUB);
+    // `ALL` is the default.
+    assert_eq!(Prune::ALL, Prune::DEFAULT.rules);
     for bad in [
         "", "2", "4", "31", "64", "89", "89-8-24", "57-8-8", "27-8-2", "1-4-48", "153-8-0",
         "153-8-5", "409-8-0", "409-8-5", "1024", "3993", "3993-8-4", "1-4-1-2", "1-4-", "1-", "x",
@@ -1181,11 +1188,6 @@ fn prune_spec_parses() {
         ..Prune::DEFAULT
     };
     assert_eq!(parse("131072"), Some((Some(bestsub), false)));
-    let with_bestsub = Prune {
-        rules: Prune::DEFAULT.rules | Prune::BESTSUB,
-        ..Prune::DEFAULT
-    };
-    assert_eq!(parse("261049"), Some((Some(with_bestsub), false)));
     let subpel5 = Prune {
         rules: Prune::SUBPEL5,
         ..Prune::DEFAULT
@@ -1796,7 +1798,7 @@ mod video {
         assert_eq!(at(2), one, "two tile columns, 2 threads");
     }
 
-    /// docs/inter-encoder.md step 10 (b), `Prune::MFMV` on the default rules (129977): the stream
+    /// docs/inter-encoder.md step 10 (b), `Prune::MFMV` on the default rules (261049): the stream
     /// has `enable_ref_frame_mvs` and every inter frame codes `use_ref_frame_mvs` 1. K and 17 P
     /// (frame 17 is where LAST first projects) of the fractional shift (8 bit) and the pan (10
     /// bit) at 128x96 decode to the reconstructions, 17 frames code the tool, and the
@@ -2176,7 +2178,7 @@ mod video {
     }
 
     /// `Prune::BESTSUB`, K and 3 P of `frac_noise` at 128x96 4:2:0 8-bit: at `Fast` the units
-    /// decode and differ from the default's (the first reference takes the quarter step, the
+    /// decode and differ from those without it (the first reference takes the quarter step, the
     /// others keep their integer vector); at `Default` the bit changes nothing.
     #[test]
     fn video_bestsub() {
@@ -2190,8 +2192,8 @@ mod video {
                 pruned(fmt, speed, frac_noise, 4, Some(p))
             };
             let (on, off) = (
-                at(Prune::DEFAULT.rules | Prune::BESTSUB),
                 at(Prune::DEFAULT.rules),
+                at(Prune::DEFAULT.rules & !Prune::BESTSUB),
             );
             check(&on, &[true, false, false, false], "bestsub");
             if speed == Speed::Fast {
