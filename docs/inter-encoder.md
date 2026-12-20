@@ -323,8 +323,8 @@ candidate), so every SIMD tier and CPU picks the same vector.
    `block_inter_prediction` and the frame's filter, costed by SATD (`crate::simd::satd`) plus the
    MV rate. `Fast` stops at half sample. With `Prune::SUBPEL5` (step 10 (j), in the default) 5
    points per step: the 4 axis neighbours, then the diagonal between the cheaper of each pair.
-   With `Prune::BESTSUB` (step 10 (k), in the default) `Fast` instead searches the first
-   reference only, with the quarter step too.
+   With `Prune::BESTSUB` (step 10 (k), in the default) `Fast` instead searches the reference
+   ranked first by integer cost only, with the quarter step too.
 
 Range: the reference block stays within the frame plus 128 luma samples on each side, and every
 component within the spec's range; beyond that the decoder clamps the reference position, so
@@ -2351,14 +2351,15 @@ The values of the existing bits and of `Prune::DEFAULT` (31673) do not change.
     78.19. Every clip above the floors (minimum 60, 1st percentile 70).
   - Cumulative check against the `Fast` base (section 6.1; ci.yml runs 50595310430,
     50584409889 and 50601475676). At 85, minimum / 1st percentile: 8 bit 75.64 / 75.99 (-0.04 /
-    -0.04), 10 bit 77.20 / 77.53 (-0.01 / -0.08), so the trigger is not reached. At matched
-    bytes (261049 at 82 to 94) no set, half or bit depth is more than 0.15 below the base (10 bit
-    noise odd, 1st percentile); pan +0.66 to +2.11, cut +0.79 to +2.01.
+    -0.04), 10 bit 77.20 / 77.53 (-0.01 / -0.08): the trigger is not reached, so the check
+    passes. At matched bytes (for information; 261049 at 82 to 94) no set, half or bit depth is
+    more than 0.15 below (10 bit noise odd, 1st percentile); pan +0.66 to +2.11, cut +0.79 to
+    +2.01.
   - Against step 5c at matched bytes, 129977 / 261049, minimum / 1st percentile: all clips 8 bit
     +1.04 / +2.29 and +1.05 / +2.49, 10 bit +2.77 / +2.45 and +2.90 / +2.55. Below step 5c
-    before and after the bit: slide 8 bit odd -1.04 / -1.81 and -0.90 / -1.39, 10 bit even -1.04
-    / -1.32 and -0.96 / -1.24; zoom 10 bit odd -0.63 / -0.70 and -0.54 / -0.61. So the loss
-    against step 5c comes from `Fast` itself, not from this bit.
+    before and after the bit, the worst half of each set: slide 8 bit odd -1.04 / -1.81 and
+    -0.90 / -1.39, 10 bit even -1.04 / -1.32 and -0.96 / -1.24; zoom 10 bit odd -0.63 / -0.70
+    and -0.54 / -0.61. So the loss against step 5c comes from `Fast` itself, not from this bit.
 
 **Step 11. Tuning and release.**
 Scope: the qindex offsets of 4.7 and the early-exit thresholds by the quality job; the tile
@@ -2446,7 +2447,7 @@ fewer bytes); at matched bytes every set was above step 5c and step 6b/T2.
 
 **The `Fast` cumulative base (fixed 2026-12-20).** Step 5c was measured at `Default`. `Fast`
 trades quality for time, so a `Fast` change is not judged against it: at matched bytes `Fast`
-was already below step 5c on the slide sets and the 10-bit zoom set before step 10 (k). A
+was already below step 5c on most slide halves and the 10-bit zoom set before step 10 (k). A
 change that acts at `Fast` runs the same two-part check against `Fast` with `Prune::DEFAULT`
 129977 (the default just before step 10 (k); ci.yml run 50601475676, `video_speed=fast`, 129977
 at 82 to 90). At 85, all clips, minimum / 1st percentile: 8-bit 75.68 / 76.03 (10,386,024
