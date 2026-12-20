@@ -323,8 +323,8 @@ candidate), so every SIMD tier and CPU picks the same vector.
    `block_inter_prediction` and the frame's filter, costed by SATD (`crate::simd::satd`) plus the
    MV rate. `Fast` stops at half sample. With `Prune::SUBPEL5` (step 10 (j), in the default) 5
    points per step: the 4 axis neighbours, then the diagonal between the cheaper of each pair.
-   With `Prune::BESTSUB` (step 10 (k), in the default) `Fast` searches the first reference
-   only, with the quarter step.
+   With `Prune::BESTSUB` (step 10 (k), in the default) `Fast` instead searches the first
+   reference only, with the quarter step too.
 
 Range: the reference block stays within the frame plus 128 luma samples on each side, and every
 component within the spec's range; beyond that the decoder clamps the reference position, so

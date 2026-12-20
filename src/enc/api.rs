@@ -233,8 +233,8 @@ pub struct DebugHooks<'a> {
     pub scalar_inter: bool,
     /// Counts the sub-pixel motion searches per reference (`LAST_FRAME`, `LAST2_FRAME`,
     /// `LAST3_FRAME`, `GOLDEN_FRAME`; docs/inter-encoder.md steps 6 and 6b): one per block and
-    /// reference whose sub-pixel search ran (half sample, then quarter except at `Fast`). The
-    /// output is the same.
+    /// reference whose sub-pixel search ran (half sample, then quarter; at `Fast` only the first
+    /// reference with `Prune::BESTSUB`, else half sample only). The output is the same.
     pub subpel_counts: Option<&'a [AtomicU64; 4]>,
     /// Counts the candidates of the inter mode decision (docs/inter-encoder.md step 7):
     /// single-reference, compound (skip mode not among them) and skip mode candidates, then the
