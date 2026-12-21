@@ -28,7 +28,8 @@ pub(crate) use api::encode_frame;
 #[cfg(feature = "fuzzing")]
 pub use api::{DebugHooks, Prune};
 pub use api::{
-    EncodeOptions, Encoded, Image, Speed, VideoTiming, choose_level, encode, encode_with_metadata,
+    EncodeOptions, Encoded, Image, Speed, VideoTiming, choose_level, choose_level_depth, encode,
+    encode_with_metadata,
 };
 #[cfg(feature = "unstable-video")]
 pub use video::{RateCap, Unit, VideoEncoder, VideoFormat, VideoFrame, VideoOptions};

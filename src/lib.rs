@@ -135,8 +135,8 @@ use std::sync::atomic::AtomicBool;
 pub use avif::{AvifImage, decode_avif, decode_avif_item};
 pub use decoder::Decoder;
 pub use enc::{
-    EncodeOptions, Encoded, Image, Layout, Speed, VideoTiming, choose_level, encode,
-    encode_with_metadata,
+    EncodeOptions, Encoded, Image, Layout, Speed, VideoTiming, choose_level, choose_level_depth,
+    encode, encode_with_metadata,
 };
 #[cfg(feature = "unstable-video")]
 pub use enc::{RateCap, Unit, VideoEncoder, VideoFormat, VideoFrame, VideoOptions};

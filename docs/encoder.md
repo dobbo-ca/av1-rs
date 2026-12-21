@@ -57,6 +57,9 @@ pub struct EncodeOptions { pub quality: u8 /* 0..=100 */, pub speed: Speed, pub 
 pub struct VideoTiming { pub timescale: u32, pub min_gap: Option<u64>, pub max_frames_per_second: u32 }
 pub fn choose_level(width: u32, height: u32, timing: &VideoTiming, tiles_log2: Option<(u8, u8)>,
     limits: &Limits) -> Result<u8, Error>;
+pub fn choose_level_depth(width: u32, height: u32, timing: &VideoTiming,
+    tiles_log2: Option<(u8, u8)>, ceiling: u8, max_depth: u8, limits: &Limits)
+    -> Result<(u8, u8), Error>; // (level, hidden frames per temporal unit)
 pub struct Encoded { pub obus: Vec<u8>, pub sequence_header: Vec<u8>, pub av1c: [u8; 4] }
 pub fn encode(img: &Image, opts: &EncodeOptions, limits: &Limits, cancel: &AtomicBool)
     -> Result<Encoded, Error>;
@@ -107,8 +110,11 @@ pub fn encode_with_metadata(img: &Image, opts: &EncodeOptions, metadata: &[Metad
   tiles at least 8x8, tile width and area, `MaxTileSizeInLumaSamples` x frames per second at
   most 588,251,136). No level is `LevelLimit`, also when the tile layout fails a check that
   holds at no level, e.g. a last tile row or column under 8 samples, which only a width or
-  height that is not a multiple of 8 can give. Frames are never hidden, so each temporal unit
-  decodes one frame. Examples: 640x360 at 30 fps is 2.1, at 60 fps 3.0; 1920x1080 at 60 fps
+  height that is not a multiple of 8 can give. `choose_level` assumes one decoded frame per unit;
+  `choose_level_depth` (same inputs, a `seq_level_idx` ceiling and a maximum depth) counts a hidden
+  frame per depth step in the decode, header and tile rates (not the display rate) and returns the
+  level and the deepest depth that fits the ceiling (4.1 for 1080p30 at depth 1). Examples:
+  640x360 at 30 fps is 2.1, at 60 fps 3.0; 1920x1080 at 60 fps
   is 4.1, at 120 fps 5.0; frames 1/300 s apart fit no level. The bitrate limits are not
   checked.
 - The input is samples, not RGB. Colour conversion is the caller's (the colour stays as the

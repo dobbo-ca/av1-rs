@@ -59,8 +59,8 @@ profile 1 and 2 inter, and anything the caller does to the metadata payloads.
 2. **Hierarchical with a hidden ALTREF (backward references).** In AV1, coding a future frame
    first means a hidden frame plus a later `show_existing_frame`; a mini-GOP of 4 puts up to
    three decoded frames into one temporal unit. Better compression (libaom's default), but:
-   - `choose_level` assumes one frame per unit (`docs/encoder.md:110`); a hidden-frame budget and
-     the Annex E decoder model would have to come first.
+   - `choose_level` assumes one frame per unit; `choose_level_depth` budgets the hidden frames from a
+     level ceiling, and the Annex E decoder model would still have to come first.
    - It needs look-ahead frames (memory: 6.2 MB per 1080p 10-bit frame) and a flush.
    - The level's MaxDecodeRate counts every decoded frame, and `choose_level` checks the decode
      rate over the smallest gap. At 1080p30, a unit with one hidden frame needs

@@ -5,7 +5,7 @@
 use av1::fuzzing::{DebugHooks, EncodeStats, Prune, encode_debug, prune_spec};
 use av1::{
     ColorInfo, EncodeOptions, Encoded, Error, Format, Image, Layout, Limits, Options, PlaneData,
-    Speed, VideoTiming, choose_level, encode,
+    Speed, VideoTiming, choose_level, choose_level_depth, encode,
 };
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
@@ -1270,6 +1270,49 @@ fn video_level_same_sequence_header() {
         choose_level(0, h, &timing(Some(20), 30), None, &limits),
         Err(Error::InvalidInput(_))
     ));
+}
+
+/// `choose_level_depth` takes the deepest depth whose level (one more decoded frame per hidden
+/// frame) is at most the ceiling, and the level of depth 0 otherwise. 1920x1080 at 30 fps
+/// (`timescale` 600, gaps of 20 ticks) is 4.0 at depth 0 and 4.1 at depth 1; at 60 fps 4.1 and
+/// 5.0; 1280x720 at 60 fps is 4.0, 4.1 at depth 1 and 5.0 at depth 2. A depth 0 level above the
+/// ceiling is `LevelLimit`.
+#[test]
+fn level_depth_from_ceiling() {
+    let limits = Limits::default();
+    let timing = |gap, fps| VideoTiming {
+        timescale: 600,
+        min_gap: Some(gap),
+        max_frames_per_second: fps,
+    };
+    let depth = |w, h, t: &VideoTiming, ceiling, max| {
+        choose_level_depth(w, h, t, None, ceiling, max, &limits)
+    };
+    let (hd30, hd60) = (timing(20, 30), timing(10, 60));
+    assert_eq!(depth(1920, 1080, &hd30, 9, 1), Ok((9, 1)));
+    assert_eq!(depth(1920, 1080, &hd30, 9, 0), Ok((8, 0)));
+    assert_eq!(depth(1920, 1080, &hd30, 8, 1), Ok((8, 0)));
+    assert_eq!(depth(1920, 1080, &hd60, 9, 1), Ok((9, 0)));
+    assert_eq!(depth(1920, 1080, &hd60, 12, 1), Ok((12, 1)));
+    assert_eq!(depth(1920, 1080, &hd60, 8, 1), Err(Error::LevelLimit));
+    assert_eq!(depth(1280, 720, &hd60, 9, 1), Ok((9, 1)));
+    assert_eq!(depth(1280, 720, &hd60, 9, 2), Ok((9, 1)));
+    assert_eq!(depth(1280, 720, &hd60, 12, 2), Ok((12, 2)));
+    // Variable rate: 30 fps at most, but frames as close as 10 ticks apart.
+    assert_eq!(depth(1920, 1080, &timing(10, 30), 9, 1), Ok((9, 0)));
+    // Depth 0 is `choose_level`.
+    for (w, h, t) in [(640, 360, &hd30), (1920, 1080, &hd30), (1920, 1080, &hd60)] {
+        let level = choose_level(w, h, t, None, &limits).unwrap();
+        assert_eq!(depth(w, h, t, 31, 0), Ok((level, 0)));
+    }
+    let small = Limits {
+        max_width: 1279,
+        ..Limits::default()
+    };
+    assert_eq!(
+        choose_level_depth(1280, 720, &hd60, None, 9, 1, &small),
+        Err(Error::WidthLimit)
+    );
 }
 
 /// The video encoder's inter frames (feature `unstable-video`): all blocks `skip` with
