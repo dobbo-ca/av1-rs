@@ -351,6 +351,7 @@ impl VideoEncoder {
     ///
     /// # Errors
     /// As [`VideoEncoder::new`].
+    #[cfg_attr(not(feature = "fuzzing"), allow(dead_code))]
     pub(crate) fn new_with(
         format: &VideoFormat,
         opts: &VideoOptions,
@@ -537,6 +538,7 @@ impl VideoEncoder {
     ///
     /// # Errors
     /// As [`VideoEncoder::push`]; `InvalidInput` at depth 1.
+    #[cfg_attr(not(feature = "fuzzing"), allow(dead_code))]
     pub(crate) fn encode_with(
         &mut self,
         frame: &VideoFrame<'_>,
