@@ -2585,7 +2585,10 @@ mod tests {
         push_plain(&mut e, Some(1));
         let r = push_t(&mut e, Some((2, 40, false)), &[], &limits, false, &hooks).map(only);
         let lower = |v: &Vec<Unit>| v[0].base_q_idx > g[0].base_q_idx;
-        assert!(r.as_ref().map_or_else(|e| *e == Error::RateCap, lower), "{r:?}");
+        assert!(
+            r.as_ref().map_or_else(|e| *e == Error::RateCap, lower),
+            "{r:?}"
+        );
     }
 
     /// The level and the stream's buffers of depth 1: 1080p30 10-bit with a ceiling of 4.1 is

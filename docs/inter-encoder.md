@@ -102,6 +102,13 @@ profile 1 and 2 inter, and anything the caller does to the metadata payloads.
      `show_existing_frame`; `decoded` 0). So at most one source frame is held, and no hidden frame
      or metadata waits across calls. A key frame or `flush` codes the held frame alone as a shown
      inter frame (its unit before the key frame's).
+   - **Metadata before the hidden frame.** Unit A's metadata (the shown frame's) comes before the
+     hidden frame's `OBU_FRAME`. Reason: spec 7.5 orders a temporal unit as the delimiter,
+     sequence headers, metadata OBUs, then the frame headers, and a temporal unit has one shown
+     frame, so its metadata belongs to that frame; a gate that checks the order refuses metadata
+     after a frame header. A decoder that attaches pending metadata to the next decoded frame,
+     shown or not, gives it to the hidden frame instead; the copy pipeline's per-frame metadata
+     check against an independent decoder is what shows whether that happens.
    - **Slot plan.** A ring of three over the frames the slots keep (key, hidden, and frames
      coded alone), slots 3 to 7 the golden frame (section 4.1). Every `ref_frame_idx` stays in
      slots 0 to 3, so no frame has more than four distinct references and the search arrays,
