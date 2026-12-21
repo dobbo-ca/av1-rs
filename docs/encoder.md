@@ -116,7 +116,10 @@ pub fn encode_with_metadata(img: &Image, opts: &EncodeOptions, metadata: &[Metad
   level and the deepest depth that fits the ceiling (4.1 for 1080p30 at depth 1). Examples:
   640x360 at 30 fps is 2.1, at 60 fps 3.0; 1920x1080 at 60 fps
   is 4.1, at 120 fps 5.0; frames 1/300 s apart fit no level. The bitrate limits are not
-  checked.
+  checked. The video encoder (feature `unstable-video`) writes `choose_level`'s level, or with
+  a `Hierarchy` of `max_depth` 1 (`VideoEncoder::new_hierarchy`) the level of
+  `choose_level_depth` at the hierarchy's `level_ceiling` when it gives depth 1
+  (docs/inter-encoder.md 2.1).
 - The input is samples, not RGB. Colour conversion is the caller's (the colour stays as the
   source signalled it; the encoder writes the CICP it gets and never converts).
 - `Limits` is the decoder's struct: `max_alloc`, `max_threads`, `max_width`, `max_height`,

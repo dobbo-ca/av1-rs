@@ -54,8 +54,8 @@ profile 1 and 2 inter, and anything the caller does to the metadata payloads.
 1. **Low-delay: every frame shown, references only in the past (chosen).** A key frame, then
    inter frames that each predict from up to four earlier reconstructions. No reordering, so no
    hidden frame and no `show_existing_frame`; each temporal unit holds exactly one decoded frame.
-   The encoder holds no frame but the one it codes, so `encode` returns the unit of the frame it
-   was given and `flush` returns nothing.
+   At depth 0 (the default) the encoder holds no frame but the one it codes, so `encode` returns
+   the unit of the frame it was given and `flush` returns nothing.
 2. **Hierarchical with a hidden ALTREF (backward references).** In AV1, coding a future frame
    first means a hidden frame plus a later `show_existing_frame`; a mini-GOP of 4 puts up to
    three decoded frames into one temporal unit. Better compression (libaom's default), but:
@@ -82,6 +82,54 @@ profile 1 and 2 inter, and anything the caller does to the metadata payloads.
      every measured clip and min/p1 scores dropping by at most 1.0. Reason: the structure is the
      largest byte lever measured (6 to 26% fewer bytes at one level in a reference encoder), so it may
      cost more time than the 3% budget of the speed work.
+
+   Depth 1 is built as an opt-in (feature `unstable-video`, off by default); these are its
+   decisions and their reasons:
+   - **Opt-in by a separate struct.** `Hierarchy { max_depth, level_ceiling }` and
+     `VideoEncoder::new_hierarchy`; `new` is `new_hierarchy` with `Hierarchy::default()`
+     (depth 0). `VideoOptions` does not change: it has no `Default`, so a new field would break
+     every caller's struct literal. The ceiling is taken from `Hierarchy`, not `VideoOptions`.
+   - **Effective depth.** `max_depth` 1 asks `choose_level_depth` (the tile layout of the
+     frames, the ceiling, at most depth 1); a stream it gives depth 0 (or `LevelLimit`, which a
+     test tile layout can cause) is the stream of `new`, byte for byte, at the level of `new`. A
+     level of `new` above the ceiling is not an error: the ceiling caps only the hierarchy.
+     `max_depth` above 1 is `InvalidInput`.
+   - **Emission: a group comes out whole.** The first inter frame of a group (display `k+1`) is
+     held and its `encode` returns no unit; the next one (`k+2`) is coded first as a hidden frame
+     (`show_frame` 0, `showable_frame` 1), then `k+1` as a shown frame that may reference it, and
+     that call returns two units: A (`k+1`: its metadata, the hidden frame's `OBU_FRAME`, then
+     its own; `decoded` 2) and B (`k+2`: its metadata and an `OBU_FRAME_HEADER` with
+     `show_existing_frame`; `decoded` 0). So at most one source frame is held, and no hidden frame
+     or metadata waits across calls. A key frame or `flush` codes the held frame alone as a shown
+     inter frame (its unit before the key frame's).
+   - **Slot plan.** A ring of three over the frames the slots keep (key, hidden, and frames
+     coded alone), slots 3 to 7 the golden frame (section 4.1). Every `ref_frame_idx` stays in
+     slots 0 to 3, so no frame has more than four distinct references and the search arrays,
+     `MAX_CANDS` and the depth-0 memory do not change. A hidden frame never refreshes the golden
+     frame: GOLDEN would then be a later frame for the frame shown after it, and (LAST, GOLDEN)
+     a pair in both directions, which the compound syntax here does not code.
+   - **Hidden frame quality.** `base_q_idx` minus 8 (at least 1), section 4.7: it is referenced
+     by its group and by both frames of the next one. 8 is the low end of the usual range; it is
+     tuned when the default switches.
+   - **Skip mode in both directions; compound pairs past only.** A frame shown after a hidden
+     frame codes skip mode on (LAST, ALTREF): the writer codes only `skip_mode`, and with
+     `enable_jnt_comp` 0 its prediction is the plain average, so no `comp_ref_type` writer for
+     pairs in both directions is needed. The searched compound pairs stay (LAST, LAST2) and
+     (LAST, GOLDEN); a pair with ALTREF comes with that writer.
+   - **Rate cap per call.** All frames of a call are coded at one quality of the ladder; each
+     unit is checked in its own window (the cap ring and the earlier units of the call); the call
+     commits whole or not at all (section 4.10).
+   - **Errors of a held frame come early.** Its image and metadata are checked and its metadata
+     charged when it is held, so a bad frame cannot block every later call. A call under tighter
+     `limits` may still refuse it later. `RateCap` on a group is final for the held frame: the
+     state is unchanged, the same call fails again, and the caller starts a new stream (a
+     fallback that codes the held frame alone would be a second path for a case callers treat as
+     fatal).
+   - **The level of every frame** is the stream's (`FrameCtx::level`) at depth 1; at depth 0 each
+     frame still takes the level of its own size, timing and tile layout, as before.
+   - **Debug path.** The one-unit `encode_with` stays depth 0 only (`InvalidInput` at depth 1),
+     so its callers do not change; `push` codes every call, and `fuzzing` gains
+     `video_encoder_hierarchy_debug` and `encode_video_units_debug` for the oracle streams.
 3. **All intra.** What the caller has today; it is the fallback and stays available
    (`key_interval` 1).
 
@@ -142,15 +190,19 @@ pub struct VideoFrame<'a> {
     pub metadata: &'a [Metadata],      // written before this frame, as encode_with_metadata
 }
 pub struct Unit {
-    pub obus: Vec<u8>, pub key: bool, pub base_q_idx: u8,
+    pub obus: Vec<u8>, pub key: bool,
+    pub base_q_idx: u8,    // of the shown frame (the hidden frame's for show_existing_frame)
     pub pts: u64,          // the shown frame's pts
     pub referenced: bool,  // refresh_frame_flags != 0: a later frame may depend on it
-    pub decoded: u32,      // frames decoded from the unit (1)
+    pub decoded: u32,      // frames decoded from the unit: 1; 2 with a hidden frame; 0 shown again
 }
+pub struct Hierarchy { pub max_depth: u8, pub level_ceiling: u8 } // Default: depth 0
 pub struct VideoEncoder { /* reference store, RefState, ledger, frame counter, pts windows */ }
 impl VideoEncoder {
     pub fn new(format: &VideoFormat, opts: &VideoOptions, limits: &Limits)
         -> Result<VideoEncoder, Error>;
+    pub fn new_hierarchy(format: &VideoFormat, opts: &VideoOptions, hierarchy: &Hierarchy,
+        limits: &Limits) -> Result<VideoEncoder, Error>;
     pub fn encode(&mut self, frame: &VideoFrame<'_>, limits: &Limits, cancel: &AtomicBool)
         -> Result<Vec<Unit>, Error>;   // the units now ready: today the frame's own
     pub fn flush(&mut self, limits: &Limits, cancel: &AtomicBool) -> Result<Vec<Unit>, Error>;
@@ -165,7 +217,9 @@ impl Unit { pub fn sample(&self) -> &[u8]; } // obus without the temporal delimi
   sequence header, the metadata OBUs, then one `OBU_FRAME`. There is no delay, so `flush` at the
   end returns no unit (section 2.1). `Unit::pts` is the shown frame's `pts`, `Unit::referenced`
   says a later frame may depend on it and `Unit::decoded` counts its frames (1). The sequence
-  header is byte-identical on every key frame of a stream.
+  header is byte-identical on every key frame of a stream. At depth 1 (`new_hierarchy`, section
+  2.1) the call of a group's first inter frame returns no unit and the next call returns two;
+  `flush` returns the unit of a held frame.
 - **Key frames and seeking.** A frame is a shown `KEY_FRAME` when it is the first, when
   `force_key` is set, or when `key_interval` frames have passed since the last key frame. A key
   frame refreshes all 8 slots, and no later frame references anything older, so each key frame
@@ -177,7 +231,9 @@ impl Unit { pub fn sample(&self) -> &[u8]; } // obus without the temporal delimi
   the encoder, so a stream that does not fit fails before its first frame (`AllocLimit`).
   `encode` takes `&Limits` again: `max_threads` may change between calls (the bytes do not
   depend on it), `max_alloc` bounds the stream charge plus the frame's working set,
-  `max_metadata` bounds `metadata`. Look-ahead memory is zero in this scope (no frame is held).
+  `max_metadata` bounds `metadata`. Look-ahead memory is zero at depth 0 (no frame is held); at
+  depth 1 one source frame is booked at `new` and the held frame's metadata is charged in every
+  call while it is held (section 4.11).
 - **Input checks.** `new` returns `InvalidInput` when `timing.min_gap` is `None` (a single
   picture is `encode`'s case), or when `rate_cap` has `max_bytes` 0 or `window` 0. `encode`
   returns `InvalidInput`, state unchanged, when `pts` is not above the previous frame's, when the
@@ -205,7 +261,8 @@ impl Unit { pub fn sample(&self) -> &[u8]; } // obus without the temporal delimi
   inter frames of a video stream use the tile layout of `encode` (section 4.9), which `None`
   names. Every unit holds one decoded frame, so its decode-rate check is exact for these streams,
   and the input checks above hold every `pts` to `timing`. Bitrate limits are the caller's,
-  through `rate_cap`.
+  through `rate_cap`. At depth 1 every sequence header carries the level `choose_level_depth`
+  gave for two decoded frames per unit.
 - **10-bit and HDR.** Samples in, samples out; no tone mapping or conversion. `Mono` streams are
   allowed (profile 0). `Yuv444` is `InvalidInput("inter frames need profile 0")`, because the
   decoder refuses profile 1 inter frames (`src/decoder.rs:1289`).
@@ -256,6 +313,22 @@ keeps a frame that is no longer referenced and at most 4 distinct frames are hel
 ALTREF2 and ALTREF all name slot 3. The search uses LAST only until step 6, then LAST, LAST2,
 LAST3 and GOLDEN; the three aliases of GOLDEN are never chosen.
 
+Slot plan at depth 1 (section 2.1). Slots 0 to 2 are a ring over the frames the slots keep since
+the key frame (hidden frames and frames coded alone; kept frame `j` goes to slot `(j - 1) % 3`),
+slots 3 to 7 the golden frame. A shown frame (coded alone, or shown after a hidden frame) also
+refreshes slots 3 to 7 when the golden frame is at least 15 frames before it by order hint (a
+distance, not a count, so a `flush` in the middle of a stream does not shift it):
+
+| Frame | `refresh_frame_flags` | LAST, LAST2, LAST3 | GOLDEN, BWDREF, ALTREF2 | ALTREF |
+|---|---|---|---|---|
+| hidden, kept frame `j` | slot of `j` | kept `j-1`, `j-2`, `j-3` | slot 3 | slot 3 |
+| coded alone, kept frame `j` | slot of `j` (+ 3 to 7 golden) | kept `j-1`, `j-2`, `j-3` | slot 3 | slot 3 |
+| shown after hidden frame `j` | 0 (3 to 7 golden) | kept `j-1`, `j-2`, `j-2` | slot 3 | hidden frame `j` |
+
+The search adds ALTREF after GOLDEN; where ALTREF names slot 3 (every frame but one shown after
+a hidden frame) it is GOLDEN's frame and is dropped, so a frame still has at most four distinct
+references. The pre-pass and `last_quarter` follow LAST: the last frame the slots kept.
+
 ### 4.2 Sequence header
 
 `sequence_header` (`src/enc/headers.rs:254`) for a video stream writes: `still_picture` 0
@@ -275,10 +348,10 @@ info, one operating point. A still picture keeps its bytes (the hash test in `te
 
 | Element (5.9.2) | Value in this scope |
 |---|---|
-| `frame_type`, `show_frame` | `KEY_FRAME` or `INTER_FRAME`, always shown |
+| `frame_type`, `show_frame` | `KEY_FRAME` or `INTER_FRAME`, shown; at depth 1 a hidden `INTER_FRAME` with `show_frame` 0, `showable_frame` 1, shown later by an `OBU_FRAME_HEADER` with `show_existing_frame` 1 (`refresh_frame_flags` 0) |
 | `error_resilient_mode`, `disable_cdf_update` | 0 |
 | `primary_ref_frame` | `PRIMARY_REF_NONE`; 0 (LAST_FRAME) from step 10 if CDF inheritance pays |
-| `order_hint` | frames since the last key frame, mod 128 |
+| `order_hint` | frames since the last key frame in display order, mod 128 (a hidden frame takes its display index) |
 | `refresh_frame_flags` | section 4.1 |
 | `frame_refs_short_signaling` | 0; seven `ref_frame_idx` as section 4.1 |
 | `frame_size_override_flag` | 0 (the size is the sequence's) |
@@ -286,8 +359,8 @@ info, one operating point. A still picture keeps its bytes (the hash test in `te
 | `is_filter_switchable`, `interpolation_filter` | 1, `SWITCHABLE` (0, `EIGHTTAP` before step 10) |
 | `is_motion_mode_switchable` | 0 (no OBMC) |
 | `use_ref_frame_mvs` | not coded without `enable_ref_frame_mvs`; 1 in every inter frame of a stream with `Prune::MFMV` (step 10 (b)) |
-| `reference_select` | 0 until step 7; then 1 when the slot of LAST holds another frame than that of LAST2 or GOLDEN (0 in the first frame after a key frame, whose slots all hold it) |
-| `skip_mode_present` | 0 until step 7; then 1 wherever it is coded (`skipModeAllowed`, which needs `reference_select`: from the second inter frame after a key frame, with `SkipModeFrame` LAST and LAST2) |
+| `reference_select` | 0 until step 7; then 1 when the slot of LAST holds another frame than that of LAST2, GOLDEN or ALTREF (0 in the first frame after a key frame, whose slots all hold it; ALTREF is GOLDEN's slot except after a hidden frame) |
+| `skip_mode_present` | 0 until step 7; then 1 wherever it is coded (`skipModeAllowed`, which needs `reference_select`: from the second inter frame after a key frame, with `SkipModeFrame` LAST and LAST2; in a frame shown after a hidden frame LAST and ALTREF, one each way) |
 | `allow_warped_motion` | not coded (sequence flag 0) |
 | `global_motion_params` | `is_global` 0 for every reference |
 | `disable_frame_end_update_cdf` | 1 (0 with CDF inheritance, step 10) |
@@ -400,6 +473,10 @@ Key frames code at `base_q_idx` minus a key offset, inter frames at `base_q_idx`
 `base_q_idx` minus a golden offset. The offsets start at 0 and are set in step 11 by the quality
 job (lowest bytes that keep the floors and keep a key frame's score near its neighbours').
 
+At depth 1 a hidden frame codes at its quality's `base_q_idx` minus 8, at least 1 (0 would be
+lossless, another coding path); every other frame keeps its quality's. The rate cap ladder steps
+the quality of the whole call, and the offset applies after it.
+
 ### 4.8 Loop filter, CDEF and loop restoration on inter frames
 
 No new code: `lf::loop_filter_frame` (`src/lf.rs:52`) reads `ref_frames0` and the skip and
@@ -434,6 +511,11 @@ The cap of section 3 is checked on the exact bytes after pass 2 of the frame. A 
 it is coded again from pass 1 at the lower quality; it is never committed before it passes. Only
 the cap window (a ring of `(pts, bytes)` of the units within `window`) is new state.
 
+The retry is per call: every frame of a call (a group at depth 1, or a held frame and a key
+frame) is coded at the same quality, each unit is checked in its own window against the ring and
+the earlier units of the call, and the call commits only when all of them fit; a call that does
+not fit at any quality leaves no trace.
+
 ### 4.11 Memory
 
 Charged to the encoder's ledger before allocation, with `checked_*` sizes and
@@ -456,6 +538,14 @@ about 50 MB at 1920x1080 and about 200 MB at 3840x2160. A key frame replaces all
 `Arc`, and a golden frame refreshes slots 3 to 7 together, so the peak is the steady state of 4
 distinct frames, not 8. A test pins the ledger peak per size, and a `max_alloc` below it gives
 `AllocLimit` at `new`, not in the middle of a stream.
+
+The stream charge at depth `d` (0 or 1) is `(4 + d)` reference frames at the `CurrFrame` size
+(each side rounded up to 128), `d` source frames at the exact size (the held frame, rows
+packed), the quarter-scale planes and the two rings. The fifth frame is the hidden frame held
+beside the slot's old frame while the frame shown after it is coded. 200x120 10-bit 4:2:0 at depth
+1 books 568,260 bytes; 1920x1080 10-bit 4:2:0, 39,787,440. While a frame is held, its metadata
+(the bytes `max_metadata` counts) is charged with the stream's buffers in every call, and the
+unit that shows the hidden frame counts as the call's.
 
 ## 5. Steps
 
@@ -2573,10 +2663,11 @@ Each has the default this plan takes until the evidence says otherwise.
 - OBMC, local and global warp, wedge and difference-weighted compound, inter-intra,
   distance-weighted compound and dual filters: the decoder has them (`docs/inter-decode.md` steps
   6 and 7); each would follow step 10's rule (kept only if it pays on the quality job).
-- Hierarchical GOP with a hidden ALTREF, `show_existing_frame`, look-ahead, temporal filtering
-  and scene-cut detection: after a hidden-frame budget in `choose_level` and an Annex E decoder
-  model, with look-ahead memory charged at `new` and a `flush` in the API. It is the first
-  follow-up to the low-delay shape and is kept only if it pays by step 10's keep rule.
+- Hierarchical GOP: depth 1 (one hidden ALTREF per group of two) is in as an opt-in
+  (`Hierarchy`, section 2.1). Next: deeper groups, compound pairs in both directions (a
+  `comp_ref_type` writer for them), temporal filtering of the hidden frame, scene-cut detection,
+  an Annex E decoder model, and the default switch by its budget (section 2.1). `encq` and
+  `encbench` have no depth knob yet.
 - Profile 1 and 2 inter (4:4:4, 4:2:2, 12-bit): after the decoder lifts `InterFrame` for them.
 - Loop restoration, segmentation and delta-q (adaptive quantization), quantizer matrices,
   palette and intra block copy for screen content, 128x128 superblocks, superres and resize.

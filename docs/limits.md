@@ -25,7 +25,11 @@ decode the frames of several temporal units at once (up to `max_threads` frames,
   `encode_with_metadata`: the metadata items written for the frame, each counted as the
   decoder counts it (payload plus `size_of::<Metadata>()`), so the output also decodes under
   the same limits; checked before the encode starts. The metadata OBUs are also charged to
-  `max_alloc` as part of `Encoded::obus`.
+  `max_alloc` as part of `Encoded::obus`. The video encoder at depth 1 (feature
+  `unstable-video`, `Hierarchy`) holds one source frame for the next call: the frame is booked
+  in the stream's buffers at `VideoEncoder::new_hierarchy`, and its metadata is checked
+  against `max_metadata` when it is held and charged to `max_alloc` in every call until it is
+  coded.
 - `max_threads`: the most threads of one call, the calling thread included. The tiles and the
   in-loop filters of a frame and the tiles of an AVIF grid run in parallel within it
   (docs/threading.md); 1 spawns no thread, and a frame with `allow_intrabc` decodes its tiles

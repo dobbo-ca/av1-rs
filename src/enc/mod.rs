@@ -32,7 +32,7 @@ pub use api::{
     encode_with_metadata,
 };
 #[cfg(feature = "unstable-video")]
-pub use video::{RateCap, Unit, VideoEncoder, VideoFormat, VideoFrame, VideoOptions};
+pub use video::{Hierarchy, RateCap, Unit, VideoEncoder, VideoFormat, VideoFrame, VideoOptions};
 
 /// The sample layout of an image.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

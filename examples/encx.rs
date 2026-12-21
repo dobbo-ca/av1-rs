@@ -25,8 +25,10 @@
 //! if any of the three is 0.
 //!
 //! With `--features fuzzing,unstable-video` it also writes the video streams of `videos`
-//! (`v-<name>.obu`, the temporal units one after another, and `v-<name>.recon.yuv`, every frame
-//! in order) and prints the number of streams and frames after the counts above, then the luma
+//! (`v-<name>.obu`, the temporal units one after another, and `v-<name>.recon.yuv`, every shown
+//! frame in order; the streams with `h1_` in the name are coded with a frame hierarchy of depth
+//! 1, hidden frames among them) and prints the number of streams and shown frames after the
+//! counts above, then the luma
 //! transform blocks the `Slow` streams code at `txfm_split` depth 1 and 2, with a FLIPADST type
 //! and with `IDTX` at a side of 32 (`DebugHooks::inter_tx_counts`, docs/inter-encoder.md step
 //! 9), then the blocks all `v-` streams code with each interpolation filter
@@ -41,9 +43,9 @@ use av1::{ColorInfo, EncodeOptions, Image, Layout, Limits, Metadata, Speed, enco
 use std::sync::atomic::AtomicBool;
 
 #[cfg(feature = "unstable-video")]
-use av1::fuzzing::{Prune, encode_video_debug, video_encoder_debug};
+use av1::fuzzing::{Prune, encode_video_units_debug, video_encoder_hierarchy_debug};
 #[cfg(feature = "unstable-video")]
-use av1::{VideoFormat, VideoFrame, VideoOptions, VideoTiming};
+use av1::{Hierarchy, VideoFormat, VideoFrame, VideoOptions, VideoTiming};
 #[cfg(feature = "unstable-video")]
 use std::sync::atomic::AtomicU64;
 
@@ -507,6 +509,20 @@ fn videos(dir: &std::path::Path) -> (usize, usize, [u64; 4], [u64; 3], [u64; 2])
     let name = "fracnoise_256x192_420_8b_tiles10_mfmv".to_string();
     let fmt = (256, 192, 8, Layout::Yuv420);
     streams.push((name, fmt, 0, tiled, 18, Speed::Default, Some(frac_noise)));
+    // The hierarchy of depth 1 (docs/inter-encoder.md 2.1, names with `h1_`): each two inter
+    // frames coded the later first, as a hidden frame that a `show_existing_frame` shows after
+    // the earlier; the fractional shift at 10-bit (17 frames: the last one held to the flush),
+    // in two tile columns under noise (18 frames), and the still texture, whose frames between
+    // take skip mode from a past and a later frame.
+    let name = "h1_frac_128x96_420_10b".to_string();
+    let fmt = (128, 96, 10, Layout::Yuv420);
+    streams.push((name, fmt, 0, None, 17, Speed::Default, Some(moving[1].1)));
+    let name = "h1_fracnoise_256x192_420_8b_tiles10".to_string();
+    let fmt = (256, 192, 8, Layout::Yuv420);
+    streams.push((name, fmt, 0, tiled, 18, Speed::Default, Some(frac_noise)));
+    let name = "still_h1_128x96_420_8b".to_string();
+    let fmt = (128, 96, 8, Layout::Yuv420);
+    streams.push((name, fmt, 0, None, 6, Speed::Default, Some(still)));
     let (count, mut frames) = (streams.len(), 0);
     let cancel = AtomicBool::new(false);
     // `DebugHooks::inter_tx_counts` over every `Slow` stream.
@@ -571,9 +587,15 @@ fn videos(dir: &std::path::Path) -> (usize, usize, [u64; 4], [u64; 3], [u64; 2])
             mfmv_counts: if mfmv { Some(&mfmv_counts) } else { None },
             ..DebugHooks::default()
         };
-        let mut e = video_encoder_debug(&format, &opts, &Limits::default(), &hooks)
-            .unwrap_or_else(|e| panic!("v-{name}: {e:?}"));
-        let (mut obus, mut yuv) = (Vec::new(), Vec::new());
+        // The `h1_` streams at depth 1, the others at depth 0 (`Hierarchy::default()`).
+        let hierarchy = Hierarchy {
+            max_depth: u8::from(name.contains("h1_")),
+            level_ceiling: 19,
+        };
+        let limits = Limits::default();
+        let e = video_encoder_hierarchy_debug(&format, &opts, &hierarchy, &limits, &hooks);
+        let mut e = e.unwrap_or_else(|e| panic!("v-{name}: {e:?}"));
+        let mut shown = Vec::new();
         // Plane samples to luma samples, for the moving contents.
         let s = |p: usize| 1 + usize::from(p > 0 && layout == Layout::Yuv420);
         for t in 0..n {
@@ -594,9 +616,16 @@ fn videos(dir: &std::path::Path) -> (usize, usize, [u64; 4], [u64; 3], [u64; 2])
                 force_key: false,
                 metadata: &[],
             };
-            let (unit, recon) =
-                encode_video_debug(&mut e, &frame, &Limits::default(), &cancel, &hooks)
-                    .unwrap_or_else(|e| panic!("v-{name} frame {t}: {e:?}"));
+            let units = encode_video_units_debug(&mut e, Some(&frame), &limits, &cancel, &hooks)
+                .unwrap_or_else(|e| panic!("v-{name} frame {t}: {e:?}"));
+            shown.extend(units);
+        }
+        // A frame held at the end (depth 1) comes out at the flush.
+        let tail = encode_video_units_debug(&mut e, None, &limits, &cancel, &hooks)
+            .unwrap_or_else(|e| panic!("v-{name} flush: {e:?}"));
+        shown.extend(tail);
+        let (mut obus, mut yuv) = (Vec::new(), Vec::new());
+        for (unit, recon) in shown {
             obus.extend_from_slice(&unit.obus);
             yuv.extend(yuv_bytes(&recon, bit_depth));
             frames += 1;
