@@ -70,6 +70,18 @@ profile 1 and 2 inter, and anything the caller does to the metadata payloads.
      see `LevelLimit`.
    It is the first follow-up once those exist (section 8), and it is kept only if it pays by
    the keep rule of the measured tools (step 10).
+
+   Decisions for the first hierarchy (one hidden ALTREF per mini-GOP of 2):
+   - **Depth comes from the level budget, not a constant.** `choose_level_depth` returns the
+     deepest depth whose level stays at or below a ceiling the caller passes in `VideoOptions`.
+     Reason: a caller that later accepts a higher level (5.0 needs proof that devices decode it)
+     changes only the ceiling. With a 4.1 ceiling, 1080p30 and 720p60 get depth 1 and 1080p60
+     stays low delay (two decoded frames at 60 fps need 248,832,000 samples/s, above 4.1).
+   - **Default switch budget: at most +10% single-thread encode time** (pinned to one thread,
+     same runner, against the low-delay encoder), with bytes at the quality floors falling on
+     every measured clip and min/p1 scores dropping by at most 1.0. Reason: the structure is the
+     largest byte lever measured (6 to 26% fewer bytes at one level in a reference encoder), so it may
+     cost more time than the 3% budget of the speed work.
 3. **All intra.** What the caller has today; it is the fallback and stays available
    (`key_interval` 1).
 
