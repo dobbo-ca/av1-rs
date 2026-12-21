@@ -500,9 +500,10 @@ mod video {
         let mut hash = FNV_START;
         let (frames, fmt) = each_frame(path, speed, &limits, |t, e, frame| {
             let t0 = Instant::now();
-            let unit = e
+            let mut units = e
                 .encode(frame, &limits, &cancel)
                 .map_err(|err| format!("{err:?}"))?;
+            let unit = units.remove(0);
             let s = t0.elapsed().as_secs_f64();
             let n = unit.obus.len();
             let (kind, sum) = if unit.key {

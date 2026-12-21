@@ -2614,7 +2614,12 @@ mod video {
                     force_key: false,
                     metadata: &[],
                 };
-                e.encode(&frame, &Limits::default(), &cancel)
+                e.encode(&frame, &Limits::default(), &cancel).map(|mut units| {
+                    assert_eq!(units.len(), 1);
+                    let u = units.remove(0);
+                    assert_eq!((u.pts, u.referenced, u.decoded), (pts, true, 1));
+                    u
+                })
             })
             .collect()
     }
