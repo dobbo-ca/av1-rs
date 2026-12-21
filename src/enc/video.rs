@@ -100,6 +100,12 @@ pub struct Unit {
     pub key: bool,
     /// `base_q_idx` of the frame.
     pub base_q_idx: u8,
+    /// Presentation time of the shown frame, in `timing.timescale` ticks.
+    pub pts: u64,
+    /// Some later frame may depend on a frame of this unit (`refresh_frame_flags` not 0).
+    pub referenced: bool,
+    /// The number of frames decoded from this unit.
+    pub decoded: u32,
 }
 
 impl Unit {
@@ -110,8 +116,9 @@ impl Unit {
 }
 
 /// A video stream encoder: one [`VideoEncoder::encode`] call per frame, in presentation order,
-/// each returning the frame's temporal unit (no delay, no flush). The frames between key frames
-/// are inter frames.
+/// each returning the temporal units that are ready (today exactly the frame's own: no delay),
+/// and [`VideoEncoder::flush`] for the units still held at the end (none today). The frames
+/// between key frames are inter frames.
 #[derive(Debug)]
 pub struct VideoEncoder {
     format: VideoFormat,
@@ -288,7 +295,8 @@ impl VideoEncoder {
         })
     }
 
-    /// Codes `frame`, the next frame of the stream, and returns its temporal unit.
+    /// Codes `frame`, the next frame of the stream, and returns the temporal units now ready:
+    /// with no look-ahead, exactly the frame's own.
     ///
     /// A frame is a shown key frame when it is the first, when `force_key` is set, or when
     /// `key_interval` frames have passed since the last key frame; every other frame is an
@@ -316,10 +324,18 @@ impl VideoEncoder {
         frame: &VideoFrame<'_>,
         limits: &Limits,
         cancel: &AtomicBool,
-    ) -> Result<Unit, Error> {
+    ) -> Result<Vec<Unit>, Error> {
         let hooks = DebugHooks::default();
         self.encode_with(frame, limits, cancel, &hooks)
-            .map(|(u, _)| u)
+            .map(|(u, _)| vec![u])
+    }
+
+    /// Ends the stream and returns the units still held: none, as no frame is held.
+    ///
+    /// # Errors
+    /// None today; the signature is that of [`VideoEncoder::encode`].
+    pub fn flush(&mut self, _limits: &Limits, _cancel: &AtomicBool) -> Result<Vec<Unit>, Error> {
+        Ok(Vec::new())
     }
 
     /// [`VideoEncoder::encode`] with test `hooks`; also returns the frame the slots keep (the
@@ -543,6 +559,9 @@ impl VideoEncoder {
             obus: encoded.obus,
             key,
             base_q_idx: fp.base_q_idx,
+            pts: frame.pts,
+            referenced: fh.refresh_frame_flags != 0,
+            decoded: 1,
         };
         Ok((unit, frame_ref))
     }
@@ -755,7 +774,20 @@ mod tests {
             force_key,
             metadata,
         };
-        e.encode(&frame, limits, &AtomicBool::new(cancel))
+        let mut units = e.encode(&frame, limits, &AtomicBool::new(cancel))?;
+        assert_eq!(units.len(), 1);
+        let u = units.remove(0);
+        assert_eq!((u.pts, u.referenced, u.decoded), (pts, true, 1));
+        Ok(u)
+    }
+
+    /// `flush` of a fresh encoder returns no unit.
+    #[test]
+    fn flush_fresh_is_empty() {
+        let f = format(64, 64, 8, Layout::Yuv420);
+        let mut e = VideoEncoder::new(&f, &options(0), &Limits::default()).unwrap();
+        let r = e.flush(&Limits::default(), &AtomicBool::new(false));
+        assert!(r.unwrap().is_empty());
     }
 
     /// `put_with` with `DebugHooks::inter_skip`: every block of an inter frame is `skip` with

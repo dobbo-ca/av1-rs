@@ -55,7 +55,7 @@ profile 1 and 2 inter, and anything the caller does to the metadata payloads.
    inter frames that each predict from up to four earlier reconstructions. No reordering, so no
    hidden frame and no `show_existing_frame`; each temporal unit holds exactly one decoded frame.
    The encoder holds no frame but the one it codes, so `encode` returns the unit of the frame it
-   was given and needs no flush.
+   was given and `flush` returns nothing.
 2. **Hierarchical with a hidden ALTREF (backward references).** In AV1, coding a future frame
    first means a hidden frame plus a later `show_existing_frame`; a mini-GOP of 4 puts up to
    three decoded frames into one temporal unit. Better compression (libaom's default), but:
@@ -141,23 +141,31 @@ pub struct VideoFrame<'a> {
     pub force_key: bool,
     pub metadata: &'a [Metadata],      // written before this frame, as encode_with_metadata
 }
-pub struct Unit { pub obus: Vec<u8>, pub key: bool, pub base_q_idx: u8 }
+pub struct Unit {
+    pub obus: Vec<u8>, pub key: bool, pub base_q_idx: u8,
+    pub pts: u64,          // the shown frame's pts
+    pub referenced: bool,  // refresh_frame_flags != 0: a later frame may depend on it
+    pub decoded: u32,      // frames decoded from the unit (1)
+}
 pub struct VideoEncoder { /* reference store, RefState, ledger, frame counter, pts windows */ }
 impl VideoEncoder {
     pub fn new(format: &VideoFormat, opts: &VideoOptions, limits: &Limits)
         -> Result<VideoEncoder, Error>;
     pub fn encode(&mut self, frame: &VideoFrame<'_>, limits: &Limits, cancel: &AtomicBool)
-        -> Result<Unit, Error>;
+        -> Result<Vec<Unit>, Error>;   // the units now ready: today the frame's own
+    pub fn flush(&mut self, limits: &Limits, cancel: &AtomicBool) -> Result<Vec<Unit>, Error>;
     pub fn sequence_header(&self) -> &[u8];  // the whole OBU, for av1C configOBUs
     pub fn av1c(&self) -> [u8; 4];
 }
 impl Unit { pub fn sample(&self) -> &[u8]; } // obus without the temporal delimiter
 ```
 
-- **Frames in, units out.** One `encode` call per frame in presentation order; it returns that
-  frame's temporal unit: the temporal delimiter, on a key frame the sequence header, the metadata
-  OBUs, then one `OBU_FRAME`. There is no delay and no flush (section 2.1). The sequence header is
-  byte-identical on every key frame of a stream.
+- **Frames in, units out.** One `encode` call per frame in presentation order; it returns the
+  units now ready, today that frame's temporal unit: the temporal delimiter, on a key frame the
+  sequence header, the metadata OBUs, then one `OBU_FRAME`. There is no delay, so `flush` at the
+  end returns no unit (section 2.1). `Unit::pts` is the shown frame's `pts`, `Unit::referenced`
+  says a later frame may depend on it and `Unit::decoded` counts its frames (1). The sequence
+  header is byte-identical on every key frame of a stream.
 - **Key frames and seeking.** A frame is a shown `KEY_FRAME` when it is the first, when
   `force_key` is set, or when `key_interval` frames have passed since the last key frame. A key
   frame refreshes all 8 slots, and no later frame references anything older, so each key frame

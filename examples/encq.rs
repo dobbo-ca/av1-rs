@@ -782,7 +782,7 @@ fn encode_frame(
     cancel: &AtomicBool,
 ) -> Result<av1::Unit, av1::Error> {
     match std::env::var("ENCQ_PRUNE").as_deref() {
-        Err(_) | Ok("default") => e.encode(frame, limits, cancel),
+        Err(_) | Ok("default") => e.encode(frame, limits, cancel).map(|mut v| v.remove(0)),
         Ok(s) => panic!("ENCQ_PRUNE {s}: needs the feature fuzzing"),
     }
 }
