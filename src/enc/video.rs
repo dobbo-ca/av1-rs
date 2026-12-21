@@ -10,7 +10,9 @@ use super::api::{
     check_planes, choose_level, choose_level_depth, encode_frame_in, metadata_bytes, metadata_obus,
 };
 use super::bitwriter::{BitWriter, write_obu};
-use super::headers::{ORDER_HINT_BITS, SeqParams, av1c, sequence_header, show_existing_frame_header};
+use super::headers::{
+    ORDER_HINT_BITS, SeqParams, av1c, sequence_header, show_existing_frame_header,
+};
 use super::motion::{Luma, quarter_size, reduce4};
 use crate::cdf::CdfContext;
 use crate::consts::{
@@ -1165,7 +1167,10 @@ fn packed_planes(img: &Image<'_>) -> Result<[Vec<u16>; 3], Error> {
             continue;
         }
         let s = sub * p.min(1);
-        let (w, h) = ((img.width as usize + s) >> s, (img.height as usize + s) >> s);
+        let (w, h) = (
+            (img.width as usize + s) >> s,
+            (img.height as usize + s) >> s,
+        );
         o.try_reserve_exact(w.checked_mul(h).ok_or(Error::AllocLimit)?)
             .map_err(|_| Error::OutOfMemory)?;
         for row in plane.chunks(stride.max(1)).take(h) {
@@ -1211,7 +1216,10 @@ fn group_plan(j: u64, role: Role, golden: bool) -> (u8, [u8; REFS_PER_FRAME]) {
     match role {
         Role::Hidden => (1 << latest(0), last),
         Role::P => ((1 << latest(0)) | golden, last),
-        Role::B => (golden, [latest(1), latest(2), latest(2), 3, 3, 3, latest(0)]),
+        Role::B => (
+            golden,
+            [latest(1), latest(2), latest(2), 3, 3, 3, latest(0)],
+        ),
     }
 }
 
@@ -2654,7 +2662,9 @@ mod tests {
         let (mut units, mut peak) = (Vec::new(), 0);
         for t in frames {
             let frame = t.map(|t| (t, t as u64 * 20, false));
-            units.push(only(push_t(&mut e, frame, &[], &one, false, &hooks).unwrap()));
+            units.push(only(
+                push_t(&mut e, frame, &[], &one, false, &hooks).unwrap(),
+            ));
             peak = peak.max(e.peak);
         }
         assert_eq!(units.iter().map(Vec::len).sum::<usize>(), 4);
