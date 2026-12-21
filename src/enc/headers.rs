@@ -170,6 +170,22 @@ pub(crate) fn level_for_rate(
     s_max: u32,
     t: TileLayout,
 ) -> Result<u8, Error> {
+    level_for_rate_k(width, height, ts, g_min, s_max, t, 1)
+}
+
+/// [`level_for_rate`] for a temporal unit that decodes `k` frames (`k` 1 is one frame per unit;
+/// 0 is read as 1): `k` times the decode samples over the smallest gap, the frame headers, the
+/// tiles and the tile area per second. The display rate and the minimum presentation interval
+/// count shown frames, one per unit, so `k` leaves them as they are.
+pub(crate) fn level_for_rate_k(
+    width: u32,
+    height: u32,
+    ts: u32,
+    g_min: Option<u64>,
+    s_max: u32,
+    t: TileLayout,
+    k: u32,
+) -> Result<u8, Error> {
     if ts == 0 {
         return Err(Error::InvalidInput("timescale 0"));
     }
@@ -177,7 +193,9 @@ pub(crate) fn level_for_rate(
         return Err(Error::InvalidInput("tile layout out of range"));
     }
     let pic = u128::from(width) * u128::from(height);
-    let (ts, s) = (u128::from(ts), u128::from(s_max));
+    let k = u128::from(k.max(1));
+    // `s` counts decoded frames per second.
+    let (ts, s) = (u128::from(ts), u128::from(s_max) * k);
     let (cols, tile_w, last_w) = tile_span(width, t.cols_log2);
     let (rows, tile_h, last_h) = tile_span(height, t.rows_log2);
     let tiles = u128::from(cols) * u128::from(rows);
@@ -202,7 +220,7 @@ pub(crate) fn level_for_rate(
             let gap_ok = g_min.is_none_or(|g| {
                 let g = u128::from(g);
                 pic * ts <= display * g
-                    && pic * ts <= decode * g
+                    && pic * ts * k <= decode * g
                     && g * header * display >= ts * decode
             });
             pic <= u128::from(l.1)
@@ -1738,6 +1756,31 @@ mod tests {
         // 65x8256 (2x129 superblocks): 2x2 (tiles of 1x65 superblocks, below 1x4's 2x33)
         // would end in a column of 1 sample, so the video layout is 1x4: 6.0, the size's level.
         assert_eq!(rate_level(65, 8256, 600, None, 1), Ok(16));
+    }
+
+    /// `k` decoded frames per unit: 1 is `level_for_rate`; the decode samples, `s`, tiles and
+    /// tile area scale with `k`, the display rate does not. 1920x1080 at 30 fps (gap 20 of 600)
+    /// is 4.0 at `k` 1 (62,208,000 <= 77,856,768) and 4.1 at 2 (124,416,000 <= 155,713,536);
+    /// at 60 fps 4.1 and 5.0 (248,832,000 <= 273,715,200), and 5.1 at `k` 3.
+    #[test]
+    fn level_for_rate_k_frames() {
+        let l = |w, h, g, s, k| level_for_rate_k(w, h, 600, Some(g), s, video_tile_layout(w, h), k);
+        for (w, h, g, s) in [
+            (640, 360, 20, 30),
+            (1920, 1080, 10, 60),
+            (1920, 1080, 5, 120),
+        ] {
+            assert_eq!(l(w, h, g, s, 1), rate_level(w, h, 600, Some(g), s));
+            assert_eq!(l(w, h, g, s, 0), l(w, h, g, s, 1));
+        }
+        assert_eq!(l(1920, 1080, 20, 30, 1), Ok(8));
+        assert_eq!(l(1920, 1080, 20, 30, 2), Ok(9));
+        assert_eq!(l(1920, 1080, 10, 60, 1), Ok(9));
+        assert_eq!(l(1920, 1080, 10, 60, 2), Ok(12));
+        assert_eq!(l(1920, 1080, 10, 60, 3), Ok(13));
+        // Header rate: 151 shown frames a second is 4.0 at `k` 1, 302 headers at `k` 2: no level.
+        assert_eq!(l(640, 360, 4, 151, 1), Ok(8));
+        assert_eq!(l(640, 360, 4, 151, 2), Err(Error::LevelLimit));
     }
 
     /// A `level` given is written as `seq_level_idx` (tier 0) and in `av1C`, whatever the

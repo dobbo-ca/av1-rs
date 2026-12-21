@@ -6,7 +6,7 @@ use super::bitwriter::{BitWriter, obu_head, write_obu};
 use super::filters::{self, Filters};
 use super::headers::{
     FrameParams, SeqParams, TileLayout, av1c, check_seq, frame_header, level_for_rate,
-    sequence_header, tile_layout, video_tile_layout,
+    level_for_rate_k, sequence_header, tile_layout, video_tile_layout,
 };
 use super::motion::{self, Luma};
 use super::rdo::lambda;
@@ -114,9 +114,9 @@ pub struct VideoTiming {
 /// whose limits (spec Annex A.3) hold for a video of `width` x `height` frames with `timing`,
 /// coded with the tile layout `tiles_log2` (`(TileColsLog2, TileRowsLog2)`, uniform spacing;
 /// `None`: the layout [`encode`] uses for this size with `video`, docs/inter-encoder.md step
-/// T2). No frame is hidden, so each temporal unit decodes one frame and carries one frame
-/// header. The checks, in exact integers, with `W*H` the picture size, `ts` the timescale,
-/// `g` the smallest gap and `s` the most frames in 1 s:
+/// T2). Each temporal unit decodes one frame and carries one frame header ([`choose_level_depth`]
+/// budgets hidden frames). The checks, in exact integers, with `W*H` the picture size, `ts` the
+/// timescale, `g` the smallest gap and `s` the most frames in 1 s:
 ///
 /// - picture size: `W*H <= MaxPicSize`, `W <= MaxHSize`, `H <= MaxVSize`;
 /// - headers: `s <= MaxHeaderRate`;
@@ -146,6 +146,51 @@ pub fn choose_level(
     tiles_log2: Option<(u8, u8)>,
     limits: &Limits,
 ) -> Result<u8, Error> {
+    level_with_frames(width, height, timing, tiles_log2, 1, limits)
+}
+
+/// [`choose_level`] for a temporal unit of `depth + 1` decoded frames (`depth` hidden frames
+/// per unit, each also carrying a frame header), at the deepest `depth` up to `max_depth`
+/// whose level is at most `ceiling` (a `seq_level_idx`): `(level, depth)`. The decode samples
+/// over the smallest gap, the frame headers per second, the tiles per second and the tile area
+/// per second count every decoded frame, so they grow with `depth`; the display rate and the
+/// minimum presentation interval count shown frames and do not. The level at depth 0 is
+/// `choose_level`'s.
+///
+/// # Errors
+/// Those of [`choose_level`]; `LevelLimit` also when the level at depth 0 is above `ceiling`.
+pub fn choose_level_depth(
+    width: u32,
+    height: u32,
+    timing: &VideoTiming,
+    tiles_log2: Option<(u8, u8)>,
+    ceiling: u8,
+    max_depth: u8,
+    limits: &Limits,
+) -> Result<(u8, u8), Error> {
+    let base = choose_level(width, height, timing, tiles_log2, limits)?;
+    if base > ceiling {
+        return Err(Error::LevelLimit);
+    }
+    for depth in (1..=max_depth).rev() {
+        let k = u32::from(depth) + 1;
+        match level_with_frames(width, height, timing, tiles_log2, k, limits) {
+            Ok(level) if level <= ceiling => return Ok((level, depth)),
+            _ => {}
+        }
+    }
+    Ok((base, 0))
+}
+
+/// [`choose_level`] with `k` decoded frames per temporal unit.
+fn level_with_frames(
+    width: u32,
+    height: u32,
+    timing: &VideoTiming,
+    tiles_log2: Option<(u8, u8)>,
+    k: u32,
+    limits: &Limits,
+) -> Result<u8, Error> {
     check_limits(width, height, limits)?;
     if !(1..=65536).contains(&width) || !(1..=65536).contains(&height) {
         return Err(Error::InvalidInput("width or height outside 1..=65536"));
@@ -157,13 +202,14 @@ pub fn choose_level(
         },
         None => video_tile_layout(width, height),
     };
-    level_for_rate(
+    level_for_rate_k(
         width,
         height,
         timing.timescale,
         timing.min_gap,
         timing.max_frames_per_second,
         tiles,
+        k,
     )
 }
 
