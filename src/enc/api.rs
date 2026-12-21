@@ -891,6 +891,7 @@ pub(crate) fn encode_frame_in(
         end_update_cdf: cdfs,
         // docs/inter-encoder.md step 10 (b): every inter frame of a stream with the tool.
         use_ref_frame_mvs: ctx.inter.is_some() && ctx.ref_frame_mvs,
+        show_frame: true,
     };
     let seq_payload = sequence_header(&sp)?;
     let seq = SequenceHeader::parse(&seq_payload, 0)?;

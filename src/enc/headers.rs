@@ -57,8 +57,8 @@ pub(crate) struct FrameParams {
     pub tiles: TileLayout,
     /// `order_hint`, coded when the sequence has [`SeqParams::order_hints`]; below 128.
     pub order_hint: u8,
-    /// `None`: a shown `KEY_FRAME`. `Some((refresh_frame_flags, ref_frame_idx))`: a shown
-    /// `INTER_FRAME` (full sequence header only), each `ref_frame_idx` below 8.
+    /// `None`: a `KEY_FRAME`. `Some((refresh_frame_flags, ref_frame_idx))`: an `INTER_FRAME`
+    /// (full sequence header only), each `ref_frame_idx` below 8.
     pub inter: Option<(u8, [u8; REFS_PER_FRAME])>,
     /// An inter frame's `reference_select`.
     pub reference_select: bool,
@@ -76,6 +76,9 @@ pub(crate) struct FrameParams {
     pub end_update_cdf: bool,
     /// An inter frame's `use_ref_frame_mvs` (coded only with [`SeqParams::ref_frame_mvs`]).
     pub use_ref_frame_mvs: bool,
+    /// `show_frame`. 0 (a hidden frame) needs an inter frame; it is coded with
+    /// `showable_frame` 1, so a later `show_existing_frame` can show it.
+    pub show_frame: bool,
 }
 
 /// The colour rules of `color_config()` (spec 5.5.2): the identity matrix needs 4:4:4,
@@ -536,9 +539,10 @@ fn tile_info(w: &mut BitWriter, width: u32, height: u32, t: TileLayout) {
     }
 }
 
-/// `uncompressed_header()` (spec 5.9.2) of a shown KEY_FRAME, or of a shown INTER_FRAME
-/// (`f.inter`) with `primary_ref_frame` 0 or `PRIMARY_REF_NONE` (`f.load_last_cdfs`), no
-/// error resilience, the sequence's frame size, `EIGHTTAP` or with `f.switchable`
+/// `uncompressed_header()` (spec 5.9.2) of a shown KEY_FRAME, or of an INTER_FRAME
+/// (`f.inter`), shown or with `f.show_frame` 0 (hidden, `showable_frame` 1), with
+/// `primary_ref_frame` 0 or `PRIMARY_REF_NONE` (`f.load_last_cdfs`), no error resilience, the
+/// sequence's frame size, `EIGHTTAP` or with `f.switchable`
 /// `SWITCHABLE`, no high precision MVs, no switchable motion mode, `use_ref_frame_mvs` as
 /// `f` says (coded with `s.ref_frame_mvs`), the `reference_select` and `skip_mode_present` of
 /// `f` and identity global motion; `disable_frame_end_update_cdf` is 0 with
@@ -548,7 +552,8 @@ fn tile_info(w: &mut BitWriter, width: u32, height: u32, t: TileLayout) {
 /// `f.tiles` fails [`tile_layout_valid`], an inter frame has a reduced sequence header, or
 /// `reference_select`, `switchable`, `load_last_cdfs` or `use_ref_frame_mvs` is set in a key
 /// frame, `use_ref_frame_mvs` without `s.ref_frame_mvs`, `skip_mode_present` without
-/// `reference_select` and order hints, or `end_update_cdf` with a reduced header.
+/// `reference_select` and order hints, `end_update_cdf` with a reduced header, or a hidden key
+/// frame.
 pub(crate) fn frame_header(w: &mut BitWriter, s: &SeqParams, f: &FrameParams) -> Result<(), Error> {
     check_seq(s)?;
     let in_range = |d: i8| (-64..=63).contains(&d);
@@ -579,6 +584,9 @@ pub(crate) fn frame_header(w: &mut BitWriter, s: &SeqParams, f: &FrameParams) ->
         if idx.iter().any(|&i| usize::from(i) >= NUM_REF_FRAMES) {
             return Err(Error::InvalidInput("ref_frame_idx out of range"));
         }
+    }
+    if !f.show_frame && f.inter.is_none() {
+        return Err(Error::InvalidInput("hidden key frame"));
     }
     if f.reference_select && f.inter.is_none() {
         return Err(Error::InvalidInput("reference_select in a key frame"));
@@ -614,7 +622,10 @@ pub(crate) fn frame_header(w: &mut BitWriter, s: &SeqParams, f: &FrameParams) ->
             KEY_FRAME
         };
         w.f(2, u64::from(frame_type));
-        w.f(1, 1); // show_frame
+        w.f(1, u64::from(f.show_frame));
+        if !f.show_frame {
+            w.f(1, 1); // showable_frame
+        }
         if f.inter.is_some() {
             w.f(1, 0); // error_resilient_mode
         }
@@ -715,6 +726,38 @@ pub(crate) fn frame_header(w: &mut BitWriter, s: &SeqParams, f: &FrameParams) ->
         // global_motion_params( ): is_global 0 for LAST_FRAME to ALTREF_FRAME.
         w.f(REFS_PER_FRAME as u32, 0);
     }
+    Ok(())
+}
+
+/// `uncompressed_header()` (spec 5.9.2) of a `show_existing_frame` of slot
+/// `frame_to_show_map_idx`, which holds a frame of `shown_frame_type`, without trailing bits.
+/// The sequence header has no decoder model and no frame ids, so only the flag and the slot
+/// are coded. Only inter frames are shown this way: a shown key frame also refreshes every
+/// slot, which this writer does not handle.
+///
+/// Fails with `InvalidInput` when `s` fails [`check_seq`] or has a reduced header, the slot is
+/// 8 or more, or `shown_frame_type` is `KEY_FRAME`.
+#[allow(dead_code)] // not wired into the encoder yet
+pub(crate) fn show_existing_frame_header(
+    w: &mut BitWriter,
+    s: &SeqParams,
+    frame_to_show_map_idx: u8,
+    shown_frame_type: u8,
+) -> Result<(), Error> {
+    check_seq(s)?;
+    if s.still_picture {
+        return Err(Error::InvalidInput(
+            "show_existing_frame needs the full sequence header",
+        ));
+    }
+    if usize::from(frame_to_show_map_idx) >= NUM_REF_FRAMES {
+        return Err(Error::InvalidInput("frame_to_show_map_idx out of range"));
+    }
+    if shown_frame_type == KEY_FRAME {
+        return Err(Error::InvalidInput("show_existing_frame of a key frame"));
+    }
+    w.f(1, 1); // show_existing_frame
+    w.f(3, u64::from(frame_to_show_map_idx));
     Ok(())
 }
 
@@ -860,6 +903,7 @@ mod tests {
                         load_last_cdfs: false,
                         end_update_cdf: false,
                         use_ref_frame_mvs: false,
+                        show_frame: true,
                     };
                     v.push((s, f));
                 }
@@ -1108,6 +1152,82 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A hidden inter frame parses back not shown and showable; a `show_existing_frame` of its
+    /// slot parses back as that frame; shown frames keep their first bits (`show_frame` 1, no
+    /// `showable_frame` bit: the encoder's bytes do not change, as `same_bytes_every_cpu` in
+    /// `tests/encode.rs` checks for whole encodes).
+    #[test]
+    fn hidden_and_show_existing_headers() {
+        let (p, f) = frame_cases()[0];
+        let p = SeqParams {
+            still_picture: false,
+            order_hints: true,
+            ..p
+        };
+        let seq = SequenceHeader::parse(&sequence_header(&p).unwrap(), 0).unwrap();
+        let first_byte = |g: &FrameParams| {
+            let mut w = BitWriter::new();
+            frame_header(&mut w, &p, g).unwrap();
+            w.into_bytes()[0]
+        };
+        let inter = FrameParams {
+            order_hint: 4,
+            inter: Some((0x04, [0; REFS_PER_FRAME])),
+            ..f
+        };
+        // show_existing_frame 0, frame_type, show_frame (then showable_frame), error_resilient.
+        assert_eq!(first_byte(&f) >> 4, 0b0001);
+        assert_eq!(first_byte(&inter) >> 3, 0b00110);
+        let hidden = FrameParams {
+            show_frame: false,
+            ..inter
+        };
+        assert_eq!(first_byte(&hidden) >> 2, 0b001010);
+        let mut refs = RefState::default();
+        let key = parse_with(&p, &f, &seq, &mut refs);
+        refs.update(&key, &seq);
+        let h = parse_with(&p, &hidden, &seq, &mut refs.clone());
+        assert!(!h.show_frame && h.showable_frame && !h.show_existing_frame);
+        assert!(!h.error_resilient_mode && !h.disable_cdf_update);
+        assert_eq!((h.frame_type, h.order_hint), (INTER_FRAME, 4));
+        assert_eq!(h.refresh_frame_flags, 0x04);
+        let shown = parse_with(&p, &inter, &seq, &mut refs.clone());
+        assert!(shown.show_frame && shown.showable_frame);
+        refs.update(&h, &seq);
+        let mut w = BitWriter::new();
+        show_existing_frame_header(&mut w, &p, 2, INTER_FRAME).unwrap();
+        let bits = w.bit_len();
+        let bytes = w.into_bytes();
+        let mut r = BitReader::new(&bytes);
+        let e = FrameHeader::parse(&mut r, &seq, &mut refs.clone(), 0, 0).unwrap();
+        assert_eq!(r.get_position(), bits);
+        assert!(e.show_existing_frame && !e.show_frame);
+        assert_eq!((e.frame_to_show_map_idx, e.frame_type), (2, INTER_FRAME));
+    }
+
+    /// A hidden key frame, and a `show_existing_frame` of a key frame, of a slot of 8 or more or
+    /// under the reduced header, fail.
+    #[test]
+    fn hidden_and_show_existing_reject() {
+        let (p, f) = frame_cases()[0];
+        let full = SeqParams {
+            still_picture: false,
+            ..p
+        };
+        let hidden_key = FrameParams {
+            show_frame: false,
+            ..f
+        };
+        assert!(frame_header(&mut BitWriter::new(), &full, &hidden_key).is_err());
+        let show = |s: &SeqParams, idx: u8, frame_type: u8| {
+            show_existing_frame_header(&mut BitWriter::new(), s, idx, frame_type)
+        };
+        assert!(show(&full, 7, INTER_FRAME).is_ok());
+        assert!(show(&full, 8, INTER_FRAME).is_err());
+        assert!(show(&full, 0, KEY_FRAME).is_err());
+        assert!(show(&p, 0, INTER_FRAME).is_err());
     }
 
     /// An inter frame needs the full sequence header, slots below 8 and an order hint below
