@@ -2713,8 +2713,8 @@ mod tests {
     }
 
     /// A still sequence at depth 1: the frame shown after each hidden frame has the skip mode
-    /// pair (LAST, ALTREF), a past and a later frame, and codes skip mode blocks; the decode
-    /// gives every reconstruction (filters and `MFMV` off, as `still_picks_skip_mode`).
+    /// pair (LAST, ALTREF), a past and a later frame, and these frames code skip mode blocks; the
+    /// decode gives every reconstruction (filters and `MFMV` off, as `still_picks_skip_mode`).
     #[test]
     fn depth1_skip_mode_bidir() {
         let f = format(64, 64, 8, Layout::Yuv420);
@@ -2731,6 +2731,7 @@ mod tests {
         let mut e = e.unwrap();
         let cancel = AtomicBool::new(false);
         let mut units = Vec::new();
+        let mut skip_modes = 0;
         for t in 0..7u64 {
             let frame = VideoFrame {
                 image: image(&f, &pl),
@@ -2741,10 +2742,13 @@ mod tests {
             let got = e.push(Some(&frame), &limits, &cancel, &hooks).unwrap();
             if got.len() == 2 {
                 assert_eq!(e.skip_pair, [LAST_FRAME, ALTREF_FRAME], "frame {t}");
-                assert!(e.skip_mode_units > 0, "frame {t}");
+                skip_modes += e.skip_mode_units;
             }
             units.extend(got);
         }
+        // The first group's LAST is the key frame, of another q than its hidden frame, so only
+        // the later groups (LAST and ALTREF both hidden frames) are sure to pick skip mode.
+        assert!(skip_modes > 0);
         units.extend(e.push(None, &limits, &cancel, &hooks).unwrap());
         decodes_to(&units, "still");
     }
