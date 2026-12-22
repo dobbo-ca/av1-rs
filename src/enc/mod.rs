@@ -14,6 +14,8 @@ pub(crate) mod headers;
 mod inter;
 mod mode;
 mod motion;
+#[cfg(feature = "unstable-video")]
+mod noise;
 mod partition;
 pub(crate) mod quantize;
 pub(crate) mod rdo;

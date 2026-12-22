@@ -2701,7 +2701,7 @@ mod video {
     /// The frame hierarchy through the public API (`VideoEncoder::new_hierarchy`, `encode`,
     /// `flush`) at 8 and 10 bit: 9 frames of the fractional shift give 9 units in presentation
     /// order, the key frame's then two per group (the first with the hidden frame, whose
-    /// `base_q_idx` is 8 below, the second showing it), the same units as
+    /// `base_q_idx` is its group's, the second showing it), the same units as
     /// `encode_video_units_debug` gives; the decode gives the 9 frames, each the
     /// reconstruction of its unit.
     #[test]
@@ -2758,7 +2758,7 @@ mod video {
             let decoded: Vec<u32> = units.iter().map(|u| u.decoded).collect();
             assert_eq!(decoded, [1, 2, 0, 2, 0, 2, 0, 2, 0], "{what}");
             for pair in units[1..].chunks(2) {
-                assert_eq!(pair[1].base_q_idx + 8, pair[0].base_q_idx, "{what}");
+                assert_eq!(pair[1].base_q_idx, pair[0].base_q_idx, "{what}");
             }
             assert!(units.iter().eq(shown.iter().map(|(u, _)| u)), "{what}");
             let data: Vec<u8> = units.iter().flat_map(|u| u.obus.clone()).collect();

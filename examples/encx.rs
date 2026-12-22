@@ -512,17 +512,28 @@ fn videos(dir: &std::path::Path) -> (usize, usize, [u64; 4], [u64; 3], [u64; 2])
     // The hierarchy of depth 1 (docs/inter-encoder.md 2.1, names with `h1_`): each two inter
     // frames coded the later first, as a hidden frame that a `show_existing_frame` shows after
     // the earlier; the fractional shift at 10-bit (17 frames: the last one held to the flush),
-    // in two tile columns under noise (18 frames), and the still texture, whose frames between
+    // in two tile columns under light noise (18 frames), and a still pattern, whose frames between
     // take skip mode from a past and a later frame.
     let name = "h1_frac_128x96_420_10b".to_string();
     let fmt = (128, 96, 10, Layout::Yuv420);
     streams.push((name, fmt, 0, None, 17, Speed::Default, Some(moving[1].1)));
+    // Noise of 0 to 2, below the grain gate, so the stream has hidden frames.
+    let light: Moving = |t, p, x, y| {
+        let (qx, qy) = (4 * x + 3 * t, 4 * y + 2 * t);
+        let v = 60 + tri(qx, 128) + tri(qy + qx / 3, 96) / 2 + p * 20;
+        (v as u64 + hash(t + 1, p, x, y) % 3) as u16
+    };
     let name = "h1_fracnoise_256x192_420_8b_tiles10".to_string();
     let fmt = (256, 192, 8, Layout::Yuv420);
-    streams.push((name, fmt, 0, tiled, 18, Speed::Default, Some(frac_noise)));
+    streams.push((name, fmt, 0, tiled, 18, Speed::Default, Some(light)));
+    // The fractional shift's first frame: `still` is noisy to the grain gate.
+    let smooth: Moving = |_, p, x, y| {
+        let (qx, qy) = (4 * x, 4 * y);
+        (60 + tri(qx, 128) + tri(qy + qx / 3, 96) / 2 + p * 20) as u16
+    };
     let name = "still_h1_128x96_420_8b".to_string();
     let fmt = (128, 96, 8, Layout::Yuv420);
-    streams.push((name, fmt, 0, None, 6, Speed::Default, Some(still)));
+    streams.push((name, fmt, 0, None, 6, Speed::Default, Some(smooth)));
     let (count, mut frames) = (streams.len(), 0);
     let cancel = AtomicBool::new(false);
     // `DebugHooks::inter_tx_counts` over every `Slow` stream.
