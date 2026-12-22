@@ -1001,7 +1001,7 @@ As built, where it differs from the above or adds to it:
 - `REUSE` (exact): each trial copies its 3-plane prediction into the slot of its candidate,
   and `code_inter` of the winner on the search path copies it back
   (`TileEncoder::pred_slot`) instead of predicting again. The slots are a charged `Vec` of
-  `inter::MAX_CANDS` x 3 x 64x64 samples (147 KB per tile) made by `start_inter` only with the
+  `inter::MAX_CANDS` x 3 x 64x64 samples (835 KB per tile) made by `start_inter` only with the
   rule on, not in `ResidScratch` as planned, so key frames and still pictures book nothing
   more. The copied area is the one `predict_inter_block` writes: `CurrFrame` is a whole number
   of superblocks, so no block is clipped. The write pass and pass 2 predict as before.
@@ -1735,9 +1735,10 @@ As built (step 7), where it differs from the above or adds to it (the numbers go
   every reference ranks in, so the rule at 4 gives the bytes of the rule off. Skip mode is not
   bounded.
 - Writers: `write_inter_block_mode_info` codes `comp_mode` where the block reads it
-  (`codes_comp_mode`), `comp_ref_type` `UNIDIR_COMP_REFERENCE`, the `uni_comp_ref` bits and
-  `compound_mode`, with the decoder's contexts and the compound stack; it refuses skip mode,
-  bidirectional pairs and a compound block below 8x8. `code_inter` codes `skip_mode` and, for
+  (`codes_comp_mode`), `comp_ref_type` `UNIDIR_COMP_REFERENCE` and the `uni_comp_ref` bits (or,
+  since section 2.1's pair, `BIDIR_COMP_REFERENCE` and the `comp_ref` and `comp_bwdref` bits)
+  and `compound_mode`, with the decoder's contexts and the compound stack; it refuses skip mode,
+  a reversed or other pair and a compound block below 8x8. `code_inter` codes `skip_mode` and, for
   skip mode, nothing after it, once it has checked the decision against what the decoder
   infers. No `comp_group_idx` or `compound_idx` is coded (both sequence flags 0). `InterDec`
   now has two references, two vectors and `skip_mode`; pass 2 replays it from the records.
@@ -1752,7 +1753,7 @@ As built (step 7), where it differs from the above or adds to it (the numbers go
   frame, where the average of two references halves the variance of a reference's noise): with
   forward references only, the average of two earlier frames of a fade is never nearer the
   current frame than the latest one.
-- Tests: `inter_mode_info_round_trips_through_the_decoder` over every unidirectional pair,
+- Tests: `inter_mode_info_round_trips_through_the_decoder` over every pair in either direction,
   compound mode and `RefMvIdx`, skip mode, compound and skip mode neighbours, a 4x8 block and
   the refusals; `compound_header_parses`; `grain_picks_compound` and `still_picks_skip_mode`
   (`src/enc/video.rs`); in `tests/encode.rs` `video_comprefs_rule` (the counts over K and 4 P
@@ -2688,9 +2689,9 @@ Each has the default this plan takes until the evidence says otherwise.
   distance-weighted compound and dual filters: the decoder has them (`docs/inter-decode.md` steps
   6 and 7); each would follow step 10's rule (kept only if it pays on the quality job).
 - Hierarchical GOP: depth 1 (one hidden ALTREF per group of two) is in as an opt-in
-  (`Hierarchy`, section 2.1). Next: deeper groups, temporal filtering of the hidden frame, scene-cut detection,
-  an Annex E decoder model, and the default switch by its budget (section 2.1). `encq` and
-  `encbench` have no depth knob yet.
+  (`Hierarchy`, section 2.1). Next: deeper groups, temporal filtering of the hidden frame,
+  scene-cut detection, an Annex E decoder model, and the default switch by its budget
+  (section 2.1). `encq` and `encbench` have no depth knob yet.
 - Profile 1 and 2 inter (4:4:4, 4:2:2, 12-bit): after the decoder lifts `InterFrame` for them.
 - Loop restoration, segmentation and delta-q (adaptive quantization), quantizer matrices,
   palette and intra block copy for screen content, 128x128 superblocks, superres and resize.

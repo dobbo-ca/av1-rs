@@ -470,6 +470,7 @@ impl VideoEncoder {
             comp_units: 0,
             #[cfg(test)]
             skip_mode_units: 0,
+            #[cfg(test)]
             bidir_units: 0,
             #[cfg(test)]
             split_units: 0,

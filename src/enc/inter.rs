@@ -2013,7 +2013,9 @@ mod tests {
                 mv: [p2(0), [p2(1)[0] + 2, p2(1)[1]]],
                 ..good2
             };
-            for d in [second_mv, one_ref, two_refs, past_pair, reversed, off, skip_mode] {
+            for d in [
+                second_mv, one_ref, two_refs, past_pair, reversed, off, skip_mode,
+            ] {
                 assert!(!ok(d), "{d:?}");
             }
         }
