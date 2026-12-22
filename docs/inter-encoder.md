@@ -108,6 +108,31 @@ profile 1 and 2 inter, and anything the caller does to the metadata payloads.
      - The rule asks for fewer bytes on every clip, so the switch waits for a hierarchy that
        does not lose on per-frame noise (for example depth chosen by a noise measure, or a
        temporally filtered hidden frame).
+   - **Temporal filter of the hidden frame: measured, not made (decided: no).** Pull request
+     #200 filtered the luma of the hidden frame's source against the held frame before coding
+     it (one integer weight per 16x16 block, only where the noise estimate was at least 1.0),
+     with depth 1 made the default on two measurement branches. It failed its keep rule at both
+     offsets of the filtered frame (0 and 4), so it was closed without merge. Against main at
+     depth 0, at matched score (qualities 83, 85 and 87; ci 50962971628, 50977362353 for offset
+     0, 50977373897 for offset 4), at 8 / 10 bit:
+
+     | rule | offset 0 | offset 4 |
+     |---|---|---|
+     | `noise` bytes | +54.2% / +64.5% | +18.8% / +23.9% |
+     | `noise` min at matched bytes | -3.67 / -5.58 | -1.06 / -2.30 |
+     | flicker F on `noise` (limits 0.296 / 0.400) | 1.925 / 2.762 | 1.008 / 1.553 |
+     | flicker F on `pan` (limits 1.138 / 1.068) | 0.911 / 0.920 | 0.908 / 0.921 |
+     | one-thread time, `Default` | +18.8% | +15.9% |
+     | one-thread time, `Fast` | +7.5% | +6.6% |
+
+     The flicker measure F is, per clip at quality 85, the mean over frames 1 to 29 of the score
+     change from the frame before, and per set the mean over its clips; the limit was 1.20 F of
+     main plus 0.10, set before any filtered result.
+     Cause: the filter worked (the hidden frames on `noise` are smaller, 12,540 bytes against
+     17,985 at frame 3), but the filtered frame is also the one shown, so against its grainy
+     source it scores about 2.5 points below its neighbours, which costs score, bytes at matched
+     score and flicker together. An overlay frame would code a frame more per group, adding time
+     where `Default` already failed and bytes where `noise` already failed, so it was not built.
 
    Depth 1 is built as an opt-in (feature `unstable-video`, off by default); these are its
    decisions and their reasons:
