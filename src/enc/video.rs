@@ -807,7 +807,8 @@ impl VideoEncoder {
         units
             .try_reserve_exact(jobs.len())
             .map_err(|_| Error::OutOfMemory)?;
-        let (mut last_kept, mut hidden) = (None, None);
+        let mut last_kept: Option<(Arc<RefFrame>, bool, Vec<u8>)> = None;
+        let mut hidden = None;
         let (mut earlier, mut mfmv_frames) = (0usize, 0u64);
         #[cfg(test)]
         let mut stats = Stats::default();
@@ -850,21 +851,22 @@ impl VideoEncoder {
                 Some(Role::P) => last_kept.as_ref(),
                 _ => None,
             };
+            let n4 = pair.map_or(0, |_| self.last_quarter.len());
+            let preload = saved_bytes(&all)
+                .checked_add(self.stream_bytes)
+                .and_then(|b| b.checked_add(extra))
+                .and_then(|b| b.checked_add(earlier))
+                .and_then(|b| b.checked_add(n4.saturating_mul(2)))
+                .ok_or(Error::AllocLimit)?;
             let mut quarter = Vec::new();
             if let Some((frame, ..)) = pair {
-                let n4 = self.last_quarter.len();
+                Ledger::default().reset(limits.max_alloc, preload)?;
                 quarter
                     .try_reserve_exact(n4)
                     .map_err(|_| Error::OutOfMemory)?;
                 quarter.resize(n4, 0);
                 quarter_luma(frame, &mut quarter);
             }
-            let preload = saved_bytes(&all)
-                .checked_add(self.stream_bytes)
-                .and_then(|b| b.checked_add(extra))
-                .and_then(|b| b.checked_add(earlier))
-                .and_then(|b| b.checked_add(quarter.len().saturating_mul(2)))
-                .ok_or(Error::AllocLimit)?;
             let ctx = FrameCtx {
                 order_hints: true,
                 order_hint,
@@ -2853,7 +2855,7 @@ mod tests {
                 };
                 (0..side * side).map(px).collect()
             };
-            let pl = vec![plane(64), plane(32), plane(32)];
+            let pl = [plane(64), plane(32), plane(32)];
             let frame = VideoFrame {
                 image: image(&f, &pl),
                 pts: t as u64 * 20,
