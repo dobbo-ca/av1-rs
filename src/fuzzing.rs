@@ -563,6 +563,12 @@ pub fn encode_video_debug(
     hooks: &DebugHooks,
 ) -> Result<(crate::Unit, Vec<Vec<u16>>), crate::Error> {
     let (unit, kept) = e.encode_with(frame, limits, cancel, hooks)?;
+    Ok((unit, cropped(&kept)))
+}
+
+/// The planes of `r`, cropped to the image (rows packed), one `Vec` per plane.
+#[cfg(feature = "unstable-video")]
+fn cropped(r: &crate::frame::RefFrame) -> Vec<Vec<u16>> {
     let crop = |p: &crate::frame::Plane| -> Vec<u16> {
         (0..p.height)
             .filter_map(|y| p.px.get(y * p.stride..y * p.stride + p.width))
@@ -570,5 +576,45 @@ pub fn encode_video_debug(
             .copied()
             .collect()
     };
-    Ok((unit, kept.planes.iter().map(crop).collect()))
+    r.planes.iter().map(crop).collect()
+}
+
+/// [`crate::VideoEncoder::new_hierarchy`] for a stream measured with test `hooks` (feature
+/// `unstable-video`): `prune` as [`video_encoder_debug`], and at depth 1 `tile_layout_log2`
+/// for the level.
+///
+/// # Errors
+/// As [`crate::VideoEncoder::new_hierarchy`].
+#[cfg(feature = "unstable-video")]
+pub fn video_encoder_hierarchy_debug(
+    format: &crate::VideoFormat,
+    opts: &crate::VideoOptions,
+    hierarchy: &crate::Hierarchy,
+    limits: &crate::Limits,
+    hooks: &DebugHooks,
+) -> Result<crate::VideoEncoder, crate::Error> {
+    crate::VideoEncoder::new_hierarchy_with(format, opts, hierarchy, limits, hooks)
+}
+
+/// A unit of a video stream with the reconstruction of the frame it shows, one `Vec` per
+/// plane cropped to the image (rows packed).
+#[cfg(feature = "unstable-video")]
+pub type ShownUnit = (crate::Unit, Vec<Vec<u16>>);
+
+/// [`crate::VideoEncoder::encode`] of `frame`, or [`crate::VideoEncoder::flush`] for `None`,
+/// with test `hooks` (feature `unstable-video`), at any depth: the units now ready, each with
+/// the reconstruction of the frame it shows, which a decode of the stream must give for it.
+///
+/// # Errors
+/// As [`encode_video_debug`], but at any depth.
+#[cfg(feature = "unstable-video")]
+pub fn encode_video_units_debug(
+    e: &mut crate::VideoEncoder,
+    frame: Option<&crate::VideoFrame<'_>>,
+    limits: &crate::Limits,
+    cancel: &std::sync::atomic::AtomicBool,
+    hooks: &DebugHooks,
+) -> Result<Vec<ShownUnit>, crate::Error> {
+    let units = e.push(frame, limits, cancel, hooks)?;
+    Ok(units.into_iter().map(|(u, r)| (u, cropped(&r))).collect())
 }

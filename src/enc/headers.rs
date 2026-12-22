@@ -755,7 +755,7 @@ pub(crate) fn frame_header(w: &mut BitWriter, s: &SeqParams, f: &FrameParams) ->
 ///
 /// Fails with `InvalidInput` when `s` fails [`check_seq`] or has a reduced header, the slot is
 /// 8 or more, or `shown_frame_type` is `KEY_FRAME`.
-#[allow(dead_code)] // not wired into the encoder yet
+#[cfg_attr(not(feature = "unstable-video"), allow(dead_code))]
 pub(crate) fn show_existing_frame_header(
     w: &mut BitWriter,
     s: &SeqParams,

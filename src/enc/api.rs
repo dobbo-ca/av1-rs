@@ -14,9 +14,10 @@ use super::tile::{TileEncoder, TileOut};
 use crate::bits::BitReader;
 use crate::cdf::CdfContext;
 use crate::consts::{
-    EIGHTTAP, GOLDEN_FRAME, LAST_FRAME, LAST2_FRAME, METADATA_TYPE_HDR_CLL, METADATA_TYPE_HDR_MDCV,
-    METADATA_TYPE_ITUT_T35, MI_SIZE, NUM_REF_FRAMES, OBU_FRAME, OBU_METADATA, OBU_SEQUENCE_HEADER,
-    PRIMARY_REF_NONE, REFS_PER_FRAME, SWITCHABLE, TOTAL_REFS_PER_FRAME,
+    ALTREF_FRAME, EIGHTTAP, GOLDEN_FRAME, LAST_FRAME, LAST2_FRAME, METADATA_TYPE_HDR_CLL,
+    METADATA_TYPE_HDR_MDCV, METADATA_TYPE_ITUT_T35, MI_SIZE, NUM_REF_FRAMES, OBU_FRAME,
+    OBU_METADATA, OBU_SEQUENCE_HEADER, PRIMARY_REF_NONE, REFS_PER_FRAME, SWITCHABLE,
+    TOTAL_REFS_PER_FRAME,
 };
 use crate::decoder::{self, RefSnapshot, check_cancel, init_frame_cdfs, save_end_cdfs};
 use crate::error::Error;
@@ -214,7 +215,7 @@ fn level_with_frames(
 }
 
 /// `WidthLimit`, `HeightLimit`, `PixelLimit` for a size over `limits`.
-fn check_limits(width: u32, height: u32, limits: &Limits) -> Result<(), Error> {
+pub(crate) fn check_limits(width: u32, height: u32, limits: &Limits) -> Result<(), Error> {
     if width > limits.max_width {
         return Err(Error::WidthLimit);
     }
@@ -535,6 +536,11 @@ fn check_input(img: &Image<'_>, opts: &EncodeOptions, seq: &SeqParams) -> Result
         return Err(Error::InvalidInput("video needs still_picture false"));
     }
     check_seq(seq)?;
+    check_planes(img)
+}
+
+/// The `InvalidInput` checks of the planes of `img`, whose size and bit depth are valid.
+pub(crate) fn check_planes(img: &Image<'_>) -> Result<(), Error> {
     let max = (1u16 << img.bit_depth) - 1;
     let sub = usize::from(img.layout == Layout::Yuv420);
     let num_planes = if img.layout == Layout::Mono { 1 } else { 3 };
@@ -651,6 +657,40 @@ fn metadata_head(m: &Metadata) -> Result<Vec<u8>, Error> {
     Ok(head)
 }
 
+/// The bytes `metadata` counts against `limits.max_metadata`: each item's payload plus
+/// `size_of::<Metadata>()`, as the decoder counts what it keeps, so a stream encoded under
+/// `limits` also decodes under them.
+///
+/// # Errors
+/// `InvalidInput` as [`metadata_head`]; `MetadataLimit` above `max_metadata`.
+pub(crate) fn metadata_bytes(metadata: &[Metadata], limits: &Limits) -> Result<usize, Error> {
+    let mut len = 0usize;
+    for m in metadata {
+        metadata_head(m)?;
+        len = m
+            .payload
+            .len()
+            .checked_add(size_of::<Metadata>())
+            .and_then(|n| n.checked_add(len))
+            .filter(|&n| n <= limits.max_metadata)
+            .ok_or(Error::MetadataLimit)?;
+    }
+    Ok(len)
+}
+
+/// Appends the metadata OBUs of `metadata` to `obus`, in order.
+///
+/// # Errors
+/// `InvalidInput` as [`metadata_head`].
+pub(crate) fn metadata_obus(obus: &mut Vec<u8>, metadata: &[Metadata]) -> Result<(), Error> {
+    for m in metadata {
+        obus.extend_from_slice(&metadata_head(m)?);
+        obus.extend_from_slice(&m.payload);
+        obus.push(0x80); // trailing_bits( )
+    }
+    Ok(())
+}
+
 /// What [`encode_frame`] leaves besides the bytes, for the test hooks.
 #[cfg_attr(not(feature = "fuzzing"), allow(dead_code))]
 pub(crate) struct FrameOut {
@@ -694,6 +734,14 @@ pub(crate) struct FrameCtx<'a> {
     pub last_sides: &'a [u8],
     /// The previous frame was a key frame.
     pub after_key: bool,
+    /// [`FrameParams::show_frame`]: false for a hidden frame.
+    pub show_frame: bool,
+    /// Subtracted from the `base_q_idx` of the quality (at least 1 is left): a hidden frame's
+    /// better quality.
+    pub q_offset: u8,
+    /// The `seq_level_idx` of a video stream's sequence header; `None`: the level of the
+    /// frame's size, timing and tile layout at one frame per temporal unit.
+    pub level: Option<u8>,
 }
 
 /// A stage of a frame on its team ([`encode_frame_in`]): item `i` is tile `i` of pass 1
@@ -803,6 +851,9 @@ pub(crate) fn encode_frame(
         ref_frame_mvs: false,
         last_sides: &[],
         after_key: false,
+        show_frame: true,
+        q_offset: 0,
+        level: None,
     };
     encode_frame_in(img, opts, metadata, limits, cancel, hooks, &ctx)
 }
@@ -873,19 +924,7 @@ pub(crate) fn encode_frame_in(
         ref_frame_mvs: ctx.ref_frame_mvs,
     };
     check_input(img, opts, &sp)?;
-    // Counted as the decoder counts what it keeps, so a stream encoded under `limits` also
-    // decodes under them.
-    let mut metadata_len = 0usize;
-    for m in metadata {
-        metadata_head(m)?;
-        metadata_len = m
-            .payload
-            .len()
-            .checked_add(size_of::<Metadata>())
-            .and_then(|n| n.checked_add(metadata_len))
-            .filter(|&n| n <= limits.max_metadata)
-            .ok_or(Error::MetadataLimit)?;
-    }
+    let metadata_len = metadata_bytes(metadata, limits)?;
     let tiles = match hooks.tile_layout_log2 {
         Some((cols_log2, rows_log2)) => TileLayout {
             cols_log2,
@@ -895,14 +934,17 @@ pub(crate) fn encode_frame_in(
         None => tile_layout(img.width, img.height),
     };
     if let Some(v) = &opts.video {
-        sp.level = Some(level_for_rate(
-            img.width,
-            img.height,
-            v.timescale,
-            v.min_gap,
-            v.max_frames_per_second,
-            tiles,
-        )?);
+        sp.level = Some(match ctx.level {
+            Some(level) => level,
+            None => level_for_rate(
+                img.width,
+                img.height,
+                v.timescale,
+                v.min_gap,
+                v.max_frames_per_second,
+                tiles,
+            )?,
+        });
     }
     // docs/inter-encoder.md step 10 (a), `Prune::CDFS`, decided here for the frame (at every
     // speed): every frame of a video stream saves its frame-end CDFs, and an inter frame loads
@@ -915,7 +957,10 @@ pub(crate) fn encode_frame_in(
         .and_then(Option::as_ref)
         .is_some_and(|f| f.saved.cdfs.is_some());
     let mut fp = FrameParams {
-        base_q_idx: base_q_idx(opts.quality, img.bit_depth, img.layout),
+        // At least 1 (not lossless): `base_q_idx` is 1 at quality 100.
+        base_q_idx: base_q_idx(opts.quality, img.bit_depth, img.layout)
+            .saturating_sub(ctx.q_offset)
+            .max(1),
         delta_q_u_dc: 0,
         delta_q_u_ac: 0,
         // Loop filter and CDEF off in pass 1; the filter search sets them.
@@ -937,14 +982,15 @@ pub(crate) fn encode_frame_in(
         end_update_cdf: cdfs,
         // docs/inter-encoder.md step 10 (b): every inter frame of a stream with the tool.
         use_ref_frame_mvs: ctx.inter.is_some() && ctx.ref_frame_mvs,
-        show_frame: true,
+        show_frame: ctx.show_frame,
     };
     let seq_payload = sequence_header(&sp)?;
     let seq = SequenceHeader::parse(&seq_payload, 0)?;
     // docs/inter-encoder.md step 7: `reference_select` where a compound pair of the search,
-    // (LAST, LAST2) or (LAST, GOLDEN), names two different frames (not in the first frame after
-    // a key frame, whose slots all hold it), and then `skip_mode_present` wherever
-    // `skipModeAllowed` is 1.
+    // (LAST, LAST2) or (LAST, GOLDEN), or the skip mode pair (LAST, ALTREF) of a frame after a
+    // hidden frame names two different frames (not in the first frame after a key frame, whose
+    // slots all hold it; ALTREF is GOLDEN's slot elsewhere), and then `skip_mode_present`
+    // wherever `skipModeAllowed` is 1.
     if let Some((_, idx)) = ctx.inter {
         let frame = |r: usize| {
             let slot = r.checked_sub(LAST_FRAME).and_then(|k| idx.get(k));
@@ -955,7 +1001,9 @@ pub(crate) fn encode_frame_in(
             (Some(x), Some(y)) => !Arc::ptr_eq(x, y),
             _ => false,
         };
-        fp.reference_select = differ(LAST_FRAME, LAST2_FRAME) || differ(LAST_FRAME, GOLDEN_FRAME);
+        fp.reference_select = differ(LAST_FRAME, LAST2_FRAME)
+            || differ(LAST_FRAME, GOLDEN_FRAME)
+            || differ(LAST_FRAME, ALTREF_FRAME);
         if fp.reference_select {
             // `OrderHints[ LAST_FRAME + i ]`, as the parse sets them.
             let mut hints = [0u32; TOTAL_REFS_PER_FRAME];
@@ -1301,11 +1349,7 @@ pub(crate) fn encode_frame_in(
     // The temporal delimiter OBU: obu_type 2, obu_has_size_field, size 0.
     obus.extend_from_slice(&[0x12, 0x00]);
     obus.extend_from_slice(seq_obu);
-    for m in metadata {
-        obus.extend_from_slice(&metadata_head(m)?);
-        obus.extend_from_slice(&m.payload);
-        obus.push(0x80); // trailing_bits( )
-    }
+    metadata_obus(&mut obus, metadata)?;
     obus.extend_from_slice(&frame_head);
     obus.extend_from_slice(&header);
     if num_tiles > 1 {

@@ -1322,8 +1322,11 @@ fn level_depth_from_ceiling() {
 #[cfg(feature = "unstable-video")]
 mod video {
     use super::*;
-    use av1::fuzzing::{encode_video_debug, video_encoder_debug};
-    use av1::{RateCap, Unit, VideoEncoder, VideoFormat, VideoFrame, VideoOptions};
+    use av1::fuzzing::{
+        encode_video_debug, encode_video_units_debug, video_encoder_debug,
+        video_encoder_hierarchy_debug,
+    };
+    use av1::{Hierarchy, RateCap, Unit, VideoEncoder, VideoFormat, VideoFrame, VideoOptions};
     use std::sync::atomic::AtomicU64;
 
     /// The units of the frames `planes_at(t)`, `t` in `0..n`, of `w` x `h` at `speed` with
@@ -2693,5 +2696,86 @@ mod video {
         let skipped: Vec<(u64, u64)> = frames.iter().copied().filter(|f| f.0 != 1).collect();
         let b = capped(100, Some(key), &skipped);
         assert_eq!([&a[..1], &a[2..]].concat(), b);
+    }
+
+    /// The frame hierarchy through the public API (`VideoEncoder::new_hierarchy`, `encode`,
+    /// `flush`) at 8 and 10 bit: 9 frames of the fractional shift give 9 units in presentation
+    /// order, the key frame's then two per group (the first with the hidden frame, whose
+    /// `base_q_idx` is 8 below, the second showing it), the same units as
+    /// `encode_video_units_debug` gives; the decode gives the 9 frames, each the
+    /// reconstruction of its unit.
+    #[test]
+    fn video_hierarchy_round_trip() {
+        let deep = Hierarchy {
+            max_depth: 1,
+            level_ceiling: 19,
+        };
+        let limits = Limits::default();
+        let cancel = AtomicBool::new(false);
+        let hooks = DebugHooks::default();
+        for bit_depth in [8, 10] {
+            let fmt = (96, 64, bit_depth, Layout::Yuv420);
+            let format = VideoFormat {
+                width: 96,
+                height: 64,
+                bit_depth,
+                layout: Layout::Yuv420,
+                color: unspecified(),
+            };
+            let opts = VideoOptions {
+                quality: 85,
+                speed: Speed::Default,
+                timing: VideoTiming {
+                    timescale: 30,
+                    min_gap: Some(1),
+                    max_frames_per_second: 30,
+                },
+                key_interval: 0,
+                rate_cap: None,
+            };
+            let mut e = VideoEncoder::new_hierarchy(&format, &opts, &deep, &limits).unwrap();
+            let d = video_encoder_hierarchy_debug(&format, &opts, &deep, &limits, &hooks);
+            let mut d = d.unwrap();
+            let (mut units, mut shown) = (Vec::new(), Vec::new());
+            for t in 0..9 {
+                let planes = moving_frame(MOVING[1].1, t, fmt);
+                let frame = VideoFrame {
+                    image: image(96, 64, bit_depth, Layout::Yuv420, &planes),
+                    pts: t,
+                    force_key: false,
+                    metadata: &[],
+                };
+                units.extend(e.encode(&frame, &limits, &cancel).unwrap());
+                let got = encode_video_units_debug(&mut d, Some(&frame), &limits, &cancel, &hooks);
+                shown.extend(got.unwrap());
+            }
+            units.extend(e.flush(&limits, &cancel).unwrap());
+            let got = encode_video_units_debug(&mut d, None, &limits, &cancel, &hooks);
+            shown.extend(got.unwrap());
+            let what = format!("{bit_depth}-bit");
+            let pts: Vec<u64> = units.iter().map(|u| u.pts).collect();
+            assert_eq!(pts, (0..9).collect::<Vec<u64>>(), "{what}");
+            let decoded: Vec<u32> = units.iter().map(|u| u.decoded).collect();
+            assert_eq!(decoded, [1, 2, 0, 2, 0, 2, 0, 2, 0], "{what}");
+            for pair in units[1..].chunks(2) {
+                assert_eq!(pair[1].base_q_idx + 8, pair[0].base_q_idx, "{what}");
+            }
+            assert!(units.iter().eq(shown.iter().map(|(u, _)| u)), "{what}");
+            let data: Vec<u8> = units.iter().flat_map(|u| u.obus.clone()).collect();
+            let opt = Options::default();
+            let frames = av1::decode(&data, Format::Section5, &opt, &limits, &cancel).unwrap();
+            assert_eq!(frames.len(), 9, "{what}");
+            for (i, (f, (_, recon))) in frames.iter().zip(&shown).enumerate() {
+                let planes: Vec<Vec<u16>> = f
+                    .planes
+                    .iter()
+                    .map(|p| match &p.data {
+                        PlaneData::U8(v) => v.iter().map(|&x| u16::from(x)).collect(),
+                        PlaneData::U16(v) => v.clone(),
+                    })
+                    .collect();
+                assert_eq!(&planes, recon, "{what} frame {i}");
+            }
+        }
     }
 }

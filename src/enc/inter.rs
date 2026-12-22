@@ -9,8 +9,9 @@
 //! codes them only with `write`, so a call without `write` is the mode cost of the RD search.
 //!
 //! The inter decision of a block ([`search_inter`], docs/inter-encoder.md 4.6): `GLOBALMV`,
-//! `NEARESTMV`, `NEARMV` and `NEWMV` on each of `LAST_FRAME`, `LAST2_FRAME`, `LAST3_FRAME` and
-//! `GOLDEN_FRAME` ([`SEARCHED`]), each with and without residual, the `NEWMV` vectors from the
+//! `NEARESTMV`, `NEARMV` and `NEWMV` on each of `LAST_FRAME`, `LAST2_FRAME`, `LAST3_FRAME`,
+//! `GOLDEN_FRAME` and, in a frame shown after a hidden frame, `ALTREF_FRAME` ([`SEARCHED`]),
+//! each with and without residual, the `NEWMV` vectors from the
 //! motion search of `crate::enc::motion` ([`new_vectors`], fewer with `Prune::NEWREFS`); from
 //! step 7 the average compound candidates of the pairs [`PAIRS`] (fewer with
 //! `Prune::COMPREFS`) and skip mode; and the skip exit of 4.6 ([`skip_settled`]); with
@@ -595,9 +596,20 @@ fn block_dims(te: &TileEncoder<'_>) -> (usize, usize) {
     (dim(&BLOCK_WIDTH), dim(&BLOCK_HEIGHT))
 }
 
-/// The references the inter search tries, in this order (docs/inter-encoder.md 4.1: the three
-/// aliases of GOLDEN are never chosen).
-const SEARCHED: [usize; 4] = [LAST_FRAME, LAST2_FRAME, LAST3_FRAME, GOLDEN_FRAME];
+/// The references the inter search tries, in this order (docs/inter-encoder.md 4.1: BWDREF and
+/// ALTREF2 are aliases of GOLDEN, never chosen; so is ALTREF except in a frame shown after a
+/// hidden frame, where it names that frame, so [`distinct_refs`] drops it elsewhere).
+const SEARCHED: [usize; 5] = [
+    LAST_FRAME,
+    LAST2_FRAME,
+    LAST3_FRAME,
+    GOLDEN_FRAME,
+    ALTREF_FRAME,
+];
+
+/// The most distinct references a frame has: every slot plan names only slots 0 to 3
+/// (docs/inter-encoder.md 4.1).
+const MAX_REFS: usize = 4;
 
 /// The seeds of the `NEWMV` search of the current block of `te` on `ref_frame`
 /// (docs/inter-encoder.md 4.5 step 2), in order: the vectors of its stack `st`, zero, and the
@@ -686,9 +698,9 @@ fn with_search<T>(
 /// The references of [`SEARCHED`] that the current frame of `te` has, each frame once: a
 /// reference whose slot holds the frame of an earlier one is left out (its candidates would
 /// repeat that reference's predictions at other rates). Returns them in order and how many.
-fn distinct_refs(te: &TileEncoder<'_>) -> ([usize; SEARCHED.len()], usize) {
+fn distinct_refs(te: &TileEncoder<'_>) -> ([usize; MAX_REFS], usize) {
     let frame = |r: usize| te.fs.refs.get(r - LAST_FRAME).and_then(Option::as_ref);
-    let mut out = [LAST_FRAME; SEARCHED.len()];
+    let mut out = [LAST_FRAME; MAX_REFS];
     let mut n = 0;
     for (i, &r) in SEARCHED.iter().enumerate() {
         let Some(f) = frame(r) else {
@@ -708,7 +720,7 @@ fn distinct_refs(te: &TileEncoder<'_>) -> ([usize; SEARCHED.len()], usize) {
 
 /// What [`new_vectors`] gives for each reference of its `refs`, in order: the `NEWMV` vector,
 /// and whether the reference is kept, among the `Prune::new_refs` of least integer cost.
-type NewVectors = ([Option<[i16; 2]>; SEARCHED.len()], [bool; SEARCHED.len()]);
+type NewVectors = ([Option<[i16; 2]>; MAX_REFS], [bool; MAX_REFS]);
 
 /// The `NEWMV` vector of the current block of `te` on each reference of `refs` (stacks
 /// `stacks`), docs/inter-encoder.md 4.5: first the integer search of every reference
@@ -729,7 +741,7 @@ type NewVectors = ([Option<[i16; 2]>; SEARCHED.len()], [bool; SEARCHED.len()]);
 /// and more references than `new_refs`, the reference of [`worst_seed`] skips the second pass
 /// and has no result, so it ranks last.
 fn new_vectors(te: &mut TileEncoder<'_>, refs: &[usize], stacks: &[MvStack]) -> NewVectors {
-    let mut ints: [Option<motion::Scored>; SEARCHED.len()] = [None; SEARCHED.len()];
+    let mut ints: [Option<motion::Scored>; MAX_REFS] = [None; MAX_REFS];
     for ((int, &r), st) in ints.iter_mut().zip(refs).zip(stacks) {
         let (list, n) = seeds(te, st, r);
         let pred = pred_mv(st, NEWMV, 0, 0);
@@ -758,10 +770,10 @@ fn new_vectors(te: &mut TileEncoder<'_>, refs: &[usize], stacks: &[MvStack]) -> 
     let keep = if te.rule(Prune::NEWREFS) {
         usize::from(te.prune.new_refs)
     } else {
-        SEARCHED.len()
+        MAX_REFS
     };
-    let mut out = [None; SEARCHED.len()];
-    let mut kept = [false; SEARCHED.len()];
+    let mut out = [None; MAX_REFS];
+    let mut kept = [false; MAX_REFS];
     let lists = out.iter_mut().zip(&mut kept).zip(refs).zip(stacks);
     for (k, (((new, is_kept), &r), st)) in lists.enumerate() {
         let int = ints.get(k).copied().flatten();
@@ -858,10 +870,10 @@ type Cand = (InterDec, u32);
 /// The compound pairs [`search_inter`] tries (docs/inter-encoder.md 4.6), in this order.
 const PAIRS: [[usize; 2]; 2] = [[LAST_FRAME, LAST2_FRAME], [LAST_FRAME, GOLDEN_FRAME]];
 
-/// The most candidates of [`search_inter`]: per reference of [`SEARCHED`], `GLOBALMV`,
-/// `NEARESTMV`, `NEARMV` at 3 `RefMvIdx` and `NEWMV`; per pair of [`PAIRS`],
+/// The most candidates of [`search_inter`]: per distinct reference (at most [`MAX_REFS`]),
+/// `GLOBALMV`, `NEARESTMV`, `NEARMV` at 3 `RefMvIdx` and `NEWMV`; per pair of [`PAIRS`],
 /// `GLOBAL_GLOBALMV`, `NEAREST_NEARESTMV` and `NEW_NEWMV`; skip mode.
-pub(crate) const MAX_CANDS: usize = 6 * SEARCHED.len() + 3 * PAIRS.len() + 1;
+pub(crate) const MAX_CANDS: usize = 6 * MAX_REFS + 3 * PAIRS.len() + 1;
 
 /// The winner of [`search_inter`].
 #[derive(Debug, Clone, Copy)]
@@ -977,7 +989,7 @@ pub(crate) fn search_inter(te: &mut TileEncoder<'_>) -> Result<Option<InterBest>
     };
     let (refs, nr) = distinct_refs(te);
     let refs = refs.get(..nr).unwrap_or_default();
-    let mut stacks: [MvStack; SEARCHED.len()] = Default::default();
+    let mut stacks: [MvStack; MAX_REFS] = Default::default();
     for (s, &rf) in stacks.iter_mut().zip(refs) {
         *s = te.mv_stack([rf as i8, NONE]);
     }
