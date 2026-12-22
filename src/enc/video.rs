@@ -201,6 +201,9 @@ pub struct VideoEncoder {
     /// The 4x4 units of the last frame coded as skip mode.
     #[cfg(test)]
     skip_mode_units: usize,
+    /// The 4x4 units of the last frame coded with a forward and a backward reference.
+    #[cfg(test)]
+    bidir_units: usize,
     /// The 4x4 units of the last frame coded inter, not `skip`, with a transform below the
     /// block's largest (`txfm_split`).
     #[cfg(test)]
@@ -280,6 +283,7 @@ struct Stats {
     ref_units: [usize; NUM_REF_FRAMES],
     comp_units: usize,
     skip_mode_units: usize,
+    bidir_units: usize,
     split_units: usize,
     typed_units: usize,
     decisions: (u64, u8, u64),
@@ -466,6 +470,8 @@ impl VideoEncoder {
             comp_units: 0,
             #[cfg(test)]
             skip_mode_units: 0,
+            #[cfg(test)]
+            bidir_units: 0,
             #[cfg(test)]
             split_units: 0,
             #[cfg(test)]
@@ -990,6 +996,7 @@ impl VideoEncoder {
             self.ref_units = s.ref_units;
             self.comp_units = s.comp_units;
             self.skip_mode_units = s.skip_mode_units;
+            self.bidir_units = s.bidir_units;
             self.split_units = s.split_units;
             self.typed_units = s.typed_units;
             self.decisions = s.decisions;
@@ -1061,6 +1068,16 @@ fn finish_frame(obus: Vec<u8>, out: FrameOut, hooks: &DebugHooks) -> Result<Done
         // `RefFrame[ 1 ]` above 0 (`INTRA_FRAME`): a second reference.
         let units = fs.ref_frames1.iter().zip(&fs.is_inters);
         let comp_units = units.filter(|&(&r, &inter)| inter && r > 0).count();
+        // A forward and a backward reference (`BIDIR_COMP_REFERENCE`), not skip mode.
+        let bidir_units = (0..fs.is_inters.len())
+            .filter(|&i| {
+                let r = |v: &[i8]| v.get(i).copied().unwrap_or(0);
+                let flag = |v: &[bool]| v.get(i).copied().unwrap_or(false);
+                let fwd = r(&fs.ref_frames0) <= crate::consts::GOLDEN_FRAME as i8;
+                let bwd = r(&fs.ref_frames1) >= crate::consts::BWDREF_FRAME as i8;
+                flag(&fs.is_inters) && !flag(&fs.skip_modes) && fwd && bwd
+            })
+            .count();
         let coded = |i: usize| {
             let flag = |v: &[bool]| v.get(i).copied().unwrap_or(false);
             flag(&fs.is_inters) && !flag(&fs.skips)
@@ -1092,6 +1109,7 @@ fn finish_frame(obus: Vec<u8>, out: FrameOut, hooks: &DebugHooks) -> Result<Done
             ref_units,
             comp_units,
             skip_mode_units: fs.skip_modes.iter().filter(|&&s| s).count(),
+            bidir_units,
             split_units: units.clone().filter(|&i| split(i)).count(),
             typed_units: units.filter(|&i| typed(i)).count(),
             decisions: (rd_cost, fp.cdef_bits, h.finish()),
@@ -2751,6 +2769,38 @@ mod tests {
         assert!(skip_modes > 0);
         units.extend(e.push(None, &limits, &cancel, &hooks).unwrap());
         decodes_to(&units, "still");
+    }
+
+    /// A moving ramp under fresh grain at depth 1: the frame shown after a hidden frame codes
+    /// blocks from the average of its past and its later reference (`BIDIR_COMP_REFERENCE`),
+    /// which halves their grain, and the decode gives every reconstruction.
+    #[test]
+    fn depth1_picks_bidir_compound() {
+        let f = format(64, 64, 8, Layout::Yuv420);
+        let limits = Limits::default();
+        let hooks = DebugHooks::default();
+        let e = VideoEncoder::new_hierarchy_with(&f, &options(0), &DEEP, &limits, &hooks);
+        let mut e = e.unwrap();
+        let cancel = AtomicBool::new(false);
+        let mut units = Vec::new();
+        let mut bidir = 0;
+        for t in 0..9usize {
+            let pl = grain(&f, &planes(&f, t), t as u64 + 1);
+            let frame = VideoFrame {
+                image: image(&f, &pl),
+                pts: t as u64 * 20,
+                force_key: false,
+                metadata: &[],
+            };
+            let got = e.push(Some(&frame), &limits, &cancel, &hooks).unwrap();
+            if got.len() == 2 {
+                bidir += e.bidir_units;
+            }
+            units.extend(got);
+        }
+        units.extend(push_plain(&mut e, None));
+        assert!(bidir > 0);
+        decodes_to(&units, "bidir");
     }
 
     /// `last_quarter` is that of LAST of the next frame: the reduced luma of the latest frame

@@ -987,10 +987,10 @@ pub(crate) fn encode_frame_in(
     let seq_payload = sequence_header(&sp)?;
     let seq = SequenceHeader::parse(&seq_payload, 0)?;
     // docs/inter-encoder.md step 7: `reference_select` where a compound pair of the search,
-    // (LAST, LAST2) or (LAST, GOLDEN), or the skip mode pair (LAST, ALTREF) of a frame after a
-    // hidden frame names two different frames (not in the first frame after a key frame, whose
-    // slots all hold it; ALTREF is GOLDEN's slot elsewhere), and then `skip_mode_present`
-    // wherever `skipModeAllowed` is 1.
+    // (LAST, LAST2) or (LAST, GOLDEN), or (LAST, ALTREF) of a frame after a hidden frame (a
+    // search pair, also its skip mode pair) names two different frames (not in the first frame
+    // after a key frame, whose slots all hold it; ALTREF is GOLDEN's slot elsewhere), and then
+    // `skip_mode_present` wherever `skipModeAllowed` is 1.
     if let Some((_, idx)) = ctx.inter {
         let frame = |r: usize| {
             let slot = r.checked_sub(LAST_FRAME).and_then(|k| idx.get(k));
