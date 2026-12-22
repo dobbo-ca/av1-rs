@@ -459,11 +459,7 @@ mod video {
         path: &str,
         speed: Speed,
         limits: &Limits,
-        mut code: impl FnMut(
-            usize,
-            &mut VideoEncoder,
-            Option<&VideoFrame<'_>>,
-        ) -> Result<(), String>,
+        mut code: impl FnMut(usize, &mut VideoEncoder, Option<&VideoFrame<'_>>) -> Result<(), String>,
     ) -> Result<(usize, VideoFormat), String> {
         let mut clip = Clip::open(path)?;
         let mut e = VideoEncoder::new(&clip.fmt, &options(speed), limits)
