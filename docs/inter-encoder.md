@@ -153,6 +153,37 @@ profile 1 and 2 inter, and anything the caller does to the metadata payloads.
      `show_existing_frame`; `decoded` 0). So at most one source frame is held, and no hidden frame
      or metadata waits across calls. A key frame or `flush` codes the held frame alone as a shown
      inter frame (its unit before the key frame's).
+   - **Grain gate: a noisy pair is not grouped.** When `k+2` arrives, the noise sigma of its
+     source luma is estimated (libaom's estimator, Immerkaer's, over every 2nd row, edges left
+     out; `src/enc/noise.rs`). At 1.5 (`sigma_q8` 384, 8-bit units) or above no group is made:
+     `k+1`, then `k+2`, are each coded alone as shown inter frames, as at depth 0, and both units
+     come out of that call. Where there is no estimate (fewer than 16 pixels that are not edges)
+     the pair is treated as noisy, the fail-safe side. The stream stays a depth-1 stream (same
+     sequence header and level). There is no switch: the gate is part of depth 1.
+     - Threshold data: the lowest `sigma_q8` of any frame of the noise clips is 552 (8-bit) and
+       506 (10-bit), the highest of any clean clip 468 and 427, the clean p90 at most 419. 384
+       leaves every group of the grain clips flat, and some clean frames with them.
+     - Limit of the threshold: it is fit on synthetic clips only, and no real low-light phone
+       clip was measured. It fails safe: more noise sends the pair to depth 0.
+     - The decision is per group of two frames, not per clip, so a grainy part of an otherwise
+       clean clip is coded flat on its own; `depth1_grain_gate_switches` checks a clip that moves
+       between clean and grainy.
+     - Keep rule, against depth 0 of main at matched score: fewer bytes on every set the gate
+       leaves grouped, not more bytes on a gated set, min and p1 at matched bytes not worse,
+       single-thread time within +10% at `Default` and `Fast`, and on the grouped sets the flicker
+       measure F (per clip at quality 85, the mean of `|s(t) - s(t-1)|` over frames 1 to 29; per
+       set, the mean over its clips) at most 1.20 F of main plus 0.10.
+     - Result: the rule passes (runs 50988815956 for size, score and flicker, 50962971628 for
+       depth 0). Bytes at the mean score of depth 0 at quality 85, 8 / 10 bit: cut -11.6 /
+       -9.2%, pan -11.0 / -12.9%, zoom -5.8 / -4.7%, slide -3.2 / -3.0%, all clips -6.2 /
+       -5.8%; min and p1 at those bytes are 0.2 to 2.0 points higher. The noise set is gated in
+       every frame and gives the bytes and scores of depth 0. F stays under its limit on every
+       set (the closest: zoom at 10 bit, 0.236 against 0.260).
+     - Time, one thread: the `encbench` clip is noisy, so every pair of it is gated, and the
+       noise estimate adds nothing measurable (runs 50988821277, 50989060057: the same bytes as
+       depth 0). The cost of grouped pairs is from the same clip before the gate (runs
+       50962990195, 50962994830): -0.7% at `Default`, +3.4% at `Fast`.
+     - The default hierarchy stays depth 0; a change of the default is a separate decision.
    - **Metadata right before the shown frame.** Unit A's metadata (the shown frame's) comes
      after the hidden frame's `OBU_FRAME` and right before the shown frame's `OBU_FRAME`.
      Reason: libdav1d (through FFmpeg) attaches pending ITU-T T.35 metadata to the next frame
@@ -170,9 +201,9 @@ profile 1 and 2 inter, and anything the caller does to the metadata payloads.
      hidden frame never refreshes the golden frame: GOLDEN would then be a later frame for the
      frame shown after it, and (LAST, GOLDEN) a pair in both directions, which the search does
      not try.
-   - **Hidden frame quality.** `base_q_idx` minus 8 (at least 1), section 4.7: it is referenced
-     by its group and by both frames of the next one. 8 is the low end of the usual range; it is
-     tuned when the default switches.
+   - **Hidden frame quality.** The `base_q_idx` of its quality, offset 0 (section 4.7): of the
+     offsets 0, 4 and 8, 0 measured best on the clips without per-frame noise, and noisy pairs
+     are not grouped.
    - **Skip mode and compound in both directions.** A frame shown after a hidden frame codes
      skip mode on (LAST, ALTREF) and searches the compound pair (LAST, ALTREF) after (LAST,
      LAST2) and (LAST, GOLDEN): `comp_ref_type` `BIDIR_COMP_REFERENCE`, then `comp_ref` and
@@ -295,8 +326,8 @@ impl Unit { pub fn sample(&self) -> &[u8]; } // obus without the temporal delimi
   end returns no unit (section 2.1). `Unit::pts` is the shown frame's `pts`, `Unit::referenced`
   says a later frame may depend on it and `Unit::decoded` counts its frames (1). The sequence
   header is byte-identical on every key frame of a stream. At depth 1 (`new_hierarchy`, section
-  2.1) the call of a group's first inter frame returns no unit and the next call returns two;
-  `flush` returns the unit of a held frame.
+  2.1) the call of a group's first inter frame returns no unit and the next call returns two
+  (grouped or not, by the grain gate); `flush` returns the unit of a held frame.
 - **Key frames and seeking.** A frame is a shown `KEY_FRAME` when it is the first, when
   `force_key` is set, or when `key_interval` frames have passed since the last key frame. A key
   frame refreshes all 8 slots, and no later frame references anything older, so each key frame
@@ -392,9 +423,11 @@ LAST3 and GOLDEN; the three aliases of GOLDEN are never chosen.
 
 Slot plan at depth 1 (section 2.1). Slots 0 to 2 are a ring over the frames the slots keep since
 the key frame (hidden frames and frames coded alone; kept frame `j` goes to slot `(j - 1) % 3`),
-slots 3 to 7 the golden frame. A shown frame (coded alone, or shown after a hidden frame) also
-refreshes slots 3 to 7 when the golden frame is at least 15 frames before it by order hint (a
-distance, not a count, so a `flush` in the middle of a stream does not shift it):
+slots 3 to 7 the golden frame. A shown frame also refreshes slots 3 to 7 when the golden frame is
+at least 16 frames before it by order hint (15 for a frame shown after a hidden frame), a
+distance, not a count, so a `flush` in the middle of a stream does not shift it. A stream whose
+pairs are all ungrouped thus codes, without a rate cap, the inter frames of the depth-0 stream (the
+sequence header of its key frames still has the level of depth 1):
 
 | Frame | `refresh_frame_flags` | LAST, LAST2, LAST3 | GOLDEN, BWDREF, ALTREF2 | ALTREF |
 |---|---|---|---|---|
@@ -551,9 +584,9 @@ Key frames code at `base_q_idx` minus a key offset, inter frames at `base_q_idx`
 `base_q_idx` minus a golden offset. The offsets start at 0 and are set in step 11 by the quality
 job (lowest bytes that keep the floors and keep a key frame's score near its neighbours').
 
-At depth 1 a hidden frame codes at its quality's `base_q_idx` minus 8, at least 1 (0 would be
-lossless, another coding path); every other frame keeps its quality's. The rate cap ladder steps
-the quality of the whole call, and the offset applies after it.
+At depth 1 a hidden frame codes at its quality's `base_q_idx` minus its offset, which is 0, at
+least 1 (0 would be lossless, another coding path); every other frame keeps its quality's. The
+rate cap ladder steps the quality of the whole call, and the offset applies after it.
 
 ### 4.8 Loop filter, CDEF and loop restoration on inter frames
 
@@ -620,7 +653,9 @@ distinct frames, not 8. A test pins the ledger peak per size, and a `max_alloc` 
 The stream charge at depth `d` (0 or 1) is `(4 + d)` reference frames at the `CurrFrame` size
 (each side rounded up to 128), `d` source frames at the exact size (the held frame, rows
 packed), the quarter-scale planes and the two rings. The fifth frame is the hidden frame held
-beside the slot's old frame while the frame shown after it is coded. 200x120 10-bit 4:2:0 at depth
+beside the slot's old frame while the frame shown after it is coded (or, for a pair the grain gate
+leaves ungrouped, the first of the two while the second is coded, with a second quarter-scale
+luma plane charged in that frame). 200x120 10-bit 4:2:0 at depth
 1 books 568,260 bytes; 1920x1080 10-bit 4:2:0, 39,787,440. While a frame is held, its metadata
 (the bytes `max_metadata` counts) is charged with the stream's buffers in every call, and the
 unit that shows the hidden frame counts as the call's.
@@ -2743,9 +2778,11 @@ Each has the default this plan takes until the evidence says otherwise.
   distance-weighted compound and dual filters: the decoder has them (`docs/inter-decode.md` steps
   6 and 7); each would follow step 10's rule (kept only if it pays on the quality job).
 - Hierarchical GOP: depth 1 (one hidden ALTREF per group of two) is in as an opt-in
-  (`Hierarchy`, section 2.1). Next: deeper groups, temporal filtering of the hidden frame,
+  (`Hierarchy`, section 2.1). Next: deeper groups, a finer grain measure,
   scene-cut detection, an Annex E decoder model, and the default switch by its budget
-  (section 2.1). `encq` and `encbench` have no depth knob yet.
+  (section 2.1). `encq` and `encbench` follow the default hierarchy; `encbench`'s ablation
+  takes the prefix `flat:` (`Hierarchy::FLAT`, depth 0) for a same-process A/B, and `encq` has no
+  depth knob: a depth 0 base is the artifact of an earlier run.
 - Profile 1 and 2 inter (4:4:4, 4:2:2, 12-bit): after the decoder lifts `InterFrame` for them.
 - Loop restoration, segmentation and delta-q (adaptive quantization), quantizer matrices,
   palette and intra block copy for screen content, 128x128 superblocks, superres and resize.

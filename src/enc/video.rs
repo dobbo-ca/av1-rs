@@ -1,8 +1,8 @@
 //! The video encoder (feature `unstable-video`, docs/inter-encoder.md): frames in presentation
 //! order; without a hierarchy one temporal unit out per frame at once, with one ([`Hierarchy`])
-//! the units of a group of two frames out together, the second frame coded first as a hidden
-//! frame; key frames where the caller asks and at an interval; the reference slots, both halves,
-//! kept from call to call and changed only when a call is done.
+//! the units of two frames out together, the second frame coded first as a hidden frame unless
+//! it is noisy; key frames where the caller asks and at an interval; the reference slots, both
+//! halves, kept from call to call and changed only when a call is done.
 
 use super::Layout;
 use super::api::{
@@ -14,6 +14,7 @@ use super::headers::{
     ORDER_HINT_BITS, SeqParams, av1c, sequence_header, show_existing_frame_header,
 };
 use super::motion::{Luma, quarter_size, reduce4};
+use super::noise::noise_q8;
 use crate::cdf::CdfContext;
 use crate::consts::{
     INTER_FRAME, NUM_REF_FRAMES, OBU_FRAME_HEADER, OBU_SEQUENCE_HEADER, REFS_PER_FRAME,
@@ -38,7 +39,11 @@ const HELD_FRAMES: usize = 4;
 const GOLDEN_INTERVAL: u64 = 16;
 
 /// What a hidden frame takes off the `base_q_idx` of its quality (docs/inter-encoder.md 4.7).
-const HIDDEN_Q_OFFSET: u8 = 8;
+const HIDDEN_Q_OFFSET: u8 = 0;
+
+/// The least noise estimate (Q8, 8-bit units: sigma 1.5) of the second frame of a pair for
+/// which depth 1 makes no group (docs/inter-encoder.md 2.1). A calibration value.
+const GRAIN_Q8: u64 = 384;
 
 /// The picture format of a video stream: every frame has it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -78,11 +83,20 @@ pub struct VideoOptions {
 pub struct Hierarchy {
     /// 0: every frame shown as it is coded. 1: the inter frames in groups of two, the second
     /// coded first as a hidden frame that the first may reference, where the level allows it
-    /// ([`crate::choose_level_depth`]). Above 1 is `InvalidInput`.
+    /// ([`crate::choose_level_depth`]); a pair whose second frame is noisy (film grain, sensor
+    /// noise) is not grouped, both frames coded as at 0. Above 1 is `InvalidInput`.
     pub max_depth: u8,
     /// The highest `seq_level_idx` the hierarchy may take the stream to (9 is 4.1). A stream
     /// whose level with the hierarchy would be above it is coded at depth 0.
     pub level_ceiling: u8,
+}
+
+impl Hierarchy {
+    /// No hierarchy: every frame is shown as it is coded (depth 0), whatever the default is.
+    pub const FLAT: Hierarchy = Hierarchy {
+        max_depth: 0,
+        level_ceiling: 0,
+    };
 }
 
 /// At most `max_bytes` bytes of the units whose `pts` lie in the `window` ticks up to and
@@ -349,7 +363,8 @@ impl VideoEncoder {
         Self::new_hierarchy_with(format, opts, hierarchy, limits, &DebugHooks::default())
     }
 
-    /// [`VideoEncoder::new`] with test `hooks`, of which only `prune` is read: its `MFMV` bit
+    /// [`VideoEncoder::new`] at depth 0 ([`Hierarchy::FLAT`]) with test `hooks`, of which only
+    /// `prune` is read: its `MFMV` bit
     /// (docs/inter-encoder.md step 10 (b); `Prune::DEFAULT`'s without a `prune`) decides
     /// `enable_ref_frame_mvs` for the whole stream, which [`VideoEncoder::push`] holds every
     /// frame's hooks to.
@@ -363,7 +378,7 @@ impl VideoEncoder {
         limits: &Limits,
         hooks: &DebugHooks,
     ) -> Result<VideoEncoder, Error> {
-        Self::new_hierarchy_with(format, opts, &Hierarchy::default(), limits, hooks)
+        Self::new_hierarchy_with(format, opts, &Hierarchy::FLAT, limits, hooks)
     }
 
     /// [`VideoEncoder::new_hierarchy`] with test `hooks`: `prune` as [`VideoEncoder::new_with`]
@@ -493,7 +508,9 @@ impl VideoEncoder {
     /// ([`VideoEncoder::new_hierarchy`]) an inter frame waits for the next frame and no unit
     /// comes out; with the next inter frame both are coded, the later one first as a hidden
     /// frame, and two units come out: the earlier frame's (with the hidden frame) and the later
-    /// one's, which shows the hidden frame (docs/inter-encoder.md 2.1). Before a key frame the
+    /// one's, which shows the hidden frame (docs/inter-encoder.md 2.1). Where the later frame is
+    /// noisy both are coded in order as shown inter frames, and their two units come out in
+    /// that call. Before a key frame the
     /// frame that waits is coded alone, as a shown inter frame, and its unit comes out before
     /// the key frame's. A frame that waits has been checked (its image and metadata, under
     /// `limits`), and its copy and metadata are charged to `max_alloc` in every call until it
@@ -606,7 +623,7 @@ impl VideoEncoder {
                     role: (!key).then_some(Role::P),
                 };
                 match self.held.as_ref() {
-                    Some(_) if !key => {
+                    Some(_) if !key && !grainy(&f.image) => {
                         // The held frame's metadata goes after the hidden frame's OBU, right
                         // before its own frame OBU (docs/inter-encoder.md 2.1); the hidden
                         // frame's own goes in the unit that shows it.
@@ -790,7 +807,8 @@ impl VideoEncoder {
         units
             .try_reserve_exact(jobs.len())
             .map_err(|_| Error::OutOfMemory)?;
-        let (mut last_kept, mut hidden) = (None, None);
+        let mut last_kept: Option<(Arc<RefFrame>, bool, Vec<u8>)> = None;
+        let mut hidden = None;
         let (mut earlier, mut mfmv_frames) = (0usize, 0u64);
         #[cfg(test)]
         let mut stats = Stats::default();
@@ -805,17 +823,18 @@ impl VideoEncoder {
                         if role != Role::B {
                             kept += 1;
                         }
-                        // A shown frame refreshes the golden frame once it is 15 frames back
-                        // (docs/inter-encoder.md 4.1).
+                        // A shown frame refreshes the golden frame once it is 16 frames back,
+                        // as at depth 0; the second of a group once it is 15 back, as its
+                        // group has no later shown frame at 16 (docs/inter-encoder.md 4.1).
                         let gold = refs.slots.get(3).map_or(0, |s| s.ref_order_hint);
                         let dist = get_relative_dist(&self.seq, u32::from(hint), gold);
-                        let golden = role != Role::Hidden && dist >= GOLDEN_INTERVAL as i32 - 1;
+                        let early = i32::from(role == Role::B);
+                        let golden = role != Role::Hidden && dist >= GOLDEN_INTERVAL as i32 - early;
                         group_plan(kept, role, golden)
                     };
-                    let q_offset = if role == Role::Hidden {
-                        HIDDEN_Q_OFFSET
-                    } else {
-                        0
+                    let q_offset = match role {
+                        Role::Hidden => HIDDEN_Q_OFFSET,
+                        Role::P | Role::B => 0,
                     };
                     (hint, Some(plan), q_offset)
                 }
@@ -828,11 +847,28 @@ impl VideoEncoder {
             for (a, s) in all.iter_mut().zip(self.store.iter().chain(&store)) {
                 a.clone_from(s);
             }
+            // The second of two frames each shown as it is coded has the first, the last one the
+            // call kept, as its LAST.
+            let pair = match job.role {
+                Some(Role::P) => last_kept.as_ref(),
+                _ => None,
+            };
+            let n4 = pair.map_or(0, |_| self.last_quarter.len());
             let preload = saved_bytes(&all)
                 .checked_add(self.stream_bytes)
                 .and_then(|b| b.checked_add(extra))
                 .and_then(|b| b.checked_add(earlier))
+                .and_then(|b| b.checked_add(n4.saturating_mul(2)))
                 .ok_or(Error::AllocLimit)?;
+            let mut quarter = Vec::new();
+            if let Some((frame, ..)) = pair {
+                Ledger::default().reset(limits.max_alloc, preload)?;
+                quarter
+                    .try_reserve_exact(n4)
+                    .map_err(|_| Error::OutOfMemory)?;
+                quarter.resize(n4, 0);
+                quarter_luma(frame, &mut quarter);
+            }
             let ctx = FrameCtx {
                 order_hints: true,
                 order_hint,
@@ -840,10 +876,14 @@ impl VideoEncoder {
                 refs: &refs,
                 store: &store,
                 preload,
-                last_quarter: &self.last_quarter,
+                last_quarter: if pair.is_some() {
+                    &quarter
+                } else {
+                    &self.last_quarter
+                },
                 ref_frame_mvs: self.seq.enable_ref_frame_mvs,
-                last_sides: &self.last_sides,
-                after_key: self.last_key,
+                last_sides: pair.map_or(&self.last_sides, |p| &p.2),
+                after_key: pair.map_or(self.last_key, |p| p.1),
                 show_frame: job.role != Some(Role::Hidden),
                 q_offset,
                 level: self.sp.level.filter(|_| self.depth > 0),
@@ -964,15 +1004,7 @@ impl VideoEncoder {
         if let Some((frame, key, sides)) = call.last_kept {
             self.last_sides = sides;
             self.last_key = key;
-            if let Some(p) = frame.planes.first() {
-                let luma = Luma {
-                    px: &p.px,
-                    stride: p.stride,
-                    w: p.width,
-                    h: p.height,
-                };
-                reduce4(luma, &mut self.last_quarter);
-            }
+            quarter_luma(&frame, &mut self.last_quarter);
         }
         if let Some((pts, since_key, start)) = taken {
             self.since_key = Some(since_key);
@@ -1132,6 +1164,33 @@ fn finish_frame(obus: Vec<u8>, out: FrameOut, hooks: &DebugHooks) -> Result<Done
         #[cfg(test)]
         stats,
     })
+}
+
+/// The luma of `frame` reduced to a quarter each way into `out` (`VideoEncoder::last_quarter`).
+fn quarter_luma(frame: &RefFrame, out: &mut [u16]) {
+    if let Some(p) = frame.planes.first() {
+        let luma = Luma {
+            px: &p.px,
+            stride: p.stride,
+            w: p.width,
+            h: p.height,
+        };
+        reduce4(luma, out);
+    }
+}
+
+/// Whether depth 1 makes no group of the pair whose second frame is `img` (docs/inter-encoder.md
+/// 2.1): the noise estimate of its luma reaches [`GRAIN_Q8`], or there is none (too few pixels
+/// that are not edges).
+fn grainy(img: &Image<'_>) -> bool {
+    let [px, ..] = img.planes;
+    let luma = Luma {
+        px,
+        stride: img.strides[0],
+        w: img.width as usize,
+        h: img.height as usize,
+    };
+    noise_q8(luma, img.bit_depth).is_none_or(|s| s >= GRAIN_Q8)
 }
 
 /// The temporal unit that shows the hidden frame of slot `slot` again: the temporal delimiter,
@@ -2324,8 +2383,9 @@ mod tests {
     /// both units out with it, and frame 7, held at the end, out at the flush as a shown inter
     /// frame. Each unit has the fields of its kind, only the key frame's carries the sequence
     /// header, the unit that shows hidden frame `j` is the `show_existing_frame` of its slot
-    /// `(j - 1) % 3` alone, the hidden frame's `base_q_idx` is 8 below its group's, and the
-    /// decode gives every frame in presentation order, each the reconstruction of its unit.
+    /// `(j - 1) % 3` alone, the hidden frame's `base_q_idx` is [`HIDDEN_Q_OFFSET`] below its
+    /// group's, and the decode gives every frame in presentation order, each the reconstruction
+    /// of its unit.
     #[test]
     fn depth1_round_trip() {
         let cases = [
@@ -2372,7 +2432,8 @@ mod tests {
                     let s = ((i / 2 - 1) % 3) as u8;
                     assert_eq!(u.obus, [0x12, 0x00, 0x1a, 0x01, 0x88 | (s << 4)], "{what}");
                     let shown = units[i as usize - 1].0.base_q_idx;
-                    assert_eq!(u.base_q_idx + HIDDEN_Q_OFFSET, shown, "{what} unit {i}");
+                    let want = shown.saturating_sub(HIDDEN_Q_OFFSET);
+                    assert_eq!(u.base_q_idx, want, "{what} unit {i}");
                 }
             }
             decodes_to(&units, &what);
@@ -2765,16 +2826,17 @@ mod tests {
             }
             units.extend(got);
         }
-        // The first group's LAST is the key frame, of another q than its hidden frame, so only
-        // the later groups (LAST and ALTREF both hidden frames) are sure to pick skip mode.
+        // The first group's LAST is the key frame, so only the later groups (LAST and ALTREF
+        // both hidden frames) are sure to pick skip mode.
         assert!(skip_modes > 0);
         units.extend(e.push(None, &limits, &cancel, &hooks).unwrap());
         decodes_to(&units, "still");
     }
 
-    /// A moving ramp under fresh grain at depth 1: the frame shown after a hidden frame codes
-    /// blocks from the average of its past and its later reference (`BIDIR_COMP_REFERENCE`),
-    /// which halves their grain, and the decode gives every reconstruction.
+    /// A cross-fade of two block textures with every second frame 12 brighter, at depth 1: the
+    /// frame shown after a hidden frame is the average of its past and its later reference plus
+    /// an offset, so it codes blocks from that average with a residual
+    /// (`BIDIR_COMP_REFERENCE`, not skip mode), and the decode gives every reconstruction.
     #[test]
     fn depth1_picks_bidir_compound() {
         let f = format(64, 64, 8, Layout::Yuv420);
@@ -2786,7 +2848,16 @@ mod tests {
         let mut units = Vec::new();
         let mut bidir = 0;
         for t in 0..9usize {
-            let pl = grain(&f, &planes(&f, t), t as u64 + 1);
+            let plane = |side: usize| -> Vec<u16> {
+                let px = |i: usize| {
+                    let (x, y) = (i % side / 8, i / side / 8);
+                    let a = 40 + (x * 37 + y * 59) % 128;
+                    let b = 40 + (x * 71 + y * 29) % 128;
+                    ((a * (8 - t) + b * t) / 8 + 12 * (t % 2)) as u16
+                };
+                (0..side * side).map(px).collect()
+            };
+            let pl = [plane(64), plane(32), plane(32)];
             let frame = VideoFrame {
                 image: image(&f, &pl),
                 pts: t as u64 * 20,
@@ -2858,5 +2929,223 @@ mod tests {
             assert_eq!(only(push_plain(&mut b, Some(t))), u, "frame {t}");
         }
         assert!(push_plain(&mut b, None).is_empty());
+    }
+
+    /// A hash of frame `t`, plane `p` and sample `i`, below `m`.
+    fn hashed(t: usize, p: usize, i: usize, m: u64) -> u16 {
+        let z = (i as u64 + 1) + ((t * 3 + p) as u64) * (1 << 32);
+        let z = z.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let z = (z ^ (z >> 31)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        ((z >> 40) % m) as u16
+    }
+
+    /// The planes of frame `t` of `f` under grain new in each frame: a quarter of [`planes`]
+    /// with noise of -3 to 3 (8-bit units) on every sample, which the grain gate leaves flat.
+    fn noisy(f: &VideoFormat, t: usize) -> Vec<Vec<u16>> {
+        let shift = f.bit_depth - 8;
+        let grain = |(p, plane): (usize, Vec<u16>)| -> Vec<u16> {
+            let px = plane.into_iter().enumerate();
+            px.map(|(i, v)| v / 4 + ((61 + hashed(t, p, i, 7)) << shift))
+                .collect()
+        };
+        planes(f, t).into_iter().enumerate().map(grain).collect()
+    }
+
+    /// [`VideoEncoder::push`] of the planes `pl` as frame `t` (`pts` `t * 20`) with
+    /// `force_key` and `metadata`, at the default limits and hooks.
+    fn push_planes(
+        e: &mut VideoEncoder,
+        pl: &[Vec<u16>],
+        t: usize,
+        force_key: bool,
+        metadata: &[Metadata],
+    ) -> Result<Vec<(Unit, Arc<RefFrame>)>, Error> {
+        let f = e.format;
+        let frame = VideoFrame {
+            image: image(&f, pl),
+            pts: t as u64 * 20,
+            force_key,
+            metadata,
+        };
+        let hooks = DebugHooks::default();
+        let cancel = AtomicBool::new(false);
+        e.push(Some(&frame), &Limits::default(), &cancel, &hooks)
+    }
+
+    /// The grain gate (docs/inter-encoder.md 2.1) on noisy frames at 8 and 10 bit, with a
+    /// forced key frame and a flush after flat pairs: each pair comes out in the call of its
+    /// second frame as two shown inter frames, each decoded and referenced, with its own
+    /// metadata; the units are those of a stream flushed after every frame, and the decode
+    /// gives every reconstruction.
+    #[test]
+    fn depth1_grain_gate_flat() {
+        for bit_depth in [8, 10] {
+            let what = format!("{bit_depth}-bit");
+            let f = format(64, 64, bit_depth, Layout::Yuv420);
+            let limits = Limits::default();
+            let new = || VideoEncoder::new_hierarchy(&f, &options(0), &DEEP, &limits).unwrap();
+            let (mut e, mut alone) = (new(), new());
+            let m = |t: usize| Metadata {
+                metadata_type: 4,
+                payload: vec![0xb5, 0, t as u8],
+            };
+            let (mut units, mut want) = (Vec::new(), Vec::new());
+            for (t, n) in [1, 0, 2, 0, 2, 0, 2, 0].into_iter().enumerate() {
+                let pl = noisy(&f, t);
+                let got = push_planes(&mut e, &pl, t, t == 4, &[m(t)]).unwrap();
+                assert_eq!(got.len(), n, "{what} frame {t}");
+                units.extend(got);
+                want.extend(push_planes(&mut alone, &pl, t, t == 4, &[m(t)]).unwrap());
+                want.extend(push_plain(&mut alone, None));
+            }
+            units.extend(push_plain(&mut e, None));
+            assert_eq!(units.len(), 8, "{what}");
+            for (t, (u, _)) in units.iter().enumerate() {
+                let got = (u.pts, u.key, u.referenced, u.decoded);
+                let key = t == 0 || t == 4;
+                assert_eq!(got, (t as u64 * 20, key, true, 1), "{what} unit {t}");
+            }
+            assert_eq!(only(units.clone()), only(want), "{what}");
+            let frames = decodes_to(&units, &what);
+            for (t, fr) in frames.iter().enumerate() {
+                assert_eq!(fr.metadata, [m(t)], "{what} frame {t}");
+            }
+        }
+    }
+
+    /// Flat pairs refresh the golden frame as depth 0 does, every 16th frame: over two golden
+    /// frames every unit after the key frame's is the unit of the depth-0 stream.
+    #[test]
+    fn depth1_grain_gate_flat_is_depth0() {
+        let f = format(64, 64, 8, Layout::Yuv420);
+        let limits = Limits::default();
+        let new = |h| VideoEncoder::new_hierarchy(&f, &options(0), &h, &limits).unwrap();
+        let (mut deep, mut flat) = (new(DEEP), new(Hierarchy::FLAT));
+        let (mut got, mut want) = (Vec::new(), Vec::new());
+        for t in 0..34 {
+            let pl = noisy(&f, t);
+            got.extend(push_planes(&mut deep, &pl, t, false, &[]).unwrap());
+            want.extend(push_planes(&mut flat, &pl, t, false, &[]).unwrap());
+        }
+        got.extend(push_plain(&mut deep, None));
+        assert_eq!((got.len(), want.len()), (34, 34));
+        for (t, ((a, _), (b, _))) in got.iter().zip(&want).enumerate().skip(1) {
+            assert!(a.obus == b.obus, "frame {t}");
+        }
+    }
+
+    /// In a grouped stream the frame shown after the hidden frame at order hint 15 refreshes the
+    /// golden frame: its group has no later shown frame at 16.
+    #[test]
+    fn depth1_golden_at_15_in_a_group() {
+        let f = format(64, 64, 8, Layout::Yuv420);
+        let limits = Limits::default();
+        let mut e = VideoEncoder::new_hierarchy(&f, &options(0), &DEEP, &limits).unwrap();
+        for t in 0..17 {
+            push_planes(&mut e, &planes(&f, t), t, false, &[]).unwrap();
+        }
+        assert_eq!(e.refs.slots[3].ref_order_hint, 15);
+    }
+
+    /// The grain gate over clean frames, noisy frames 3 to 6 and clean frames again: groups,
+    /// then flat pairs, then groups, and the decode gives every reconstruction.
+    #[test]
+    fn depth1_grain_gate_switches() {
+        for bit_depth in [8, 10] {
+            let what = format!("{bit_depth}-bit");
+            let f = format(64, 64, bit_depth, Layout::Yuv420);
+            let limits = Limits::default();
+            let mut e = VideoEncoder::new_hierarchy(&f, &options(0), &DEEP, &limits).unwrap();
+            let mut units = Vec::new();
+            for t in 0..11 {
+                let pl = if (3..7).contains(&t) {
+                    noisy(&f, t)
+                } else {
+                    planes(&f, t)
+                };
+                units.extend(push_planes(&mut e, &pl, t, false, &[]).unwrap());
+            }
+            let decoded: Vec<u32> = units.iter().map(|(u, _)| u.decoded).collect();
+            assert_eq!(decoded, [1, 2, 0, 1, 1, 1, 1, 2, 0, 2, 0], "{what}");
+            decodes_to(&units, &what);
+        }
+    }
+
+    /// The rate cap over a flat pair whose second frame, random samples, does not fit at any
+    /// quality: `RateCap`, the state unchanged, and the held frame comes out at the flush as
+    /// the first unit of the uncapped pair.
+    #[test]
+    fn depth1_grain_gate_rate_cap() {
+        let f = format(64, 64, 8, Layout::Yuv420);
+        let limits = Limits::default();
+        let with = |max_bytes| {
+            let rate_cap = Some(RateCap {
+                max_bytes,
+                window: 6000,
+            });
+            let o = VideoOptions {
+                rate_cap,
+                ..options(0)
+            };
+            VideoEncoder::new_hierarchy(&f, &o, &DEEP, &limits).unwrap()
+        };
+        let still = planes(&f, 0);
+        let random: Vec<Vec<u16>> = [4096, 1024, 1024]
+            .into_iter()
+            .enumerate()
+            .map(|(p, n)| (0..n).map(|i| hashed(2, p, i, 256)).collect())
+            .collect();
+        let run = |e: &mut VideoEncoder| {
+            let k = push_planes(e, &still, 0, false, &[]).unwrap();
+            let held = push_planes(e, &still, 1, false, &[]).unwrap();
+            assert!(held.is_empty());
+            only(k)
+        };
+        let mut free = with(u64::MAX);
+        let k = run(&mut free);
+        let pair = only(push_planes(&mut free, &random, 2, false, &[]).unwrap());
+        assert_eq!(pair.iter().map(|u| u.decoded).collect::<Vec<_>>(), [1, 1]);
+        let len = |u: &Unit| u.obus.len() as u64;
+        let mut e = with(len(&k[0]) + len(&pair[0]) + 200);
+        run(&mut e);
+        let before = state(&e);
+        let r = push_planes(&mut e, &random, 2, false, &[]).map(only);
+        assert_eq!(r, Err(Error::RateCap));
+        assert_eq!(state(&e), before);
+        assert_eq!(only(push_plain(&mut e, None)), pair[..1]);
+    }
+
+    /// Flat pairs in two tile columns give the same units at 1 and 4 threads.
+    #[test]
+    fn depth1_grain_gate_threads() {
+        let f = format(256, 192, 8, Layout::Yuv420);
+        let hooks = DebugHooks {
+            tile_layout_log2: Some((1, 0)),
+            ..DebugHooks::default()
+        };
+        let at = |max_threads| {
+            let limits = Limits {
+                max_threads,
+                ..Limits::default()
+            };
+            let e = VideoEncoder::new_hierarchy_with(&f, &options(0), &DEEP, &limits, &hooks);
+            let mut e = e.unwrap();
+            let cancel = AtomicBool::new(false);
+            let mut units = Vec::new();
+            for t in 0..5 {
+                let pl = noisy(&f, t);
+                let frame = VideoFrame {
+                    image: image(&f, &pl),
+                    pts: t as u64 * 20,
+                    force_key: false,
+                    metadata: &[],
+                };
+                units.extend(e.push(Some(&frame), &limits, &cancel, &hooks).unwrap());
+            }
+            only(units)
+        };
+        let one = at(1);
+        assert!(one.len() == 5 && one.iter().all(|u| u.decoded == 1));
+        assert_eq!(at(4), one);
     }
 }
