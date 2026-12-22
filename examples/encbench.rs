@@ -49,7 +49,9 @@
 //! `REFRANK`, `7097-8-3` without those and `RECT16`, `3001-8-3` without those and `MFMV`,
 //! `2489-8-3` without those and `CDFS` and `441-8-3` without those and the filters, whose
 //! bounds a spec of rules alone takes, so `25` is `NEWREFS`, `COMPREFS`, `MODEL`, `CDFS`,
-//! `FILTERS`, `MFMV`, `RECT16`, `REFRANK`, `INTRAPARENT`, `SUBPEL5` and `BESTSUB` off),
+//! `FILTERS`, `MFMV`, `RECT16`, `REFRANK`, `INTRAPARENT`, `SUBPEL5` and `BESTSUB` off; `261049`
+//! is every rule but `TF`, 262144, the temporal filter of the depth-1 hidden frame, which is not
+//! in the default, and `523193` is `Prune::ALL`),
 //! the pruning rules
 //! of one variant (`DebugHooks::prune`); the prefix `scalar:` also puts the variant's inter frames
 //! on the scalar motion compensation and SATD (`DebugHooks::scalar_inter`; step 5c, the same bytes

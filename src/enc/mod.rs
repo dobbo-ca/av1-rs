@@ -18,6 +18,8 @@ mod partition;
 pub(crate) mod quantize;
 pub(crate) mod rdo;
 pub(crate) mod symbol;
+#[cfg(feature = "unstable-video")]
+mod tf;
 mod tile;
 mod txfm;
 #[cfg(feature = "unstable-video")]

@@ -1032,8 +1032,9 @@ fn same_bytes_every_cpu() {
 /// `prune_spec`: `default`, a mask alone, a mask with one or both bounds, the prefix `scalar:`,
 /// the rule `MODEL` (32), the tool bits `CDFS` (512), `FILTERS` (2048) and `MFMV` (4096) of
 /// docs/inter-encoder.md step 10, the rules `RECT16` (8192), `REFRANK` (16384) and
-/// `INTRAPARENT` (32768), `SUBPEL5` (65536) and `BESTSUB` (131072; `DEFAULT` is 261049, `ALL`),
-/// and what it refuses (bits 2, 4, 64, 1024 and 262144, which no rule
+/// `INTRAPARENT` (32768), `SUBPEL5` (65536) and `BESTSUB` (131072; `DEFAULT` is 261049), the
+/// tool bit `TF` (262144, in `ALL` only, 523193),
+/// and what it refuses (bits 2, 4, 64, 1024 and 524288, which no rule
 /// has, a `new_refs` outside 1 to 4, a spec of four fields, an overflow and an unknown prefix,
 /// among them).
 #[test]
@@ -1171,8 +1172,13 @@ fn prune_spec_parses() {
         ..no_mfmv
     };
     assert_eq!(parse("3001-8-4"), Some((Some(no_mfmv4), false)));
-    // `ALL` is the default.
-    assert_eq!(Prune::ALL, Prune::DEFAULT.rules);
+    // `ALL` is the default and `TF`.
+    assert_eq!(Prune::ALL, Prune::DEFAULT.rules | Prune::TF);
+    let all = Prune {
+        rules: Prune::ALL,
+        ..Prune::DEFAULT
+    };
+    assert_eq!(parse("523193"), Some((Some(all), false)));
     for bad in [
         "", "2", "4", "31", "64", "89", "89-8-24", "57-8-8", "27-8-2", "1-4-48", "153-8-0",
         "153-8-5", "409-8-0", "409-8-5", "1024", "3993", "3993-8-4", "1-4-1-2", "1-4-", "1-", "x",
@@ -1181,8 +1187,13 @@ fn prune_spec_parses() {
         assert_eq!(parse(bad), None, "{bad}");
     }
     assert_eq!(parse("128-8-65536"), None);
-    // The mask is a `u32`: 262144 parses but no rule has it; 2^32 overflows.
-    assert_eq!(parse("262144"), None);
+    // The mask is a `u32`: 524288 parses but no rule has it; 2^32 overflows.
+    assert_eq!(parse("524288"), None);
+    let tf = Prune {
+        rules: Prune::TF,
+        ..Prune::DEFAULT
+    };
+    assert_eq!(parse("262144"), Some((Some(tf), false)));
     let bestsub = Prune {
         rules: Prune::BESTSUB,
         ..Prune::DEFAULT
@@ -2701,7 +2712,7 @@ mod video {
     /// The frame hierarchy through the public API (`VideoEncoder::new_hierarchy`, `encode`,
     /// `flush`) at 8 and 10 bit: 9 frames of the fractional shift give 9 units in presentation
     /// order, the key frame's then two per group (the first with the hidden frame, whose
-    /// `base_q_idx` is 8 below, the second showing it), the same units as
+    /// `base_q_idx` is that of its group, the second showing it), the same units as
     /// `encode_video_units_debug` gives; the decode gives the 9 frames, each the
     /// reconstruction of its unit.
     #[test]
@@ -2758,7 +2769,7 @@ mod video {
             let decoded: Vec<u32> = units.iter().map(|u| u.decoded).collect();
             assert_eq!(decoded, [1, 2, 0, 2, 0, 2, 0, 2, 0], "{what}");
             for pair in units[1..].chunks(2) {
-                assert_eq!(pair[1].base_q_idx + 8, pair[0].base_q_idx, "{what}");
+                assert_eq!(pair[1].base_q_idx, pair[0].base_q_idx, "{what}");
             }
             assert!(units.iter().eq(shown.iter().map(|(u, _)| u)), "{what}");
             let data: Vec<u8> = units.iter().flat_map(|u| u.obus.clone()).collect();

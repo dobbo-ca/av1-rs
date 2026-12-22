@@ -226,7 +226,8 @@ those and `RECT16`, `3001` without those and `MFMV`, `2489` without those and `C
 without those and the filters, `7065` without `BESTSUB`, `SUBPEL5`, `INTRAPARENT`, `REFRANK`,
 `RECT16` and `MODEL`), whose bounds a spec of rules alone takes, so `25` is `MODEL`, `NEWREFS`,
 `COMPREFS`, `CDFS`, `FILTERS`, `MFMV`, `RECT16`, `REFRANK`, `INTRAPARENT`, `SUBPEL5` and
-`BESTSUB` off):
+`BESTSUB` off; `261049` is every rule but `TF`, 262144, the temporal filter of the depth-1
+hidden frame, which is not in the default, and `523193` is `Prune::ALL`):
 n shard jobs (5 for one
 spec, 5 / k for k specs, at least 1) and one merge job per spec and bit depth (job `video-plan`
 makes the list and n; empty = `default`), each with the build-arg `ENCQ_PRUNE` (encq is built

@@ -352,12 +352,15 @@ impl Search<'_> {
     }
 }
 
-/// The SATD of the source block of `s` against its prediction with the vector `v` (7.11.3.3
-/// and 7.11.3.4 as the decoder runs them on the reference, then `Clip1`); samples outside the
-/// source image count 0. `pred` is `w * h` long, `tmp` the scratch of
-/// `mc::block_inter_prediction`.
-fn pred_satd(s: &Search<'_>, v: [i32; 2], pred: &mut [i32], tmp: &mut [i32]) -> Option<u64> {
-    let (w, h) = s.size;
+/// The prediction of the block of `s` with the vector `v` into `pred` (`w * h` long), 7.11.3.3
+/// and 7.11.3.4 as the decoder runs them on the reference, before `Clip1`; `tmp` is the scratch
+/// of `mc::block_inter_prediction`. `None` for a vector the decoder refuses.
+pub(crate) fn predict(
+    s: &Search<'_>,
+    v: [i32; 2],
+    pred: &mut [i32],
+    tmp: &mut [i32],
+) -> Option<()> {
     let mv = narrow_mv(v).ok()?;
     let rw = u32::try_from(s.reference.w).ok()?;
     let size = (rw, u32::try_from(s.reference.h).ok()?);
@@ -370,6 +373,15 @@ fn pred_satd(s: &Search<'_>, v: [i32; 2], pred: &mut [i32], tmp: &mut [i32]) -> 
     let pos = mc::scale_mv::<true>(s.pos, mv, (0, 0), size, size);
     let round = mc::rounding(u32::from(s.bit_depth), false);
     prep(s.simd, &r, pos, s.size, [s.filter; 2], round, pred, tmp);
+    Some(())
+}
+
+/// The SATD of the source block of `s` against its prediction with the vector `v` ([`predict`],
+/// then `Clip1`); samples outside the source image count 0. `pred` is `w * h` long, `tmp` the
+/// scratch of `mc::block_inter_prediction`.
+fn pred_satd(s: &Search<'_>, v: [i32; 2], pred: &mut [i32], tmp: &mut [i32]) -> Option<u64> {
+    let (w, h) = s.size;
+    predict(s, v, pred, tmp)?;
     // Both terms in [ 0, 2^bd ), so |r| < 2^bd as `satd` requires.
     let max = (1i32 << s.bit_depth.min(16)) - 1;
     for (i, row) in pred.chunks_exact_mut(w.max(1)).enumerate() {

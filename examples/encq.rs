@@ -42,8 +42,10 @@
 //! of the intra search; with the rule on, `<intra won>` is 0) and
 //! `itime <intra> <intra eligible> <sub-pixel> <encode>` (seconds, 3 decimals: the intra
 //! search, of it the eligible blocks, the sub-pixel search, and every `encode` call); without
-//! the feature or the variable nothing more is printed. `vy4m` writes the same frames as 4:2:0 Y4M
-//! and prints the hash.
+//! the feature or the variable nothing more is printed. With both, a call whose temporal filter
+//! (`Prune::TF` in `ENCQ_PRUNE`) estimated the noise of a hidden frame also prints
+//! `tfsigma <t> <sigma>` (`DebugHooks::tf_sigma`; `<t>` the hidden frame). `vy4m` writes the
+//! same frames as 4:2:0 Y4M and prints the hash.
 //! `vclip y4m:<path> <w> <h> <frames> <png-a> <png-b> ...` codes the first `<frames>` frames of
 //! a 4:2:0 Y4M (`C420p10` or 8-bit) instead of a synthetic clip (`<png-a>` and `<png-b>` are
 //! not read); the reference of a frame is its decoded-style RGB (`torgbn`).
@@ -725,7 +727,8 @@ static ENCODE_NS: AtomicU64 = AtomicU64::new(0);
 /// `e.encode` of one frame of `vclip` (`e.flush` for `None`) with the pruning rules of
 /// `ENCQ_PRUNE`, a spec of `av1::fuzzing::prune_spec` (`default` when unset): the units now
 /// ready, none or two included. With `ENCQ_COUNTS` set and not empty it also counts into
-/// `IPARENT` and `PART_NS` and adds the call's time to `ENCODE_NS`; the stream is the same.
+/// `IPARENT` and `PART_NS`, adds the call's time to `ENCODE_NS` and prints the `tfsigma` line;
+/// the stream is the same.
 #[cfg(all(feature = "unstable-video", feature = "fuzzing"))]
 fn encode_frame(
     e: &mut VideoEncoder,
@@ -734,15 +737,23 @@ fn encode_frame(
     cancel: &AtomicBool,
 ) -> Result<Vec<av1::Unit>, av1::Error> {
     use av1::fuzzing::{encode_video_units_debug, prune_spec};
+    // The temporal filter's noise estimate of this call's hidden frame; `MAX`: none.
+    let sigma = AtomicU64::new(u64::MAX);
     let spec = std::env::var("ENCQ_PRUNE").unwrap_or_else(|_| "default".to_string());
     let mut hooks = prune_spec(&spec).expect("ENCQ_PRUNE: a prune spec");
     let counts = std::env::var("ENCQ_COUNTS").is_ok_and(|s| !s.is_empty());
     if counts {
         hooks.iparent_counts = Some(&IPARENT);
         hooks.part_ns = Some(&PART_NS);
+        hooks.tf_sigma = Some(&sigma);
     }
     let t0 = std::time::Instant::now();
     let units = encode_video_units_debug(e, frame, limits, cancel, &hooks)?;
+    // The hidden frame of a call is the frame the call takes.
+    let s = sigma.load(Ordering::Relaxed);
+    if let Some(f) = frame.filter(|_| s != u64::MAX) {
+        println!("tfsigma {} {s}", f.pts);
+    }
     if counts {
         let ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
         ENCODE_NS.fetch_add(ns, Ordering::Relaxed);

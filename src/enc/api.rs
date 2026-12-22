@@ -374,6 +374,12 @@ pub struct DebugHooks<'a> {
     /// skip the intra search: they count in `[0]` and `[2]`, and `[1]` stays 0. The output is
     /// the same.
     pub iparent_counts: Option<&'a [AtomicU64; 3]>,
+    /// The noise estimate of the temporal filter (docs/inter-encoder.md 2.1, `Prune::TF`):
+    /// each call of the video encoder that runs it stores the sigma (Q8, 8-bit units) of its
+    /// hidden frame's source here, filtered or not. Nothing is stored without `Prune::TF` or
+    /// for a frame with too few pixels to estimate. The output is the same.
+    #[cfg_attr(not(feature = "unstable-video"), allow(dead_code))]
+    pub tf_sigma: Option<&'a AtomicU64>,
 }
 
 /// The pruning rules of the inter mode decision (docs/inter-encoder.md steps 5b, 5c, 6b and 7)
@@ -382,7 +388,8 @@ pub struct DebugHooks<'a> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Prune {
     /// The rules on, a sum of `INTRA`, `CHROMA`, `REUSE`, `NEWREFS`, `COMPREFS`, `CDFS`,
-    /// `FILTERS`, `MFMV`, `MODEL`, `RECT16`, `REFRANK`, `INTRAPARENT`, `SUBPEL5` and `BESTSUB`.
+    /// `FILTERS`, `MFMV`, `MODEL`, `RECT16`, `REFRANK`, `INTRAPARENT`, `SUBPEL5`, `BESTSUB` and
+    /// `TF`.
     pub rules: u32,
     /// `INTRA`: the margin in 1/16 by which the best intra score must lose to the inter one.
     pub intra_margin: u16,
@@ -448,9 +455,13 @@ impl Prune {
     /// search, with the quarter step too; the other searched references keep their integer
     /// vector for `NEWMV` (gated; no effect at the other speeds).
     pub const BESTSUB: u32 = 131072;
+    /// Not a prune but an encoder tool of docs/inter-encoder.md 2.1: the temporal filter of the
+    /// depth-1 hidden frame's source luma, where its noise estimate reaches the gate. Read per
+    /// call, so at every speed; no effect at depth 0. Not in `DEFAULT`.
+    pub const TF: u32 = 262144;
     /// Every rule (2, 4, 64 and 1024 are free: `SPLIT` of step 5b, `KEEP`, `REFS` of step 6 and
     /// the split bit of step 10 (a1); 32, once `FLOOR` of step 5c, is `MODEL`; the bits from
-    /// 262144 up have no rule).
+    /// 524288 up have no rule).
     #[cfg_attr(not(feature = "fuzzing"), allow(dead_code))]
     pub const ALL: u32 = Prune::INTRA
         | Prune::CHROMA
@@ -465,15 +476,17 @@ impl Prune {
         | Prune::REFRANK
         | Prune::INTRAPARENT
         | Prune::SUBPEL5
-        | Prune::BESTSUB;
+        | Prune::BESTSUB
+        | Prune::TF;
     /// The rules that passed their review: no split prune did (`SPLIT` in step 5b, the one of
     /// step 5c); `NEWREFS` passed its gate at `new_refs` 3 (docs/inter-encoder.md step 6b);
     /// `COMPREFS` bounds the compound pairs of step 7 from the start, at the same `new_refs`.
     /// `FILTERS`, `CDFS`, `MFMV` (step 10), `MODEL`, `RECT16`, `REFRANK`, `INTRAPARENT`,
-    /// `SUBPEL5` and `BESTSUB` are kept, so the mask is 261049, `ALL`; 129977 is the same without
-    /// `BESTSUB`, 64441 without that and `SUBPEL5`, 31673 without those and `INTRAPARENT`, 15289
-    /// without those and `REFRANK`, 7097 without those and `RECT16`, 3001 without those and
-    /// `MFMV`, 2489 without those and `CDFS`, and 441 without those and `FILTERS`.
+    /// `SUBPEL5` and `BESTSUB` are kept, so the mask is 261049, `ALL` without `TF`; 129977 is the
+    /// same without `BESTSUB`, 64441 without that and `SUBPEL5`, 31673 without those and
+    /// `INTRAPARENT`, 15289 without those and `REFRANK`, 7097 without those and `RECT16`, 3001
+    /// without those and `MFMV`, 2489 without those and `CDFS`, and 441 without those and
+    /// `FILTERS`.
     pub const DEFAULT: Prune = Prune {
         rules: Prune::INTRA
             | Prune::CHROMA
@@ -514,7 +527,7 @@ const DEFAULT_Q_IDX: [[u8; 3]; 2] = [[45, 55, 27], [51, 54, 37]];
 
 /// `base_q_idx` of `quality` (0..=100) for the bit depth and layout: 255 at 0, the
 /// `DEFAULT_Q_IDX` entry at `DEFAULT_QUALITY`, 1 at 100, linear in between.
-fn base_q_idx(quality: u8, bit_depth: u8, layout: Layout) -> u8 {
+pub(crate) fn base_q_idx(quality: u8, bit_depth: u8, layout: Layout) -> u8 {
     let q = u32::from(quality.min(100));
     let d = u32::from(DEFAULT_QUALITY);
     let k = u32::from(DEFAULT_Q_IDX[usize::from(bit_depth > 8)][layout as usize]);

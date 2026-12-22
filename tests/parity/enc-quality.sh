@@ -128,7 +128,9 @@ if [ "${1:-}" = job ]; then
       # `video <bit depth> <w>x<h> <motion> <photo> <key interval> <frame> <key 0|1> <bytes>
       # <pixels> <score> <base_q_idx>`, then `counts <bit depth> <clip> <key interval> <eligible>
       # <intra won> <searched> <s intra> <s intra eligible> <s sub-pixel> <s encode>` (the
-      # `iparent` and `itime` lines of `encq vclip` with ENCQ_COUNTS).
+      # `iparent` and `itime` lines of `encq vclip` with ENCQ_COUNTS). With `Prune::TF` in
+      # ENCQ_PRUNE also `tfsigma <bit depth> <clip> <key interval> <frame> <sigma q8>` per hidden
+      # frame, which nothing below reads.
       bd=$1 w=$2 h=$3 m=$4 a=$5 b=$6 n=$7 ki=$8
       c=${w}x$h-$m-$n
       o=$W/v.$c.k$ki
@@ -142,6 +144,7 @@ if [ "${1:-}" = job ]; then
         || { echo "FAIL video $c $ki: torgbn"; rm -f "$o".*; exit 0; }
       echo "vclip $bd $c $ki $(sed -n 's/^quality //p' "$o.txt") $(sed -n 's/^hash //p' "$o.txt")"
       echo "counts $bd $c $ki $(sed -n 's/^iparent //p' "$o.txt") $(sed -n 's/^itime //p' "$o.txt")"
+      sed -n "s/^tfsigma /tfsigma $bd $c $ki /p" "$o.txt"
       while read -r tag f key bytes qi; do
         [ "$tag" = frame ] || continue
         s=$(ssimulacra2 "$o.$f.ref.ppm" "$o.$f.ppm" 2>/dev/null) && [ -n "$s" ] \

@@ -6,23 +6,27 @@
 
 use super::Layout;
 use super::api::{
-    DebugHooks, EncodeOptions, FrameCtx, FrameOut, Image, Prune, Speed, VideoTiming, check_limits,
-    check_planes, choose_level, choose_level_depth, encode_frame_in, metadata_bytes, metadata_obus,
+    DebugHooks, EncodeOptions, FrameCtx, FrameOut, Image, Prune, Speed, VideoTiming, base_q_idx,
+    check_limits, check_planes, choose_level, choose_level_depth, encode_frame_in, metadata_bytes,
+    metadata_obus,
 };
 use super::bitwriter::{BitWriter, write_obu};
 use super::headers::{
     ORDER_HINT_BITS, SeqParams, av1c, sequence_header, show_existing_frame_header,
 };
 use super::motion::{Luma, quarter_size, reduce4};
+use super::tf::{NOISE_MIN_Q8, filter_luma, noise_q8};
 use crate::cdf::CdfContext;
 use crate::consts::{
     INTER_FRAME, NUM_REF_FRAMES, OBU_FRAME_HEADER, OBU_SEQUENCE_HEADER, REFS_PER_FRAME,
 };
+use crate::decoder::check_cancel;
 use crate::error::Error;
 use crate::frame::{FrameState, RefFrame};
 use crate::header::{FrameHeader, RefState, get_relative_dist};
 use crate::ledger::Ledger;
 use crate::seq::SequenceHeader;
+use crate::simd::Simd;
 use crate::tables::{BLOCK_HEIGHT, BLOCK_WIDTH};
 use crate::{ColorInfo, Limits, Metadata};
 use std::collections::VecDeque;
@@ -37,8 +41,9 @@ const HELD_FRAMES: usize = 4;
 /// Inter frames from one golden frame to the next.
 const GOLDEN_INTERVAL: u64 = 16;
 
-/// What a hidden frame takes off the `base_q_idx` of its quality (docs/inter-encoder.md 4.7).
-const HIDDEN_Q_OFFSET: u8 = 8;
+/// What a hidden frame whose source was filtered (`Prune::TF`) takes off the `base_q_idx` of
+/// its quality (docs/inter-encoder.md 4.7); one that was not takes nothing off.
+const FILTERED_Q_OFFSET: u8 = 0;
 
 /// The picture format of a video stream: every frame has it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -185,6 +190,9 @@ pub struct VideoEncoder {
     last_sides: Vec<u8>,
     /// That frame was a key frame.
     last_key: bool,
+    /// [`FILTERED_Q_OFFSET`]; a field so that a test can compare the filter on and off at one
+    /// offset.
+    filtered_q_offset: u8,
     /// The display index since the last key frame of the latest frame taken (coded or held);
     /// `None` before the first frame.
     since_key: Option<u64>,
@@ -267,6 +275,8 @@ struct Job<'a> {
     n: u64,
     /// `None` for a key frame.
     role: Option<Role>,
+    /// The hidden frame with its luma filtered (`Prune::TF`).
+    filtered: bool,
 }
 
 /// A frame coded in a call, kept until the call commits.
@@ -467,6 +477,7 @@ impl VideoEncoder {
             last_quarter,
             last_sides: Vec::new(),
             last_key: false,
+            filtered_q_offset: FILTERED_Q_OFFSET,
             since_key: None,
             kept: 0,
             held: None,
@@ -602,6 +613,16 @@ impl VideoEncoder {
             self.hold(f, n, start, limits)?;
             return Ok(Vec::new());
         }
+        // The hidden frame's luma filtered against the held frame's (`Prune::TF`); it outlives
+        // the jobs. The filter's ledger keeps its peak for the tests.
+        let tf_ledger = Ledger::default();
+        let mut tf_y = None;
+        if let Some((f, (_, false, _))) = admitted
+            && let Some(h) = &self.held
+            && hooks.prune.unwrap_or(Prune::DEFAULT).rules & Prune::TF != 0
+        {
+            tf_y = self.temporal_filter(&f.image, h, &tf_ledger, (limits, cancel, hooks))?;
+        }
         // The frames of the call, in coding order (docs/inter-encoder.md 2.1), and the metadata
         // of the unit that shows a hidden frame.
         let (jobs, shown): ([Option<Job<'_>>; 2], &[Metadata]) = match admitted {
@@ -613,15 +634,23 @@ impl VideoEncoder {
                     pts: f.pts,
                     n,
                     role: (!key).then_some(Role::P),
+                    filtered: false,
                 };
                 match self.held.as_ref() {
                     Some(_) if !key => {
                         // The held frame's metadata goes after the hidden frame's OBU, right
                         // before its own frame OBU (docs/inter-encoder.md 2.1); the hidden
                         // frame's own goes in the unit that shows it.
+                        let mut img = f.image;
+                        if let Some(y) = &tf_y {
+                            img.planes[0] = y;
+                            img.strides[0] = self.format.width as usize;
+                        }
                         let hidden = Job {
+                            img,
                             metadata: &[],
                             role: Some(Role::Hidden),
+                            filtered: tf_y.is_some(),
                             ..this
                         };
                         ([Some(hidden), self.held_job(Role::B)], f.metadata)
@@ -638,9 +667,12 @@ impl VideoEncoder {
         } else {
             Vec::new()
         };
-        // Held by the encoder through the call: the metadata of the held frame and `unit_b`.
+        // Held by the encoder through the call: the metadata of the held frame, `unit_b` and the
+        // filtered luma.
         let extra = self.held.as_ref().map_or(0, |h| h.metadata_bytes);
         let extra = extra.checked_add(unit_b.len()).ok_or(Error::AllocLimit)?;
+        let tf_bytes = tf_y.as_ref().map_or(0, |y| y.len().saturating_mul(2));
+        let extra = extra.checked_add(tf_bytes).ok_or(Error::AllocLimit)?;
         // The rate cap (docs/inter-encoder.md 4.10): the units in (pts - window, pts] of each
         // unit of the call, that unit included, hold at most `max_bytes`. A call over it is
         // coded again at `quality` minus 15, then minus 30, each attempt dropped before the
@@ -659,7 +691,70 @@ impl VideoEncoder {
         }
         let call = coded.ok_or(Error::RateCap)?;
         let taken = admitted.map(|(f, (n, key, start))| (f.pts, if key { 0 } else { n }, start));
-        Ok(self.commit(call, taken, hooks))
+        let units = self.commit(call, taken, hooks);
+        #[cfg(test)]
+        {
+            self.peak = self.peak.max(tf_ledger.peak());
+        }
+        Ok(units)
+    }
+
+    /// The luma of the hidden frame's source `img` filtered against that of `held`, the frame
+    /// before it (`tf::filter_luma`, docs/inter-encoder.md 2.1), rows packed; `None` when its
+    /// noise estimate is below the gate. `img` is checked first, as `encode_frame_in` has not
+    /// seen it yet. `ledger` takes the store, the stream's buffers, the held metadata, the
+    /// filter's working memory and its output.
+    ///
+    /// # Errors
+    /// The limit errors of [`crate::encode`], its `InvalidInput` of the image; `AllocLimit`,
+    /// `OutOfMemory`, `Cancelled`.
+    fn temporal_filter(
+        &self,
+        img: &Image<'_>,
+        held: &Held,
+        ledger: &Ledger,
+        (limits, cancel, hooks): (&Limits, &AtomicBool, &DebugHooks),
+    ) -> Result<Option<Vec<u16>>, Error> {
+        check_limits(img.width, img.height, limits)?;
+        check_planes(img)?;
+        check_cancel(cancel)?;
+        let (w, h) = (img.width as usize, img.height as usize);
+        let luma = |px, stride| Luma { px, stride, w, h };
+        let ([y, ..], [stride, ..], [prev, ..]) = (img.planes, img.strides, &held.planes);
+        let cur = luma(y, stride);
+        let Some(sigma) = noise_q8(cur, img.bit_depth) else {
+            return Ok(None);
+        };
+        if let Some(a) = hooks.tf_sigma {
+            a.store(sigma, Ordering::Relaxed);
+        }
+        if sigma < NOISE_MIN_Q8 {
+            return Ok(None);
+        }
+        let preload = saved_bytes(&self.store)
+            .checked_add(self.stream_bytes)
+            .and_then(|b| b.checked_add(held.metadata_bytes))
+            .ok_or(Error::AllocLimit)?;
+        ledger.reset(limits.max_alloc, preload)?;
+        let simd = if hooks.scalar_inter {
+            Simd::scalar()
+        } else {
+            crate::simd::best()
+        };
+        let out = filter_luma(
+            cur,
+            luma(prev, w),
+            img.bit_depth,
+            sigma,
+            base_q_idx(self.opts.quality, img.bit_depth, img.layout),
+            self.opts.speed,
+            hooks.prune.unwrap_or(Prune::DEFAULT).rules,
+            simd,
+            ledger,
+            limits.max_threads,
+            cancel,
+        )?;
+        Ok(Some(out))
     }
 
     /// The checks of `frame` against the stream and the frames before it. Returns its display
@@ -770,6 +865,7 @@ impl VideoEncoder {
             pts: h.pts,
             n: h.n,
             role: Some(role),
+            filtered: false,
         })
     }
 
@@ -821,8 +917,8 @@ impl VideoEncoder {
                         let golden = role != Role::Hidden && dist >= GOLDEN_INTERVAL as i32 - 1;
                         group_plan(kept, role, golden)
                     };
-                    let q_offset = if role == Role::Hidden {
-                        HIDDEN_Q_OFFSET
+                    let q_offset = if job.filtered {
+                        self.filtered_q_offset
                     } else {
                         0
                     };
@@ -1351,8 +1447,9 @@ fn cap_entries(opts: &VideoOptions) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::consts::{ALTREF_FRAME, GOLDEN_FRAME, LAST_FRAME};
+    use crate::consts::{ALTREF_FRAME, GOLDEN_FRAME, LAST_FRAME, OBU_FRAME};
     use crate::ledger::SMALL;
+    use std::sync::atomic::AtomicU64;
 
     fn format(width: u32, height: u32, bit_depth: u8, layout: Layout) -> VideoFormat {
         let color = ColorInfo {
@@ -2333,8 +2430,9 @@ mod tests {
     /// both units out with it, and frame 7, held at the end, out at the flush as a shown inter
     /// frame. Each unit has the fields of its kind, only the key frame's carries the sequence
     /// header, the unit that shows hidden frame `j` is the `show_existing_frame` of its slot
-    /// `(j - 1) % 3` alone, the hidden frame's `base_q_idx` is 8 below its group's, and the
-    /// decode gives every frame in presentation order, each the reconstruction of its unit.
+    /// `(j - 1) % 3` alone, the hidden frame's `base_q_idx` is its group's (no offset without
+    /// the filter), and the decode gives every frame in presentation order, each the
+    /// reconstruction of its unit.
     #[test]
     fn depth1_round_trip() {
         let cases = [
@@ -2381,7 +2479,7 @@ mod tests {
                     let s = ((i / 2 - 1) % 3) as u8;
                     assert_eq!(u.obus, [0x12, 0x00, 0x1a, 0x01, 0x88 | (s << 4)], "{what}");
                     let shown = units[i as usize - 1].0.base_q_idx;
-                    assert_eq!(u.base_q_idx + HIDDEN_Q_OFFSET, shown, "{what} unit {i}");
+                    assert_eq!(u.base_q_idx, shown, "{what} unit {i}");
                 }
             }
             decodes_to(&units, &what);
@@ -2740,6 +2838,249 @@ mod tests {
         assert!(peak < 160 << 20, "{peak}");
     }
 
+    /// The default rules and `Prune::TF`.
+    fn tf_hooks<'a>() -> DebugHooks<'a> {
+        DebugHooks {
+            prune: Some(Prune {
+                rules: Prune::DEFAULT.rules | Prune::TF,
+                ..Prune::DEFAULT
+            }),
+            ..DebugHooks::default()
+        }
+    }
+
+    /// The planes of frame `t` of a still smooth picture of `f` under noise of -3 to 3 (8-bit
+    /// units) that is new in every frame.
+    fn noisy(f: &VideoFormat, t: usize) -> Vec<Vec<u16>> {
+        let np = if f.layout == Layout::Mono { 1 } else { 3 };
+        let plane = |p: usize| {
+            let s = usize::from(p > 0);
+            let (w, h) = ((f.width as usize + s) >> s, (f.height as usize + s) >> s);
+            let v = (0..w * h).map(|i| {
+                let z = (i as u64 + (((t * 3 + p) as u64) << 32) + 1)
+                    .wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                let z = (z ^ (z >> 31)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                let base = 57 + i % w / 16 % 64 + i / w / 16 % 64;
+                ((base + ((z >> 40) % 7) as usize) << (f.bit_depth - 8)) as u16
+            });
+            v.collect()
+        };
+        (0..np).map(plane).collect()
+    }
+
+    /// [`VideoEncoder::push`] of the planes `pl` as frame `t` of `e` at `pts` `t * 20`.
+    fn push_pl(
+        e: &mut VideoEncoder,
+        pl: &[Vec<u16>],
+        t: usize,
+        limits: &Limits,
+        cancel: bool,
+        hooks: &DebugHooks,
+    ) -> Result<Vec<(Unit, Arc<RefFrame>)>, Error> {
+        let f = e.format;
+        let frame = VideoFrame {
+            image: image(&f, pl),
+            pts: t as u64 * 20,
+            force_key: false,
+            metadata: &[],
+        };
+        e.push(Some(&frame), limits, &AtomicBool::new(cancel), hooks)
+    }
+
+    /// The units of 5 frames `src` of a depth 1 stream of `f` and of the flush, coded under
+    /// `limits` with `hooks`.
+    fn deep_run(
+        f: &VideoFormat,
+        src: fn(&VideoFormat, usize) -> Vec<Vec<u16>>,
+        limits: &Limits,
+        hooks: &DebugHooks,
+    ) -> Vec<(Unit, Arc<RefFrame>)> {
+        let e = VideoEncoder::new_hierarchy_with(f, &options(0), &DEEP, limits, hooks);
+        let mut e = e.unwrap();
+        let mut units = Vec::new();
+        for t in 0..5 {
+            let got = push_pl(&mut e, &src(f, t), t, limits, false, hooks);
+            units.extend(got.unwrap());
+        }
+        units.extend(push_t(&mut e, None, &[], limits, false, hooks).unwrap());
+        units
+    }
+
+    /// `Prune::TF` on a clean clip: the noise estimate is below the gate, so the units are those
+    /// without it.
+    #[test]
+    fn tf_clean_same_bytes() {
+        let f = format(64, 64, 8, Layout::Yuv420);
+        let limits = Limits::default();
+        let sigma = AtomicU64::new(u64::MAX);
+        let hooks = DebugHooks {
+            tf_sigma: Some(&sigma),
+            ..tf_hooks()
+        };
+        let on = only(deep_run(&f, planes, &limits, &hooks));
+        assert!(sigma.load(Ordering::Relaxed) < NOISE_MIN_Q8);
+        let off = only(deep_run(&f, planes, &limits, &DebugHooks::default()));
+        assert_eq!(on, off);
+    }
+
+    /// The filtered stream of a noisy clip is the same at every thread count and on the scalar
+    /// tier, and is not the stream without the filter.
+    #[test]
+    fn tf_threads_same_bytes() {
+        let f = format(128, 128, 8, Layout::Yuv420);
+        let at = |max_threads, scalar_inter| {
+            let limits = Limits {
+                max_threads,
+                ..Limits::default()
+            };
+            let hooks = DebugHooks {
+                scalar_inter,
+                ..tf_hooks()
+            };
+            only(deep_run(&f, noisy, &limits, &hooks))
+        };
+        let one = at(1, false);
+        let off = deep_run(&f, noisy, &Limits::default(), &DebugHooks::default());
+        assert_ne!(one, only(off));
+        for max_threads in [2, 3, 8] {
+            assert_eq!(at(max_threads, false), one, "{max_threads} threads");
+        }
+        assert_eq!(at(1, true), one, "scalar");
+    }
+
+    /// Noisy clips through the decoder with the filter on: every frame is its unit's
+    /// reconstruction, and each filtered hidden frame's `base_q_idx` is `FILTERED_Q_OFFSET`
+    /// below its group's.
+    #[test]
+    fn tf_round_trip() {
+        let cases = [
+            (64, 64, 8, Layout::Yuv420),
+            (65, 33, 10, Layout::Mono),
+            (64, 64, 10, Layout::Yuv420),
+        ];
+        for (w, h, bit_depth, layout) in cases {
+            let what = format!("{w}x{h} {bit_depth}-bit");
+            let f = format(w, h, bit_depth, layout);
+            let sigma = AtomicU64::new(0);
+            let hooks = DebugHooks {
+                tf_sigma: Some(&sigma),
+                ..tf_hooks()
+            };
+            let units = deep_run(&f, noisy, &Limits::default(), &hooks);
+            assert!(sigma.load(Ordering::Relaxed) >= NOISE_MIN_Q8, "{what}");
+            assert_eq!(units.len(), 5, "{what}");
+            for pair in units[1..].chunks(2) {
+                let shown = pair[1].0.base_q_idx.saturating_add(FILTERED_Q_OFFSET);
+                assert_eq!(shown, pair[0].0.base_q_idx, "{what}");
+            }
+            decodes_to(&units, &what);
+        }
+    }
+
+    /// The filtered hidden frame of a noisy clip takes fewer bytes than the unfiltered one at
+    /// the same offset (quality 90, so that the noise is coded).
+    #[test]
+    fn tf_noise_hidden_bytes_fall() {
+        let f = format(128, 128, 8, Layout::Yuv420);
+        let o = VideoOptions {
+            quality: 90,
+            ..options(0)
+        };
+        let limits = Limits::default();
+        let hidden_len = |hooks: &DebugHooks| {
+            let e = VideoEncoder::new_hierarchy_with(&f, &o, &DEEP, &limits, hooks);
+            let mut e = e.unwrap();
+            e.filtered_q_offset = 0;
+            let mut units = Vec::new();
+            for t in 0..3 {
+                units = push_pl(&mut e, &noisy(&f, t), t, &limits, false, hooks).unwrap();
+            }
+            // The first OBU_FRAME of the group's first unit is the hidden frame.
+            let mut obus = crate::obu::ObuIter::new(&units[0].0.obus, crate::Format::Section5);
+            let hidden = obus.find_map(|o| {
+                let o = o.unwrap();
+                (o.header.obu_type == OBU_FRAME).then_some(o.payload.len())
+            });
+            hidden.unwrap()
+        };
+        let (on, off) = (hidden_len(&tf_hooks()), hidden_len(&DebugHooks::default()));
+        assert!(on < off, "{on} {off}");
+    }
+
+    /// The filter's limits and cancel: a `max_alloc` at the peak with the filter takes the
+    /// group; one with room for the stream's buffers only, or at the peak without the filter,
+    /// is `AllocLimit`; a cancel is `Cancelled`; each failure leaves the encoder as it was.
+    #[test]
+    fn tf_limits_and_cancel() {
+        let f = format(128, 128, 8, Layout::Yuv420);
+        let one = Limits {
+            max_threads: 1,
+            ..Limits::default()
+        };
+        let new = |limits: &Limits| {
+            let hooks = tf_hooks();
+            VideoEncoder::new_hierarchy_with(&f, &options(0), &DEEP, limits, &hooks).unwrap()
+        };
+        let run = |hooks: &DebugHooks| {
+            let mut e = new(&one);
+            let (mut units, mut peak) = (Vec::new(), 0);
+            for t in 0..3 {
+                let got = push_pl(&mut e, &noisy(&f, t), t, &one, false, hooks).unwrap();
+                units = only(got);
+                peak = peak.max(e.peak);
+            }
+            (units, usize::try_from(peak).unwrap())
+        };
+        let ((_, off), (units, on)) = (run(&DebugHooks::default()), run(&tf_hooks()));
+        assert!(on > off, "{on} {off}");
+        let hooks = tf_hooks();
+        let at = |max_alloc| Limits { max_alloc, ..one };
+        let mut e = new(&at(on));
+        for t in 0..2 {
+            push_pl(&mut e, &noisy(&f, t), t, &at(on), false, &hooks).unwrap();
+        }
+        let before = state(&e);
+        let pl = noisy(&f, 2);
+        let r = push_pl(&mut e, &pl, 2, &at(on), true, &hooks).map(only);
+        assert_eq!(r, Err(Error::Cancelled));
+        assert_eq!(state(&e), before);
+        for max_alloc in [e.stream_bytes + SMALL, off] {
+            let r = push_pl(&mut e, &pl, 2, &at(max_alloc), false, &hooks).map(only);
+            assert_eq!(r, Err(Error::AllocLimit), "{max_alloc}");
+            assert_eq!(state(&e), before);
+        }
+        let r = push_pl(&mut e, &pl, 2, &at(on), false, &hooks).map(only);
+        assert_eq!(r, Ok(units));
+    }
+
+    /// [`ledger_peak_1080p_depth1`] on a noisy clip with the filter on: under 160 MiB too.
+    #[test]
+    fn ledger_peak_1080p_depth1_tf() {
+        let f = format(1920, 1080, 10, Layout::Yuv420);
+        let o = VideoOptions {
+            speed: Speed::Fast,
+            ..options(0)
+        };
+        let limits = Limits {
+            max_threads: 4,
+            ..Limits::default()
+        };
+        let sigma = AtomicU64::new(0);
+        let hooks = DebugHooks {
+            tf_sigma: Some(&sigma),
+            ..tf_hooks()
+        };
+        let mut e = VideoEncoder::new_hierarchy(&f, &o, &DEEP, &limits).unwrap();
+        let mut peak = 0;
+        for t in 0..3 {
+            push_pl(&mut e, &noisy(&f, t), t, &limits, false, &hooks).unwrap();
+            peak = peak.max(e.peak);
+        }
+        assert!(sigma.load(Ordering::Relaxed) >= NOISE_MIN_Q8);
+        println!("1920x1080 10-bit depth 1 with TF: ledger peak {peak} bytes");
+        assert!(peak < 160 << 20, "{peak}");
+    }
+
     /// A still sequence at depth 1: the frame shown after each hidden frame has the skip mode
     /// pair (LAST, ALTREF), a past and a later frame, and these frames code skip mode blocks; the
     /// decode gives every reconstruction (filters and `MFMV` off, as `still_picks_skip_mode`).
@@ -2774,8 +3115,8 @@ mod tests {
             }
             units.extend(got);
         }
-        // The first group's LAST is the key frame, of another q than its hidden frame, so only
-        // the later groups (LAST and ALTREF both hidden frames) are sure to pick skip mode.
+        // The first group's LAST is the key frame, so only the later groups (LAST and ALTREF both
+        // hidden frames) are sure to pick skip mode.
         assert!(skip_modes > 0);
         units.extend(e.push(None, &limits, &cancel, &hooks).unwrap());
         decodes_to(&units, "still");

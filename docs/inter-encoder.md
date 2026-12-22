@@ -145,11 +145,11 @@ profile 1 and 2 inter, and anything the caller does to the metadata payloads.
      hidden frame never refreshes the golden frame: GOLDEN would then be a later frame for the
      frame shown after it, and (LAST, GOLDEN) a pair in both directions, which the search does
      not try.
-   - **Hidden frame quality.** `base_q_idx` minus 8 (at least 1), section 4.7: it is referenced
-     by its group and by both frames of the next one. 8 is the low end of the usual range; it is
-     tuned when the default switches. The temporal filter below replaces the 8.
+   - **Hidden frame quality.** The `base_q_idx` of its quality, or `FILTERED_Q_OFFSET` below it
+     for a filtered source (section 4.7). The offset of 8 that the measurements above name is
+     gone: the temporal filter below replaces it.
    - **Temporal filter of the hidden frame (`Prune::TF`).** Decided: yes, try it. This is the
-     design, written before the code; nothing in it is measured yet. The luma of the hidden
+     design; it is built, and nothing in it is measured yet. The luma of the hidden
      frame's source (display `k+2`) is blended toward the held source `k+1`, so that the hidden
      frame codes less of the per-frame noise that made depth 1 lose on `noise`.
      - **Window: `k+1` only.** Both sources exist when the hidden frame is coded. `k+3` is not
@@ -214,15 +214,15 @@ profile 1 and 2 inter, and anything the caller does to the metadata payloads.
        multiplies by one integer reciprocal per block, which gives the same quotient as the
        division.
      - **Threads, determinism, memory.** One band per row of 16x16 blocks, at most
-       `Limits::max_threads`, with cancel checked per band, and a retry on one thread after
-       `AllocLimit`. The pre-pass is serial, every block depends only on the two sources, its
-       seeds and per-frame constants, and the filter is integer arithmetic only, so the bytes are
-       the same for every thread count, SIMD tier and CPU. It charges, to a ledger of the call
-       (on top of the store, the stream's buffers and the held metadata): the filtered luma
-       (`2 W H` bytes), the two quarter lumas, the pre-pass vectors, one `CdfContext` for the MV
-       costs, the band locks and the per-band prediction scratch. That ledger's peak is recorded
-       in the encoder's peak statistics, and the filtered plane stays charged while the call's
-       frames are coded.
+       `Limits::max_threads`, with cancel checked per band. The pre-pass is serial, every block
+       depends only on the two sources, its seeds and per-frame constants, and the filter is
+       integer arithmetic only, so the bytes are the same for every thread count, SIMD tier and
+       CPU. It charges, to a ledger of the call (on top of the store, the stream's buffers and
+       the held metadata): the filtered luma (`2 W H` bytes), the two quarter lumas, the
+       pre-pass vectors, one `CdfContext` for the MV costs and the band locks. A block's
+       prediction scratch is on the stack, so a band allocates nothing and needs no retry on
+       one thread. That ledger's peak is recorded in the encoder's peak statistics, and the
+       filtered plane stays charged while the call's frames are coded.
      - **Keep rule** (against main at depth 0, the rules on 523193):
        1. At 8 and 10 bit, on every set, fewer bytes at matched score: main's bytes at its
           quality-85 mean against the filtered arm's bytes interpolated in log bytes between the
@@ -583,7 +583,7 @@ Range: the reference block stays within the frame plus 128 luma samples on each 
 component within the spec's range; beyond that the decoder clamps the reference position, so
 farther vectors only waste search.
 
-The temporal filter of the hidden frame (planned, section 2.1) runs the same steps between two
+The temporal filter of the hidden frame (section 2.1) runs the same steps between two
 sources, `k+2` against `k+1`: the pre-pass on their quarter-scale lumas, then per 16x16 block the
 seeds (the pre-pass vector of its 64x64 and zero, no stack candidates), the integer search and the
 sub-pixel steps, with `GLOBALMV`'s zero predictor, the `EIGHTTAP` filter and the SATD multiplier
@@ -640,12 +640,10 @@ Key frames code at `base_q_idx` minus a key offset, inter frames at `base_q_idx`
 `base_q_idx` minus a golden offset. The offsets start at 0 and are set in step 11 by the quality
 job (lowest bytes that keep the floors and keep a key frame's score near its neighbours').
 
-At depth 1 a hidden frame codes at its quality's `base_q_idx` minus 8, at least 1 (0 would be
-lossless, another coding path); every other frame keeps its quality's. The rate cap ladder steps
-the quality of the whole call, and the offset applies after it.
-
-Planned with the temporal filter (section 2.1): the 8 becomes 0 for a hidden frame that is not
-filtered, and `FILTERED_Q_OFFSET` (0 or 4, measured) for a filtered one.
+At depth 1 every frame codes at its quality's `base_q_idx`, the hidden frame too. A hidden frame
+whose source was filtered (`Prune::TF`, section 2.1) takes `FILTERED_Q_OFFSET` (0 or 4,
+measured; now 0) off it, at least 1 (0 would be lossless, another coding path). The rate cap
+ladder steps the quality of the whole call, and the offset applies after it.
 
 ### 4.8 Loop filter, CDEF and loop restoration on inter frames
 
@@ -717,7 +715,7 @@ beside the slot's old frame while the frame shown after it is coded. 200x120 10-
 (the bytes `max_metadata` counts) is charged with the stream's buffers in every call, and the
 unit that shows the hidden frame counts as the call's.
 
-With the temporal filter (planned, section 2.1), a call that codes a group also charges `2 W H`
+With the temporal filter (section 2.1), a call that codes a group also charges `2 W H`
 bytes for the filtered luma until the call ends, and the filter's scratch while it runs. The
 stream charge does not change.
 
@@ -2608,7 +2606,7 @@ The values of the existing bits and of `Prune::DEFAULT` (31673) do not change.
   the default without it). No effect at the other speeds. With the bit off the stream does not
   change.
 - Tests: `prune_spec_parses` (261049 is `Prune::DEFAULT`, 129977 the default without `BESTSUB`;
-  131072 alone is accepted, 262144 refused), `video_bestsub` (K
+  131072 alone is accepted, 262144, then without a rule, refused), `video_bestsub` (K
   and 3 P of `frac_noise` at 128x96: at `Fast` the units decode and differ from those without
   the bit, at `Default` they are the same).
 - A/B and gates: as (j) at `Fast`, with 129977 for the rule off: enc-bench `masks=261049,129977`
