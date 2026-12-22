@@ -173,6 +173,17 @@ profile 1 and 2 inter, and anything the caller does to the metadata payloads.
        single-thread time within +10% at `Default` and `Fast`, and on the grouped sets the flicker
        measure F (per clip at quality 85, the mean of `|s(t) - s(t-1)|` over frames 1 to 29; per
        set, the mean over its clips) at most 1.20 F of main plus 0.10.
+     - Result: the rule passes (runs 50988815956 for size, score and flicker, 50962971628 for
+       depth 0). Bytes at the mean score of depth 0 at quality 85, 8 / 10 bit: cut -11.6 /
+       -9.2%, pan -11.0 / -12.9%, zoom -5.8 / -4.7%, slide -3.2 / -3.0%, all clips -6.2 /
+       -5.8%; min and p1 at those bytes are 0.2 to 2.0 points higher. The noise set is gated in
+       every frame and gives the bytes and scores of depth 0. F stays under its limit on every
+       set (the closest: zoom at 10 bit, 0.236 against 0.260).
+     - Time, one thread: the `encbench` clip is noisy, so every pair of it is gated, and the
+       noise estimate adds nothing measurable (runs 50988821277, 50989060057: the same bytes as
+       depth 0). The cost of grouped pairs is from the same clip before the gate (runs
+       50962990195, 50962994830): -0.7% at `Default`, +3.4% at `Fast`.
+     - The default hierarchy stays depth 0; a change of the default is a separate decision.
    - **Metadata right before the shown frame.** Unit A's metadata (the shown frame's) comes
      after the hidden frame's `OBU_FRAME` and right before the shown frame's `OBU_FRAME`.
      Reason: libdav1d (through FFmpeg) attaches pending ITU-T T.35 metadata to the next frame
