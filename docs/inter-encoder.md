@@ -163,8 +163,8 @@ profile 1 and 2 inter, and anything the caller does to the metadata payloads.
      - Threshold data: the lowest `sigma_q8` of any frame of the noise clips is 552 (8-bit) and
        506 (10-bit), the highest of any clean clip 468 and 427, the clean p90 at most 419. 384
        leaves every group of the grain clips flat, and some clean frames with them.
-     - Limit of the threshold: it is fit on synthetic clips only, and no real low-light phone
-       clip was measured. It fails safe: more noise sends the pair to depth 0.
+     - Limit of the threshold: it is fit on synthetic clips only (camera footage: below). It
+       fails safe: more noise sends the pair to depth 0.
      - The decision is per group of two frames, not per clip, so a grainy part of an otherwise
        clean clip is coded flat on its own; `depth1_grain_gate_switches` checks a clip that moves
        between clean and grainy.
@@ -183,7 +183,16 @@ profile 1 and 2 inter, and anything the caller does to the metadata payloads.
        noise estimate adds nothing measurable (runs 50988821277, 50989060057: the same bytes as
        depth 0). The cost of grouped pairs is from the same clip before the gate (runs
        50962990195, 50962994830): -0.7% at `Default`, +3.4% at `Fast`.
-     - The default hierarchy stays depth 0; a change of the default is a separate decision.
+     - Real phone footage (tests/parity/real-video.sh, ci.yml run 50996826888): **the rule
+       fails, so the default stays depth 0.** 11 camera files (5 low light, 6 daylight,
+       tests/parity/real-clips.txt: licences and authors), first 60 frames at 1080p, 8 bit. No
+       pair of any clip is gated, low light included. Bytes of depth 1 at the mean score of
+       depth 0 at quality 85: low light +4.1%, daylight +9.9%, all +7.6% (per clip -7.8% to
+       +19.9%; only one clip is smaller); min at those bytes -0.8 and -2.5 points; F 0.618 and
+       0.405 against limits of 0.404 and 0.350. One-thread time +1.5% at `Default`, +4.7% at
+       `Fast`. The gains on the synthetic sets (exact global motion on still photographs) do
+       not carry to camera footage. Limits of the set: H.264 sources from phones of about 2012
+       to 2018, 6 of the 11 by one author, no dim indoor scene.
    - **Metadata right before the shown frame.** Unit A's metadata (the shown frame's) comes
      after the hidden frame's `OBU_FRAME` and right before the shown frame's `OBU_FRAME`.
      Reason: libdav1d (through FFmpeg) attaches pending ITU-T T.35 metadata to the next frame
