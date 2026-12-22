@@ -163,9 +163,16 @@ profile 1 and 2 inter, and anything the caller does to the metadata payloads.
      - Threshold data: the lowest `sigma_q8` of any frame of the noise clips is 552 (8-bit) and
        506 (10-bit), the highest of any clean clip 468 and 427, the clean p90 at most 419. 384
        leaves every group of the grain clips flat, and some clean frames with them.
+     - Limit of the threshold: it is fit on synthetic clips only, and no real low-light phone
+       clip was measured. It fails safe: more noise sends the pair to depth 0.
+     - The decision is per group of two frames, not per clip, so a grainy part of an otherwise
+       clean clip is coded flat on its own; `depth1_grain_gate_switches` checks a clip that moves
+       between clean and grainy.
      - Keep rule, against depth 0 of main at matched score: fewer bytes on every set the gate
-       leaves grouped, not more bytes on a gated set, min and p1 at matched bytes not worse, and
-       single-thread time within +10% at `Default` and `Fast`.
+       leaves grouped, not more bytes on a gated set, min and p1 at matched bytes not worse,
+       single-thread time within +10% at `Default` and `Fast`, and on the grouped sets the flicker
+       measure F (per clip at quality 85, the mean of `|s(t) - s(t-1)|` over frames 1 to 29; per
+       set, the mean over its clips) at most 1.20 F of main plus 0.10.
    - **Metadata right before the shown frame.** Unit A's metadata (the shown frame's) comes
      after the hidden frame's `OBU_FRAME` and right before the shown frame's `OBU_FRAME`.
      Reason: libdav1d (through FFmpeg) attaches pending ITU-T T.35 metadata to the next frame
