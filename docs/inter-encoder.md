@@ -197,8 +197,8 @@ profile 1 and 2 inter, and anything the caller does to the metadata payloads.
        group would code the grain again.
      - **Known limit: grain flicker.** Only `k+2` is filtered and shown, so the grain strength
        of the output alternates from frame to frame (sigma about 2 and about 1.44, at 15 Hz for
-       30 fps). It is measured only by the per-frame scores (min and p1), which do not see
-       flicker.
+       30 fps). The per-frame scores (min and p1) do not see flicker, so rule 4 of the keep
+       rule below measures it; the overlay frame is the next step if it fails.
      - **Offsets (section 4.7).** An unfiltered hidden frame takes offset 0, the best measured on
        `pan`, `cut`, `zoom` and `slide`, which the gate leaves unfiltered. A filtered one takes
        `FILTERED_Q_OFFSET` below `base_q_idx`: it starts at 0 and is measured at 0 and 4
@@ -231,13 +231,19 @@ profile 1 and 2 inter, and anything the caller does to the metadata payloads.
           allowance: this is stricter than the 1.0 of the switch rule above.
        3. One-thread time of the 1080p `video` bench within +10% of the `flat:default` arm of the
           same process, at `Default` and at `Fast`. 4 threads and the runner CPU are reported.
+       4. Flicker, set before any filtered result: per clip at quality 85, F is the mean over
+          frames 1 to 29 of the score change from the frame before, `|s(t) - s(t-1)|`; per set,
+          the mean over its clips. On `noise` and `pan` at 8 and 10 bit, F of the filtered arm is
+          at most 1.20 F of main plus 0.10. Main's F: `noise` 0.163 and 0.250, `pan` 0.865 and
+          0.807 (ci 50962971628), so the limits are 0.296, 0.400, 1.138 and 1.068. Depth 1
+          without the filter at offset 0 (ci 50962980725) has 0.207, 0.315, 0.899 and 0.852.
      - **Measurement plan.** Feature branch `tf-hidden-*` (the `flat:` tools, then offset 0 for
        hidden frames, then the filter). Two measurement branches `tf-meas-o0-*` and
        `tf-meas-o4-*`, never merged: the feature head with depth 1 made the default, and for
        `o4` `FILTERED_Q_OFFSET` 4. On each branch `B`:
 
        ```text
-       gh workflow run ci.yml --ref B -f video_prune=523193
+       gh workflow run ci.yml --ref B -f video_prune=523193@83,523193@85,523193@87
        gh workflow run enc-bench.yml --ref B -f speeds=video -f threads=1,4 \
            -f video_speed=default -f masks=flat:default,default,523193
        gh workflow run enc-bench.yml --ref B -f speeds=video -f threads=1,4 \
