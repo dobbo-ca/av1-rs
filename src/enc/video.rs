@@ -823,11 +823,14 @@ impl VideoEncoder {
                         if role != Role::B {
                             kept += 1;
                         }
-                        // A shown frame refreshes the golden frame once it is 15 frames back
-                        // (docs/inter-encoder.md 4.1).
+                        // A shown frame refreshes the golden frame once it is 16 frames back,
+                        // as at depth 0; the second of a group once it is 15 back, as its
+                        // group has no later shown frame at 16 (docs/inter-encoder.md 4.1).
                         let gold = refs.slots.get(3).map_or(0, |s| s.ref_order_hint);
                         let dist = get_relative_dist(&self.seq, u32::from(hint), gold);
-                        let golden = role != Role::Hidden && dist >= GOLDEN_INTERVAL as i32 - 1;
+                        let early = i32::from(role == Role::B);
+                        let golden =
+                            role != Role::Hidden && dist >= GOLDEN_INTERVAL as i32 - early;
                         group_plan(kept, role, golden)
                     };
                     let q_offset = match role {
@@ -3008,6 +3011,27 @@ mod tests {
             for (t, fr) in frames.iter().enumerate() {
                 assert_eq!(fr.metadata, [m(t)], "{what} frame {t}");
             }
+        }
+    }
+
+    /// Flat pairs refresh the golden frame as depth 0 does, every 16th frame: over two golden
+    /// frames every unit after the key frame's is the unit of the depth-0 stream.
+    #[test]
+    fn depth1_grain_gate_flat_is_depth0() {
+        let f = format(64, 64, 8, Layout::Yuv420);
+        let limits = Limits::default();
+        let new = |h| VideoEncoder::new_hierarchy(&f, &options(0), &h, &limits).unwrap();
+        let (mut deep, mut flat) = (new(DEEP), new(Hierarchy::FLAT));
+        let (mut got, mut want) = (Vec::new(), Vec::new());
+        for t in 0..34 {
+            let pl = noisy(&f, t);
+            got.extend(push_planes(&mut deep, &pl, t, false, &[]).unwrap());
+            want.extend(push_planes(&mut flat, &pl, t, false, &[]).unwrap());
+        }
+        got.extend(push_plain(&mut deep, None));
+        assert_eq!((got.len(), want.len()), (34, 34));
+        for (t, ((a, _), (b, _))) in got.iter().zip(&want).enumerate().skip(1) {
+            assert!(a.obus == b.obus, "frame {t}");
         }
     }
 

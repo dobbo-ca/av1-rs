@@ -412,9 +412,10 @@ LAST3 and GOLDEN; the three aliases of GOLDEN are never chosen.
 
 Slot plan at depth 1 (section 2.1). Slots 0 to 2 are a ring over the frames the slots keep since
 the key frame (hidden frames and frames coded alone; kept frame `j` goes to slot `(j - 1) % 3`),
-slots 3 to 7 the golden frame. A shown frame (coded alone, or shown after a hidden frame) also
-refreshes slots 3 to 7 when the golden frame is at least 15 frames before it by order hint (a
-distance, not a count, so a `flush` in the middle of a stream does not shift it):
+slots 3 to 7 the golden frame. A shown frame also refreshes slots 3 to 7 when the golden frame is
+at least 16 frames before it by order hint (15 for a frame shown after a hidden frame), a
+distance, not a count, so a `flush` in the middle of a stream does not shift it. A stream whose
+pairs are all ungrouped is thus the depth-0 stream after its key frame:
 
 | Frame | `refresh_frame_flags` | LAST, LAST2, LAST3 | GOLDEN, BWDREF, ALTREF2 | ALTREF |
 |---|---|---|---|---|
