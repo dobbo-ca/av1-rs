@@ -426,7 +426,8 @@ the key frame (hidden frames and frames coded alone; kept frame `j` goes to slot
 slots 3 to 7 the golden frame. A shown frame also refreshes slots 3 to 7 when the golden frame is
 at least 16 frames before it by order hint (15 for a frame shown after a hidden frame), a
 distance, not a count, so a `flush` in the middle of a stream does not shift it. A stream whose
-pairs are all ungrouped is thus the depth-0 stream after its key frame:
+pairs are all ungrouped thus codes, without a rate cap, the inter frames of the depth-0 stream (the
+sequence header of its key frames still has the level of depth 1):
 
 | Frame | `refresh_frame_flags` | LAST, LAST2, LAST3 | GOLDEN, BWDREF, ALTREF2 | ALTREF |
 |---|---|---|---|---|

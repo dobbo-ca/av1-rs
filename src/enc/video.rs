@@ -3034,6 +3034,19 @@ mod tests {
         }
     }
 
+    /// In a grouped stream the frame shown after the hidden frame at order hint 15 refreshes the
+    /// golden frame: its group has no later shown frame at 16.
+    #[test]
+    fn depth1_golden_at_15_in_a_group() {
+        let f = format(64, 64, 8, Layout::Yuv420);
+        let limits = Limits::default();
+        let mut e = VideoEncoder::new_hierarchy(&f, &options(0), &DEEP, &limits).unwrap();
+        for t in 0..17 {
+            push_planes(&mut e, &planes(&f, t), t, false, &[]).unwrap();
+        }
+        assert_eq!(e.refs.slots[3].ref_order_hint, 15);
+    }
+
     /// The grain gate over clean frames, noisy frames 3 to 6 and clean frames again: groups,
     /// then flat pairs, then groups, and the decode gives every reconstruction.
     #[test]
