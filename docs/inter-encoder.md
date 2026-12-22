@@ -2745,7 +2745,9 @@ Each has the default this plan takes until the evidence says otherwise.
 - Hierarchical GOP: depth 1 (one hidden ALTREF per group of two) is in as an opt-in
   (`Hierarchy`, section 2.1). Next: deeper groups, temporal filtering of the hidden frame,
   scene-cut detection, an Annex E decoder model, and the default switch by its budget
-  (section 2.1). `encq` and `encbench` have no depth knob yet.
+  (section 2.1). `encq` and `encbench` follow the default hierarchy; `encbench`'s ablation
+  takes the prefix `flat:` (`Hierarchy::FLAT`, depth 0) for a same-process A/B, and `encq` has no
+  depth knob: a depth 0 base is the artifact of an earlier run.
 - Profile 1 and 2 inter (4:4:4, 4:2:2, 12-bit): after the decoder lifts `InterFrame` for them.
 - Loop restoration, segmentation and delta-q (adaptive quantization), quantizer matrices,
   palette and intra block copy for screen content, 128x128 superblocks, superres and resize.

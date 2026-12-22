@@ -29,8 +29,11 @@
 //! without it, that of `ENCBENCH_SPEED`, `Speed::Default` when unset, empty or `default`;
 //! another value exits with 2; a lone `default` argument is the prune spec of the ablation
 //! below), the default quality and `key_interval` 60, with
-//! `Limits::max_threads` = `<threads>`, timing each `encode` call. It prints
-//! `vframe <t> <key|inter> <seconds> <bytes>` per frame, then
+//! `Limits::max_threads` = `<threads>`, timing each `encode` call and the final `flush` (a call
+//! returns no unit, one or two: its time counts as key if any unit is key, else as inter, and
+//! the units count per kind). It prints
+//! `vframe <t> <key|inter> <seconds> <bytes>` per call (`t` of the flush is the number of
+//! frames), then
 //! `video <w>x<h> <bit_depth> <frames> <seconds> <key frames> <seconds per key frame>
 //! <inter frames> <seconds per inter frame> <bytes> <minutes per minute> <hash>` (one line;
 //! minutes per minute is the encode time over the clip's duration, the hash the FNV-1a 64 of
@@ -50,12 +53,14 @@
 //! the pruning rules
 //! of one variant (`DebugHooks::prune`); the prefix `scalar:` also puts the variant's inter frames
 //! on the scalar motion compensation and SATD (`DebugHooks::scalar_inter`; step 5c, the same bytes
-//! as the spec without it). Every variant
+//! as the spec without it); the prefix `flat:` (before `scalar:`) codes the variant with
+//! `Hierarchy::FLAT` (depth 0), the others with the library's default hierarchy. Every variant
 //! has its own `VideoEncoder` with the options above, at the speed of `ENCBENCH_SPEED` (no
 //! speed argument here); each frame is read once and coded by
 //! every variant in argument order, so all variants run in one process on one runner. The time
-//! is that of each `encode_video_debug` call (which also copies out the reconstruction). It prints
-//! `vframe <spec> <t> <key|inter> <seconds> <bytes>` per frame and variant, then per variant
+//! is that of each `encode_video_units_debug` call (which also copies out the reconstruction),
+//! the flush of each variant after the last frame included, counted as in the bench above. It
+//! prints `vframe <spec> <t> <key|inter> <seconds> <bytes>` per call and variant, then per variant
 //! in argument order `variant <spec> <frames> <seconds> <key frames> <seconds per key frame>
 //! <inter frames> <seconds per inter frame> <bytes> <minutes per minute> <hash> <last> <last2>
 //! <last3> <golden> <single> <compound> <skip_mode> <blocks> <eighttap> <smooth> <sharp>
@@ -331,7 +336,11 @@ mod video {
     use std::time::Instant;
 
     #[cfg(feature = "fuzzing")]
-    use av1::fuzzing::{DebugHooks, encode_video_debug, prune_spec, video_encoder_debug};
+    use av1::Hierarchy;
+    #[cfg(feature = "fuzzing")]
+    use av1::fuzzing::{
+        DebugHooks, encode_video_units_debug, prune_spec, video_encoder_hierarchy_debug,
+    };
     #[cfg(feature = "fuzzing")]
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -443,13 +452,18 @@ mod video {
         }
     }
 
-    /// Opens the clip, starts a `VideoEncoder` (`options`) with `limits` and calls `code` on
-    /// each frame in order, with its index; returns the number of frames and the format.
+    /// Opens the clip, starts a `VideoEncoder` (`options`, the library's default hierarchy) with
+    /// `limits` and calls `code` on each frame in order, with its index, then once with `None`
+    /// (the flush, index = the number of frames); returns the number of frames and the format.
     fn each_frame(
         path: &str,
         speed: Speed,
         limits: &Limits,
-        mut code: impl FnMut(usize, &mut VideoEncoder, &VideoFrame<'_>) -> Result<(), String>,
+        mut code: impl FnMut(
+            usize,
+            &mut VideoEncoder,
+            Option<&VideoFrame<'_>>,
+        ) -> Result<(), String>,
     ) -> Result<(usize, VideoFormat), String> {
         let mut clip = Clip::open(path)?;
         let mut e = VideoEncoder::new(&clip.fmt, &options(speed), limits)
@@ -462,9 +476,10 @@ mod video {
                 force_key: false,
                 metadata: &[],
             };
-            code(t, &mut e, &frame).map_err(|m| format!("{path} frame {t}: {m}"))?;
+            code(t, &mut e, Some(&frame)).map_err(|m| format!("{path} frame {t}: {m}"))?;
             t += 1;
         }
+        code(t, &mut e, None).map_err(|m| format!("{path} flush: {m}"))?;
         Ok((t, clip.fmt))
     }
 
@@ -484,9 +499,9 @@ mod video {
         }
     }
 
-    /// Encodes the clip, timing each `encode` call, prints the lines of the doc comment at the
-    /// top, then (feature `fuzzing`, 1 thread) encodes it again at one tile, untimed, for its
-    /// bytes.
+    /// Encodes the clip, timing each `encode` call and the final `flush`, prints the lines of
+    /// the doc comment at the top, then (feature `fuzzing`, 1 thread) encodes it again at one
+    /// tile, untimed, for its bytes.
     pub fn run(path: &str, speed: Speed, threads: &str) -> Result<(), String> {
         let threads: usize = threads.parse().map_err(|_| format!("threads {threads}"))?;
         let limits = Limits {
@@ -494,26 +509,16 @@ mod video {
             ..Limits::default()
         };
         let cancel = AtomicBool::new(false);
-        // Seconds and frames, of the key frames and of the inter frames.
-        let (mut key, mut inter) = ((0.0_f64, 0_usize), (0.0_f64, 0_usize));
-        let mut bytes = 0_usize;
-        let mut hash = FNV_START;
+        let mut sum = Tally::new();
         let (frames, fmt) = each_frame(path, speed, &limits, |t, e, frame| {
             let t0 = Instant::now();
-            let mut units = e
-                .encode(frame, &limits, &cancel)
-                .map_err(|err| format!("{err:?}"))?;
-            let unit = units.remove(0);
+            let units = match frame {
+                Some(f) => e.encode(f, &limits, &cancel),
+                None => e.flush(&limits, &cancel),
+            }
+            .map_err(|err| format!("{err:?}"))?;
             let s = t0.elapsed().as_secs_f64();
-            let n = unit.obus.len();
-            let (kind, sum) = if unit.key {
-                ("key", &mut key)
-            } else {
-                ("inter", &mut inter)
-            };
-            *sum = (sum.0 + s, sum.1 + 1);
-            bytes += n;
-            hash = fnv(hash, &unit.obus);
+            let (kind, n) = sum.add(s, &units);
             println!("vframe {t} {kind} {s:.3} {n}");
             Ok(())
         })?;
@@ -521,18 +526,21 @@ mod video {
             return Err(format!("{path}: no frames"));
         }
         let mean = |(s, n): (f64, usize)| if n > 0 { s / n as f64 } else { 0.0 };
+        let (key, inter) = (sum.key, sum.inter);
         let total = key.0 + inter.0;
         // Minutes of encode per minute of video: the encode time over the clip's duration.
         let per_min = total / (frames as f64 / f64::from(FPS));
         println!(
-            "video {}x{} {} {frames} {total:.3} {} {:.3} {} {:.3} {bytes} {per_min:.2} {hash:016x}",
+            "video {}x{} {} {frames} {total:.3} {} {:.3} {} {:.3} {} {per_min:.2} {:016x}",
             fmt.width,
             fmt.height,
             fmt.bit_depth,
             key.1,
             mean(key),
             inter.1,
-            mean(inter)
+            mean(inter),
+            sum.bytes,
+            sum.hash
         );
         // One tile uses one thread and the bytes do not depend on the thread count: only the
         // 1-thread run pays for the second encode.
@@ -555,9 +563,9 @@ mod video {
         let cancel = AtomicBool::new(false);
         let mut bytes = 0_usize;
         each_frame(path, speed, limits, |_, e, frame| {
-            let (unit, _) = encode_video_debug(e, frame, limits, &cancel, &hooks)
+            let units = encode_video_units_debug(e, frame, limits, &cancel, &hooks)
                 .map_err(|err| format!("one tile: {err:?}"))?;
-            bytes += unit.obus.len();
+            bytes += units.iter().map(|(u, _)| u.obus.len()).sum::<usize>();
             Ok(())
         })?;
         Ok(bytes.to_string())
@@ -569,15 +577,45 @@ mod video {
         Ok("-".to_string())
     }
 
-    /// The seconds and count of the key frames and of the inter frames, the bytes and the hash
-    /// ([`fnv`]) of one variant of `ablation`.
-    #[cfg(feature = "fuzzing")]
+    /// The seconds and count of the key units and of the inter units, the bytes and the hash
+    /// ([`fnv`]) of the bench or of one variant of `ablation`.
     #[derive(Default)]
     struct Tally {
         key: (f64, usize),
         inter: (f64, usize),
         bytes: usize,
         hash: u64,
+    }
+
+    impl Tally {
+        fn new() -> Tally {
+            Tally {
+                hash: FNV_START,
+                ..Tally::default()
+            }
+        }
+
+        /// Adds one `encode` or `flush` call of `s` seconds that returned `units` (none, one or
+        /// two): its time counts as key if any unit is key, else as inter; the units count per
+        /// kind. Returns that kind and the call's bytes.
+        fn add(&mut self, s: f64, units: &[av1::Unit]) -> (&'static str, usize) {
+            let keys = units.iter().filter(|u| u.key).count();
+            self.key.1 += keys;
+            self.inter.1 += units.len() - keys;
+            let kind = if keys > 0 {
+                self.key.0 += s;
+                "key"
+            } else {
+                self.inter.0 += s;
+                "inter"
+            };
+            let n = units.iter().map(|u| u.obus.len()).sum();
+            self.bytes += n;
+            for u in units {
+                self.hash = fnv(self.hash, &u.obus);
+            }
+            (kind, n)
+        }
     }
 
     /// The ablation (`encbench video <clip> <threads> <spec>...`, feature `fuzzing`): one
@@ -641,7 +679,8 @@ mod video {
         for (head, (((tr, tm), pc), tests)) in all {
             let ((((s, c), k), f), m) = head;
             let ((rc, rk), ((td, tc), ip)) = tests;
-            let h = prune_spec(s).ok_or_else(|| format!("prune spec '{s}'"))?;
+            let rules = s.strip_prefix("flat:").unwrap_or(s);
+            let h = prune_spec(rules).ok_or_else(|| format!("prune spec '{s}'"))?;
             hooks.push(DebugHooks {
                 subpel_counts: Some(c),
                 cand_counts: Some(k),
@@ -661,43 +700,47 @@ mod video {
         let speed = env_speed();
         let mut clip = Clip::open(path)?;
         let mut encs = Vec::with_capacity(specs.len());
-        for h in &hooks {
-            let e = video_encoder_debug(&clip.fmt, &options(speed), &limits, h)
-                .map_err(|err| format!("VideoEncoder::new: {err:?}"))?;
+        for (s, h) in specs.iter().zip(&hooks) {
+            // `flat:` is depth 0; else the library's default hierarchy.
+            let hierarchy = if s.starts_with("flat:") {
+                Hierarchy::FLAT
+            } else {
+                Hierarchy::default()
+            };
+            let e = video_encoder_hierarchy_debug(
+                &clip.fmt,
+                &options(speed),
+                &hierarchy,
+                &limits,
+                h,
+            )
+            .map_err(|err| format!("VideoEncoder::new: {err:?}"))?;
             encs.push(e);
         }
-        let mut tally: Vec<Tally> = specs
-            .iter()
-            .map(|_| Tally {
-                hash: FNV_START,
-                ..Tally::default()
-            })
-            .collect();
+        let mut tally: Vec<Tally> = specs.iter().map(|_| Tally::new()).collect();
         let cancel = AtomicBool::new(false);
         let mut t = 0_usize;
-        while let Some(planes) = clip.frame()? {
-            let frame = VideoFrame {
-                image: clip.image(&planes),
+        loop {
+            // `None` once the clip is over: the flush of each variant.
+            let planes = clip.frame()?;
+            let frame = planes.as_ref().map(|p| VideoFrame {
+                image: clip.image(p),
                 pts: t as u64,
                 force_key: false,
                 metadata: &[],
-            };
+            });
             let variants = specs.iter().zip(&hooks).zip(&mut encs).zip(&mut tally);
             for (((spec, h), e), sum) in variants {
                 let t0 = Instant::now();
-                let (unit, _) = encode_video_debug(e, &frame, &limits, &cancel, h)
+                let units = encode_video_units_debug(e, frame.as_ref(), &limits, &cancel, h)
                     .map_err(|err| format!("{path} frame {t} {spec}: {err:?}"))?;
                 let s = t0.elapsed().as_secs_f64();
-                let n = unit.obus.len();
-                let (kind, k) = if unit.key {
-                    ("key", &mut sum.key)
-                } else {
-                    ("inter", &mut sum.inter)
-                };
-                *k = (k.0 + s, k.1 + 1);
-                sum.bytes += n;
-                sum.hash = fnv(sum.hash, &unit.obus);
+                let units: Vec<av1::Unit> = units.into_iter().map(|(u, _)| u).collect();
+                let (kind, n) = sum.add(s, &units);
                 println!("vframe {spec} {t} {kind} {s:.3} {n}");
+            }
+            if frame.is_none() {
+                break;
             }
             t += 1;
         }
