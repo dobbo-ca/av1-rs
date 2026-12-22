@@ -261,8 +261,11 @@ pub(crate) fn codes_interp_filter(fh: &FrameHeader, size: usize, d: &InterDec) -
 /// motion modes, `enable_dual_filter`, `enable_jnt_comp` and `enable_masked_compound` off:
 /// `read_ref_frames( )` (`comp_mode` where [`codes_comp_mode`]; then for one reference the
 /// single reference bits, any of `LAST_FRAME` to `ALTREF_FRAME`, and `new_mv`, `zero_mv` and
-/// `ref_mv`; for a compound pair `comp_ref_type` `UNIDIR_COMP_REFERENCE`, the `uni_comp_ref`
-/// bits and `compound_mode`), the `drl_mode` symbols, [`write_mv`] of the difference
+/// `ref_mv`; for a compound pair `comp_ref_type` and either `UNIDIR_COMP_REFERENCE` with the
+/// `uni_comp_ref` bits, or `BIDIR_COMP_REFERENCE` with `comp_ref`, `comp_ref_p1` or
+/// `comp_ref_p2`, `comp_bwdref` and `comp_bwdref_p1`, for any of `LAST_FRAME` to `GOLDEN_FRAME`
+/// with any of `BWDREF_FRAME` to `ALTREF_FRAME`; then `compound_mode`), the
+/// `drl_mode` symbols, [`write_mv`] of the difference
 /// `Mv[ i ] - PredMv[ i ]` of each list `i` whose mode is `NEWMV`, list 0 first, and
 /// `interp_filter[ 0 ]` `d.filter` where [`codes_interp_filter`], with the context
 /// `filter_ctx` (`crate::ctx::interp_filter_ctx` of the block for `d.ref_frame`, direction 0).
@@ -272,8 +275,7 @@ pub(crate) fn codes_interp_filter(fh: &FrameHeader, size: usize, d: &InterDec) -
 ///
 /// # Errors
 /// `Invalid`, before anything is coded, for skip mode, a reference or pair out of range (a
-/// pair must be unidirectional: `LAST_FRAME` with `LAST2_FRAME`, `LAST3_FRAME` or
-/// `GOLDEN_FRAME`, or `BWDREF_FRAME` with `ALTREF_FRAME`, in a block that codes `comp_mode`),
+/// pair that is neither of those, or in a block that does not code `comp_mode`),
 /// a mode of the other kind, a `RefMvIdx` outside [`ref_mv_idxs`], a nonzero `Mv[ 1 ]` with one
 /// reference, a vector the decoder refuses (`narrow_mv`), a vector other than `PredMv[ i ]` for
 /// a list whose mode is not `NEWMV`, a difference [`write_mv`] refuses, a filter above
@@ -297,11 +299,14 @@ pub(crate) fn write_inter_block_mode_info(
     let second = usize::try_from(d.ref_frame[1])
         .ok()
         .filter(|&b| b > INTRA_FRAME);
+    // A pair of a forward and a backward reference: `comp_ref_type` `BIDIR_COMP_REFERENCE`.
+    let bidir = second.is_some_and(|b| (BWDREF_FRAME..=ALTREF_FRAME).contains(&b))
+        && (LAST_FRAME..=GOLDEN_FRAME).contains(&r);
     let refs_ok = match second {
         Some(b) => {
             let pair = (r == LAST_FRAME && matches!(b, LAST2_FRAME | LAST3_FRAME | GOLDEN_FRAME))
                 || (r == BWDREF_FRAME && b == ALTREF_FRAME);
-            comp_mode && pair
+            comp_mode && (pair || bidir)
         }
         None => {
             let single = d.ref_frame[1] == NONE && d.mv[1] == [0; 2];
@@ -354,17 +359,44 @@ pub(crate) fn write_inter_block_mode_info(
     }
     if let Some(b) = second {
         let row = &mut cdf.comp_ref_type_cdf[ctx::comp_ref_type_ctx(n)];
-        rate += put(enc, write, UNIDIR_COMP_REFERENCE, row);
-        // read_uni_comp_refs( ): 1 is (BWDREF, ALTREF); then 0 is (LAST, LAST2); then 1 is
-        // (LAST, GOLDEN), 0 (LAST, LAST3).
-        let mut bit = |k: usize, c: usize, v: bool| {
-            put(enc, write, usize::from(v), &mut cdf.uni_comp_ref_cdf[c][k])
+        let ref_type = if bidir {
+            BIDIR_COMP_REFERENCE
+        } else {
+            UNIDIR_COMP_REFERENCE
         };
-        rate += bit(0, ctx::single_ref_p1_ctx(n), r == BWDREF_FRAME);
-        if r == LAST_FRAME {
-            rate += bit(1, ctx::uni_comp_ref_p1_ctx(n), b != LAST2_FRAME);
-            if b != LAST2_FRAME {
-                rate += bit(2, ctx::comp_ref_p2_ctx(n), b == GOLDEN_FRAME);
+        rate += put(enc, write, ref_type, row);
+        if bidir {
+            // read_bidir_comp_refs( ): comp_ref 1 is LAST3 or GOLDEN, then comp_ref_p2 1 is
+            // GOLDEN, else comp_ref_p1 1 is LAST2; comp_bwdref 1 is ALTREF, else comp_bwdref_p1
+            // 1 is ALTREF2.
+            let mut fwd = |k: usize, c: usize, v: bool| {
+                put(enc, write, usize::from(v), &mut cdf.comp_ref_cdf[c][k])
+            };
+            rate += fwd(0, ctx::comp_ref_ctx(n), r >= LAST3_FRAME);
+            rate += if r >= LAST3_FRAME {
+                fwd(2, ctx::comp_ref_p2_ctx(n), r == GOLDEN_FRAME)
+            } else {
+                fwd(1, ctx::comp_ref_p1_ctx(n), r == LAST2_FRAME)
+            };
+            let mut bwd = |k: usize, c: usize, v: bool| {
+                put(enc, write, usize::from(v), &mut cdf.comp_bwd_ref_cdf[c][k])
+            };
+            rate += bwd(0, ctx::comp_bwdref_ctx(n), b == ALTREF_FRAME);
+            if b != ALTREF_FRAME {
+                rate += bwd(1, ctx::comp_bwdref_p1_ctx(n), b == ALTREF2_FRAME);
+            }
+        } else {
+            // read_uni_comp_refs( ): 1 is (BWDREF, ALTREF); then 0 is (LAST, LAST2); then 1 is
+            // (LAST, GOLDEN), 0 (LAST, LAST3).
+            let mut bit = |k: usize, c: usize, v: bool| {
+                put(enc, write, usize::from(v), &mut cdf.uni_comp_ref_cdf[c][k])
+            };
+            rate += bit(0, ctx::single_ref_p1_ctx(n), r == BWDREF_FRAME);
+            if r == LAST_FRAME {
+                rate += bit(1, ctx::uni_comp_ref_p1_ctx(n), b != LAST2_FRAME);
+                if b != LAST2_FRAME {
+                    rate += bit(2, ctx::comp_ref_p2_ctx(n), b == GOLDEN_FRAME);
+                }
             }
         }
         // compound_mode, from the contexts of the compound stack.
@@ -867,8 +899,14 @@ fn skip_settled(te: &TileEncoder<'_>, sse: u64, skip_rate: [u32; 2], split_rate:
 /// `is_inter` ([`write_inter_block_mode_info`]); for skip mode, the rate of `skip_mode` 1.
 type Cand = (InterDec, u32);
 
-/// The compound pairs [`search_inter`] tries (docs/inter-encoder.md 4.6), in this order.
-const PAIRS: [[usize; 2]; 2] = [[LAST_FRAME, LAST2_FRAME], [LAST_FRAME, GOLDEN_FRAME]];
+/// The compound pairs [`search_inter`] tries (docs/inter-encoder.md 4.6), in this order: two
+/// past references, then (LAST, ALTREF), a past and a later frame, where ALTREF is a distinct
+/// reference ([`distinct_refs`]: only in a frame shown after a hidden frame).
+const PAIRS: [[usize; 2]; 3] = [
+    [LAST_FRAME, LAST2_FRAME],
+    [LAST_FRAME, GOLDEN_FRAME],
+    [LAST_FRAME, ALTREF_FRAME],
+];
 
 /// The most candidates of [`search_inter`]: per distinct reference (at most [`MAX_REFS`]),
 /// `GLOBALMV`, `NEARESTMV`, `NEARMV` at 3 `RefMvIdx` and `NEWMV`; per pair of [`PAIRS`],
@@ -902,10 +940,10 @@ pub(crate) struct InterBest {
 ///   `Prune::NEWREFS` drops it) at the `RefMvIdx` whose mode info costs least, ties to the
 ///   lower;
 /// - in a block that codes `comp_mode` ([`codes_comp_mode`]), for each pair of [`PAIRS`] whose
-///   references are both distinct references (and both kept by [`new_vectors`] with
-///   `Prune::COMPREFS`), on the pair's own stack: `GLOBAL_GLOBALMV`, `NEAREST_NEARESTMV`, then
-///   `NEW_NEWMV` with the two references' `NEWMV` vectors when both have one, at the
-///   `RefMvIdx` of least mode rate;
+///   references are both distinct references (ALTREF only after a hidden frame) and both kept
+///   by [`new_vectors`] with `Prune::COMPREFS`, on the pair's own stack: `GLOBAL_GLOBALMV`,
+///   `NEAREST_NEARESTMV`, then `NEW_NEWMV` with the two references' `NEWMV` vectors when both
+///   have one, at the `RefMvIdx` of least mode rate;
 /// - skip mode where the block codes `skip_mode` (`TileEncoder::skip_mode_ctx`), not bounded by
 ///   any rule.
 ///
@@ -1727,10 +1765,11 @@ mod tests {
     /// The mode info of inter blocks written (`skip_mode`, `skip`, `is_inter` 1 and
     /// `write_inter_block_mode_info`) and read back by the decoder's `inter_frame_mode_info`,
     /// in a frame with `reference_select`, `skip_mode_present` and switchable filters: for
-    /// every reference, every unidirectional pair where the block codes `comp_mode`, every mode
-    /// and `RefMvIdx`, each filter in turn where the block codes `interp_filter`, and skip mode
-    /// where the block codes it, with neighbours deep enough for every DRL index, compound and
-    /// skip mode neighbours and neighbours of each filter; and the decisions the writer refuses.
+    /// every reference, every unidirectional and bidirectional pair where the block codes
+    /// `comp_mode`, every mode and `RefMvIdx`, each filter in turn where the block codes
+    /// `interp_filter`, and skip mode where the block codes it, with neighbours deep enough for
+    /// every DRL index, compound and skip mode neighbours and neighbours of each filter; and
+    /// the decisions the writer refuses.
     #[test]
     fn inter_mode_info_round_trips_through_the_decoder() {
         let (mut h, seq, mut fs) = frame((false, false));
@@ -1777,7 +1816,9 @@ mod tests {
             };
             let singles = (LAST_FRAME..=ALTREF_FRAME).map(|q| [q as i8, NONE]);
             let pairs = UNI_PAIRS.map(|p| p.map(|q| q as i8));
-            for rfs in singles.chain(pairs) {
+            let bidir = (LAST_FRAME..=GOLDEN_FRAME)
+                .flat_map(|a| (BWDREF_FRAME..=ALTREF_FRAME).map(move |b| [a as i8, b as i8]));
+            for rfs in singles.chain(pairs).chain(bidir) {
                 let st = stack(rfs);
                 let compound = rfs[1] > INTRA_FRAME as i8;
                 let modes = if compound {
@@ -1945,8 +1986,9 @@ mod tests {
                 ..new
             }));
             // A second vector with one reference, a compound mode with one reference, a single
-            // mode with two, a bidirectional pair, a pair vector other than `PredMv[ 1 ]`, and
-            // skip mode.
+            // mode with two, a pair that is not coded (two past references that are not
+            // (LAST, x), a backward reference first), a pair vector other than `PredMv[ 1 ]`,
+            // and skip mode.
             let second_mv = InterDec {
                 mv: [pred, [2, 0]],
                 ..good
@@ -1959,21 +2001,28 @@ mod tests {
                 mode: NEWMV as u8,
                 ..good2
             };
-            let bidir = InterDec {
-                ref_frame: [LAST_FRAME as i8, ALTREF_FRAME as i8],
+            let past_pair = InterDec {
+                ref_frame: [LAST2_FRAME as i8, LAST3_FRAME as i8],
+                ..good2
+            };
+            let reversed = InterDec {
+                ref_frame: [ALTREF_FRAME as i8, LAST_FRAME as i8],
                 ..good2
             };
             let off = InterDec {
                 mv: [p2(0), [p2(1)[0] + 2, p2(1)[1]]],
                 ..good2
             };
-            for d in [second_mv, one_ref, two_refs, bidir, off, skip_mode] {
+            for d in [second_mv, one_ref, two_refs, past_pair, reversed, off, skip_mode] {
                 assert!(!ok(d), "{d:?}");
             }
         }
         assert_eq!(deepest, [2, 3]);
         assert!(blocks.iter().any(|b| b.3.skip_mode));
         assert!(blocks.iter().any(|b| b.3.mode == NEW_NEWMV as u8));
+        assert!(blocks.iter().any(|b| {
+            b.3.ref_frame[0] <= GOLDEN_FRAME as i8 && b.3.ref_frame[1] >= BWDREF_FRAME as i8
+        }));
         let data = e.finish().unwrap();
         let mut td = TileDecoder::new(&data, 0, 0, &frame_cdf, &mut fs, &h, &seq).unwrap();
         let mut filters = [0; 3];

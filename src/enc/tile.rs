@@ -82,6 +82,8 @@ const SB_SYMBOLS: usize = 85 + 256 * 9;
 /// `NEW_NEWMV` block (`skip_mode`, `skip`, `is_inter`, `comp_mode`, `comp_ref_type`, 3
 /// `uni_comp_ref` bits, `compound_mode`, 2 `drl_mode`, and per list `mv_joint` and per
 /// component `mv_sign`, `mv_class`, 10 `mv_bit`, `mv_fr` and `mv_hp`, and one `txfm_split`); a
+/// bidirectional pair codes 4 reference bits instead of 3, so 71 symbols, in a block of at
+/// least 8x8 (4 units), at most 18 per unit; a
 /// single reference block codes fewer, an intra block `skip_mode`, `is_inter` and the 9 above.
 /// A block with more `txfm_split` (3 for a 2:1 block split in two, 5 for a square split in four)
 /// is at least 4x16 or 16x16, so 4 or 16 units' worth. With switchable filters a block adds one

@@ -111,18 +111,34 @@ profile 1 and 2 inter, and anything the caller does to the metadata payloads.
      check against an independent decoder is what shows whether that happens.
    - **Slot plan.** A ring of three over the frames the slots keep (key, hidden, and frames
      coded alone), slots 3 to 7 the golden frame (section 4.1). Every `ref_frame_idx` stays in
-     slots 0 to 3, so no frame has more than four distinct references and the search arrays,
-     `MAX_CANDS` and the depth-0 memory do not change. A hidden frame never refreshes the golden
-     frame: GOLDEN would then be a later frame for the frame shown after it, and (LAST, GOLDEN)
-     a pair in both directions, which the compound syntax here does not code.
+     slots 0 to 3, so no frame has more than four distinct references and the search arrays do
+     not grow with the depth (`MAX_CANDS` grew once, by the pair in both directions below). A
+     hidden frame never refreshes the golden frame: GOLDEN would then be a later frame for the
+     frame shown after it, and (LAST, GOLDEN) a pair in both directions, which the search does
+     not try.
    - **Hidden frame quality.** `base_q_idx` minus 8 (at least 1), section 4.7: it is referenced
      by its group and by both frames of the next one. 8 is the low end of the usual range; it is
      tuned when the default switches.
-   - **Skip mode in both directions; compound pairs past only.** A frame shown after a hidden
-     frame codes skip mode on (LAST, ALTREF): the writer codes only `skip_mode`, and with
-     `enable_jnt_comp` 0 its prediction is the plain average, so no `comp_ref_type` writer for
-     pairs in both directions is needed. The searched compound pairs stay (LAST, LAST2) and
-     (LAST, GOLDEN); a pair with ALTREF comes with that writer.
+   - **Skip mode and compound in both directions.** A frame shown after a hidden frame codes
+     skip mode on (LAST, ALTREF) and searches the compound pair (LAST, ALTREF) after (LAST,
+     LAST2) and (LAST, GOLDEN): `comp_ref_type` `BIDIR_COMP_REFERENCE`, then `comp_ref` and
+     `comp_ref_p1` or `comp_ref_p2` for the forward reference and `comp_bwdref` and
+     `comp_bwdref_p1` for the backward one (spec 5.11.25), with the decoder's contexts
+     (`crate::ctx`). The writer codes every such pair (LAST to GOLDEN with BWDREF to ALTREF);
+     the search tries only (LAST, ALTREF). Reason: they are the frames one before and one
+     after, the nearest pair, whose average cancels linear motion and halves the references'
+     noise; LAST2 is three frames back and GOLDEN older, so more pairs would add trials for
+     less, to be measured when the default switches. With `enable_jnt_comp` and
+     `enable_masked_compound` 0 the prediction is the plain average whatever the directions,
+     and both stay off. The pair is tried where both references are distinct (`distinct_refs`)
+     and the block codes `comp_mode`; ALTREF is distinct only after a hidden frame, so order
+     hints are not checked again (the syntax codes the pair whatever they say). It shares the
+     trial of `NEAREST_NEARESTMV` with skip mode, as (LAST, LAST2) does at depth 0, and adds
+     the residual and the other modes. No rule bit: it acts only at depth 1, judged as a whole
+     by its switch budget; `COMPREFS` bounds it as it bounds the other pairs. `MAX_CANDS`
+     grows from 31 to 34, so the `REUSE` slots grow by 73,728 bytes per tile in every inter
+     frame; no stream changes at depth 0, where ALTREF is never a distinct reference and the
+     pair adds no candidate, rate or trial.
    - **Rate cap per call.** All frames of a call are coded at one quality of the ladder; each
      unit is checked in its own window (the cap ring and the earlier units of the call); the call
      commits whole or not at all (section 4.10).
@@ -443,7 +459,8 @@ Per block, in the partition search that exists today (`src/enc/partition.rs`), w
 - **Single reference.** For each reference: `GLOBALMV` (the zero vector, since global motion is
   identity), `NEARESTMV`, `NEARMV` for each DRL index the stack has, and `NEWMV` with the searched
   vector against each DRL predictor (the cheapest difference wins).
-- **Average compound (from step 7).** For the pairs (LAST, LAST2) and (LAST, GOLDEN):
+- **Average compound (from step 7).** For the pairs (LAST, LAST2) and (LAST, GOLDEN), and
+  (LAST, ALTREF) in a frame shown after a hidden frame (section 2.1):
   `NEAREST_NEARESTMV`, `GLOBAL_GLOBALMV`, and `NEW_NEWMV` with the two single-reference vectors;
   prediction by `mc::compound` (`src/mc.rs:207`) with no weights.
 - **Skip mode (from step 7).** When `skip_mode_present`, the block coded as skip mode
@@ -1705,7 +1722,7 @@ As built (step 7), where it differs from the above or adds to it (the numbers go
   GOLDEN), where both are distinct references (GOLDEN is an alias of LAST3 in the third frame
   after a key frame and of LAST after a golden refresh), on the pair's own stack,
   `GLOBAL_GLOBALMV`, `NEAREST_NEARESTMV`, and `NEW_NEWMV` with the two `NEWMV` vectors at the
-  `RefMvIdx` of least mode rate; then skip mode. `MAX_CANDS` is 31. Candidates with the same
+  `RefMvIdx` of least mode rate; then skip mode. `MAX_CANDS` is 34. Candidates with the same
   references and vectors share one trial (skip mode shares that of `NEAREST_NEARESTMV` on
   `SkipModeFrame`), with the residual only when a candidate other than skip mode needs it.
   Skip mode costs only `skip_mode` 1; every other candidate adds `skip_mode` 0 where the block
@@ -2671,8 +2688,7 @@ Each has the default this plan takes until the evidence says otherwise.
   distance-weighted compound and dual filters: the decoder has them (`docs/inter-decode.md` steps
   6 and 7); each would follow step 10's rule (kept only if it pays on the quality job).
 - Hierarchical GOP: depth 1 (one hidden ALTREF per group of two) is in as an opt-in
-  (`Hierarchy`, section 2.1). Next: deeper groups, compound pairs in both directions (a
-  `comp_ref_type` writer for them), temporal filtering of the hidden frame, scene-cut detection,
+  (`Hierarchy`, section 2.1). Next: deeper groups, temporal filtering of the hidden frame, scene-cut detection,
   an Annex E decoder model, and the default switch by its budget (section 2.1). `encq` and
   `encbench` have no depth knob yet.
 - Profile 1 and 2 inter (4:4:4, 4:2:2, 12-bit): after the decoder lifts `InterFrame` for them.
