@@ -15,6 +15,9 @@ on:
       video_half:
         description: 'quality-video only: the clips of even or odd index (docs/inter-encoder.md 6.1); empty = all'
         default: ''
+      real_video:
+        description: 'real phone clips at depth 0 and 1 (tests/parity/real-video.sh): any text, for example 1; empty = off'
+        default: ''
 permissions:
   contents: read
 concurrency:
@@ -218,6 +221,53 @@ jobs:
           if-no-files-found: ignore
       - if: always()
         run: exit "$(cat enc-out/status)"
+
+  # Real phone footage at depth 0 and depth 1 (tests/parity/real-video.sh, dispatch input
+  # `real_video`), one clip per runner so the two depths are timed on the same CPU.
+  real-video:
+    if: inputs.real_video
+    strategy:
+      fail-fast: false
+      matrix:
+        clip: [low/canary-wharf-whirlpool, low/cabot-square-fountains, low/teviot-estate-lights, low/bt-tower, low/moth-night, day/cat, day/rain, day/swallow-falls, day/starlings, day/dolphins, day/canal-from-train]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { lfs: false }
+      - name: Fetch the clip
+        env:
+          CLIP: ${{ matrix.clip }}
+        run: |
+          set -eu
+          read -r _ sum url _ < <(grep " $CLIP " tests/parity/real-clips.txt)
+          mkdir -p "$RUNNER_TEMP/clip"
+          curl -fsSL --retry 5 -o "$RUNNER_TEMP/clip/src" "$url"
+          echo "$sum  $RUNNER_TEMP/clip/src" | sha1sum -c - || { sha1sum "$RUNNER_TEMP/clip/src"; exit 1; }
+      - name: CPU
+        run: lscpu | grep -E '^(Model name|CPU\(s\))' || true
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+        with: { driver-opts: "image=mirror.gcr.io/moby/buildkit:buildx-stable-1@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c" }
+      - uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          file: .github/ci/Dockerfile
+          target: real-video-report
+          build-args: CLIP=${{ matrix.clip }}
+          build-contexts: realclip=${{ runner.temp }}/clip
+          push: false
+          outputs: type=local,dest=real-out
+          cache-from: type=gha,scope=av1-rs-quality
+      - name: Name
+        id: n
+        env:
+          CLIP: ${{ matrix.clip }}
+        run: echo "name=${CLIP#*/}" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: real-video-${{ steps.n.outputs.name }}
+          path: real-out
+      - run: exit "$(cat real-out/status)"
 
   # The photographs of tests/parity/enc-corpus.txt, fetched once (tests/parity/fetch.sh, every
   # SHA-256 checked) into the Actions cache, keyed on the list (its URLs and hashes). The quality
