@@ -26,8 +26,9 @@ decode the frames of several temporal units at once (up to `max_threads` frames,
   decoder counts it (payload plus `size_of::<Metadata>()`), so the output also decodes under
   the same limits; checked before the encode starts. The metadata OBUs are also charged to
   `max_alloc` as part of `Encoded::obus`. The video encoder at depth 1 (feature
-  `unstable-video`, `Hierarchy`) holds one source frame for the next call: the frame is booked
-  in the stream's buffers at `VideoEncoder::new_hierarchy`, and its metadata is checked
+  `unstable-video`, `Hierarchy`, the default of `VideoEncoder::new` for streams that fit level
+  4.1) holds one source frame for the next call: the frame is booked, with a fifth reference
+  frame, in the stream's buffers at `VideoEncoder::new`, and its metadata is checked
   against `max_metadata` when it is held and charged to `max_alloc` in every call until it is
   coded.
 - `max_threads`: the most threads of one call, the calling thread included. The tiles and the

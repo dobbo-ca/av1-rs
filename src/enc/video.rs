@@ -72,9 +72,11 @@ pub struct VideoOptions {
     pub rate_cap: Option<RateCap>,
 }
 
-/// The frame hierarchy of a video stream (docs/inter-encoder.md 2.1). The default is none: every
-/// frame is shown as it is coded (depth 0).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+/// The frame hierarchy of a video stream (docs/inter-encoder.md 2.1). The default is depth 1 with
+/// a level ceiling of 9 (4.1): a stream whose level with the hierarchy is 4.1 or lower, such as
+/// 1080p30 and 720p60, is coded at depth 1; a stream that would need more (1080p60, 2160p) is
+/// coded at depth 0. [`Hierarchy::FLAT`] is depth 0 for every stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Hierarchy {
     /// 0: every frame shown as it is coded. 1: the inter frames in groups of two, the second
     /// coded first as a hidden frame that the first may reference, where the level allows it
@@ -83,6 +85,16 @@ pub struct Hierarchy {
     /// The highest `seq_level_idx` the hierarchy may take the stream to (9 is 4.1). A stream
     /// whose level with the hierarchy would be above it is coded at depth 0.
     pub level_ceiling: u8,
+}
+
+impl Default for Hierarchy {
+    /// Depth 1 under level 4.1 (`seq_level_idx` 9).
+    fn default() -> Self {
+        Hierarchy {
+            max_depth: 1,
+            level_ceiling: 9,
+        }
+    }
 }
 
 impl Hierarchy {
@@ -318,12 +330,21 @@ struct Call {
 }
 
 impl VideoEncoder {
-    /// Starts a stream of `format` frames coded with `opts`.
+    /// Starts a stream of `format` frames coded with `opts`, with the default [`Hierarchy`]
+    /// (depth 1 under level 4.1).
     ///
     /// The size is checked against `limits` first. The stream's buffers (the reference frames,
     /// the quarter-scale planes of the latest one and the presentation time windows) are booked
     /// against `max_alloc` here, so a stream whose buffers do not fit fails before its first
     /// frame.
+    ///
+    /// Every stream that gets depth 1 (1080p30 and 720p60, for one) can signal a higher level
+    /// than at depth 0, as it decodes two frames per temporal unit. At depth 1
+    /// [`VideoEncoder::encode`] returns no unit for one frame and two for the next, so
+    /// [`VideoEncoder::flush`] is needed after the last frame, and the buffers book a fifth
+    /// reference frame and the source frame that waits for the next one: a `max_alloc` that
+    /// fitted a stream at depth 0 may not fit it now. A stream that must stay at depth 0 takes
+    /// [`Hierarchy::FLAT`] through [`VideoEncoder::new_hierarchy`].
     ///
     /// # Errors
     /// `WidthLimit`, `HeightLimit`, `PixelLimit` for a size over `limits`; the errors of
@@ -1386,6 +1407,12 @@ mod tests {
         }
     }
 
+    /// A stream at depth 0 ([`Hierarchy::FLAT`]): one unit per frame, as `put` and `encode_with`
+    /// code it.
+    fn flat(f: &VideoFormat, o: &VideoOptions, l: &Limits) -> Result<VideoEncoder, Error> {
+        VideoEncoder::new_hierarchy(f, o, &Hierarchy::FLAT, l)
+    }
+
     /// The planes of frame `t` of an `f` stream: gradients that move with `t`.
     fn planes(f: &VideoFormat, t: usize) -> Vec<Vec<u16>> {
         let max = (1usize << f.bit_depth) - 1;
@@ -1447,7 +1474,7 @@ mod tests {
     #[test]
     fn flush_fresh_is_empty() {
         let f = format(64, 64, 8, Layout::Yuv420);
-        let mut e = VideoEncoder::new(&f, &options(0), &Limits::default()).unwrap();
+        let mut e = flat(&f, &options(0), &Limits::default()).unwrap();
         let r = e.flush(&Limits::default(), &AtomicBool::new(false));
         assert!(r.unwrap().is_empty());
     }
@@ -1555,7 +1582,7 @@ mod tests {
     fn key_interval_round_trip() {
         for (w, h, bit_depth, layout) in [(64, 64, 8, Layout::Yuv420), (65, 33, 10, Layout::Mono)] {
             let f = format(w, h, bit_depth, layout);
-            let mut e = VideoEncoder::new(&f, &options(2), &Limits::default()).unwrap();
+            let mut e = flat(&f, &options(2), &Limits::default()).unwrap();
             let (mut units, mut recons) = (Vec::new(), Vec::new());
             for t in 0..4 {
                 let u = put(&mut e, t, t as u64 * 20).unwrap();
@@ -1594,8 +1621,8 @@ mod tests {
     fn failed_frame_leaves_no_trace() {
         let f = format(64, 64, 8, Layout::Yuv420);
         let limits = Limits::default();
-        let mut a = VideoEncoder::new(&f, &options(0), &limits).unwrap();
-        let mut b = VideoEncoder::new(&f, &options(0), &limits).unwrap();
+        let mut a = flat(&f, &options(0), &limits).unwrap();
+        let mut b = flat(&f, &options(0), &limits).unwrap();
         for t in 0..2 {
             let pts = t as u64 * 20;
             let u = put_inter(&mut a, t, pts, false, &[], &limits, false).unwrap();
@@ -1640,15 +1667,15 @@ mod tests {
     fn rate_cap_leaves_no_trace() {
         let f = format(64, 64, 8, Layout::Yuv420);
         let o = options(0);
-        let mut free = VideoEncoder::new(&f, &o, &Limits::default()).unwrap();
+        let mut free = flat(&f, &o, &Limits::default()).unwrap();
         let key = put(&mut free, 0, 0).unwrap().obus.len() as u64;
         let rate_cap = Some(RateCap {
             max_bytes: key,
             window: 40,
         });
         let o = VideoOptions { rate_cap, ..o };
-        let mut a = VideoEncoder::new(&f, &o, &Limits::default()).unwrap();
-        let mut b = VideoEncoder::new(&f, &o, &Limits::default()).unwrap();
+        let mut a = flat(&f, &o, &Limits::default()).unwrap();
+        let mut b = flat(&f, &o, &Limits::default()).unwrap();
         for e in [&mut a, &mut b] {
             put(e, 0, 0).unwrap();
             assert_eq!(e.capped, [(0, key)]);
@@ -1668,7 +1695,7 @@ mod tests {
     fn cancelled_forced_key() {
         let f = format(64, 64, 8, Layout::Yuv420);
         let limits = Limits::default();
-        let mut e = VideoEncoder::new(&f, &options(0), &limits).unwrap();
+        let mut e = flat(&f, &options(0), &limits).unwrap();
         let first = put_inter(&mut e, 0, 0, false, &[], &limits, false).unwrap();
         let before = state(&e);
         let r = put_inter(&mut e, 1, 20, true, &[], &limits, true);
@@ -1690,7 +1717,7 @@ mod tests {
         let f = format(64, 64, 8, Layout::Yuv420);
         let limits = Limits::default();
         let o = options(0);
-        let new = |o: VideoOptions, f: VideoFormat| VideoEncoder::new(&f, &o, &limits).map(|_| ());
+        let new = |o: VideoOptions, f: VideoFormat| flat(&f, &o, &limits).map(|_| ());
         let invalid = |r: Result<(), Error>| matches!(r, Err(Error::InvalidInput(_)));
         let timing = VideoTiming {
             min_gap: None,
@@ -1721,7 +1748,7 @@ mod tests {
             },
             ..o
         };
-        let mut e = VideoEncoder::new(&f, &two, &limits).unwrap();
+        let mut e = flat(&f, &two, &limits).unwrap();
         put(&mut e, 0, 100).unwrap();
         let before = state(&e);
         // The same pts, an earlier one, a gap of 19.
@@ -1764,7 +1791,7 @@ mod tests {
             max_threads: 1,
             ..Limits::default()
         };
-        let mut e = VideoEncoder::new(&f, &o, &one).unwrap();
+        let mut e = flat(&f, &o, &one).unwrap();
         assert_eq!(e.stream_bytes, 393_216 + 4_500 + 240);
         let (mut units, mut peak) = (Vec::new(), 0);
         for t in 0..3 {
@@ -1775,14 +1802,14 @@ mod tests {
         let peak = usize::try_from(peak).unwrap();
         assert!(peak > held);
         let at = |max_alloc: usize| Limits { max_alloc, ..one };
-        let mut e = VideoEncoder::new(&f, &o, &at(peak)).unwrap();
+        let mut e = flat(&f, &o, &at(peak)).unwrap();
         for (t, u) in units.iter().enumerate() {
             let r = put_with(&mut e, t, t as u64 * 20, false, &[], &at(peak), false);
             assert_eq!(r.as_ref(), Ok(u));
         }
-        let r = VideoEncoder::new(&f, &o, &at(held - 1));
+        let r = flat(&f, &o, &at(held - 1));
         assert_eq!(r.map(|_| ()), Err(Error::AllocLimit));
-        assert!(VideoEncoder::new(&f, &o, &at(held)).is_ok());
+        assert!(flat(&f, &o, &at(held)).is_ok());
     }
 
     /// docs/inter-encoder.md step 10 (a1): with `Prune::CDFS` every frame keeps its frame-end
@@ -1891,7 +1918,7 @@ mod tests {
                 assert_eq!(&got, r, "{on}");
             }
         }
-        let mut plain = VideoEncoder::new(&f, &options(0), &limits).unwrap();
+        let mut plain = flat(&f, &options(0), &limits).unwrap();
         assert!(plain.seq.enable_ref_frame_mvs);
         let pl = planes(&f, 0);
         let frame = VideoFrame {
@@ -2044,7 +2071,7 @@ mod tests {
     fn slot_plan_40_frames() {
         let f = format(64, 64, 8, Layout::Yuv420);
         let limits = Limits::default();
-        let mut e = VideoEncoder::new(&f, &options(0), &limits).unwrap();
+        let mut e = flat(&f, &options(0), &limits).unwrap();
         for n in 0..=40u64 {
             let u = put_inter(&mut e, n as usize, n * 20, false, &[], &limits, false).unwrap();
             assert_eq!(u.key, n == 0);
@@ -2111,7 +2138,7 @@ mod tests {
     #[test]
     fn returning_content_picks_golden() {
         let f = format(64, 64, 8, Layout::Yuv420);
-        let mut e = VideoEncoder::new(&f, &options(0), &Limits::default()).unwrap();
+        let mut e = flat(&f, &options(0), &Limits::default()).unwrap();
         let (a, b) = (noise(&f, 1), noise(&f, 2));
         for t in 0..=32u64 {
             let pl = if t.is_multiple_of(GOLDEN_INTERVAL) {
@@ -2175,7 +2202,7 @@ mod tests {
                 speed,
                 ..options(0)
             };
-            let mut e = VideoEncoder::new(&f, &o, &Limits::default()).unwrap();
+            let mut e = flat(&f, &o, &Limits::default()).unwrap();
             let (mut units, mut recons) = (Vec::new(), Vec::new());
             let (mut split, mut typed) = (0, 0);
             for t in 0..3u64 {
@@ -2207,7 +2234,7 @@ mod tests {
     #[test]
     fn grain_picks_compound() {
         let f = format(64, 64, 8, Layout::Yuv420);
-        let mut e = VideoEncoder::new(&f, &options(0), &Limits::default()).unwrap();
+        let mut e = flat(&f, &options(0), &Limits::default()).unwrap();
         let base = planes(&f, 0);
         let mut comp = 0;
         for t in 0..6u64 {
@@ -2647,8 +2674,10 @@ mod tests {
         let e = VideoEncoder::new_hierarchy(&f, &o, &h(1, 9), &limits).unwrap();
         assert_eq!((e.depth, e.av1c()[1] & 0x1f), (1, 9));
         assert_eq!(e.stream_bytes, 39_787_440);
-        let flat = VideoEncoder::new(&f, &o, &limits).unwrap();
-        assert_eq!(flat.av1c()[1] & 0x1f, 8);
+        let base = flat(&f, &o, &limits).unwrap();
+        assert_eq!(base.av1c()[1] & 0x1f, 8);
+        let d = VideoEncoder::new(&f, &o, &limits).unwrap();
+        assert_eq!((d.depth, d.av1c()[1] & 0x1f), (1, 9));
         let o60 = VideoOptions {
             timing: VideoTiming {
                 timescale: 600,
@@ -2658,16 +2687,17 @@ mod tests {
             ..o
         };
         let same = |f: &VideoFormat, o: &VideoOptions, hierarchy: &Hierarchy| {
-            let flat = VideoEncoder::new(f, o, &limits).unwrap();
+            let base = flat(f, o, &limits).unwrap();
             let e = VideoEncoder::new_hierarchy(f, o, hierarchy, &limits).unwrap();
             assert_eq!(e.depth, 0);
-            assert_eq!(e.sequence_header(), flat.sequence_header());
-            assert_eq!(e.stream_bytes, flat.stream_bytes);
+            assert_eq!(e.sequence_header(), base.sequence_header());
+            assert_eq!(e.stream_bytes, base.stream_bytes);
         };
         same(&f, &o60, &h(1, 9));
+        same(&f, &o60, &Hierarchy::default());
         same(&f, &o, &h(1, 8));
         same(&format(3840, 2160, 10, Layout::Yuv420), &o, &h(1, 9));
-        same(&f, &o, &Hierarchy::default());
+        same(&f, &o, &Hierarchy::FLAT);
         let r = VideoEncoder::new_hierarchy(&f, &o, &h(2, 9), &limits);
         assert!(matches!(r, Err(Error::InvalidInput(_))));
     }
@@ -2820,7 +2850,7 @@ mod tests {
     fn last_quarter_follows_last() {
         let f = format(64, 64, 8, Layout::Yuv420);
         let limits = Limits::default();
-        for hierarchy in [Hierarchy::default(), DEEP] {
+        for hierarchy in [Hierarchy::FLAT, DEEP] {
             let mut e = VideoEncoder::new_hierarchy(&f, &options(0), &hierarchy, &limits).unwrap();
             for t in 0..8 {
                 let before = e.last_quarter.clone();
@@ -2852,14 +2882,23 @@ mod tests {
         }
     }
 
-    /// `new_hierarchy` with the default hierarchy gives the units of `new`.
+    /// `new_hierarchy` with a `max_depth` of 0 gives the units of [`Hierarchy::FLAT`], whatever
+    /// the ceiling; `new` is `new_hierarchy` with the default hierarchy.
     #[test]
     fn depth0_unchanged() {
         let f = format(64, 64, 8, Layout::Yuv420);
         let limits = Limits::default();
-        let mut a = VideoEncoder::new(&f, &options(0), &limits).unwrap();
-        let h = Hierarchy::default();
+        let mut a = flat(&f, &options(0), &limits).unwrap();
+        let h = Hierarchy {
+            max_depth: 0,
+            level_ceiling: 19,
+        };
         let mut b = VideoEncoder::new_hierarchy(&f, &options(0), &h, &limits).unwrap();
+        let n = VideoEncoder::new(&f, &options(0), &limits).unwrap();
+        let d = VideoEncoder::new_hierarchy(&f, &options(0), &Hierarchy::default(), &limits);
+        let d = d.unwrap();
+        assert_eq!((n.depth, n.stream_bytes), (d.depth, d.stream_bytes));
+        assert_eq!(n.sequence_header(), d.sequence_header());
         assert_eq!(b.stream_bytes, a.stream_bytes);
         for t in 0..6 {
             let u = only(push_plain(&mut a, Some(t)));

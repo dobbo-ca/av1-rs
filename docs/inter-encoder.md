@@ -54,8 +54,9 @@ profile 1 and 2 inter, and anything the caller does to the metadata payloads.
 1. **Low-delay: every frame shown, references only in the past (chosen).** A key frame, then
    inter frames that each predict from up to four earlier reconstructions. No reordering, so no
    hidden frame and no `show_existing_frame`; each temporal unit holds exactly one decoded frame.
-   At depth 0 (the default) the encoder holds no frame but the one it codes, so `encode` returns
-   the unit of the frame it was given and `flush` returns nothing.
+   At depth 0 (`Hierarchy::FLAT`, and the stream of `new` where depth 1 would need a level above
+   4.1) the encoder holds no frame but the one it codes, so `encode` returns the unit of the
+   frame it was given and `flush` returns nothing.
 2. **Hierarchical with a hidden ALTREF (backward references).** In AV1, coding a future frame
    first means a hidden frame plus a later `show_existing_frame`; a mini-GOP of 4 puts up to
    three decoded frames into one temporal unit. Better compression (libaom's default), but:
@@ -83,11 +84,13 @@ profile 1 and 2 inter, and anything the caller does to the metadata payloads.
      largest byte lever measured (6 to 26% fewer bytes at one level in a reference encoder), so it may
      cost more time than the 3% budget of the speed work.
 
-   Depth 1 is built as an opt-in (feature `unstable-video`, off by default); these are its
-   decisions and their reasons:
-   - **Opt-in by a separate struct.** `Hierarchy { max_depth, level_ceiling }` and
+   Depth 1 was built as an opt-in (feature `unstable-video`, off by default) and is now the
+   default of `new`; these are its decisions and their reasons:
+   - **A separate struct.** `Hierarchy { max_depth, level_ceiling }` and
      `VideoEncoder::new_hierarchy`; `new` is `new_hierarchy` with `Hierarchy::default()`
-     (depth 0). `VideoOptions` does not change: it has no `Default`, so a new field would break
+     (depth 1, ceiling 9: 4.1), and `Hierarchy::FLAT` is depth 0 for every stream. Reason for
+     the switch: a hierarchy that is off by default is not what a caller gets, and the
+     structure is the largest byte lever measured. `VideoOptions` does not change: it has no `Default`, so a new field would break
      every caller's struct literal. The ceiling is taken from `Hierarchy`, not `VideoOptions`.
    - **Effective depth.** `max_depth` 1 asks `choose_level_depth` (the tile layout of the
      frames, the ceiling, at most depth 1); a stream it gives depth 0 (or `LevelLimit`, which a
@@ -120,8 +123,9 @@ profile 1 and 2 inter, and anything the caller does to the metadata payloads.
      frame shown after it, and (LAST, GOLDEN) a pair in both directions, which the search does
      not try.
    - **Hidden frame quality.** `base_q_idx` minus 8 (at least 1), section 4.7: it is referenced
-     by its group and by both frames of the next one. 8 is the low end of the usual range; it is
-     tuned when the default switches.
+     by its group and by both frames of the next one. 8 is the low end of the usual range; it
+     stays 8 at the switch, so the switch changes one thing, and other offsets (-4, -12) are a
+     follow-up ablation judged by the matched-bytes rule.
    - **Skip mode and compound in both directions.** A frame shown after a hidden frame codes
      skip mode on (LAST, ALTREF) and searches the compound pair (LAST, ALTREF) after (LAST,
      LAST2) and (LAST, GOLDEN): `comp_ref_type` `BIDIR_COMP_REFERENCE`, then `comp_ref` and
@@ -131,7 +135,8 @@ profile 1 and 2 inter, and anything the caller does to the metadata payloads.
      the search tries only (LAST, ALTREF). Reason: they are the frames one before and one
      after, the nearest pair, whose average cancels linear motion and halves the references'
      noise; LAST2 is three frames back and GOLDEN older, so more pairs would add trials for
-     less, to be measured when the default switches. With `enable_jnt_comp` and
+     less; the pair stays (LAST, ALTREF) only at the switch, and more pairs are a follow-up
+     ablation. With `enable_jnt_comp` and
      `enable_masked_compound` 0 the prediction is the plain average whatever the directions,
      and both stay off. The pair is tried where both references are distinct (`distinct_refs`)
      and the block codes `comp_mode`; ALTREF is distinct only after a hidden frame, so order
@@ -162,6 +167,8 @@ profile 1 and 2 inter, and anything the caller does to the metadata payloads.
 Option 1 loses compression against option 2 (how much is measured by the quality job against
 `aomenc` in both modes, as information). It wins on every constraint the caller has, and it is the
 smallest encoder that exercises the inter path end to end.
+
+**Default switch: results.** Measured in the pull request that makes this switch; numbers below.
 
 ### 2.2 Motion search
 
@@ -222,7 +229,7 @@ pub struct Unit {
     pub referenced: bool,  // refresh_frame_flags != 0: a later frame may depend on it
     pub decoded: u32,      // frames decoded from the unit: 1; 2 with a hidden frame; 0 shown again
 }
-pub struct Hierarchy { pub max_depth: u8, pub level_ceiling: u8 } // Default: depth 0
+pub struct Hierarchy { pub max_depth: u8, pub level_ceiling: u8 } // Default: 1, 9 (4.1)
 pub struct VideoEncoder { /* reference store, RefState, ledger, frame counter, pts windows */ }
 impl VideoEncoder {
     pub fn new(format: &VideoFormat, opts: &VideoOptions, limits: &Limits)
@@ -239,13 +246,14 @@ impl Unit { pub fn sample(&self) -> &[u8]; } // obus without the temporal delimi
 ```
 
 - **Frames in, units out.** One `encode` call per frame in presentation order; it returns the
-  units now ready, today that frame's temporal unit: the temporal delimiter, on a key frame the
-  sequence header, the metadata OBUs, then one `OBU_FRAME`. There is no delay, so `flush` at the
+  units now ready: at depth 0 that frame's temporal unit (the temporal delimiter, on a key frame
+  the sequence header, the metadata OBUs, then one `OBU_FRAME`) with no delay, so `flush` at the
   end returns no unit (section 2.1). `Unit::pts` is the shown frame's `pts`, `Unit::referenced`
-  says a later frame may depend on it and `Unit::decoded` counts its frames (1). The sequence
-  header is byte-identical on every key frame of a stream. At depth 1 (`new_hierarchy`, section
-  2.1) the call of a group's first inter frame returns no unit and the next call returns two;
-  `flush` returns the unit of a held frame.
+  says a later frame may depend on it and `Unit::decoded` counts its frames (1 at depth 0). The
+  sequence header is byte-identical on every key frame of a stream. At depth 1, the default of
+  `new` for streams that fit level 4.1 (section 2.1), the call of a group's first inter frame
+  returns no unit and the next call returns two, so a caller must `flush` after the last frame,
+  which returns the unit of a held frame; `Hierarchy::FLAT` gives depth 0 for every stream.
 - **Key frames and seeking.** A frame is a shown `KEY_FRAME` when it is the first, when
   `force_key` is set, or when `key_interval` frames have passed since the last key frame. A key
   frame refreshes all 8 slots, and no later frame references anything older, so each key frame
@@ -258,8 +266,9 @@ impl Unit { pub fn sample(&self) -> &[u8]; } // obus without the temporal delimi
   `encode` takes `&Limits` again: `max_threads` may change between calls (the bytes do not
   depend on it), `max_alloc` bounds the stream charge plus the frame's working set,
   `max_metadata` bounds `metadata`. Look-ahead memory is zero at depth 0 (no frame is held); at
-  depth 1 one source frame is booked at `new` and the held frame's metadata is charged in every
-  call while it is held (section 4.11).
+  depth 1, which `new` gives by default, one source frame and a fifth reference frame are booked
+  at `new` (a `max_alloc` that fitted depth 0 may not fit) and the held frame's metadata is
+  charged in every call while it is held (section 4.11).
 - **Input checks.** `new` returns `InvalidInput` when `timing.min_gap` is `None` (a single
   picture is `encode`'s case), or when `rate_cap` has `max_bytes` 0 or `window` 0. `encode`
   returns `InvalidInput`, state unchanged, when `pts` is not above the previous frame's, when the
@@ -2635,6 +2644,12 @@ numbers. If `Default` misses the interim target at step 11, the order is that of
 `docs/encoder.md` "Priorities": SIMD and search shortcuts that keep the floors first, then the
 target moves to the measured number with the gap reported.
 
+From the change that makes depth 1 the default of `new`, the video bench numbers (the `video`
+mode, the profile and the external-encoder baseline rows) are depth 1: the clip is 1080p30, which
+takes depth 1 under 4.1. The rows before it are depth 0, and a depth 0 figure is read from the
+`flat:` variant of a same-process ablation. The fixed Fast base of the speed work was measured at
+depth 0, so it needs a remeasure at depth 1 before a Fast lever is judged against it.
+
 ## 7. Risks and open questions
 
 Each has the default this plan takes until the evidence says otherwise.
@@ -2691,10 +2706,10 @@ Each has the default this plan takes until the evidence says otherwise.
 - OBMC, local and global warp, wedge and difference-weighted compound, inter-intra,
   distance-weighted compound and dual filters: the decoder has them (`docs/inter-decode.md` steps
   6 and 7); each would follow step 10's rule (kept only if it pays on the quality job).
-- Hierarchical GOP: depth 1 (one hidden ALTREF per group of two) is in as an opt-in
+- Hierarchical GOP: depth 1 (one hidden ALTREF per group of two) is the default under level 4.1
   (`Hierarchy`, section 2.1). Next: deeper groups, temporal filtering of the hidden frame,
-  scene-cut detection, an Annex E decoder model, and the default switch by its budget
-  (section 2.1). `encq` and `encbench` follow the default hierarchy; `encbench`'s ablation
+  scene-cut detection, an Annex E decoder model, and the hidden-frame offset and extra compound
+  pairs as ablations. `encq` and `encbench` follow the default hierarchy; `encbench`'s ablation
   takes the prefix `flat:` (`Hierarchy::FLAT`, depth 0) for a same-process A/B, and `encq` has no
   depth knob: a depth 0 base is the artifact of an earlier run.
 - Profile 1 and 2 inter (4:4:4, 4:2:2, 12-bit): after the decoder lifts `InterFrame` for them.

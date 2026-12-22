@@ -567,7 +567,7 @@ are 60 and 20 minutes per minute at 1 and 4 threads (interim), 15 and 5 (final),
 Intel Xeon 6975P-C, arm64 Neoverse-N2); the summary says whether the runner has one.
 Information only: no `base` A/B and no aomenc in this mode. The video bench, the External
 encoders rows (`tests/parity/ext-baseline.sh`) and the profile (`tests/parity/profile.sh`) code
-with the library's default hierarchy: from the change that makes depth 1 the default, their
+with the library's default hierarchy: from the change that made depth 1 the default, their
 rows are depth 1, and earlier rows are depth 0.
 
 The dispatch input `masks` (comma-separated prune specs: `default`, `<rules>`,

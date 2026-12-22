@@ -2604,7 +2604,8 @@ mod video {
             key_interval: 0,
             rate_cap,
         };
-        let mut e = VideoEncoder::new(&format, &opts, &Limits::default()).unwrap();
+        let h = Hierarchy::FLAT;
+        let mut e = VideoEncoder::new_hierarchy(&format, &opts, &h, &Limits::default()).unwrap();
         let cancel = AtomicBool::new(false);
         let noise = MOVING[2].1;
         frames
