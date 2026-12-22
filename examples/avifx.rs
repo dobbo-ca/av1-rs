@@ -112,7 +112,7 @@ fn temporal_unit(stream: &[u8]) -> Vec<u8> {
 fn run(out_dir: &Path, files: &[PathBuf]) -> std::io::Result<()> {
     fs::create_dir_all(out_dir)?;
     for path in files {
-        let data = fs::read(path)?;
+        let data = fs::read(path)?; // nosemgrep: rust.actix.path-traversal.tainted-path.tainted-path -- developer tool, paths come from its own command line
         let name = path.file_stem().unwrap_or_default().to_string_lossy();
         match items(&data) {
             Ok(found) => {

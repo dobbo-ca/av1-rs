@@ -167,7 +167,7 @@ fn out(stem: &Path, ext: &str) -> PathBuf {
     let mut s = stem.as_os_str().to_owned();
     s.push(".");
     s.push(ext);
-    PathBuf::from(s)
+    PathBuf::from(s) // nosemgrep: rust.actix.path-traversal.tainted-path.tainted-path -- developer tool, paths come from its own command line
 }
 
 fn write_frames(frames: &[Frame], stem: &Path, null: bool) -> std::io::Result<()> {
@@ -199,7 +199,7 @@ fn run_file(
     limits: &Limits,
     out_dir: &Path,
 ) -> std::io::Result<()> {
-    let data = fs::read(path)?;
+    let data = fs::read(path)?; // nosemgrep: rust.actix.path-traversal.tainted-path.tainted-path -- developer tool, paths come from its own command line
     let Some(name) = path.file_stem() else {
         return Ok(());
     };
@@ -358,7 +358,7 @@ fn run(args: &Args) -> std::io::Result<()> {
         limits.max_threads = n;
     }
     fs::create_dir_all(&args.out_dir)?;
-    let mut files: Vec<PathBuf> = fs::read_dir(&args.in_dir)?
+    let mut files: Vec<PathBuf> = fs::read_dir(&args.in_dir)? // nosemgrep: rust.actix.path-traversal.tainted-path.tainted-path -- developer tool, paths come from its own command line
         .map(|e| e.map(|e| e.path()))
         .collect::<Result<_, _>>()?;
     files.sort();
