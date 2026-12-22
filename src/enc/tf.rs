@@ -224,6 +224,10 @@ pub(crate) fn filter_luma(
         .map_err(|_| Error::OutOfMemory)?;
     vectors.resize(sbs, [0i16; 2]);
     prepass(quarter(&cur4), quarter(&prev4), &mut vectors, sb_cols);
+    // The quarter planes would go back to the ledger's pool on drop and stay allocated while
+    // the call codes its frames, uncharged there: free them now.
+    drop((cur4, prev4));
+    ledger.evict();
     let _cdf_held = ledger.charge(size_of::<CdfContext>())?;
     let filter = Filter {
         cur,
