@@ -606,11 +606,11 @@ impl VideoEncoder {
                 };
                 match self.held.as_ref() {
                     Some(h) if !key => {
-                        // The unit of the held frame starts with its metadata, before the
-                        // hidden frame's OBU; the hidden frame's own goes in the unit that
-                        // shows it.
+                        // The held frame's metadata goes after the hidden frame's OBU, right
+                        // before its own frame OBU (docs/inter-encoder.md 2.1); the hidden
+                        // frame's own goes in the unit that shows it.
                         let hidden = Job {
-                            metadata: &h.metadata,
+                            metadata: &[],
                             role: Some(Role::Hidden),
                             ..this
                         };
@@ -738,8 +738,7 @@ impl VideoEncoder {
         Ok(())
     }
 
-    /// The held frame as a frame of the call with `role`, with its metadata (none as `Role::B`:
-    /// the unit has it already, before the hidden frame); `None` without one.
+    /// The held frame as a frame of the call with `role`, with its metadata; `None` without one.
     fn held_job(&self, role: Role) -> Option<Job<'_>> {
         let h = self.held.as_ref()?;
         let f = &self.format;
@@ -757,7 +756,7 @@ impl VideoEncoder {
         };
         Some(Job {
             img,
-            metadata: if role == Role::B { &[] } else { &h.metadata },
+            metadata: &h.metadata,
             pts: h.pts,
             n: h.n,
             role: Some(role),
@@ -879,7 +878,7 @@ impl VideoEncoder {
                     let (h, pts) = hidden
                         .take()
                         .ok_or(Error::Invalid("frame of a group without its hidden frame"))?;
-                    // Unit A: the hidden frame's unit, then the frame OBU of this one.
+                    // Unit A: the hidden frame's unit, then this one's metadata and frame OBU.
                     let mut obus = h.obus;
                     let tail = d.obus.get(2..).unwrap_or_default();
                     obus.try_reserve_exact(tail.len())
@@ -2424,7 +2423,7 @@ mod tests {
     }
 
     /// The metadata of each frame comes out in the unit that shows it: in a group's first unit
-    /// right after the temporal delimiter, before the hidden frame's OBU; in the second, the
+    /// after the hidden frame's OBU, right before the shown frame's OBU; in the second, the
     /// hidden frame's own, alone with the `show_existing_frame`. A group last before a forced
     /// key frame, and last before a flush, loses and reorders nothing.
     #[test]
@@ -2456,13 +2455,14 @@ mod tests {
         }
         let tail = push_t(&mut e, None, &[], &limits, false, &hooks).unwrap();
         assert!(tail.is_empty());
-        let (k, a, b) = ([2u8, 1, 5, 6], [2u8, 5, 6, 6], [2u8, 5, 3]);
+        let (k, a, b) = ([2u8, 1, 5, 6], [2u8, 6, 5, 6], [2u8, 5, 3]);
         let want: [&[u8]; 6] = [&k, &a, &b, &k, &a, &b];
         for (t, ((u, _), w)) in units.iter().zip(want).enumerate() {
             assert_eq!(obu_types(u), w, "unit {t}");
         }
         for t in [1, 4] {
-            assert_eq!(units[t].0.obus[2..9], obu(t as u8), "unit {t}");
+            let obus = &units[t].0.obus;
+            assert!(obus.windows(7).any(|w| w == obu(t as u8)), "unit {t}");
         }
         let mut b2 = vec![0x12, 0x00];
         b2.extend(obu(2));
