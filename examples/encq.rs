@@ -702,7 +702,15 @@ fn new_encoder(format: &VideoFormat, opts: &VideoOptions, limits: &Limits) -> Vi
     use av1::fuzzing::{prune_spec, video_encoder_hierarchy_debug};
     let spec = std::env::var("ENCQ_PRUNE").unwrap_or_else(|_| "default".to_string());
     let hooks = prune_spec(&spec).expect("ENCQ_PRUNE: a prune spec");
-    let hierarchy = av1::Hierarchy::default();
+    // `ENCQ_DEPTH` 0 or 1 sets the hierarchy (tests/parity/real-video.sh).
+    let hierarchy = match std::env::var("ENCQ_DEPTH").as_deref() {
+        Ok("0") => av1::Hierarchy::FLAT,
+        Ok("1") => av1::Hierarchy {
+            max_depth: 1,
+            level_ceiling: 9,
+        },
+        _ => av1::Hierarchy::default(),
+    };
     video_encoder_hierarchy_debug(format, opts, &hierarchy, limits, &hooks).expect("new")
 }
 

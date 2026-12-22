@@ -217,6 +217,27 @@ RUN --network=none --mount=type=bind,from=encdata,target=/data,rw --mount=type=b
 FROM scratch AS quality-video-report
 COPY --from=quality-video /report /
 
+# Real phone footage (tests/parity/real-video.sh, ci.yml input `real_video`): one clip of
+# tests/parity/real-clips.txt, bound from the `realclip` context at /clip as `src` (the job
+# downloads it and checks its hash), decoded by ffmpeg, coded by VideoEncoder at depth 0 and 1
+# and scored. The report holds text only.
+FROM scratch AS realclip
+
+FROM oracles AS real-video
+RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg && rm -rf /var/lib/apt/lists/*
+COPY --from=ssimulacra2 /usr/local/bin/ssimulacra2 /usr/local/bin/ssimulacra2
+COPY . .
+RUN --mount=type=cache,id=av1-rs-target-quality,sharing=locked,target=/src/target \
+    find src examples tests -name '*.rs' -exec touch {} + \
+    && cargo build --locked --release --features fuzzing,unstable-video --example encq && cp target/release/examples/encq /usr/local/bin/av1-encq
+ARG CLIP
+RUN --network=none --mount=type=bind,from=realclip,target=/clip \
+    mkdir -p /report && { sh tests/parity/real-video.sh /usr/local/bin/av1-encq "$CLIP" /clip/src /report; echo $? > /report/status; } \
+    && rm -rf /work-r
+
+FROM scratch AS real-video-report
+COPY --from=real-video /report /
+
 # libheif v1.23.7 (LGPL-3.0, commit 12a259a5882d), the oracle of the transform gate (CI only, never
 # linked into the crate): built from git, static, with dav1d from bookworm as its AV1 decoder and
 # no other codec. Only transform_oracle.c is copied, after the library build, so a change to it
