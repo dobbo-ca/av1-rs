@@ -97,18 +97,21 @@ profile 1 and 2 inter, and anything the caller does to the metadata payloads.
    - **Emission: a group comes out whole.** The first inter frame of a group (display `k+1`) is
      held and its `encode` returns no unit; the next one (`k+2`) is coded first as a hidden frame
      (`show_frame` 0, `showable_frame` 1), then `k+1` as a shown frame that may reference it, and
-     that call returns two units: A (`k+1`: its metadata, the hidden frame's `OBU_FRAME`, then
+     that call returns two units: A (`k+1`: the hidden frame's `OBU_FRAME`, then its metadata and
      its own; `decoded` 2) and B (`k+2`: its metadata and an `OBU_FRAME_HEADER` with
      `show_existing_frame`; `decoded` 0). So at most one source frame is held, and no hidden frame
      or metadata waits across calls. A key frame or `flush` codes the held frame alone as a shown
      inter frame (its unit before the key frame's).
-   - **Metadata before the hidden frame.** Unit A's metadata (the shown frame's) comes before the
-     hidden frame's `OBU_FRAME`. Reason: spec 7.5 orders a temporal unit as the delimiter,
-     sequence headers, metadata OBUs, then the frame headers, and a temporal unit has one shown
-     frame, so its metadata belongs to that frame; a gate that checks the order refuses metadata
-     after a frame header. A decoder that attaches pending metadata to the next decoded frame,
-     shown or not, gives it to the hidden frame instead; the copy pipeline's per-frame metadata
-     check against an independent decoder is what shows whether that happens.
+   - **Metadata right before the shown frame.** Unit A's metadata (the shown frame's) comes
+     after the hidden frame's `OBU_FRAME` and right before the shown frame's `OBU_FRAME`.
+     Reason: libdav1d (through FFmpeg) attaches pending ITU-T T.35 metadata to the next frame
+     it decodes, shown or not. With the metadata first it gave every frame shown after a hidden
+     frame no Dolby Vision block (the copy pipeline's per-frame check, depth-1 row, every odd
+     frame). Spec 7.5 allows it: "One or more metadata and padding OBUs may appear in any order
+     within an OBU sequence"; a temporal unit has one shown frame, and its metadata is that
+     frame's. The decoder here gives all of a unit's metadata to its output frame, so either
+     order decodes the same here. A gate that refuses metadata after any frame header must
+     allow it after a hidden frame (`show_frame` 0) and before the shown frame's header.
    - **Slot plan.** A ring of three over the frames the slots keep (key, hidden, and frames
      coded alone), slots 3 to 7 the golden frame (section 4.1). Every `ref_frame_idx` stays in
      slots 0 to 3, so no frame has more than four distinct references and the search arrays do
