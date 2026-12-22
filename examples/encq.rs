@@ -22,7 +22,9 @@
 //! same frames. `vclip` (feature `unstable-video`) codes the clip with `VideoEncoder` in 4:2:0 at
 //! 30 frames per second with one thread, writes `<prefix>.obu` (the temporal units one after
 //! another) and `<prefix>.<t>.ref.ppm` (the source of frame `t`), and prints `quality <n>`, then
-//! `frame <t> <key 0|1> <bytes> <base_q_idx>` per frame, then `hash <h>`, the FNV-1a of the RGB
+//! `frame <t> <key 0|1> <bytes> <base_q_idx>` per unit (`t` is the unit's `pts`; at the library's
+//! default hierarchy an `encode` call returns no unit or two, so the units of the last frames
+//! come from a final `flush`, none after `ratecap`), then `hash <h>`, the FNV-1a of the RGB
 //! samples of every frame. With `ENCQ_PRUNE=<spec>` in the environment `vclip` codes with those
 //! pruning rules of the inter mode decision (`av1::fuzzing::prune_spec`, `DebugHooks::prune`;
 //! docs/inter-encoder.md step 5b); unset or `default` is the speed's default, and any other spec
@@ -693,13 +695,15 @@ struct Frame {
 }
 
 /// The encoder of `vclip` built with the pruning rules of `ENCQ_PRUNE`, a spec of
-/// `av1::fuzzing::prune_spec` (`default` when unset): its `Prune::MFMV` bit is the stream's.
+/// `av1::fuzzing::prune_spec` (`default` when unset): its `Prune::MFMV` bit is the stream's. The
+/// frame hierarchy is the library's default, as `VideoEncoder::new` takes it.
 #[cfg(all(feature = "unstable-video", feature = "fuzzing"))]
 fn new_encoder(format: &VideoFormat, opts: &VideoOptions, limits: &Limits) -> VideoEncoder {
-    use av1::fuzzing::{prune_spec, video_encoder_debug};
+    use av1::fuzzing::{prune_spec, video_encoder_hierarchy_debug};
     let spec = std::env::var("ENCQ_PRUNE").unwrap_or_else(|_| "default".to_string());
     let hooks = prune_spec(&spec).expect("ENCQ_PRUNE: a prune spec");
-    video_encoder_debug(format, opts, limits, &hooks).expect("new")
+    let hierarchy = av1::Hierarchy::default();
+    video_encoder_hierarchy_debug(format, opts, &hierarchy, limits, &hooks).expect("new")
 }
 
 /// The encoder of `vclip`; an `ENCQ_PRUNE` other than `default` needs the feature `fuzzing`
@@ -718,18 +722,18 @@ static PART_NS: [AtomicU64; 65] = [const { AtomicU64::new(0) }; 65];
 #[cfg(all(feature = "unstable-video", feature = "fuzzing"))]
 static ENCODE_NS: AtomicU64 = AtomicU64::new(0);
 
-/// `e.encode` of one frame of `vclip` with the pruning rules of `ENCQ_PRUNE`, a spec of
-/// `av1::fuzzing::prune_spec` (`default` when unset). With `ENCQ_COUNTS` set and not empty it
-/// also counts into `IPARENT` and `PART_NS` and adds the call's time to `ENCODE_NS`; the stream
-/// is the same.
+/// `e.encode` of one frame of `vclip` (`e.flush` for `None`) with the pruning rules of
+/// `ENCQ_PRUNE`, a spec of `av1::fuzzing::prune_spec` (`default` when unset): the units now
+/// ready, none or two included. With `ENCQ_COUNTS` set and not empty it also counts into
+/// `IPARENT` and `PART_NS` and adds the call's time to `ENCODE_NS`; the stream is the same.
 #[cfg(all(feature = "unstable-video", feature = "fuzzing"))]
 fn encode_frame(
     e: &mut VideoEncoder,
-    frame: &VideoFrame<'_>,
+    frame: Option<&VideoFrame<'_>>,
     limits: &Limits,
     cancel: &AtomicBool,
-) -> Result<av1::Unit, av1::Error> {
-    use av1::fuzzing::{encode_video_debug, prune_spec};
+) -> Result<Vec<av1::Unit>, av1::Error> {
+    use av1::fuzzing::{encode_video_units_debug, prune_spec};
     let spec = std::env::var("ENCQ_PRUNE").unwrap_or_else(|_| "default".to_string());
     let mut hooks = prune_spec(&spec).expect("ENCQ_PRUNE: a prune spec");
     let counts = std::env::var("ENCQ_COUNTS").is_ok_and(|s| !s.is_empty());
@@ -738,12 +742,12 @@ fn encode_frame(
         hooks.part_ns = Some(&PART_NS);
     }
     let t0 = std::time::Instant::now();
-    let (unit, _) = encode_video_debug(e, frame, limits, cancel, &hooks)?;
+    let units = encode_video_units_debug(e, frame, limits, cancel, &hooks)?;
     if counts {
         let ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
         ENCODE_NS.fetch_add(ns, Ordering::Relaxed);
     }
-    Ok(unit)
+    Ok(units.into_iter().map(|(unit, _)| unit).collect())
 }
 
 /// The `iparent` and `itime` lines of `vclip` (`ENCQ_COUNTS` set and not empty): the blocks of
@@ -772,18 +776,32 @@ fn print_counts() {
 #[cfg(all(feature = "unstable-video", not(feature = "fuzzing")))]
 fn print_counts() {}
 
-/// `e.encode` of one frame of `vclip`; an `ENCQ_PRUNE` other than `default` needs the feature
-/// `fuzzing`.
+/// `e.encode` of one frame of `vclip` (`e.flush` for `None`): the units now ready, none or two
+/// included. An `ENCQ_PRUNE` other than `default` needs the feature `fuzzing`.
 #[cfg(all(feature = "unstable-video", not(feature = "fuzzing")))]
 fn encode_frame(
     e: &mut VideoEncoder,
-    frame: &VideoFrame<'_>,
+    frame: Option<&VideoFrame<'_>>,
     limits: &Limits,
     cancel: &AtomicBool,
-) -> Result<av1::Unit, av1::Error> {
+) -> Result<Vec<av1::Unit>, av1::Error> {
     match std::env::var("ENCQ_PRUNE").as_deref() {
-        Err(_) | Ok("default") => e.encode(frame, limits, cancel).map(|mut v| v.remove(0)),
+        Err(_) | Ok("default") => match frame {
+            Some(f) => e.encode(f, limits, cancel),
+            None => e.flush(limits, cancel),
+        },
         Ok(s) => panic!("ENCQ_PRUNE {s}: needs the feature fuzzing"),
+    }
+}
+
+/// The `frame` line of each unit, by the `pts` of the frame it shows (the frame's index), and
+/// its OBUs appended to `obus`.
+#[cfg(feature = "unstable-video")]
+fn print_units(units: &[av1::Unit], obus: &mut Vec<u8>) {
+    for unit in units {
+        obus.extend_from_slice(&unit.obus);
+        let (key, bytes) = (u8::from(unit.key), unit.obus.len());
+        println!("frame {} {key} {bytes} {}", unit.pts, unit.base_q_idx);
     }
 }
 
@@ -829,6 +847,7 @@ fn vclip(
     let mut e = new_encoder(&format, &opts, &limits);
     let cancel = AtomicBool::new(false);
     let (mut obus, mut hash) = (Vec::new(), FNV_START);
+    let mut ratecap = false;
     println!("quality {quality}");
     for t in 0..frames {
         let f = next(t);
@@ -840,18 +859,23 @@ fn vclip(
             force_key: false,
             metadata: &[],
         };
-        let unit = match encode_frame(&mut e, &frame, &limits, &cancel) {
-            Ok(unit) => unit,
-            // Over the cap at every quality tried: vidcopy refuses the copy at this frame.
+        match encode_frame(&mut e, Some(&frame), &limits, &cancel) {
+            Ok(units) => print_units(&units, &mut obus),
+            // Over the cap at every quality tried: vidcopy refuses the copy at this frame. No
+            // flush: the encoder is as before the call, so the frame that waits would fail the
+            // same way.
             Err(av1::Error::RateCap) => {
                 println!("ratecap {t}");
+                ratecap = true;
                 break;
             }
             Err(err) => panic!("encode: {err:?}"),
-        };
-        obus.extend_from_slice(&unit.obus);
-        let (key, bytes) = (u8::from(unit.key), unit.obus.len());
-        println!("frame {t} {key} {bytes} {}", unit.base_q_idx);
+        }
+    }
+    if !ratecap {
+        // The frame that waits at depth 1.
+        let units = encode_frame(&mut e, None, &limits, &cancel).expect("flush");
+        print_units(&units, &mut obus);
     }
     let out = format!("{prefix}.obu");
     std::fs::write(out, obus).expect("write obu");

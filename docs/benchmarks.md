@@ -555,7 +555,8 @@ at 10 bit), integer arithmetic only, so every run codes the same frames (the sum
 their hash). `encbench video`, built as `av1-encbench-video` with
 `--features fuzzing,unstable-video`, codes it with `VideoEncoder` at `Speed::Default`, the
 default quality and `key_interval` 60 (1 key frame and 59 inter frames) with `Limits::max_threads`
-= the job's thread count, timing each `encode` call. The summary gives the runner CPU,
+= the job's thread count, timing each call, `flush` included (a call at depth 1 may return no
+unit or two; its time counts as key if any unit is key). The summary gives the runner CPU,
 minutes of encode per minute of 1080p30 10-bit video (the encode time over the clip's 2 s),
 seconds per frame, per key frame and per inter frame (mean), the bytes, and the bytes of the
 same clip coded again at one tile (`DebugHooks::tile_layout_log2`, untimed, in the 1-thread job
@@ -564,7 +565,10 @@ by 2 rows, docs/inter-encoder.md step T2) with the cost of the tiles in percent.
 are 60 and 20 minutes per minute at 1 and 4 threads (interim), 15 and 5 (final), 10 and 3
 (stretch, not a gate), tracked on the reference CPUs of docs/inter-encoder.md 6.2 only (x86_64
 Intel Xeon 6975P-C, arm64 Neoverse-N2); the summary says whether the runner has one.
-Information only: no `base` A/B and no aomenc in this mode.
+Information only: no `base` A/B and no aomenc in this mode. The video bench, the External
+encoders rows (`tests/parity/ext-baseline.sh`) and the profile (`tests/parity/profile.sh`) code
+with the library's default hierarchy: from the change that makes depth 1 the default, their
+rows are depth 1, and earlier rows are depth 0.
 
 The dispatch input `masks` (comma-separated prune specs: `default`, `<rules>`,
 `<rules>-<intra_margin>` or `<rules>-<intra_margin>-<new_refs>`, `av1::fuzzing::prune_spec`;
@@ -590,7 +594,7 @@ without those and refrank, `7097` without those and rect16, `3001` without those
 subpel5, intraparent, refrank, rect16 and model), so `25` is model, newrefs, comprefs, cdfs,
 filters, mfmv, rect16, refrank, intraparent, subpel5 and bestsub off and `153` model, comprefs,
 cdfs, filters, mfmv, rect16, refrank, intraparent, subpel5 and bestsub off;
-a `scalar:` prefix also runs
+a `flat:` prefix (before `scalar:`) codes the variant at depth 0 (`Hierarchy::FLAT`), the others with the library's default hierarchy, so a depth switch is timed in one process; a `scalar:` prefix also runs
 the motion compensation and SATD of the inter frames on the scalar tier, step 5c, and must
 print the stream hash of the spec without it) turns the video jobs into the ablation of
 docs/inter-encoder.md step 5b (build-arg `ENC_MASKS`). The input `video_speed` (`default`,

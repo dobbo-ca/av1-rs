@@ -587,7 +587,7 @@ fn videos(dir: &std::path::Path) -> (usize, usize, [u64; 4], [u64; 3], [u64; 2])
             mfmv_counts: if mfmv { Some(&mfmv_counts) } else { None },
             ..DebugHooks::default()
         };
-        // The `h1_` streams at depth 1, the others at depth 0 (`Hierarchy::default()`).
+        // The `h1_` streams at depth 1, the others at depth 0.
         let hierarchy = Hierarchy {
             max_depth: u8::from(name.contains("h1_")),
             level_ceiling: 19,
