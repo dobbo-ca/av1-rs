@@ -12,7 +12,7 @@ on:
         description: 'Speeds to run, comma separated (default,quick,fast,slow, video: the 1080p 10-bit video clip, which ignores base, or baseline: SVT-AV1, aomenc and rav1e against av1-rs on the video clip, docs/benchmarks.md External encoders, which ignores base; masks selects its gate mode); empty = default, fast, slow and video'
         default: ''
       masks:
-        description: 'Video bench and baseline: prune specs to time in one process (the ablation, examples/encbench.rs), comma separated, for example 409,408,401,393,281,153,0,scalar:409 (scalar: = scalar MC and SATD in inter frames); with speed baseline, the gate mode of a pruning rule on the baseline clips (tests/parity/ext-baseline.sh: each spec at Default and Fast, qualities 84 to 86 or those of gate_qs, scored; nothing timed); empty = no ablation'
+        description: 'Video bench and baseline: prune specs to time in one process (the ablation, examples/encbench.rs), comma separated, for example 409,408,401,393,281,153,0,scalar:409 (scalar: = scalar MC and SATD in inter frames; flat: = depth 0, Hierarchy::FLAT, before scalar:); with speed baseline, the gate mode of a pruning rule on the baseline clips (tests/parity/ext-baseline.sh: each spec at Default and Fast, qualities 84 to 86 or those of gate_qs, scored; nothing timed); empty = no ablation'
         default: ''
       gate_qs:
         description: 'Baseline gate mode only (masks set): the qualities, comma separated (for example 70,75,80,85); empty = 84,85,86'

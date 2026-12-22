@@ -528,7 +528,8 @@ pub fn encode_debug(
     Ok((encoded, recon, stats))
 }
 
-/// [`crate::VideoEncoder::new`] for a stream measured with test `hooks` (feature
+/// [`crate::VideoEncoder::new`] at depth 0 ([`crate::Hierarchy::FLAT`]) for a stream measured
+/// with test `hooks` (feature
 /// `unstable-video`): the `Prune::MFMV` bit of `hooks.prune` (`Prune::DEFAULT`'s without one)
 /// sets `enable_ref_frame_mvs` for the stream, and [`encode_video_debug`] refuses hooks with
 /// another bit.

@@ -80,9 +80,10 @@ if [ "${2:-}" = enc ]; then
         echo "|---|---|---|---|---|---|---|---|---|---|---|"
         # variant <spec> <frames> <s> <keys> <s per key> <inters> <s per inter> <bytes>
         # <min per min> <hash> <last> <last2> <last3> <golden> <single> <compound> <skip mode> <blocks>
-        # A `scalar:` prefix is stripped before the mask is read ("scalar:25" + 0 is 0 in awk).
-        awk 'function rules(s,   r, i, n, o, sc) {
-            sc = sub(/^scalar:/, "", s) ? "; scalar MC and SATD" : ""
+        # A `flat:` and a `scalar:` prefix are stripped before the mask is read ("scalar:25" + 0 is 0 in awk).
+        awk 'function rules(s,   r, i, n, o, sc, fl) {
+            fl = sub(/^flat:/, "", s) ? "; depth 0" : ""
+            sc = (sub(/^scalar:/, "", s) ? "; scalar MC and SATD" : "") fl
             if (s == "default") return "intra, chroma, reuse, model, newrefs, comprefs, cdfs, filters, mfmv, rect16, refrank, intraparent, subpel5, bestsub (default)" sc
             split(s, f, "-"); r = f[1] + 0; o = ""
             n = split("intra - - chroma reuse model - newrefs comprefs cdfs - filters mfmv rect16 refrank intraparent subpel5 bestsub", nm, " ")
@@ -98,7 +99,7 @@ if [ "${2:-}" = enc ]; then
         echo "## av1-rs video encoder bench (information only)"
         echo
         echo "$ARCH, ${CPU:-unknown CPU}, $NT vCPU (nproc). Reference CPU (docs/inter-encoder.md 6.2): $REF. speed \`${ENCBENCH_SPEED:-default}\` (\`ENCBENCH_SPEED\`), $T thread(s) (\`Limits::max_threads\`), default quality, \`key_interval\` 60 (examples/encbench.rs \`video\`). $clip"
-        echo "The time is the wall time of each \`VideoEncoder::encode\` call; minutes per minute is the encode time over the clip's duration. Targets (docs/inter-encoder.md 6.2, reported on the reference CPUs only), 1 / 4 threads: interim 60 / 20, final 15 / 5, stretch 10 / 3. The one-tile bytes come from a second, untimed encode with the tile layout forced to 1x1 (\`DebugHooks::tile_layout_log2\`), in the 1-thread job only (the bytes do not depend on the thread count)."
+        echo "The time is the wall time of each \`VideoEncoder::encode\` call and of the final \`flush\`; minutes per minute is the encode time over the clip's duration. Targets (docs/inter-encoder.md 6.2, reported on the reference CPUs only), 1 / 4 threads: interim 60 / 20, final 15 / 5, stretch 10 / 3. The one-tile bytes come from a second, untimed encode with the tile layout forced to 1x1 (\`DebugHooks::tile_layout_log2\`), in the 1-thread job only (the bytes do not depend on the thread count)."
         echo
         echo "| min per min of 1080p30 | s per frame | key frames | s per key frame | inter frames | s per inter frame (mean) | bytes | bytes at one tile | tile cost | stream hash |"
         echo "|---|---|---|---|---|---|---|---|---|---|"

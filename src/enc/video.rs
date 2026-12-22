@@ -85,6 +85,14 @@ pub struct Hierarchy {
     pub level_ceiling: u8,
 }
 
+impl Hierarchy {
+    /// No hierarchy: every frame is shown as it is coded (depth 0), whatever the default is.
+    pub const FLAT: Hierarchy = Hierarchy {
+        max_depth: 0,
+        level_ceiling: 0,
+    };
+}
+
 /// At most `max_bytes` bytes of the units whose `pts` lie in the `window` ticks up to and
 /// including a frame's, `(pts - window, pts]` (from 0 while `pts` is below `window`). A unit
 /// counts with all of [`Unit::obus`]: the temporal delimiter, the sequence header, the metadata
@@ -349,7 +357,8 @@ impl VideoEncoder {
         Self::new_hierarchy_with(format, opts, hierarchy, limits, &DebugHooks::default())
     }
 
-    /// [`VideoEncoder::new`] with test `hooks`, of which only `prune` is read: its `MFMV` bit
+    /// [`VideoEncoder::new`] at depth 0 ([`Hierarchy::FLAT`]) with test `hooks`, of which only
+    /// `prune` is read: its `MFMV` bit
     /// (docs/inter-encoder.md step 10 (b); `Prune::DEFAULT`'s without a `prune`) decides
     /// `enable_ref_frame_mvs` for the whole stream, which [`VideoEncoder::push`] holds every
     /// frame's hooks to.
@@ -363,7 +372,7 @@ impl VideoEncoder {
         limits: &Limits,
         hooks: &DebugHooks,
     ) -> Result<VideoEncoder, Error> {
-        Self::new_hierarchy_with(format, opts, &Hierarchy::default(), limits, hooks)
+        Self::new_hierarchy_with(format, opts, &Hierarchy::FLAT, limits, hooks)
     }
 
     /// [`VideoEncoder::new_hierarchy`] with test `hooks`: `prune` as [`VideoEncoder::new_with`]
