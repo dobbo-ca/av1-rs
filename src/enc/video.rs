@@ -605,7 +605,7 @@ impl VideoEncoder {
                     role: (!key).then_some(Role::P),
                 };
                 match self.held.as_ref() {
-                    Some(h) if !key => {
+                    Some(_) if !key => {
                         // The held frame's metadata goes after the hidden frame's OBU, right
                         // before its own frame OBU (docs/inter-encoder.md 2.1); the hidden
                         // frame's own goes in the unit that shows it.
