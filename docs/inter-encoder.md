@@ -95,12 +95,14 @@ profile 1 and 2 inter, and anything the caller does to the metadata payloads.
        in every frame): there the hidden frame codes the new grain in every group, while depth 0
        lets the grain freeze into skipped blocks at a lower score.
      - At matched score (qualities 83, 85 and 87 on both arms; main's bytes at its quality-85
-       mean against the depth-1 bytes interpolated in log bytes; ci 50962971628 for depth 0,
+       mean against the depth-1 bytes interpolated in log bytes, extrapolated a little past
+       quality 83 for `noise` at offset 8; ci 50962971628 for depth 0,
        50962976378, 50962980725 and 50962985809 for the offsets 8, 0 and 4), depth 1 costs on
        `noise` +17.4% / +25.6% (offset 8), +22.7% / +27.2% (0) and +16.5% / +21.4% (4) at 8 and
        10 bit, with min down by 0.8 to 4.1 at matched bytes. On the other sets it saves bytes
        at every offset: at offset 0, `pan` -11.0% / -13.1%, `cut` -11.6% / -10.2%, `zoom`
-       -5.8% / -4.7%, `slide` -4.0% / -3.1%, with min and p1 up at matched bytes.
+       -5.8% / -4.7%, `slide` -4.0% / -3.1%; at offset 0 min and p1 of these sets are up at
+       matched bytes.
      - Time is not the limit: at offset 0 the bench is -0.7% at `Default` and +3.4% at `Fast`
        (one thread, same process).
      - The rule asks for fewer bytes on every clip, so the switch waits for a hierarchy that
