@@ -147,7 +147,115 @@ profile 1 and 2 inter, and anything the caller does to the metadata payloads.
      not try.
    - **Hidden frame quality.** `base_q_idx` minus 8 (at least 1), section 4.7: it is referenced
      by its group and by both frames of the next one. 8 is the low end of the usual range; it is
-     tuned when the default switches.
+     tuned when the default switches. The temporal filter below replaces the 8.
+   - **Temporal filter of the hidden frame (`Prune::TF`).** Decided: yes, try it. This is the
+     design, written before the code; nothing in it is measured yet. The luma of the hidden
+     frame's source (display `k+2`) is blended toward the held source `k+1`, so that the hidden
+     frame codes less of the per-frame noise that made depth 1 lose on `noise`.
+     - **Window: `k+1` only.** Both sources exist when the hidden frame is coded. `k+3` is not
+       used: it adds a frame of delay and a second held source (6,220,800 bytes at 1080p
+       10-bit), breaks "a group comes out whole", and does not exist before a key frame or at
+       `flush`. `k` is not used in the first cut: it needs a 4,147,200-byte luma copy kept
+       across calls, charged with the stream and swapped only on commit. By variance, two frames
+       give about half the grain and three about a third (inference).
+     - **Gate: a noise estimate of the `k+2` luma** (libaom's estimator, in integers). Over the
+       interior pixels of every 2nd row whose Sobel `(|gx| + |gy|) >> (bd - 8)` is below 50, sum
+       the absolute 3x3 Laplacian into `sum` and count the pixels in `n`;
+       `sigma_q8 = (sum * 1711 / (32 * n)) >> (bd - 8)`, where `1711 / 32` is
+       `256 * sqrt(pi / 2) / 6`. The frame is filtered when `n >= 16` and `sigma_q8 >= 256`
+       (sigma 1.0 in 8-bit units). Otherwise it is not filtered and the stream is the measured
+       depth-1 stream with offset 0: the failure of the gate is safe. The grain of the `noise`
+       and `pan-noise` clips (uniform +-3 in RGB) is a sigma of about 2; the threshold is a
+       calibration value.
+     - **Weight: one per 16x16 luma block** (edge blocks clipped), from libaom's decay terms.
+       With `C` the block of `k+2`, `P` its motion-compensated prediction from `k+1`, and
+       `q = base_q_idx` of `VideoOptions::quality` (not the value after the rate cap, so a retry
+       reuses the filtered plane):
+
+       ```text
+       mse_q8 = ((SSE(C, P) >> 2 (bd - 8)) << 8) / (w * h)
+       qd_q16 = min(ac_q(q, 8)^2 * 65536 / 6400, 65536)
+       den    = 20 * N_DECAY_Q8[min(sigma_q8 >> 6, 31)] * qd_q16
+       x_q8   = min((mse_q8 << 24) / den, 1792)
+       y      = x_q8 * 369 >> 8
+       weight = EXP2_Q10[(y >> 4) & 15] >> (y >> 8)
+       out    = (1024 * C + weight * P + (1024 + weight) / 2) / (1024 + weight)
+       ```
+
+       `N_DECAY_Q8[i]` is `256 * (0.5 + ln(2 * i / 4 + 5))`:
+       `540 564 587 607 626 644 660 676 690 704 717 730 742 753 764 775 785 794 804 813 821 830
+       838 846 853 861 868 875 882 888 895 901`.
+       `EXP2_Q10[i]` is `1024 * 2^(-i / 16)`:
+       `1024 981 939 899 861 825 790 756 724 693 664 636 609 583 558 535`.
+       A block the prediction does not match gets weight 0 and is left as it is; a block whose
+       search fails is copied. Left out of libaom's filter: the distance factor (one reference at
+       distance 1, and the error already measures a mismatch), the 5x5 per-pixel window and the
+       block splits.
+     - **Motion:** section 4.5.
+     - **Luma only.** No clip of the keep rule has grain in chroma, and it halves the memory.
+     - **No overlay frame:** `k+2` is shown by `show_existing_frame` as coded; an overlay per
+       group would code the grain again.
+     - **Known limit: grain flicker.** Only `k+2` is filtered and shown, so the grain strength
+       of the output alternates from frame to frame (sigma about 2 and about 1.44, at 15 Hz for
+       30 fps). It is measured only by the per-frame scores (min and p1), which do not see
+       flicker.
+     - **Offsets (section 4.7).** An unfiltered hidden frame takes offset 0, the best measured on
+       `pan`, `cut`, `zoom` and `slide`, which the gate leaves unfiltered. A filtered one takes
+       `FILTERED_Q_OFFSET` below `base_q_idx`: it starts at 0 and is measured at 0 and 4
+       (without the filter `noise` lost least at 4). If 0 passes, it ships and the constant is
+       removed; else 4 if it passes.
+     - **Switch.** `Prune::TF = 262144`, in `Prune::ALL` (523193) and not in `Prune::DEFAULT`
+       (261049) until the keep rule passes. It is read per call from the rules, at every speed.
+       Depth 0 cannot change: the filter runs only when a group is coded.
+     - **Cost at `Fast`.** The time budget is tight there (depth 1 alone took up to 9.5% of the
+       10% on one runner), so the search stops at half sample (`quarter` off, whatever
+       `BESTSUB` says) with the `Fast` integer radius of 4, the smallest one. At every speed the
+       noise estimate reads every 2nd row, and the blend divides by a per-block constant, so it
+       multiplies by one integer reciprocal per block, which gives the same quotient as the
+       division.
+     - **Threads, determinism, memory.** One band per row of 16x16 blocks, at most
+       `Limits::max_threads`, with cancel checked per band, and a retry on one thread after
+       `AllocLimit`. The pre-pass is serial, every block depends only on the two sources, its
+       seeds and per-frame constants, and the filter is integer arithmetic only, so the bytes are
+       the same for every thread count, SIMD tier and CPU. It charges, to a ledger of the call
+       (on top of the store, the stream's buffers and the held metadata): the filtered luma
+       (`2 W H` bytes), the two quarter lumas, the pre-pass vectors, one `CdfContext` for the MV
+       costs, the band locks and the per-band prediction scratch. That ledger's peak is recorded
+       in the encoder's peak statistics, and the filtered plane stays charged while the call's
+       frames are coded.
+     - **Keep rule** (against main at depth 0, the rules on 523193):
+       1. At 8 and 10 bit, on every set, fewer bytes at matched score: main's bytes at its
+          quality-85 mean against the filtered arm's bytes interpolated in log bytes between the
+          qualities whose means bracket that score (extrapolated and flagged outside 83 to 87).
+       2. min and p1 at matched bytes (interpolated in log bytes) not worse than main's. No
+          allowance: this is stricter than the 1.0 of the switch rule above.
+       3. One-thread time of the 1080p `video` bench within +10% of the `flat:default` arm of the
+          same process, at `Default` and at `Fast`. 4 threads and the runner CPU are reported.
+     - **Measurement plan.** Feature branch `tf-hidden-*` (the `flat:` tools, then offset 0 for
+       hidden frames, then the filter). Two measurement branches `tf-meas-o0-*` and
+       `tf-meas-o4-*`, never merged: the feature head with depth 1 made the default, and for
+       `o4` `FILTERED_Q_OFFSET` 4. On each branch `B`:
+
+       ```text
+       gh workflow run ci.yml --ref B -f video_prune=523193
+       gh workflow run enc-bench.yml --ref B -f speeds=video -f threads=1,4 \
+           -f video_speed=default -f masks=flat:default,default,523193
+       gh workflow run enc-bench.yml --ref B -f speeds=video -f threads=1,4 \
+           -f video_speed=fast -f masks=flat:default,default,523193
+       ```
+
+       Baselines reused without a new run: main at depth 0, ci 50962971628; depth 1 without the
+       filter at offset 0, ci 50962980725. Three checks before the numbers count: the `flat:`
+       stream hash is main's (`0fa36205ab554b7e` at `Default`, `ea8292138c1013fa` at `Fast`);
+       the `default` arm (filter off) has the depth-1 offset-0 hash (`d4497565396df78c` at
+       `Default`, `e81e2de178e75176` at `Fast`); and the bytes of `pan`, `cut`, `zoom` and
+       `slide` with the filter on equal those of ci 50962980725 (the gate held). If they do
+       not, the threshold is set from the sigma of each hidden frame, which a `fuzzing` counter
+       records and `encq` prints under `ENCQ_COUNTS` on a line kind of its own.
+     - **Outcome.** If it passes, `TF` joins `Prune::DEFAULT` and the numbers are recorded here.
+       If both offsets fail, frame `k` is added only if `noise` misses by less than 5% at both
+       bit depths at the better offset; otherwise the filter is closed without merge, the result
+       is recorded here, and the noise measure that picks the depth is tried next.
    - **Skip mode and compound in both directions.** A frame shown after a hidden frame codes
      skip mode on (LAST, ALTREF) and searches the compound pair (LAST, ALTREF) after (LAST,
      LAST2) and (LAST, GOLDEN): `comp_ref_type` `BIDIR_COMP_REFERENCE`, then `comp_ref` and
@@ -475,6 +583,12 @@ Range: the reference block stays within the frame plus 128 luma samples on each 
 component within the spec's range; beyond that the decoder clamps the reference position, so
 farther vectors only waste search.
 
+The temporal filter of the hidden frame (planned, section 2.1) runs the same steps between two
+sources, `k+2` against `k+1`: the pre-pass on their quarter-scale lumas, then per 16x16 block the
+seeds (the pre-pass vector of its 64x64 and zero, no stack candidates), the integer search and the
+sub-pixel steps, with `GLOBALMV`'s zero predictor, the `EIGHTTAP` filter and the SATD multiplier
+of the RD lambda at `base_q_idx`.
+
 Chroma takes no search: its vector follows the luma one (7.11.3.3). Blocks under 8 samples in a
 dimension (only at `Slow`, where 4x4 partitions exist) use the decoder's sub-8x8 chroma rule;
 the step that first codes 4x4 partitions moves that rule (`some_use_intra` and the per-part
@@ -529,6 +643,9 @@ job (lowest bytes that keep the floors and keep a key frame's score near its nei
 At depth 1 a hidden frame codes at its quality's `base_q_idx` minus 8, at least 1 (0 would be
 lossless, another coding path); every other frame keeps its quality's. The rate cap ladder steps
 the quality of the whole call, and the offset applies after it.
+
+Planned with the temporal filter (section 2.1): the 8 becomes 0 for a hidden frame that is not
+filtered, and `FILTERED_Q_OFFSET` (0 or 4, measured) for a filtered one.
 
 ### 4.8 Loop filter, CDEF and loop restoration on inter frames
 
@@ -599,6 +716,10 @@ beside the slot's old frame while the frame shown after it is coded. 200x120 10-
 1 books 568,260 bytes; 1920x1080 10-bit 4:2:0, 39,787,440. While a frame is held, its metadata
 (the bytes `max_metadata` counts) is charged with the stream's buffers in every call, and the
 unit that shows the hidden frame counts as the call's.
+
+With the temporal filter (planned, section 2.1), a call that codes a group also charges `2 W H`
+bytes for the filtered luma until the call ends, and the filter's scratch while it runs. The
+stream charge does not change.
 
 ## 5. Steps
 
@@ -2718,11 +2839,11 @@ Each has the default this plan takes until the evidence says otherwise.
   distance-weighted compound and dual filters: the decoder has them (`docs/inter-decode.md` steps
   6 and 7); each would follow step 10's rule (kept only if it pays on the quality job).
 - Hierarchical GOP: depth 1 (one hidden ALTREF per group of two) is in as an opt-in
-  (`Hierarchy`, section 2.1). Next: deeper groups, temporal filtering of the hidden frame,
-  scene-cut detection, an Annex E decoder model, and the default switch by its budget
-  (section 2.1). `encq` and `encbench` follow the default hierarchy; `encbench`'s ablation
-  takes the prefix `flat:` (`Hierarchy::FLAT`, depth 0) for a same-process A/B, and `encq` has no
-  depth knob: a depth 0 base is the artifact of an earlier run.
+  (`Hierarchy`, section 2.1). Next: deeper groups, temporal filtering of the hidden frame (being
+  tried, section 2.1), scene-cut detection, an Annex E decoder model, and the default switch by
+  its budget (section 2.1). `encq` and `encbench` follow the default hierarchy; `encbench`'s
+  ablation takes the prefix `flat:` (`Hierarchy::FLAT`, depth 0) for a same-process A/B, and
+  `encq` has no depth knob: a depth 0 base is the artifact of an earlier run.
 - Profile 1 and 2 inter (4:4:4, 4:2:2, 12-bit): after the decoder lifts `InterFrame` for them.
 - Loop restoration, segmentation and delta-q (adaptive quantization), quantizer matrices,
   palette and intra block copy for screen content, 128x128 superblocks, superres and resize.
