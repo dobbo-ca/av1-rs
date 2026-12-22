@@ -363,7 +363,8 @@ impl VideoEncoder {
     /// [`VideoEncoder::new`] with the frame hierarchy `hierarchy` (docs/inter-encoder.md 2.1):
     /// at `max_depth` 1, where [`crate::choose_level_depth`] finds a level at most
     /// `level_ceiling` for two decoded frames per temporal unit, the stream is coded at depth 1
-    /// and its sequence header carries that level; elsewhere it is the stream of `new`. At
+    /// and its sequence header carries that level; elsewhere it is the stream of
+    /// [`Hierarchy::FLAT`] (depth 0). At
     /// depth 1 the stream's buffers also book a fifth reference frame and the source frame
     /// that waits for the next one.
     ///
@@ -2660,7 +2661,7 @@ mod tests {
     /// coded at depth 1 at 4.1 (2 decoded frames per unit), its buffers 5 reference frames of
     /// 1920x1152 (33,177,600 bytes), the source frame (6,220,800), the quarter-scale planes
     /// (388,800) and 30 `pts` (240). At 60 frames per second, with a ceiling of 4.0, and at
-    /// 2160p (whose level at depth 0 is above the ceiling) the stream is that of `new`; a
+    /// 2160p (whose level at depth 0 is above the ceiling) the stream is that of `FLAT`; a
     /// `max_depth` of 2 is `InvalidInput`.
     #[test]
     fn depth1_level_and_charge() {

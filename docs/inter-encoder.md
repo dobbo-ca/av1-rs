@@ -94,8 +94,9 @@ profile 1 and 2 inter, and anything the caller does to the metadata payloads.
      every caller's struct literal. The ceiling is taken from `Hierarchy`, not `VideoOptions`.
    - **Effective depth.** `max_depth` 1 asks `choose_level_depth` (the tile layout of the
      frames, the ceiling, at most depth 1); a stream it gives depth 0 (or `LevelLimit`, which a
-     test tile layout can cause) is the stream of `new`, byte for byte, at the level of `new`. A
-     level of `new` above the ceiling is not an error: the ceiling caps only the hierarchy.
+     test tile layout can cause) is the stream of `Hierarchy::FLAT`, byte for byte, at its
+     level. A depth-0 level above the ceiling is not an error: the ceiling caps only the
+     hierarchy.
      `max_depth` above 1 is `InvalidInput`.
    - **Emission: a group comes out whole.** The first inter frame of a group (display `k+1`) is
      held and its `encode` returns no unit; the next one (`k+2`) is coded first as a hidden frame

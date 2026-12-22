@@ -702,19 +702,13 @@ mod video {
         let mut encs = Vec::with_capacity(specs.len());
         for (s, h) in specs.iter().zip(&hooks) {
             // `flat:` is depth 0; else the library's default hierarchy.
-            let hierarchy = if s.starts_with("flat:") {
+            let hier = if s.starts_with("flat:") {
                 Hierarchy::FLAT
             } else {
                 Hierarchy::default()
             };
-            let e = video_encoder_hierarchy_debug(
-                &clip.fmt,
-                &options(speed),
-                &hierarchy,
-                &limits,
-                h,
-            )
-            .map_err(|err| format!("VideoEncoder::new: {err:?}"))?;
+            let e = video_encoder_hierarchy_debug(&clip.fmt, &options(speed), &hier, &limits, h)
+                .map_err(|err| format!("VideoEncoder::new: {err:?}"))?;
             encs.push(e);
         }
         let mut tally: Vec<Tally> = specs.iter().map(|_| Tally::new()).collect();
