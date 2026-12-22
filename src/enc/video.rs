@@ -829,8 +829,7 @@ impl VideoEncoder {
                         let gold = refs.slots.get(3).map_or(0, |s| s.ref_order_hint);
                         let dist = get_relative_dist(&self.seq, u32::from(hint), gold);
                         let early = i32::from(role == Role::B);
-                        let golden =
-                            role != Role::Hidden && dist >= GOLDEN_INTERVAL as i32 - early;
+                        let golden = role != Role::Hidden && dist >= GOLDEN_INTERVAL as i32 - early;
                         group_plan(kept, role, golden)
                     };
                     let q_offset = match role {
