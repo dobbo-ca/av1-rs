@@ -117,7 +117,8 @@ pub struct VideoFrame<'a> {
 pub struct Unit {
     /// The temporal delimiter, on a key frame the sequence header, the metadata OBUs and one
     /// `OBU_FRAME` (spec Section 5 format). In a unit with a hidden frame, the hidden frame's
-    /// `OBU_FRAME` comes before the shown one's; a unit that shows a hidden frame holds an
+    /// `OBU_FRAME` comes first, right after the temporal delimiter, then the metadata OBUs and
+    /// the shown frame's `OBU_FRAME`; a unit that shows a hidden frame holds an
     /// `OBU_FRAME_HEADER` with `show_existing_frame` instead of a frame OBU.
     pub obus: Vec<u8>,
     /// A key frame: a sync sample, which decodes on its own; every other unit depends on the
