@@ -199,7 +199,8 @@ pub(crate) fn filter_luma(
     let area = w.checked_mul(h).ok_or(Error::AllocLimit)?;
     ledger.reserve(area.checked_mul(2).ok_or(Error::AllocLimit)?)?;
     let mut out = Vec::new();
-    out.try_reserve_exact(area).map_err(|_| Error::OutOfMemory)?;
+    out.try_reserve_exact(area)
+        .map_err(|_| Error::OutOfMemory)?;
     out.resize(area, 0u16);
     // The motion pre-pass of the two quarter planes, one vector per 64x64.
     let (w4, h4, n4) = quarter_size(w, h).ok_or(Error::AllocLimit)?;
