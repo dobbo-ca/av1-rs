@@ -494,7 +494,7 @@ ms (98.3%) and 596 / 594 ms (99.6%). A user who builds
 with PGO gets 0 to 3% (most on Intel x86_64, least on AMD); the small `size` and `grain` classes get slower (up to 26% on `size` on
 aarch64), tiles8 and tiles10 get slower on the EPYC.
 
-Unsafe (owner rule of this round: allowed in the entropy and coefficient code only where a
+Unsafe (rule of this round: allowed in the entropy and coefficient code only where a
 bounds check costs time and safe Rust cannot remove it): not tried. The bounds checks of the
 coefficient loop take about 3% of the `coeffs` samples (about 1% of the run) and sit off the
 dependency chain, so unchecked indexing can give at most about 1%; the stop rule came first.

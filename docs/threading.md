@@ -236,7 +236,7 @@ nothing (`tests/alloc.rs`; docs/limits.md lists what still allocates).
 
 ## Tried and not kept: a rayon pool (2026-11-25)
 
-The owner decision of 2026-11-24 allows a thread-pool crate if a CI bench shows it measurably
+The decision of 2026-11-24 allows a thread-pool crate if a CI bench shows it measurably
 faster than `std::thread::scope`. PR 38 (closed unmerged, branch deleted, head ed71c7b) built both
 from one commit and the bench timed them side by side.
 

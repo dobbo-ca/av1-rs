@@ -287,7 +287,7 @@ pub fn split_temporal_units<'a>(
 /// `metadata_obu()` (spec 5.8.1): the `metadata_type` and the raw payload after it. The payload
 /// is the bytes up to the trailing bits: trailing zero bytes are cut, then a last byte equal to
 /// `0x80` (the trailing one bit of a byte aligned payload) is cut too. Every `metadata_type` is
-/// kept raw, including types this decoder does not interpret (owner rule: keep metadata by
+/// kept raw, including types this decoder does not interpret (rule: keep metadata by
 /// default; `Options::keep_metadata` drops it).
 ///
 /// # Errors
