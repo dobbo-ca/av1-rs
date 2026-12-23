@@ -22,6 +22,9 @@ COPY . .
 # every RUN touches the .rs files first, because the cache is shared by all branches and cargo
 # compares mtimes.
 FROM src AS ci
+# No crate joins the build without a line in ci/allowed-crates.txt.
+RUN --mount=type=cache,id=av1-rs-target-ci,sharing=locked,target=/src/target \
+    sh ci/check-deps.sh
 RUN --mount=type=cache,id=av1-rs-target-ci,sharing=locked,target=/src/target \
     find src examples tests -name '*.rs' -exec touch {} + && cargo fmt --check
 RUN --mount=type=cache,id=av1-rs-target-ci,sharing=locked,target=/src/target \
