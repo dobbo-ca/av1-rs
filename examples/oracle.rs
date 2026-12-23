@@ -167,7 +167,7 @@ fn out(stem: &Path, ext: &str) -> PathBuf {
     let mut s = stem.as_os_str().to_owned();
     s.push(".");
     s.push(ext);
-    PathBuf::from(s) // nosemgrep: rust.actix.path-traversal.tainted-path.tainted-path -- developer tool, paths come from its own command line
+    PathBuf::from(s)
 }
 
 fn write_frames(frames: &[Frame], stem: &Path, null: bool) -> std::io::Result<()> {
