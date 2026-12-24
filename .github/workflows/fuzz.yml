@@ -33,7 +33,7 @@ jobs:
         env:
           ONLY: ${{ inputs.only }}
         run: |
-          all="probe decode frames_threads avif simd_lf simd_grain simd_lr simd_cdef simd_ipred simd_itx simd_ftx simd_satd simd_mc simd_quant simd_threads simd_entropy simd_alloc"
+          all="probe decode frames_threads avif encode encode_video simd_lf simd_grain simd_lr simd_cdef simd_ipred simd_itx simd_ftx simd_satd simd_mc simd_quant simd_threads simd_entropy simd_alloc"
           case "$ONLY" in
             '') list=$all ;;
             *) case " $all " in *" $ONLY "*) list=$ONLY ;; *) echo "unknown target $ONLY" >&2; exit 1 ;; esac ;;
@@ -101,11 +101,13 @@ jobs:
       # fuzz-grown files; new inputs go to the first corpus dir.
       # The seconds from the start to INITED (every seed run once) and the run counts go to the
       # job summary: a target whose seeds fill MAX_TOTAL_TIME mutates nothing, and stays green.
+      # The encoder targets take no seeds: their input is options and samples, not a stream. With
+      # no seeds, libFuzzer would lengthen inputs too slowly at their run rate (-len_control=0).
       - shell: bash
         run: |
           mkdir -p corpus/${{ matrix.target }}
           docker create --name fuzz -e MAX_TOTAL_TIME -e TARGET=${{ matrix.target }} av1-fuzz:local \
-            sh -c 'mkdir -p tests/data/fuzz-grown && cargo +nightly fuzz run --fuzz-dir tests/fuzz $TARGET tests/fuzz/corpus/$TARGET tests/fuzz/seeds tests/data/fuzz-grown -- -max_total_time=$MAX_TOTAL_TIME -timeout=60 -rss_limit_mb=2048 -malloc_limit_mb=512'
+            sh -c 'mkdir -p tests/data/fuzz-grown && case $TARGET in encode*) seeds= len="-len_control=0 -max_len=4096" ;; *) seeds="tests/fuzz/seeds tests/data/fuzz-grown" len= ;; esac && cargo +nightly fuzz run --fuzz-dir tests/fuzz $TARGET tests/fuzz/corpus/$TARGET $seeds -- -max_total_time=$MAX_TOTAL_TIME -timeout=60 -rss_limit_mb=2048 -malloc_limit_mb=512 $len'
           docker cp corpus fuzz:/src/tests/fuzz/
           start=$EPOCHSECONDS
           docker start -a fuzz 2>&1 | while IFS= read -r l; do
