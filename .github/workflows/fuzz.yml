@@ -106,7 +106,7 @@ jobs:
         run: |
           mkdir -p corpus/${{ matrix.target }}
           docker create --name fuzz -e MAX_TOTAL_TIME -e TARGET=${{ matrix.target }} av1-fuzz:local \
-            sh -c 'mkdir -p tests/data/fuzz-grown && case $TARGET in encode*) seeds= ;; *) seeds="tests/fuzz/seeds tests/data/fuzz-grown" ;; esac && cargo +nightly fuzz run --fuzz-dir tests/fuzz $TARGET tests/fuzz/corpus/$TARGET $seeds ---max_total_time=$MAX_TOTAL_TIME -timeout=60 -rss_limit_mb=2048 -malloc_limit_mb=512'
+            sh -c 'mkdir -p tests/data/fuzz-grown && case $TARGET in encode*) seeds= ;; *) seeds="tests/fuzz/seeds tests/data/fuzz-grown" ;; esac && cargo +nightly fuzz run --fuzz-dir tests/fuzz $TARGET tests/fuzz/corpus/$TARGET $seeds -- -max_total_time=$MAX_TOTAL_TIME -timeout=60 -rss_limit_mb=2048 -malloc_limit_mb=512'
           docker cp corpus fuzz:/src/tests/fuzz/
           start=$EPOCHSECONDS
           docker start -a fuzz 2>&1 | while IFS= read -r l; do
