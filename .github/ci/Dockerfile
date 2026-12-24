@@ -38,20 +38,21 @@ RUN --mount=type=cache,id=av1-rs-target-ci,sharing=locked,target=/src/target \
     && cargo check --locked --manifest-path tests/fuzz/Cargo.toml --target-dir target/fuzz-check
 RUN --mount=type=cache,id=av1-rs-target-ci,sharing=locked,target=/src/target \
     find src examples tests -name '*.rs' -exec touch {} + && cargo test --locked --no-fail-fast \
-    && cargo test --locked --features fuzzing --test encode \
     && cargo test --locked --features unstable-video --lib enc::video \
-    && cargo test --locked --features fuzzing,unstable-video --test encode video:: \
+    && cargo test --locked --features fuzzing,unstable-video --test encode \
     && cargo test --locked --lib -- --nocapture simd_is_detected
 # The whole suite again with each lower SIMD tier forced (src/simd; the default run above uses
 # the best tier: AVX-512 when the runner's CPU has it, else AVX2). The cross-tier kernel tests
 # compare every available tier anyway. The video tests (`video_same_bytes_every_cpu` among them)
-# run at scalar and AVX2 too.
+# run at scalar and AVX2 too. Without AVX-512 the default run is the AVX2 run, so the forced AVX2
+# commands run only on a CPU with AVX-512.
 RUN --mount=type=cache,id=av1-rs-target-ci,sharing=locked,target=/src/target \
     find src examples tests -name '*.rs' -exec touch {} + \
-    && AV1_SIMD=scalar cargo test --locked --no-fail-fast && AV1_SIMD=avx2 cargo test --locked --no-fail-fast \
-    && AV1_SIMD=scalar cargo test --locked --features fuzzing --test encode \
-    && AV1_SIMD=scalar cargo test --locked --features fuzzing,unstable-video --test encode video:: \
-    && AV1_SIMD=avx2 cargo test --locked --features fuzzing,unstable-video --test encode video::
+    && AV1_SIMD=scalar cargo test --locked --no-fail-fast \
+    && AV1_SIMD=scalar cargo test --locked --features fuzzing,unstable-video --test encode \
+    && if grep -qw avx512f /proc/cpuinfo; then \
+         AV1_SIMD=avx2 cargo test --locked --no-fail-fast \
+         && AV1_SIMD=avx2 cargo test --locked --features fuzzing,unstable-video --test encode video::; fi
 
 # aarch64 (job arm64, built natively on an arm64 runner): clippy and the whole suite, with the
 # NEON tier and with the scalar tier forced (the video tests too).
@@ -60,12 +61,10 @@ RUN --mount=type=cache,id=av1-rs-target-arm64,sharing=locked,target=/src/target 
     find src examples tests -name '*.rs' -exec touch {} + && cargo clippy --locked --all-targets -- -D warnings \
     && cargo clippy --locked --all-targets --features unstable-video -- -D warnings \
     && cargo test --locked --no-fail-fast && cargo test --locked --lib -- --nocapture simd_is_detected \
-    && cargo test --locked --features fuzzing --test encode \
     && cargo test --locked --features unstable-video --lib enc::video \
-    && cargo test --locked --features fuzzing,unstable-video --test encode video:: \
+    && cargo test --locked --features fuzzing,unstable-video --test encode \
     && AV1_SIMD=scalar cargo test --locked --no-fail-fast \
-    && AV1_SIMD=scalar cargo test --locked --features fuzzing --test encode \
-    && AV1_SIMD=scalar cargo test --locked --features fuzzing,unstable-video --test encode video::
+    && AV1_SIMD=scalar cargo test --locked --features fuzzing,unstable-video --test encode
 
 # avifdec-new: libavif v1.4.2 (commit c5240fc79fe5) built from source, a second AVIF oracle that
 # follows the dimg order (libavif >= 1.1.1). Its only codec is bookworm's libdav1d-dev (dav1d
@@ -158,6 +157,11 @@ RUN --network=none cmake -S /libjxl -B /b -DCMAKE_BUILD_TYPE=Release -DBUILD_SHA
        -DJPEGXL_ENABLE_TRANSCODE_JPEG=OFF -DJPEGXL_BUNDLE_LIBPNG=OFF -DJPEGXL_ENABLE_SKCMS=ON \
     && cmake --build /b --target ssimulacra2 -j"$(nproc)" && cp /b/tools/ssimulacra2 /usr/local/bin/ssimulacra2
 
+# Only the binary, so bench.yml (job bench-arm64) can export it to the Actions cache for the arm64
+# jobs of enc-bench.yml.
+FROM scratch AS ssimulacra2-bin
+COPY --from=ssimulacra2 /usr/local/bin/ssimulacra2 /ssimulacra2
+
 # The photographs of tests/parity/enc-corpus.txt (with fetch.sh's .ok stamps) and the shard
 # results of the video gate: empty defaults, which ci.yml replaces with the named build contexts
 # `encdata` (the job `enc-corpus` fetches the photographs once into the Actions cache) and
@@ -219,27 +223,6 @@ RUN --network=none --mount=type=bind,from=encdata,target=/data,rw --mount=type=b
 
 FROM scratch AS quality-video-report
 COPY --from=quality-video /report /
-
-# Real phone footage (tests/parity/real-video.sh, ci.yml input `real_video`): one clip of
-# tests/parity/real-clips.txt, bound from the `realclip` context at /clip as `src` (the job
-# downloads it and checks its hash), decoded by ffmpeg, coded by VideoEncoder at depth 0 and 1
-# and scored. The report holds text only.
-FROM scratch AS realclip
-
-FROM oracles AS real-video
-RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg && rm -rf /var/lib/apt/lists/*
-COPY --from=ssimulacra2 /usr/local/bin/ssimulacra2 /usr/local/bin/ssimulacra2
-COPY . .
-RUN --mount=type=cache,id=av1-rs-target-quality,sharing=locked,target=/src/target \
-    find src examples tests -name '*.rs' -exec touch {} + \
-    && cargo build --locked --release --features fuzzing,unstable-video --example encq && cp target/release/examples/encq /usr/local/bin/av1-encq
-ARG CLIP
-RUN --network=none --mount=type=bind,from=realclip,target=/clip \
-    mkdir -p /report && { sh tests/parity/real-video.sh /usr/local/bin/av1-encq "$CLIP" /clip/src /report; echo $? > /report/status; } \
-    && rm -rf /work-r
-
-FROM scratch AS real-video-report
-COPY --from=real-video /report /
 
 # libheif v1.23.7 (LGPL-3.0, commit 12a259a5882d), the oracle of the transform gate (CI only, never
 # linked into the crate): built from git, static, with dav1d from bookworm as its AV1 decoder and
@@ -378,7 +361,7 @@ COPY --from=bench /report /
 # ablation of docs/inter-encoder.md step 5b instead, every spec timed in the same process.
 # BENCH_RUN changes per run, so a cache hit does not reuse an old timing.
 FROM oracles AS enc-bench
-COPY --from=ssimulacra2 /usr/local/bin/ssimulacra2 /usr/local/bin/ssimulacra2
+COPY --from=ssimulacra2-bin /ssimulacra2 /usr/local/bin/ssimulacra2
 COPY . .
 ARG ENC_SPEED=default
 RUN --mount=type=cache,id=av1-rs-target-bench,sharing=locked,target=/src/target \
@@ -508,13 +491,3 @@ RUN --mount=type=cache,id=av1-rs-data,target=/data,sharing=locked \
 RUN --mount=type=cache,id=av1-rs-data,target=/data,sharing=locked \
     grep -m 1 ' enc/16/' tests/parity/enc-corpus.txt > /enc16.txt && sh tests/parity/fetch.sh /enc16.txt /data \
     && sh tests/parity/profile.sh video-prep /enc-video && du -sh /enc-video
-
-# v4-diag.yml: which false-deps target features this rustc knows (tests/parity/v4-diag.sh).
-# Needs no crate source.
-FROM mirror.gcr.io/library/rust:1.99.1-bookworm@sha256:e6f2cff35d0f309acf8433b4f05878ed77092602c5065cc81801177da0bb3a9c AS v4-diag
-ARG DIAG_RUN=0
-COPY tests/parity/v4-diag.sh /v4-diag.sh
-RUN echo "run $DIAG_RUN" && mkdir -p /report && sh /v4-diag.sh > /report/v4-diag.txt 2>&1; echo 0 > /report/status
-
-FROM scratch AS v4-diag-report
-COPY --from=v4-diag /report /

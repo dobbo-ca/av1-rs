@@ -183,9 +183,10 @@ profile 1 and 2 inter, and anything the caller does to the metadata payloads.
        noise estimate adds nothing measurable (runs 50988821277, 50989060057: the same bytes as
        depth 0). The cost of grouped pairs is from the same clip before the gate (runs
        50962990195, 50962994830): -0.7% at `Default`, +3.4% at `Fast`.
-     - Real phone footage (tests/parity/real-video.sh, ci.yml run 50996826888): **the rule
-       fails, so the default stays depth 0.** 11 camera files (5 low light, 6 daylight,
-       tests/parity/real-clips.txt: licences and authors), first 60 frames at 1080p, 8 bit. No
+     - Real phone footage (tests/parity/real-video.sh, in the git history; ci.yml run
+       50996826888): **the rule fails, so the default stays depth 0.** 11 camera files (5 low
+       light, 6 daylight, tests/parity/real-clips.txt in the git history: licences and
+       authors), first 60 frames at 1080p, 8 bit. No
        pair of any clip is gated, low light included. Bytes of depth 1 at the mean score of
        depth 0 at quality 85: low light +4.1%, daylight +9.9%, all +7.6% (per clip -7.8% to
        +19.9%; only one clip is smaller); min at those bytes -0.8 and -2.5 points; F 0.618 and
