@@ -1,7 +1,7 @@
 //! Shared by the encoder targets: the first input bytes pick the options, the rest is the pool
 //! the samples are taken from.
 
-use av1::{ColorInfo, Image, Layout, Speed};
+use av1::{ColorInfo, Frame, Image, Layout, PlaneData, Speed};
 
 /// The input, read from the front; zeros past its end.
 pub struct Input<'a>(pub &'a [u8]);
@@ -108,5 +108,17 @@ impl Planes {
             strides: self.strides,
             color,
         }
+    }
+}
+
+/// Fails unless the planes of the decoded `frame` are the encoder's reconstruction `recon`.
+pub fn assert_recon(frame: &Frame, recon: &[Vec<u16>]) {
+    assert!(recon.len() >= frame.planes.len());
+    for (i, (p, r)) in frame.planes.iter().zip(recon).enumerate() {
+        let same = match &p.data {
+            PlaneData::U8(d) => d.iter().map(|&v| u16::from(v)).eq(r.iter().copied()),
+            PlaneData::U16(d) => d == r,
+        };
+        assert!(same, "plane {i}: the decoder and the encoder differ");
     }
 }

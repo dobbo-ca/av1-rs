@@ -1,14 +1,15 @@
 #![no_main]
 //! `encode`: the still encoder on a small image of any content with any options; the output
-//! must decode to one frame of the same size.
+//! must decode to one frame, the encoder's reconstruction.
 
+use av1::fuzzing::{DebugHooks, encode_debug};
 use av1::{EncodeOptions, Error, Format, Layout, Limits, VideoTiming};
 use libfuzzer_sys::fuzz_target;
 use std::sync::atomic::AtomicBool;
 
 #[path = "../enc_common.rs"]
 mod enc_common;
-use enc_common::{Input, Planes};
+use enc_common::{Input, Planes, assert_recon};
 
 fuzz_target!(|data: &[u8]| {
     let mut input = Input(data);
@@ -50,7 +51,8 @@ fuzz_target!(|data: &[u8]| {
     let planes = Planes::new(input.0, 0, look, size, bit_depth, layout);
     let img = planes.image(size, bit_depth, layout, color);
     let cancel = AtomicBool::new(false);
-    let out = match av1::encode(&img, &opts, &limits, &cancel) {
+    let hooks = DebugHooks::default();
+    let (out, recon, _) = match encode_debug(&img, &opts, &limits, &cancel, &hooks) {
         Ok(out) => out,
         // A size or timing that no level holds.
         Err(Error::LevelLimit) if video.is_some() => return,
@@ -63,4 +65,5 @@ fuzz_target!(|data: &[u8]| {
     let f = &frames[0];
     assert_eq!((f.width, f.height, f.bit_depth), (size.0, size.1, bit_depth));
     assert_eq!(f.mono_chrome, layout == Layout::Mono);
+    assert_recon(f, &recon);
 });

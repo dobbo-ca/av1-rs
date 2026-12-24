@@ -1,17 +1,18 @@
 #![no_main]
 //! `encode_video`: `VideoEncoder` on a short small stream with any options, forced key frames
-//! and flushes; the units must decode to as many frames of the same size as were taken.
+//! and flushes; the units must decode to the encoder's reconstructions of the frames it took.
 
+use av1::fuzzing::{DebugHooks, ShownUnit, encode_video_units_debug};
 use av1::{
-    Error, Format, Hierarchy, Layout, Limits, RateCap, Unit, VideoEncoder, VideoFormat, VideoFrame,
-    VideoOptions, VideoTiming,
+    Error, Format, Hierarchy, Layout, Limits, RateCap, Speed, VideoEncoder, VideoFormat,
+    VideoFrame, VideoOptions, VideoTiming,
 };
 use libfuzzer_sys::fuzz_target;
 use std::sync::atomic::AtomicBool;
 
 #[path = "../enc_common.rs"]
 mod enc_common;
-use enc_common::{Input, Planes};
+use enc_common::{Input, Planes, assert_recon};
 
 fuzz_target!(|data: &[u8]| {
     let mut input = Input(data);
@@ -27,6 +28,17 @@ fuzz_target!(|data: &[u8]| {
         Layout::Mono
     };
     let color = enc_common::color(&mut input, layout);
+    let quality = input.byte() % 101;
+    let speed = enc_common::speed(input.byte());
+    let flags = input.byte();
+    // `Slow` and a rate cap (up to 3 codings of each call) cost several times more per frame:
+    // fewer and smaller frames keep a run within `-timeout`.
+    let (max_frames, max_side) = if matches!(speed, Speed::Slow) || flags & 1 != 0 {
+        (4, 64)
+    } else {
+        (8, 95)
+    };
+    let size = (size.0.min(max_side), size.1.min(max_side));
     let format = VideoFormat {
         width: size.0,
         height: size.1,
@@ -34,9 +46,6 @@ fuzz_target!(|data: &[u8]| {
         layout,
         color,
     };
-    let quality = input.byte() % 101;
-    let speed = enc_common::speed(input.byte());
-    let flags = input.byte();
     let timescale = 1 + u32::from(input.word());
     let fps = 1 + u32::from(input.byte());
     let gap = u64::from(timescale.div_ceil(1 + u32::from(input.byte() % 128)));
@@ -72,11 +81,13 @@ fuzz_target!(|data: &[u8]| {
     };
     let cancel = AtomicBool::new(false);
 
-    let count = 1 + usize::from(input.byte() % 8);
+    let count = 1 + usize::from(input.byte() % max_frames);
     let steps: Vec<[u8; 4]> = (0..count)
         .map(|_| [input.byte(), input.byte(), input.byte(), input.byte()])
         .collect();
-    let mut units: Vec<Unit> = Vec::new();
+    // Each unit with the encoder's reconstruction of the frame it shows.
+    let hooks = DebugHooks::default();
+    let mut units: Vec<ShownUnit> = Vec::new();
     // `(pts, force_key)` of the frames the encoder took.
     let mut taken = Vec::new();
     let mut pts = 0;
@@ -90,7 +101,7 @@ fuzz_target!(|data: &[u8]| {
             force_key,
             metadata: &[],
         };
-        match enc.encode(&frame, &limits, &cancel) {
+        match encode_video_units_debug(&mut enc, Some(&frame), &limits, &cancel, &hooks) {
             Ok(u) => {
                 units.extend(u);
                 taken.push((pts, force_key));
@@ -102,7 +113,7 @@ fuzz_target!(|data: &[u8]| {
         }
         pts += gap + u64::from(extra);
         if what & 2 != 0 {
-            match enc.flush(&limits, &cancel) {
+            match encode_video_units_debug(&mut enc, None, &limits, &cancel, &hooks) {
                 Ok(u) => units.extend(u),
                 // The frame that waits stays held.
                 Err(Error::RateCap) if rate_cap.is_some() => {}
@@ -110,31 +121,36 @@ fuzz_target!(|data: &[u8]| {
             }
         }
     }
-    match enc.flush(&limits, &cancel) {
+    match encode_video_units_debug(&mut enc, None, &limits, &cancel, &hooks) {
         Ok(u) => units.extend(u),
         Err(Error::RateCap) if rate_cap.is_some() => capped = true,
         Err(e) => panic!("last flush: {e:?}"),
     }
 
-    // A frame still held over the rate cap has no unit.
+    // A frame still held over the rate cap has no unit: only one frame waits, the last taken.
     if capped {
-        taken.truncate(units.len());
+        assert_eq!(units.len() + 1, taken.len());
+        taken.pop();
     }
     assert_eq!(units.len(), taken.len());
-    for (u, &(pts, force_key)) in units.iter().zip(&taken) {
+    for ((u, _), &(pts, force_key)) in units.iter().zip(&taken) {
         assert_eq!(u.pts, pts);
         assert!(u.key || !force_key, "forced key frame not coded as one");
     }
     if units.is_empty() {
         return;
     }
-    let stream: Vec<u8> = units.iter().flat_map(|u| u.obus.iter().copied()).collect();
+    let stream: Vec<u8> = units
+        .iter()
+        .flat_map(|(u, _)| u.obus.iter().copied())
+        .collect();
     let options = av1::Options::default();
     let frames = av1::decode(&stream, Format::Section5, &options, &limits, &cancel)
         .expect("the output decodes");
     assert_eq!(frames.len(), units.len());
-    for f in &frames {
+    for (f, (_, recon)) in frames.iter().zip(&units) {
         assert_eq!((f.width, f.height, f.bit_depth), (size.0, size.1, bit_depth));
         assert_eq!(f.mono_chrome, layout == Layout::Mono);
+        assert_recon(f, recon);
     }
 });
