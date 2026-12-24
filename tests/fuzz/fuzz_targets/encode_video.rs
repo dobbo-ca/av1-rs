@@ -34,7 +34,7 @@ fuzz_target!(|data: &[u8]| {
     // `Slow` and a rate cap (up to 3 codings of each call) cost several times more per frame:
     // fewer and smaller frames keep a run within `-timeout`.
     let (max_frames, max_side) = if matches!(speed, Speed::Slow) || flags & 1 != 0 {
-        (4, 64)
+        (4, 48)
     } else {
         (8, 95)
     };
