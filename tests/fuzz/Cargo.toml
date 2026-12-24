@@ -9,7 +9,7 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
-av1 = { path = "../..", features = ["fuzzing"] }
+av1 = { path = "../..", features = ["fuzzing", "unstable-video"] }
 
 # Not part of the root package: only this crate may depend on libfuzzer-sys.
 [workspace]
@@ -31,6 +31,20 @@ bench = false
 [[bin]]
 name = "avif"
 path = "fuzz_targets/avif.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "encode"
+path = "fuzz_targets/encode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "encode_video"
+path = "fuzz_targets/encode_video.rs"
 test = false
 doc = false
 bench = false

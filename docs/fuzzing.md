@@ -2,7 +2,8 @@
 
 `tests/fuzz` is a cargo-fuzz crate (`cargo +nightly fuzz run --fuzz-dir tests/fuzz <target>`).
 The last input byte holds the options; an input that starts with an IVF header is split into
-its temporal units. Seeds: the parity corpus (`run.sh seeds`).
+its temporal units. Seeds: the parity corpus (`run.sh seeds`). The encoder targets read their
+options from the first bytes and take no seeds.
 
 | Target | Entry point |
 |---|---|
@@ -10,6 +11,8 @@ its temporal units. Seeds: the parity corpus (`run.sh seeds`).
 | `avif` | `av1::decode_avif`: isobmff-rs item graph, av1C, grid assembly, alpha (option bits: 2 threads, `apply_transforms`) |
 | `decode` | `Decoder::decode_temporal_unit` on every temporal unit, inter frames included (profile 1 and 2 up to the first inter frame; option bits: Annex B, 2 threads, no film grain) |
 | `frames_threads` | `Decoder::decode_temporal_units` with 1, 2, 3 and 8 threads against a loop of `decode_temporal_unit` on one thread: the same frames and the same error, or, when the ledger refused either side (`AllocLimit`: the batch books more), the same frames up to the refusal (option bits: Annex B, no film grain) |
+| `encode` | `av1::encode` of a small image with any options and samples; the output decodes to one frame of the same size |
+| `encode_video` | `VideoEncoder` on up to 8 small frames with any options (hierarchy, rate cap), forced key frames and flushes; the units decode to as many frames of the same size |
 | `simd_lf` | `av1::fuzzing::lf`: one loop filter edge run, every SIMD tier against scalar |
 | `simd_grain` | `av1::fuzzing::grain`: the film grain blend kernels (`simd::grain`), every tier against scalar |
 | `simd_lr` | `av1::fuzzing::lr`: one loop restoration block (bit depth, size, taps, self guided set and weights, window), every tier against scalar |
