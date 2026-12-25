@@ -2595,6 +2595,48 @@ The values of the existing bits and of `Prune::DEFAULT` (31673) do not change.
     -0.90 / -1.39, 10 bit even -1.04 / -1.32 and -0.96 / -1.24; zoom 10 bit odd -0.63 / -0.70
     and -0.54 / -0.61. So the loss against step 5c comes from `Fast` itself, not from this bit.
 
+(l) At `Fast` single reference candidates on two references (gated):
+- Rule: at `Speed::Fast`, `search_inter` tries `GLOBALMV`, `NEARMV` and the single reference
+  `NEWMV` only for `LAST_FRAME` and the other reference of least integer search cost; the other
+  references keep `NEARESTMV`. The motion searches, the compound pairs, `NEW_NEWMV` and skip
+  mode do not change. `Default`, `Quick` and `Slow` do not change.
+- Why: the fourth of up to 4 references already skips its full integer search (`REFRANK`), so
+  its cost is mostly its candidate trials.
+- Bit: `Prune::TWOREFS` = 262144, in `Prune::ALL` and `Prune::DEFAULT`, both 523193 (261049 is
+  the default without it). With the bit off the stream does not change.
+  `DebugHooks::rank_counts` `[3]` counts the inter winners the rule drops.
+- Not kept, the first form: the other references had no single reference candidate at all. Time
+  -10 to -11%, but the bench clip (the pan with noise) took 7.22% more bytes (3,188,086 to
+  3,418,108; the gate is +1%), with 86,482 of 638,970 blocks won by a dropped candidate
+  (enc-bench run 51712347719). The quality clips at 85 took 0.3% (8 bit) and 0.3% (10 bit) more
+  bytes (ci.yml run 51712378273). With `NEARESTMV` kept, 18 blocks of the bench clip have a
+  dropped candidate as winner with the bit off.
+- Tests: `prune_spec_parses` (523193 is `Prune::DEFAULT`, 261049 the default without
+  `TWOREFS`; 262144 alone is accepted, 524288 refused), `video_tworefs` (K and 5 P of
+  `frac_noise` at 128x96: at `Fast` fewer single reference candidates per block, the units
+  decode and no dropped candidate wins; at `Default` the same units).
+- Results (`Fast`, 523193 against 261049):
+  - Time in one process (enc-bench run 51714111250, min per min of 1080p30): Xeon 6975P-C 4
+    threads 21.82 to 19.91 (-8.8%); Neoverse-N2 1 thread 57.31 to 52.47 (-8.4%), 4 threads
+    16.02 to 14.71 (-8.2%); 1 thread on other x86 CPUs: EPYC 9V74 50.70 to 46.27 (-8.7%), EPYC
+    9V45 37.05 to 33.71 (-9.0%), Xeon 8573C 65.82 to 60.01 (-8.8%); no attempt of the 1 thread
+    x86 job drew a 6975P-C. Bench clip bytes 3,188,086
+    to 3,172,557 (-0.49%).
+  - Natural clips at `Fast` 75 (enc-bench gate mode, 60 frames per clip, so the 1st percentile
+    is the minimum; runs 51714908692, 51714918020 and 51714927655), 261049 to 523193: bytes
+    pedestrian-area 1,666,966 to 1,665,993 (-0.06%), riverbed 8,433,965 to 8,434,010 (0.00%),
+    skater227 880,206 to 882,416 (+0.25%); at the same mean score (74 to 76) +0.19%, +0.02%,
+    +0.19%; minimum 72.03 to 71.84, 76.99 to 76.99, 78.19 to 78.19. Every clip above the
+    floors.
+  - Quality clips (ci.yml run 51714931552), at 85, 261049 to 523193: bytes +0.14% (8 bit) and
+    +0.15% (10 bit), mean 83.35 to 83.34 and 84.33 to 84.33.
+  - Cumulative check against the `Fast` base (section 6.1; run 50601475676). At 85, minimum /
+    1st percentile: 8 bit 75.65 / 75.95 (-0.03 / -0.08), 10 bit 77.21 / 77.54 (0.00 / -0.07):
+    the trigger is not reached, so the check passes. At matched bytes (for information; 523193
+    at 82 to 89) no set, half or bit depth is more than 0.14 below (10 bit slide, minimum).
+- Decision: kept and in the default (more than 3% of time, the bench clip bytes down, every
+  gate passed).
+
 **Step 11. Tuning and release.**
 Scope: the qindex offsets of 4.7 and the early-exit thresholds by the quality job; the tile
 layout by the bench (section 4.9); a fuzz target `encode_video` (a few small frames from fuzz

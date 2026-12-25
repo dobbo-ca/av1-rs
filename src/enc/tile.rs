@@ -262,7 +262,7 @@ pub(crate) struct TileEncoder<'a> {
     pub rect_counts: Option<&'a [AtomicU64; 5]>,
     /// `DebugHooks::rank_counts`: the blocks of the `Prune::REFRANK` test, added to by
     /// `crate::enc::inter`.
-    pub rank_counts: Option<&'a [AtomicU64; 3]>,
+    pub rank_counts: Option<&'a [AtomicU64; 4]>,
     /// The partition of the previous frame by 32x32 cell (`VideoEncoder::last_sides`), for
     /// `DebugHooks::tdepth_counts`; empty when there is none.
     pub last_sides: &'a [u8],
