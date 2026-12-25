@@ -43,7 +43,13 @@
 # it; default `default`) sets the pruning rules of the inter mode decision
 # (docs/inter-encoder.md step 5b); `<spec>@<quality>` also sets the quality of the clips
 # (0 to 100; default the default quality), for a comparison at matched bytes.
-# ENCQ_SHARD (video mode only; default empty: all clips here) splits the clip run over jobs.
+# ENCQ_SHARD=<i>/<n> without ENCQ_VIDEO splits the colour, alpha and aomenc encodes the same way:
+# the job prepares every photograph, runs the encodes on the 0-based lines r of each job list with
+# (r + floor(r / n)) mod n = i (the lists repeat the photographs in blocks of 42 or 48 lines, so
+# r mod 6 would give each photograph to one shard), writes shard.txt and applies no gate; ENCQ_SHARD=merge/<n> encodes no photograph,
+# reads the shard files and applies the whole gate. Every encode of the lists must have exactly
+# one result line.
+# ENCQ_SHARD (default empty: everything here) splits the clip run of the video mode over jobs.
 # ENCQ_SHARD=<i>/<n> runs only the clips on the 0-based lines r of the run list (the clips
 # after ENCQ_HALF) with r mod n = i, writes <report-dir>/shard.txt (`shard <i> <n> <clip
 # seconds>`, then the result lines of those clips) and a one-line summary.md, applies no gate
@@ -157,6 +163,14 @@ ENCQ=$1 LIST=$2 DATA=$3 REP=$4 SHARDS=${5:-}
 rm -rf "$W"; mkdir -p "$W" "$REP"
 J=$(nproc)
 run() { xargs -P "$J" -L 1 sh "$0" job "$ENCQ" < "$1" >> "$W/results"; }
+# The result lines of the shards into the results; a shard of 0 to n-1 missing or twice is a FAIL.
+merge() {
+  cat "$SHARDS"/shard.txt "$SHARDS"/*/shard.txt > "$W/shards.in" 2>/dev/null
+  grep '^shard ' "$W/shards.in" > "$W/shards"
+  grep -v '^shard ' "$W/shards.in" >> "$W/results"
+  awk -v n="$SN" '$3 == n { c[$2]++ } END { for (i = 0; i < n; i++) if (c[i] != 1) printf "FAIL shard %d of %d: %d results files\n", i, n, c[i] }' "$W/shards" >> "$W/results"
+}
+slowest() { awk '{ s += $4; if ($4 + 0 > m) m = $4 + 0 } END { printf "%d s on the slowest of %d shards (%d s in all)", m, NR, s }' "$W/shards"; }
 : > "$W/results"
 t0=$(date +%s)
 
@@ -217,11 +231,7 @@ if [ -n "${ENCQ_VIDEO:-}" ]; then
   t1=$(date +%s)
   case $SHARD in
     '') run "$W/jobs.run" ;;
-    merge/*)
-      cat "$SHARDS"/shard.txt "$SHARDS"/*/shard.txt > "$W/shards.in" 2>/dev/null
-      grep '^shard ' "$W/shards.in" > "$W/shards"
-      grep -v '^shard ' "$W/shards.in" >> "$W/results"
-      awk -v n="$SN" '$3 == n { c[$2]++ } END { for (i = 0; i < n; i++) if (c[i] != 1) printf "FAIL shard %d of %d: %d results files\n", i, n, c[i] }' "$W/shards" >> "$W/results" ;;
+    merge/*) merge ;;
     *)
       awk -v i="$SI" -v n="$SN" '(NR - 1) % n == i' "$W/jobs.run" > "$W/jobs.shard"
       n0=$(wc -l < "$W/results"); run "$W/jobs.shard"; t2=$(date +%s)
@@ -232,7 +242,7 @@ if [ -n "${ENCQ_VIDEO:-}" ]; then
   t2=$(date +%s)
   # The clip time: of this job, or of the shards (merge).
   ct="$((t2 - t1)) s"
-  [ -s "$W/shards" ] && ct=$(awk '{ s += $4; if ($4 + 0 > m) m = $4 + 0 } END { printf "%d s on the slowest of %d shards (%d s in all)", m, NR, s }' "$W/shards")
+  [ -s "$W/shards" ] && ct=$(slowest)
 
   want=$((nclips * VFRAMES))
   # The gates over all frames at key_interval 60; `floor` gets the floor the failing clips are
@@ -372,7 +382,8 @@ DQ=${DQ#quality }
 QS=$(printf '%s\n' $SWEEP $DQ | grep -x '[0-9]*' | sort -nu)
 
 awk '{ print "prep", $3, $1, $2 }' "$W/images" > "$W/jobs.prep"
-run "$W/jobs.prep"
+n0=$(wc -l < "$W/results")
+case $SHARD in merge/*) ;; *) run "$W/jobs.prep" ;; esac
 t1=$(date +%s)
 for q in $QS; do
   for l in 420 444; do awk -v l=$l -v q="$q" '{ print "ours", $3, $1, $2, l, q }' "$W/images" >> "$W/jobs.ours"; done
@@ -387,12 +398,37 @@ if [ "$SPEED" = default ]; then
     for l in 420 444; do awk -v l=$l -v cq="$cq" '{ print "aom", $1, $2, l, cq }' "$W/images" >> "$W/jobs.aom"; done
   done
 fi
-run "$W/jobs.ours"
-t2=$(date +%s)
-run "$W/jobs.mono"
-t3=$(date +%s)
-[ -s "$W/jobs.aom" ] && run "$W/jobs.aom"
+t2=$t1 t3=$t1
+case $SHARD in
+  merge/*) merge ;;
+  *)
+    if [ -n "$SHARD" ]; then
+      for f in "$W/jobs.ours" "$W/jobs.mono" "$W/jobs.aom"; do
+        awk -v i="$SI" -v n="$SN" '(NR - 1 + int((NR - 1) / n)) % n == i' "$f" > "$f.shard" && mv "$f.shard" "$f"
+      done
+    fi
+    run "$W/jobs.ours"
+    t2=$(date +%s)
+    run "$W/jobs.mono"
+    t3=$(date +%s)
+    [ -s "$W/jobs.aom" ] && run "$W/jobs.aom" ;;
+esac
 t4=$(date +%s)
+case $SHARD in
+  '' | merge/*) ;;
+  *)
+    { echo "shard $SI $SN $((t4 - t0))"; tail -n +$((n0 + 1)) "$W/results"; } > "$REP/shard.txt"
+    echo "Shard $SI of $SN: $(cat "$W/jobs.ours" "$W/jobs.mono" "$W/jobs.aom" | wc -l) encodes in $((t4 - t0)) s." > "$REP/summary.md"
+    exit 0 ;;
+esac
+# Every encode of the lists has exactly one result line (or FAIL lines of its own).
+cat "$W/jobs.ours" "$W/jobs.mono" "$W/jobs.aom" | awk '
+  FILENAME != "-" { c[$1 " " $2 " " $3 " " $4 " " $5]++; next }
+  { if ($1 == "ours") k = "ours " $4 " " $5 " " $6 " " $3
+    else if ($1 == "aom") k = "aom " $3 " " $4 " " $5 " " $2
+    else k = "mono " $4 " 400 " $5 " " $3
+    if (c[k] != 1) printf "FAIL encode %s: %d result lines\n", k, c[k] }' "$W/results" - > "$W/missing"
+cat "$W/missing" >> "$W/results"
 cp "$W/results" "$REP/results.txt"
 awk -v d="$DQ" '($1 == "ours" || $1 == "mono") && $4 == d { $4 = "default"; print }' "$W/results" > "$W/default"
 cat "$W/default" >> "$W/results"
@@ -449,7 +485,11 @@ grep '^FAIL' "$W/results" > "$W/failed"
   echo "$n8 8-bit and $n16 16-bit photographs (the 16-bit ones encoded at 10 bit), each cut to its central ${CROP}x${CROP};"
   echo "speed \`$SPEED\`, default quality $DQ. SSIMULACRA2 after dav1d and the inverse BT.601 matrix;"
   echo "alpha: PSNR of the Mono decode (3 masks plus the luma of each photograph). Bits per pixel: all bytes over all pixels."
-  echo "Time on $J CPUs: preparation $((t1 - t0)) s, our colour encodes $((t2 - t1)) s ($(wc -l < "$W/jobs.ours") jobs), alpha $((t3 - t2)) s ($(wc -l < "$W/jobs.mono")), aomenc $((t4 - t3)) s ($(wc -l < "$W/jobs.aom"))."
+  if [ -s "$W/shards" ]; then
+    echo "Time on $J CPUs: $(slowest): $(wc -l < "$W/jobs.ours") colour, $(wc -l < "$W/jobs.mono") alpha and $(wc -l < "$W/jobs.aom") aomenc encodes."
+  else
+    echo "Time on $J CPUs: preparation $((t1 - t0)) s, our colour encodes $((t2 - t1)) s ($(wc -l < "$W/jobs.ours") jobs), alpha $((t3 - t2)) s ($(wc -l < "$W/jobs.mono")), aomenc $((t4 - t3)) s ($(wc -l < "$W/jobs.aom"))."
+  fi
   echo
   echo "### Gates (default quality)"
   echo

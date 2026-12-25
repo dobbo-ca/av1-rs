@@ -130,8 +130,9 @@ The `enc-oracle` job (`/ci` on a PR and `workflow_dispatch`) checks the encoder 
 
 ## Encoder quality
 
-The `quality` job (`/ci` on a PR and `workflow_dispatch`; its own
-timeout) gates the default `quality` (docs/encoder.md, "Quality gate: what is measured").
+The `quality` job (`/ci` on a PR, unless the PR changes nothing the quality jobs read, and
+`workflow_dispatch`; 6 jobs `quality-shard` run its encodes, `ENCQ_SHARD`, and it merges their
+results) gates the default `quality` (docs/encoder.md, "Quality gate: what is measured").
 The job `enc-corpus` fetches the photographs of `tests/parity/enc-corpus.txt` once with
 `tests/parity/fetch.sh`, which checks each SHA-256, into the Actions cache (only on a cache
 miss; the key is the hash of the list, its URLs and hashes); every quality job restores them

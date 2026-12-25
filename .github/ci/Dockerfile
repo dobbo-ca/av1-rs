@@ -20,51 +20,60 @@ COPY . .
 
 # The checks run in the build, so a red check fails the build. The target dir is a cache mount;
 # every RUN touches the .rs files first, because the cache is shared by all branches and cargo
-# compares mtimes.
+# compares mtimes. CI_PART picks what one job of ci.yml's matrix runs (test: lint, default, simd,
+# simd-video); `all` (the default) is every part in one build. Any other name fails the build (the
+# matrix comes from main's ci.yml, this file from the PR head): it would run no test.
 FROM src AS ci
+ARG CI_PART=all
+RUN case $CI_PART in all|lint|default|simd|simd-video) ;; *) echo "unknown CI_PART '$CI_PART'"; exit 1 ;; esac
 # No crate joins the build without a line in ci/allowed-crates.txt.
 RUN --mount=type=cache,id=av1-rs-target-ci,sharing=locked,target=/src/target \
-    sh ci/check-deps.sh
+    case $CI_PART in all|lint) sh ci/check-deps.sh ;; esac
 RUN --mount=type=cache,id=av1-rs-target-ci,sharing=locked,target=/src/target \
-    find src examples tests -name '*.rs' -exec touch {} + && cargo fmt --check
+    case $CI_PART in all|lint) find src examples tests -name '*.rs' -exec touch {} + && cargo fmt --check ;; esac
 RUN --mount=type=cache,id=av1-rs-target-ci,sharing=locked,target=/src/target \
-    find src examples tests -name '*.rs' -exec touch {} + && cargo clippy --locked --all-targets -- -D warnings \
+    case $CI_PART in all|lint) find src examples tests -name '*.rs' -exec touch {} + && cargo clippy --locked --all-targets -- -D warnings \
     && cargo clippy --locked --lib --test encode --example encx --features fuzzing -- -D warnings \
     && cargo clippy --locked --all-targets --features unstable-video -- -D warnings \
-    && cargo clippy --locked --lib --test encode --example encx --example encbench --example encq --features fuzzing,unstable-video -- -D warnings
+    && cargo clippy --locked --lib --test encode --example encx --example encbench --example encq --features fuzzing,unstable-video -- -D warnings ;; esac
 # The fuzz targets (their own workspace, built for fuzzing only by fuzz.yml) must still compile.
 RUN --mount=type=cache,id=av1-rs-target-ci,sharing=locked,target=/src/target \
-    find src examples tests -name '*.rs' -exec touch {} + \
-    && cargo check --locked --manifest-path tests/fuzz/Cargo.toml --target-dir target/fuzz-check
+    case $CI_PART in all|lint) find src examples tests -name '*.rs' -exec touch {} + \
+    && cargo check --locked --manifest-path tests/fuzz/Cargo.toml --target-dir target/fuzz-check ;; esac
 RUN --mount=type=cache,id=av1-rs-target-ci,sharing=locked,target=/src/target \
-    find src examples tests -name '*.rs' -exec touch {} + && cargo test --locked --no-fail-fast \
+    case $CI_PART in all|default) find src examples tests -name '*.rs' -exec touch {} + && cargo test --locked --no-fail-fast \
     && cargo test --locked --features unstable-video --lib enc::video \
     && cargo test --locked --features fuzzing,unstable-video --test encode \
-    && cargo test --locked --lib -- --nocapture simd_is_detected
+    && cargo test --locked --lib -- --nocapture simd_is_detected ;; esac
 # The whole suite again with each lower SIMD tier forced (src/simd; the default run above uses
 # the best tier: AVX-512 when the runner's CPU has it, else AVX2). The cross-tier kernel tests
 # compare every available tier anyway. The video tests (`video_same_bytes_every_cpu` among them)
-# run at scalar and AVX2 too. Without AVX-512 the default run is the AVX2 run, so the forced AVX2
-# commands run only on a CPU with AVX-512.
+# run at scalar and AVX2 too. The forced AVX2 commands run on every CPU: these parts may get a
+# runner without AVX-512 while `default` gets one with it.
 RUN --mount=type=cache,id=av1-rs-target-ci,sharing=locked,target=/src/target \
-    find src examples tests -name '*.rs' -exec touch {} + \
+    case $CI_PART in all|simd) find src examples tests -name '*.rs' -exec touch {} + \
     && AV1_SIMD=scalar cargo test --locked --no-fail-fast \
+    && AV1_SIMD=avx2 cargo test --locked --no-fail-fast ;; esac
+RUN --mount=type=cache,id=av1-rs-target-ci,sharing=locked,target=/src/target \
+    case $CI_PART in all|simd-video) find src examples tests -name '*.rs' -exec touch {} + \
     && AV1_SIMD=scalar cargo test --locked --features fuzzing,unstable-video --test encode \
-    && if grep -qw avx512f /proc/cpuinfo; then \
-         AV1_SIMD=avx2 cargo test --locked --no-fail-fast \
-         && AV1_SIMD=avx2 cargo test --locked --features fuzzing,unstable-video --test encode video::; fi
+    && AV1_SIMD=avx2 cargo test --locked --features fuzzing,unstable-video --test encode video:: ;; esac
 
 # aarch64 (job arm64, built natively on an arm64 runner): clippy and the whole suite, with the
-# NEON tier and with the scalar tier forced (the video tests too).
+# NEON tier (CI_PART=default) and with the scalar tier forced (CI_PART=scalar), the video tests too.
 FROM src AS arm64
+ARG CI_PART=all
+RUN case $CI_PART in all|default|scalar) ;; *) echo "unknown CI_PART '$CI_PART'"; exit 1 ;; esac
 RUN --mount=type=cache,id=av1-rs-target-arm64,sharing=locked,target=/src/target \
-    find src examples tests -name '*.rs' -exec touch {} + && cargo clippy --locked --all-targets -- -D warnings \
+    case $CI_PART in all|default) find src examples tests -name '*.rs' -exec touch {} + && cargo clippy --locked --all-targets -- -D warnings \
     && cargo clippy --locked --all-targets --features unstable-video -- -D warnings \
     && cargo test --locked --no-fail-fast && cargo test --locked --lib -- --nocapture simd_is_detected \
     && cargo test --locked --features unstable-video --lib enc::video \
-    && cargo test --locked --features fuzzing,unstable-video --test encode \
+    && cargo test --locked --features fuzzing,unstable-video --test encode ;; esac
+RUN --mount=type=cache,id=av1-rs-target-arm64,sharing=locked,target=/src/target \
+    case $CI_PART in all|scalar) find src examples tests -name '*.rs' -exec touch {} + \
     && AV1_SIMD=scalar cargo test --locked --no-fail-fast \
-    && AV1_SIMD=scalar cargo test --locked --features fuzzing,unstable-video --test encode
+    && AV1_SIMD=scalar cargo test --locked --features fuzzing,unstable-video --test encode ;; esac
 
 # avifdec-new: libavif v1.4.2 (commit c5240fc79fe5) built from source, a second AVIF oracle that
 # follows the dimg order (libavif >= 1.1.1). Its only codec is bookworm's libdav1d-dev (dav1d
@@ -94,16 +103,17 @@ COPY --from=avifdec-new /usr/local/bin/avifdec-new /usr/local/bin/avifdec-new
 RUN avifdec-new --version
 ENV CARGO_NET_OFFLINE=true
 
-# The public corpus (tests/parity/corpus.txt, every file checked against its pinned hash) in a
-# cache mount, so a build downloads it once. sharing=locked: two builds never download at once.
-# Only a list of the files reaches the layer. A cache mount lives only as long as the runner's
-# builder, while this layer can come back from the Actions cache, so every RUN that mounts
-# /data runs fetch.sh first (a no-op when the files are there).
-FROM oracles AS data
+# The public corpus (tests/parity/corpus.txt, every file checked against its pinned hash),
+# downloaded into a cache mount and copied to the layer /corpus, which ci-cache.yml saves: a
+# hosted runner starts with an empty mount, so only a layer saves the download. parity and
+# transform bind /corpus; bench, profile and fuzz still mount the cache and run fetch.sh, and take
+# only the list of the files (/data.list) from here. Based on the plain rust image (curl, git,
+# sha1sum), so only fetch.sh and corpus.txt change the layer.
+FROM mirror.gcr.io/library/rust:1.99.1-bookworm@sha256:e6f2cff35d0f309acf8433b4f05878ed77092602c5065cc81801177da0bb3a9c AS data
 COPY tests/parity/fetch.sh tests/parity/corpus.txt /parity/
 RUN --mount=type=cache,id=av1-rs-data,target=/data,sharing=locked \
-    sh /parity/fetch.sh /parity/corpus.txt /data \
-    && (cd /data && find . -type f \( -name '*.ivf' -o -name '*.obu' -o -name '*.avif' \) | sort) > /data.list && wc -l /data.list
+    sh /parity/fetch.sh /parity/corpus.txt /data && cp -a /data /corpus \
+    && (cd /corpus && find . -type f \( -name '*.ivf' -o -name '*.obu' -o -name '*.avif' \) | sort) > /data.list && wc -l /data.list
 
 # Parity gate (tests/parity/run.sh full): av1-rs vs dav1d and aomdec on the corpus, and one
 # thread vs default threads, and the tile exit report; then the header pass (run.sh info) on
@@ -119,7 +129,7 @@ COPY --from=data /data.list /data.list
 RUN --mount=type=cache,id=av1-rs-target-parity,sharing=locked,target=/src/target \
     find src examples tests -name '*.rs' -exec touch {} + \
     && cargo build --locked --release --example oracle --example avifx && cp target/release/examples/oracle /usr/local/bin/av1-oracle && cp target/release/examples/avifx /usr/local/bin/av1-avifx
-RUN --mount=type=cache,id=av1-rs-data,target=/data,sharing=locked \
+RUN --mount=type=bind,from=data,source=/corpus,target=/data \
     sh tests/parity/fetch.sh tests/parity/corpus.txt /data \
     && mkdir -p /report && { sh tests/parity/run.sh full /report; a=$?; sh tests/parity/run.sh info /report; echo $((a | $?)) > /report/status; } && rm -rf /work
 
@@ -180,7 +190,8 @@ COPY --from=ssimulacra2 /usr/local/bin/ssimulacra2 /usr/local/bin/ssimulacra2
 # tests/parity/enc-corpus.txt, bound from the `encdata` context at /data (fetch.sh checks every
 # SHA-256 again; with no network, a missing or wrong file fails the build). Same layout as
 # `parity`: the report (summary.md, results.txt, status) is the build output (target
-# quality-report), and the workflow fails on `status`.
+# quality-report), and the workflow fails on `status`. ENCQ_SHARD splits the encodes over jobs
+# as in quality-video below (ci.yml jobs quality-shard and quality).
 FROM oracles AS quality
 COPY --from=ssimulacra2 /usr/local/bin/ssimulacra2 /usr/local/bin/ssimulacra2
 COPY . .
@@ -188,9 +199,10 @@ RUN --mount=type=cache,id=av1-rs-target-quality,sharing=locked,target=/src/targe
     find src examples tests -name '*.rs' -exec touch {} + \
     && cargo build --locked --release --example encq && cp target/release/examples/encq /usr/local/bin/av1-encq
 ARG ENCQ_SPEED=default
-RUN --network=none --mount=type=bind,from=encdata,target=/data,rw \
+ARG ENCQ_SHARD=
+RUN --network=none --mount=type=bind,from=encdata,target=/data,rw --mount=type=bind,from=shards,target=/shards \
     sh tests/parity/fetch.sh tests/parity/enc-corpus.txt /data \
-    && mkdir -p /report && { sh tests/parity/enc-quality.sh /usr/local/bin/av1-encq tests/parity/enc-corpus.txt /data /report; echo $? > /report/status; } \
+    && mkdir -p /report && { sh tests/parity/enc-quality.sh /usr/local/bin/av1-encq tests/parity/enc-corpus.txt /data /report /shards; echo $? > /report/status; } \
     && rm -rf /work-q
 
 FROM scratch AS quality-report
@@ -266,7 +278,7 @@ COPY --from=data /data.list /data.list
 RUN --mount=type=cache,id=av1-rs-target-parity,sharing=locked,target=/src/target \
     find src examples tests -name '*.rs' -exec touch {} + \
     && cargo build --locked --release --example oracle && cp target/release/examples/oracle /usr/local/bin/av1-oracle
-RUN --mount=type=cache,id=av1-rs-data,target=/data,sharing=locked \
+RUN --mount=type=bind,from=data,source=/corpus,target=/data \
     sh tests/parity/fetch.sh tests/parity/corpus.txt /data \
     && mkdir -p /report && { sh tests/parity/transform.sh /report; echo $? > /report/status; } && rm -rf /work-tr
 
