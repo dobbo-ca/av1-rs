@@ -1,7 +1,8 @@
 # Inter frame decoding: design and plan
 
 Status: design note. Steps 1 to 7 are implemented ("As built (step 7a)", "As built (step 7b)"):
-profile 0 inter frames decode by default. Step 8 (SIMD motion compensation) is not. Section
+profile 0 inter frames decode by default. Of step 8 (SIMD motion compensation), the
+translational prediction is (`src/simd/mc`, 8 and 10 bit, unscaled); the rest is not. Section
 numbers are those of the AV1 Bitstream & Decoding Process Specification
 (https://aomediacodec.github.io/av1-spec/).
 
