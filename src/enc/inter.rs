@@ -1193,7 +1193,7 @@ pub(crate) fn search_inter(te: &mut TileEncoder<'_>) -> Result<Option<InterBest>
     // The (skip, residual) cost, whether skip is settled and the score of the candidate `e`
     // whose mode info costs `rate`, from the trial `t` of its prediction.
     let cost_of = |te: &TileEncoder<'_>, e: &InterDec, rate: u32, t: Trial| {
-        let (skip_sse, coded, satd) = t;
+        let (skip_sse, coded, satd, _) = t;
         if e.skip_mode {
             let settled = skip_settled(te, skip_sse, skip_rate, split_floor);
             let skip = rd_cost(skip_sse, rate, lambda);
@@ -1219,6 +1219,9 @@ pub(crate) fn search_inter(te: &mut TileEncoder<'_>) -> Result<Option<InterBest>
     // `Prune::MODEL`: the keys whose residual trial is left to the ranking below.
     let model = te.rule(Prune::MODEL);
     let mut wants = [false; MAX_CANDS];
+    // The keys whose first trial left the chroma out (exact, docs/inter-encoder.md 4.6). Only with
+    // `MODEL`, whose first trials code no residual and rank by the luma SATD alone.
+    let mut cut = [false; MAX_CANDS];
     // `DebugHooks::trial_counts`: trials run, with a residual coded, settled, candidates that
     // took another's trial.
     let mut tc = [0u64; 4];
@@ -1229,7 +1232,26 @@ pub(crate) fn search_inter(te: &mut TileEncoder<'_>) -> Result<Option<InterBest>
         let shared = |e: &InterDec| key(e) == key(&d);
         let residual = cands.iter().skip(i).any(|(e, _)| shared(e) && !e.skip_mode);
         let save = reuse.then_some(i);
-        let t = trial(te, &d, skip_rate, split_floor, save, residual && !model)?;
+        let beat = model.then(|| {
+            // The rate of skip of each candidate of this trial, as `cost_of` takes it.
+            let rates = cands
+                .iter()
+                .filter(|(e, _)| shared(e))
+                .map(|&(e, rate)| {
+                    if e.skip_mode {
+                        rate
+                    } else {
+                        inter_rate.saturating_add(rate).saturating_add(skip_rate[1])
+                    }
+                });
+            let best = costs.iter().map(|c| c.0).min();
+            (rates.min().unwrap_or(0), best.unwrap_or(u64::MAX))
+        });
+        let residual_now = residual && !model;
+        let t = trial(te, &d, skip_rate, split_floor, save, residual_now, beat)?;
+        if let Some(x) = cut.get_mut(i) {
+            *x = t.3;
+        }
         let settled = skip_settled(te, t.0, skip_rate, split_floor);
         tc[0] += 1;
         tc[1] += u64::from(t.1.is_some());
@@ -1270,7 +1292,9 @@ pub(crate) fn search_inter(te: &mut TileEncoder<'_>) -> Result<Option<InterBest>
             let Some(&(d, _)) = cands.get(i) else {
                 continue;
             };
-            let t = trial(te, &d, skip_rate, split_floor, None, true)?;
+            // A trial without the chroma saved nothing: its slot is filled now.
+            let save = (reuse && cut.get(i) == Some(&true)).then_some(i);
+            let t = trial(te, &d, skip_rate, split_floor, save, true, None)?;
             tc[1] += u64::from(t.1.is_some());
             for (j, &(e, rate)) in cands.iter().enumerate() {
                 if first.get(j) == Some(&i)
@@ -1303,7 +1327,7 @@ pub(crate) fn search_inter(te: &mut TileEncoder<'_>) -> Result<Option<InterBest>
         // The rate of `d` with this filter's symbol for `EIGHTTAP`'s.
         let symbol = rates.get(usize::from(filter)).copied().unwrap_or(u32::MAX);
         let rate = rate.saturating_sub(rates[0]).saturating_add(symbol);
-        let t = trial(te, &e, skip_rate, split_floor, None, true)?;
+        let t = trial(te, &e, skip_rate, split_floor, None, true, None)?;
         tc[0] += 1;
         tc[1] += u64::from(t.1.is_some());
         tc[2] += u64::from(t.1.is_none());
@@ -1479,7 +1503,7 @@ fn screen_filter(
             Some(s) => s,
             None => {
                 te.set_inter_arrays(&InterDec { filter: f, ..*d });
-                te.predict_inter(true)?;
+                te.predict_inter(0..1)?;
                 te.luma_satd()?
             }
         };
@@ -1496,8 +1520,9 @@ fn screen_filter(
     }
 }
 
-/// What [`trial`] gives: the skip squared error, the coded squared error and rate, the SATD.
-type Trial = (u64, Option<(u64, u32)>, u64);
+/// What [`trial`] gives: the skip squared error, the coded squared error and rate, the SATD, and
+/// whether the chroma was left out (the skip squared error is then that of the luma).
+type Trial = (u64, Option<(u64, u32)>, u64, bool);
 
 /// One trial of [`search_inter`]: the current block of `te` predicted for `d`, then the
 /// squared error of the prediction (`skip`) and, with `residual` and unless skip is settled by
@@ -1506,6 +1531,12 @@ type Trial = (u64, Option<(u64, u32)>, u64);
 /// plane as a trial pass. Last, the SATD of the luma prediction with `Prune::INTRA` or
 /// `Prune::MODEL` (else `u64::MAX`). With `save` the prediction is kept in that slot
 /// (`Prune::REUSE`, `TileEncoder::pred_slot`).
+///
+/// With `cut` (only without `residual`), the least rate of skip among the candidates of this
+/// trial and the least skip cost so far: when the luma alone already costs more at that rate and
+/// does not settle skip, no candidate of the trial can have the least cost (`rd_cost` never
+/// falls as the error grows), so the chroma is neither predicted nor measured and nothing is
+/// saved.
 ///
 /// # Errors
 /// As [`search_inter`].
@@ -1516,12 +1547,10 @@ fn trial(
     split_rate: u32,
     save: Option<usize>,
     residual: bool,
+    cut: Option<(u32, u64)>,
 ) -> Result<Trial, Error> {
     te.set_inter_arrays(d);
-    te.predict_inter_block()?;
-    if let Some(k) = save {
-        te.pred_slot(k, false);
-    }
+    te.predict_inter(0..1)?;
     let satd = if te.rule(Prune::INTRA) || te.rule(Prune::MODEL) {
         te.luma_satd()?
     } else {
@@ -1535,14 +1564,26 @@ fn trial(
     te.tx_types = [DCT_DCT as u8; MAX_TX_BLOCKS];
     let planes = if te.has_chroma { 3 } else { 1 };
     te.skip = true;
-    let mut skip_sse = 0u64;
-    for plane in 0..planes {
+    let (mut skip_sse, _) = te.plane_pass(0, mode::DC, false, true)?;
+    if let Some((rate, best)) = cut
+        && rd_cost(skip_sse, rate, te.lambda) > best
+        && !skip_settled(te, skip_sse, skip_rate, split_rate)
+    {
+        te.skip = false;
+        return Ok((skip_sse, None, satd, true));
+    }
+    // The skip pass of the luma changes no sample, so the slot takes the prediction.
+    te.predict_inter(1..3)?;
+    if let Some(k) = save {
+        te.pred_slot(k, false);
+    }
+    for plane in 1..planes {
         let (s, _) = te.plane_pass(plane, mode::DC, false, true)?;
         skip_sse = skip_sse.saturating_add(s);
     }
     te.skip = false;
     if !residual || skip_settled(te, skip_sse, skip_rate, split_rate) {
-        return Ok((skip_sse, None, satd));
+        return Ok((skip_sse, None, satd, false));
     }
     let (mut sse, mut rate) = (0u64, 0u32);
     for plane in 0..planes {
@@ -1550,7 +1591,7 @@ fn trial(
         sse = sse.saturating_add(s);
         rate = rate.saturating_add(bits);
     }
-    Ok((skip_sse, Some((sse, rate)), satd))
+    Ok((skip_sse, Some((sse, rate)), satd, false))
 }
 
 #[cfg(test)]
