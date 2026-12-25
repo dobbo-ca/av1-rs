@@ -529,9 +529,11 @@ candidate), so every SIMD tier and CPU picks the same vector.
    frame only (the pre-pass never runs against another reference).
 2. **Seeds (per block and reference).** The `find_mv_stack` candidates, zero, and the pre-pass
    vector (for LAST; for the other references scaled by the order hint distance).
-3. **Integer search.** By SAD plus the MV rate: every whole sample within 4 of the best seed,
-   then a small diamond from the best of those, radius by speed: `Slow` 32, `Default` 16,
-   `Quick` 8, `Fast` 4 full samples around the seed, stopping when the centre wins.
+3. **Integer search.** By SAD plus the MV rate: every whole sample within 4 of the best seed
+   (not at `Fast`), then a small diamond from the best of those, radius by speed: `Slow` 32,
+   `Default` 16, `Quick` 8, `Fast` 4 full samples around the seed, stopping when the centre wins.
+   At `Fast` the diamond starts at the best seed, and the SAD is that of every other row,
+   doubled.
 4. **Sub-pixel.** Half then quarter sample: the 8 neighbours at each step, each predicted with
    `block_inter_prediction` and the frame's filter, costed by SATD (`crate::simd::satd`) plus the
    MV rate. `Fast` stops at half sample. With `Prune::SUBPEL5` (step 10 (j), in the default) 5
@@ -664,7 +666,8 @@ distinct frames, not 8. A test pins the ledger peak per size, and a `max_alloc` 
 
 The stream charge at depth `d` (0 or 1) is `(4 + d)` reference frames at the `CurrFrame` size
 (each side rounded up to 128), `d` source frames at the exact size (the held frame, rows
-packed), the quarter-scale planes and the two rings. The fifth frame is the hidden frame held
+packed), the quarter-scale planes and the two rings; at `Speed::Fast` also `2 + d` maps of the
+largest block side, 1 byte per 32x32 cell each. The fifth frame is the hidden frame held
 beside the slot's old frame while the frame shown after it is coded (or, for a pair the grain gate
 leaves ungrouped, the first of the two while the second is coded, with a second quarter-scale
 luma plane charged in that frame). 200x120 10-bit 4:2:0 at depth
@@ -2765,7 +2768,7 @@ samples per tile (192 KiB), charged to `Limits`. The samples are the same.
 **`Fast` levers (2026-12-25).** At `Speed::Fast`, inter frames only; key frames and the other
 speeds keep their bytes:
 - no `PARTITION_NONE` at 64x64 and 32x32 where the previous frame's blocks there were at most a
-  quarter of the side (so `Fast` keeps that frame's map, 2 bytes per 32x32 cell, charged to the
+  quarter of the side (so `Fast` keeps that frame's map, 1 byte per 32x32 cell, charged to the
   stream);
 - the residual trial of 1 key, not 2 (`Prune::MODEL`);
 - the integer motion search without the full window, its SAD on every other row, doubled;

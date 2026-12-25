@@ -1326,8 +1326,8 @@ fn planes_bytes(w: usize, h: usize, layout: Layout, round: usize) -> Option<usiz
 /// frames, one more at depth 1, at the size of `CurrFrame` (rounded up to 128), at depth 1 the
 /// source frame that waits (exact size), the quarter-scale planes of the latest frame, the `pts`
 /// of 1 s of frames, with a rate cap the `(pts, bytes)` of the frames of its window and, at
-/// `Speed::Fast`, the maps of [`largest_sides`] of the last frame and the next one; `None` on
-/// overflow.
+/// `Speed::Fast`, the maps of [`largest_sides`] of the last frame and the next one, at depth 1
+/// also that of the frame between them in a call; `None` on overflow.
 fn stream_charge(format: &VideoFormat, opts: &VideoOptions, depth: u8) -> Option<usize> {
     let (w, h, layout) = (format.width as usize, format.height as usize, format.layout);
     let d = usize::from(depth);
@@ -1338,7 +1338,7 @@ fn stream_charge(format: &VideoFormat, opts: &VideoOptions, depth: u8) -> Option
     let cap = cap_entries(opts)?.checked_mul(16)?;
     let rings = fps.checked_mul(8)?.checked_add(cap)?;
     let sides = if opts.speed == Speed::Fast {
-        w.div_ceil(32).checked_mul(h.div_ceil(32))?.checked_mul(2)?
+        w.div_ceil(32).checked_mul(h.div_ceil(32))?.checked_mul(2 + d)?
     } else {
         0
     };
@@ -2753,6 +2753,13 @@ mod tests {
         let hooks = DebugHooks::default();
         let mut e = VideoEncoder::new_hierarchy(&f, &o, &DEEP, &one).unwrap();
         assert_eq!(e.stream_bytes, 491_520 + 72_000 + 4_500 + 240);
+        // At `Fast`, 3 maps of 7 x 4 cells of 32x32.
+        let fast = VideoOptions {
+            speed: Speed::Fast,
+            ..o
+        };
+        let f1 = VideoEncoder::new_hierarchy(&f, &fast, &DEEP, &one).unwrap();
+        assert_eq!(f1.stream_bytes, e.stream_bytes + 3 * 28);
         let frames = [Some(0), Some(1), Some(2), Some(3), None];
         let (mut units, mut peak) = (Vec::new(), 0);
         for t in frames {
