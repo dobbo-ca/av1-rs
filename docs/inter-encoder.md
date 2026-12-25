@@ -2802,6 +2802,14 @@ other row, `new_refs` 2, and the CDEF strength from the qindex (libaom
 3,081,544 bytes (a0a1bdb 3,050,372, +1.0%) (enc-bench runs 51814419274, 51815332898 and
 51815336183; a0a1bdb 51814415801, 51815326068 and 51815329496).
 
+With the two levers left, the natural clips at `Fast` quality 75 (enc-bench run 51817473350,
+arm64, against the same dfbb9c6 figures and method as the table below) need +1.3%
+(pedestrian-area), +0.1% (riverbed) and +2.0% (skater227) bytes at the same mean score, and
+their minima are 71.89, 76.98 and 78.12. The synthetic clips at `Fast` quality 85 (ci.yml run
+51817470502) have minimum / 1st percentile 75.48 / 75.99 with 10,025,251 bytes at 8 bit and
+77.00 / 77.28 with 12,212,947 bytes at 10 bit; both are within 1.0 of the `Fast` cumulative
+base of 6.1.
+
 The rest of this paragraph measured a0a1bdb, with all six levers.
 
 Measured against `Fast` at 9bcfa73, quality 85 (enc-bench runs 51780969522, 51769799693,
