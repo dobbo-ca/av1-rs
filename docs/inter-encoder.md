@@ -2772,6 +2772,15 @@ speeds keep their bytes:
 - `new_refs` 2, not 3;
 - the CDEF strength from the qindex (libaom `av1_pick_cdef_from_qp`), not searched.
 
+Measured against `Fast` at 9bcfa73, quality 85 (enc-bench runs 51780969522, 51769799693,
+51769803305 and 51769806734; ci.yml dispatches 51782320056 and 51782323303):
+- Bench clip, minutes per minute at 1 / 4 threads, arm64 Neoverse-N2: 42.88 / 12.13 to
+  25.57 / 7.36 (targets 15 / 5, not reached); bytes -3.9%.
+- Bytes at the same mean score: natural clips (10-bit) pedestrian-area +5.0%, riverbed 0.0%,
+  skater227 +5.0%; synthetic clips 8-bit +2.7%, 10-bit +2.0%.
+- Worst fall of a clip's minimum score at the same quality: 0.45 (8-bit synthetic); floors 60
+  and 70 pass.
+
 ### 6.2 Speed targets
 
 The caller's cost targets for one minute of 1080p30 10-bit (1800 frames) at `Speed::Default` on
