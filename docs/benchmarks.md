@@ -501,11 +501,12 @@ dependency chain, so unchecked indexing can give at most about 1%; the stop rule
 ## Encoder
 
 Job `enc` of `enc-bench.yml` runs `tests/parity/bench.sh enc` in the `enc-bench` image, one job
-per architecture (`ubuntu-24.04`, `ubuntu-24.04-arm`), `Speed` and thread count (1 and 4, or
-the dispatch input `threads`, below): a 12 MP encode takes minutes. It is its own workflow
+per architecture (`ubuntu-24.04`, `ubuntu-24.04-arm`), `Speed` and thread count (the
+dispatch inputs `speeds` and `threads`, below): a 12 MP encode takes minutes. It is its own workflow
 with its own concurrency group, so the decoder bench (`bench.yml`) does not wait for it. It is
-dispatch only; a dispatch without `speeds` runs three speeds and the video bench ("Video" below;
-16 jobs).
+dispatch only. A dispatch with every input empty runs only the video bench ("Video" below) at 4
+threads (2 jobs). With any input set, an empty `speeds` is three speeds and the video bench and an
+empty `threads` is 1 and 4 (16 jobs).
 
 `examples/encbench.rs` encodes 5 of the 8-bit photographs of `tests/parity/enc-corpus.txt` with
 11 to 13 million pixels (the first 5 by name; the job fails when fewer than 5 exist), full size,
@@ -526,14 +527,14 @@ ours the `encode` call only. Each job fetches the `enc/8` photographs into its o
 (about 30 minutes; no cache export).
 
 A dispatch can take `speeds` (comma separated from `default`, `quick`, `fast`, `slow` and
-`video`; empty = `default`, `fast`, `slow` and `video`), `base` (a commit or branch) and
+`video`; empty = `default`, `fast`, `slow` and `video`, unless every input is empty), `base` (a commit or branch) and
 `base_speed` (the speed of the base build; empty = the same speed; for example `default` with
 `speeds` `quick`). With `base`,
 each job also builds `encbench` of that ref (with this commit's `examples/encbench.rs` when the
 base has `Speed::Quick`, else the base's own) and encodes each photograph with the base build and then with this one
 (`ENCBENCH_ONE`: one photograph, no synthetic image), so the runner's CPU type and drift cancel;
 the summary gives both times per photograph, their medians and base / this. No aomenc then.
-`threads` (comma separated, for example `1,2,4,8`; empty = `1,4`) sets the thread counts, one
+`threads` (comma separated, for example `1,2,4,8`; empty = `1,4`, unless every input is empty) sets the thread counts, one
 job per count for every architecture and speed, the video bench included, so a dispatch can
 measure the thread scaling (docs/inter-encoder.md step T). The runners have 4 vCPU: above 4 the
 threads share cores, so such a count shows the scheduling cost, not a speed-up.
@@ -546,7 +547,8 @@ graphs; about 75 minutes): `enc.symbol.txt` and `enc.srcfile.txt` (self time), i
 
 The speed value `video` (docs/inter-encoder.md section 6.2) times the video encoder
 (`unstable-video`) instead: 4 jobs (both
-architectures, 1 and 4 threads), which a dispatch runs when `speeds` is empty or names it. Its jobs
+architectures, 1 and 4 threads), which a dispatch runs when `speeds` is empty or names it (with
+every input empty: 2 jobs, 4 threads only). Its jobs
 fetch only the first `enc/16` photograph of `tests/parity/enc-corpus.txt`. `encq vy4m pan-noise`
 builds from it a 2 s clip, 60 frames of 1920x1080 10-bit 4:2:0 at 30 fps: a window moved by 3.25
 and 1.25 samples per frame plus new uniform noise every frame (standard deviation 8 code values

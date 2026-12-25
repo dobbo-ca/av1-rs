@@ -27,7 +27,7 @@ jobs:
     uses: ./.github/workflows/ci.yml
     with:
       ref: ${{ needs.gate.outputs.sha }}
-      quality: ${{ fromJSON(needs.gate.outputs.hit).quality }}
+      quality: ${{ needs.gate.outputs.code == 'true' && fromJSON(needs.gate.outputs.hit).quality || '' }}
 
   semgrep:
     needs: gate

@@ -21,9 +21,11 @@ COPY . .
 # The checks run in the build, so a red check fails the build. The target dir is a cache mount;
 # every RUN touches the .rs files first, because the cache is shared by all branches and cargo
 # compares mtimes. CI_PART picks what one job of ci.yml's matrix runs (test: lint, default, simd,
-# simd-video); `all` (the default) is every part in one build.
+# simd-video); `all` (the default) is every part in one build. Any other name fails the build (the
+# matrix comes from main's ci.yml, this file from the PR head): it would run no test.
 FROM src AS ci
 ARG CI_PART=all
+RUN case $CI_PART in all|lint|default|simd|simd-video) ;; *) echo "unknown CI_PART '$CI_PART'"; exit 1 ;; esac
 # No crate joins the build without a line in ci/allowed-crates.txt.
 RUN --mount=type=cache,id=av1-rs-target-ci,sharing=locked,target=/src/target \
     case $CI_PART in all|lint) sh ci/check-deps.sh ;; esac
@@ -61,6 +63,7 @@ RUN --mount=type=cache,id=av1-rs-target-ci,sharing=locked,target=/src/target \
 # NEON tier (CI_PART=default) and with the scalar tier forced (CI_PART=scalar), the video tests too.
 FROM src AS arm64
 ARG CI_PART=all
+RUN case $CI_PART in all|default|scalar) ;; *) echo "unknown CI_PART '$CI_PART'"; exit 1 ;; esac
 RUN --mount=type=cache,id=av1-rs-target-arm64,sharing=locked,target=/src/target \
     case $CI_PART in all|default) find src examples tests -name '*.rs' -exec touch {} + && cargo clippy --locked --all-targets -- -D warnings \
     && cargo clippy --locked --all-targets --features unstable-video -- -D warnings \

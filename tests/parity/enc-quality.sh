@@ -45,7 +45,8 @@
 # (0 to 100; default the default quality), for a comparison at matched bytes.
 # ENCQ_SHARD=<i>/<n> without ENCQ_VIDEO splits the colour, alpha and aomenc encodes the same way:
 # the job prepares every photograph, runs the encodes on the 0-based lines r of each job list with
-# r mod n = i, writes shard.txt and applies no gate; ENCQ_SHARD=merge/<n> encodes no photograph,
+# (r + floor(r / n)) mod n = i (the lists repeat the photographs in blocks of 42 or 48 lines, so
+# r mod 6 would give each photograph to one shard), writes shard.txt and applies no gate; ENCQ_SHARD=merge/<n> encodes no photograph,
 # reads the shard files and applies the whole gate. Every encode of the lists must have exactly
 # one result line.
 # ENCQ_SHARD (default empty: everything here) splits the clip run of the video mode over jobs.
@@ -403,7 +404,7 @@ case $SHARD in
   *)
     if [ -n "$SHARD" ]; then
       for f in "$W/jobs.ours" "$W/jobs.mono" "$W/jobs.aom"; do
-        awk -v i="$SI" -v n="$SN" '(NR - 1) % n == i' "$f" > "$f.shard" && mv "$f.shard" "$f"
+        awk -v i="$SI" -v n="$SN" '(NR - 1 + int((NR - 1) / n)) % n == i' "$f" > "$f.shard" && mv "$f.shard" "$f"
       done
     fi
     run "$W/jobs.ours"

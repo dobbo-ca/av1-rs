@@ -9,7 +9,7 @@ on:
         description: 'The speed of the base build in an A/B (for example default, to time quick against it); empty = the same speed'
         default: ''
       speeds:
-        description: 'Speeds to run, comma separated (default,quick,fast,slow, video: the 1080p 10-bit video clip, which ignores base, or baseline: SVT-AV1, aomenc and rav1e against av1-rs on the video clip, docs/benchmarks.md External encoders, which ignores base; masks selects its gate mode); empty = video'
+        description: 'Speeds to run, comma separated (default,quick,fast,slow, video: the 1080p 10-bit video clip, which ignores base, or baseline: SVT-AV1, aomenc and rav1e against av1-rs on the video clip, docs/benchmarks.md External encoders, which ignores base; masks selects its gate mode); empty = default, fast, slow and video, or only video when every input is empty'
         default: ''
       masks:
         description: 'Video bench and baseline: prune specs to time in one process (the ablation, examples/encbench.rs), comma separated, for example 409,408,401,393,281,153,0,scalar:409 (scalar: = scalar MC and SATD in inter frames; flat: = depth 0, Hierarchy::FLAT, before scalar:); with speed baseline, the gate mode of a pruning rule on the baseline clips (tests/parity/ext-baseline.sh: each spec at Default and Fast, qualities 84 to 86 or those of gate_qs, scored; nothing timed); empty = no ablation'
@@ -30,7 +30,7 @@ on:
         description: 'Video bench ablation only: any text (for example 1) times the partition search by block side and partition type, the integer motion search, the intra search and the sub-pixel search (ENCBENCH_PTIME; the clock reads add to the variant times); empty = off'
         default: ''
       threads:
-        description: 'Thread counts to run, comma separated (for example 1,2,4,8; above the 4 vCPU of a runner the threads share cores); empty = 4'
+        description: 'Thread counts to run, comma separated (for example 1,2,4,8; above the 4 vCPU of a runner the threads share cores); empty = 1,4, or only 4 when every input is empty'
         default: ''
 permissions:
   contents: read
@@ -48,14 +48,20 @@ jobs:
     steps:
       - id: s
         env:
-          SPEEDS: ${{ inputs.speeds || 'video' }}
-          THREADS: ${{ inputs.threads || '4' }}
+          INPUTS: ${{ toJSON(inputs) }}
+          SPEEDS: ${{ inputs.speeds }}
+          THREADS: ${{ inputs.threads }}
         run: |
+          # The small run only when every input is empty: with any input (an A/B `base`, `masks`)
+          # an empty speeds or threads is the full list.
+          if [ -z "$(echo "$INPUTS" | jq -r '[.[]?] | join("")')" ]; then S=video T=4; else S=default,fast,slow,video T=1,4; fi
+          SPEEDS=${SPEEDS:-$S} THREADS=${THREADS:-$T}
           echo "speeds=[\"$(echo "$SPEEDS" | tr -d ' ' | sed 's/,/","/g')\"]" >> "$GITHUB_OUTPUT"
           echo "threads=[$(echo "$THREADS" | tr -d ' ')]" >> "$GITHUB_OUTPUT"
   # The encoder (tests/parity/bench.sh enc, docs/benchmarks.md): one job per architecture, speed
   # and thread count, because one 12 MP encode takes minutes. A dispatch runs the speeds of its
-  # `speeds` input (empty: `video` at 4 threads; the full table is
+  # `speeds` input (every input empty: only `video` at 4 threads; else an empty `speeds` is
+  # default,fast,slow,video and an empty `threads` is 1,4; the full table is
   # -f speeds=default,fast,slow,video -f threads=1,4). `video` is the
   # video bench of docs/inter-encoder.md 6.2 (60 frames of 1080p 10-bit; it fetches one 16-bit
   # photograph, the others the 8-bit photographs, each into its own builder's cache mount; the
