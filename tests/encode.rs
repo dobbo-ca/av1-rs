@@ -2023,8 +2023,8 @@ mod video {
         const WANT: [u64; 4] = [
             0x72c6_c03b_4363_e940,
             0xe11e_c224_f5cb_b830,
-            0x862a_696d_0a8e_e243,
-            0x9d13_1855_f30a_b75a,
+            0x4bfe_3551_ddb5_4dc5,
+            0xa442_502d_1a31_5e6c,
         ];
         let mut got = Vec::new();
         for speed in [Speed::Default, Speed::Fast] {

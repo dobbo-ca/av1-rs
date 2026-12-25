@@ -392,7 +392,7 @@ pub struct Prune {
     /// `NEWREFS` and `COMPREFS`: how many references of a block, the least integer search
     /// costs first, are kept: with `NEWREFS` they keep their `NEWMV` candidate and sub-pixel
     /// search, with `COMPREFS` only pairs of them are tried as compound references (0 keeps
-    /// none, 4 or more keeps every one). At `Speed::Fast` at most 2.
+    /// none, 4 or more keeps every one).
     pub new_refs: u16,
 }
 
