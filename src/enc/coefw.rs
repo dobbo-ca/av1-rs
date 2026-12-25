@@ -329,13 +329,7 @@ fn code<S: Sink>(
 /// The sign of the nonzero level `level` at position `pos` (`dc_sign` with `dc_cdf` at position
 /// 0) and its Golomb part. Returns the `dcCategory` it gives: 0 but at position 0.
 #[inline(always)]
-fn code_sign<S: Sink>(
-    s: &mut S,
-    dc_cdf: &mut [u16],
-    pos: usize,
-    negative: bool,
-    level: u32,
-) -> u8 {
+fn code_sign<S: Sink>(s: &mut S, dc_cdf: &mut [u16], pos: usize, negative: bool, level: u32) -> u8 {
     let mut dc_category = 0;
     if pos == 0 {
         s.symbol(usize::from(negative), dc_cdf);
