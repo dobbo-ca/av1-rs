@@ -529,11 +529,9 @@ candidate), so every SIMD tier and CPU picks the same vector.
    frame only (the pre-pass never runs against another reference).
 2. **Seeds (per block and reference).** The `find_mv_stack` candidates, zero, and the pre-pass
    vector (for LAST; for the other references scaled by the order hint distance).
-3. **Integer search.** By SAD plus the MV rate: every whole sample within 4 of the best seed
-   (not at `Fast`), then a small diamond from the best of those, radius by speed: `Slow` 32,
-   `Default` 16, `Quick` 8, `Fast` 4 full samples around the seed, stopping when the centre wins.
-   At `Fast` the diamond starts at the best seed, and the SAD is that of every other row,
-   doubled.
+3. **Integer search.** By SAD plus the MV rate: every whole sample within 4 of the best seed,
+   then a small diamond from the best of those, radius by speed: `Slow` 32, `Default` 16,
+   `Quick` 8, `Fast` 4 full samples around the seed, stopping when the centre wins.
 4. **Sub-pixel.** Half then quarter sample: the 8 neighbours at each step, each predicted with
    `block_inter_prediction` and the frame's filter, costed by SATD (`crate::simd::satd`) plus the
    MV rate. `Fast` stops at half sample. With `Prune::SUBPEL5` (step 10 (j), in the default) 5
@@ -2737,6 +2735,30 @@ item.
 
 A PR that changes an encoder decision runs the job by dispatch and puts its numbers in the PR.
 
+**Dolby Vision / HLG copies (required for `Fast`, from 2026-12-25).** A PR that changes a `Fast`
+decision is also checked on the five Dolby Vision 8.4 (HLG, 10-bit) copies of the `dv-gate` stage
+of [vidcopy-rs](https://github.com/dobbo-ca/vidcopy-rs) (`dv84`, `dv84_60`, `dv84_360`,
+`dv84_h1`, `dv84_b`; quality 75), built against the PR's revision. The synthetic clips above
+and the natural clips below did not show this failure. Each copy's 1st percentile must be at
+least 70 and fall by no more than 1.0 against the encoder revision vidcopy's main branch pins.
+The stage stops at its first failure, so a failing run does not measure the later copies.
+
+The measurement that set the check (vidcopy-rs runs 51807855383 and 51813376262), bytes / 1st
+percentile / mean. a0a1bdb is all the levers of "`Fast` levers" below; "now" keeps two of them:
+
+| copy | 684dd20 (base) | a0a1bdb | now |
+|---|---|---|---|
+| `dv84` | 119262 / 71.81 / 75.63 | 124040 / 69.25 / 73.64 | 120571 / 71.16 / 74.99 |
+| `dv84_60` | 63630 / 71.31 / 75.37 | 64509 / 69.64 / 72.45 | 63927 / 71.61 / 74.99 |
+| `dv84_360` | 229743 / 73.00 / 76.82 | 251575 / 73.38 / 76.78 | 232295 / 73.07 / 76.53 |
+| `dv84_h1` | 126803 / 72.35 / 77.43 | 126955 / 70.25 / 74.38 | 123242 / 72.01 / 76.20 |
+| `dv84_b` | 271360 / 72.71 / 77.03 | 282826 / 72.91 / 76.14 | 272326 / 73.14 / 76.82 |
+
+No single lever explains the failure: all 128 on/off sets of the seven levers of the `Fast`
+changes since 684dd20 (the six below and `Prune::TWOREFS`) were measured, and no set of 3 or
+fewer switched off keeps every fall within 1.0. The copies are small `testsrc2` clips and the
+same content as SDR was not measured, so HLG is not shown to be the cause.
+
 **Cumulative check (from step 6b).** Each step's PR also checks the quality against step 5c, in
 two parts. The fixed-quality check against step 5c (main 903a071; all clips, minimum / 1st
 percentile: 8-bit 77.01 / 78.17, 10-bit 79.48 / 80.32) is the trigger: when the total drop at
@@ -2770,10 +2792,17 @@ speeds keep their bytes:
 - no `PARTITION_NONE` at 64x64 and 32x32 where the previous frame's blocks there were at most a
   quarter of the side (so `Fast` keeps that frame's map, 1 byte per 32x32 cell, charged to the
   stream);
-- the residual trial of 1 key, not 2 (`Prune::MODEL`);
-- the integer motion search without the full window, its SAD on every other row, doubled;
-- `new_refs` 2, not 3;
-- the CDEF strength from the qindex (libaom `av1_pick_cdef_from_qp`), not searched.
+- the residual trial of 1 key, not 2 (`Prune::MODEL`).
+
+Four more levers were in a0a1bdb and are off again, because the Dolby Vision / HLG copies of 6.1
+fell below their floor: the integer motion search without the full window, its SAD on every
+other row, `new_refs` 2, and the CDEF strength from the qindex (libaom
+`av1_pick_cdef_from_qp`). Without them the bench clip takes 35.76 to 36.06 minutes per minute at
+1 thread and 10.38 to 10.53 at 4 (arm64 Neoverse-N2; a0a1bdb 25.35 to 25.77 and 7.22), with
+3,081,544 bytes (a0a1bdb 3,050,372, +1.0%) (enc-bench runs 51814419274, 51815332898 and
+51815336183; a0a1bdb 51814415801, 51815326068 and 51815329496).
+
+The rest of this paragraph measured a0a1bdb, with all six levers.
 
 Measured against `Fast` at 9bcfa73, quality 85 (enc-bench runs 51780969522, 51769799693,
 51769803305 and 51769806734; ci.yml dispatches 51782320056 and 51782323303):

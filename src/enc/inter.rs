@@ -787,9 +787,7 @@ fn new_vectors(te: &mut TileEncoder<'_>, refs: &[usize], stacks: &[MvStack]) -> 
         *int = with_search(te, r, pred, |s, _, _| motion::search_seed(s, from));
         partition::add_ns(te, if r == LAST_FRAME { 60 } else { 61 }, t0);
     }
-    // `Prune::new_refs`, at most 2 at `Fast`.
-    let most = if te.speed == Speed::Fast { 2 } else { MAX_REFS };
-    let kept_refs = usize::from(te.prune.new_refs).min(most);
+    let kept_refs = usize::from(te.prune.new_refs);
     let ranked = (te.rule(Prune::REFRANK) || te.rank_counts.is_some()) && refs.len() > kept_refs;
     let worst = worst_seed(refs, &ints).filter(|_| ranked);
     for (k, ((int, &r), st)) in ints.iter_mut().zip(refs).zip(stacks).enumerate() {
@@ -807,7 +805,7 @@ fn new_vectors(te: &mut TileEncoder<'_>, refs: &[usize], stacks: &[MvStack]) -> 
     }
     // Without the rule every reference ranks below `keep` (at most 3 others rank before it).
     let keep = if te.rule(Prune::NEWREFS) {
-        kept_refs
+        usize::from(te.prune.new_refs)
     } else {
         MAX_REFS
     };

@@ -35,7 +35,6 @@ use crate::header::FrameHeader;
 use crate::ledger::Ledger;
 use crate::lf::{lf_on, lf_plane_on, loop_filter_rows};
 use crate::parallel::{lock, read_lock, write_lock};
-use crate::quant::ac_q;
 use crate::seq::SequenceHeader;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, RwLock};
@@ -202,8 +201,7 @@ impl<'a> Filters<'a> {
     /// Sets the loop filter levels and the CDEF parameters of `fp` for the reconstruction in
     /// `fs.curr_frame`, which it leaves as it is, and stores each 64x64's `cdef_idx` in
     /// `fs.cdef_idx`. `lambda` is the RD multiplier, which prices the `cdef_idx` and strength
-    /// bits. The stages go to `run`, whose items are [`Filters::item`] on `fs`. At `Fast` an
-    /// inter frame's CDEF strength comes from its qindex ([`Filters::cdef_from_q`]), not a search.
+    /// bits. The stages go to `run`, whose items are [`Filters::item`] on `fs`.
     ///
     /// # Errors
     /// `Cancelled` (checked before each search and in the filters), `AllocLimit` /
@@ -227,11 +225,7 @@ impl<'a> Filters<'a> {
         write_lock(&self.hdr).loop_filter_sharpness = 0;
         fp.loop_filter_level = self.deblock(run)?;
         check_cancel(self.cancel)?;
-        if speed == Speed::Fast && !read_lock(&self.hdr).frame_is_intra {
-            self.cdef_from_q(fs, fp);
-        } else {
-            self.cdef(fs, run, speed, lambda, fp)?;
-        }
+        self.cdef(fs, run, speed, lambda, fp)?;
         write_lock(&self.planes).clear();
         write_lock(&self.other).clear();
         Ok(())
@@ -294,42 +288,6 @@ impl<'a> Filters<'a> {
     fn filter_pass(&self, run: Run<'_>, plane: usize, pass: usize) -> Result<(), Error> {
         let job = lf(plane, pass, Set::Planes, Some(Set::Planes));
         run(job, self.items(pass))
-    }
-
-    /// One CDEF entry for an inter frame from its qindex, every 64x64 on it: the fits of
-    /// libaom's `av1_pick_cdef_from_qp` (`av1/encoder/pickcdef.c`), in units of 1e-10.
-    fn cdef_from_q(&self, fs: &RwLock<FrameState>, fp: &mut FrameParams) {
-        let bd = u32::from(self.seq.bit_depth);
-        let (idx, damping) = {
-            let mut h = write_lock(&self.hdr);
-            h.cdef_damping = (h.base_q_idx >> 6) + 3;
-            h.cdef_bits = 0;
-            (h.base_q_idx, h.cdef_damping - 3)
-        };
-        let q = i64::from(ac_q(i32::from(idx), bd) >> (bd - 8));
-        let fit = |a: i64, b: i64, c: i64, max: i64| {
-            let v = (a * q * q + b * q + c + 5_000_000_000) / 10_000_000_000;
-            v.clamp(0, max) as u8
-        };
-        fp.cdef_damping_minus_3 = damping;
-        fp.cdef_bits = 0;
-        fp.cdef_y = [0; 8];
-        fp.cdef_uv = [0; 8];
-        fp.cdef_y[0] = fit(-23_594, 68_615_186, 270_988_600, 15) << 2
-            | fit(-5_763, 13_993_345, 383_106_700, 3);
-        if self.num_planes > 1 {
-            fp.cdef_uv[0] = fit(-7_095, 34_628_846, 88_709_900, 15) << 2
-                | fit(2_387, 2_822_359, 557_630_700, 3);
-        }
-        let mut f = write_lock(fs);
-        let mi_cols = f.mi_cols;
-        for r in (0..f.mi_rows).step_by(FB4) {
-            for c in (0..mi_cols).step_by(FB4) {
-                if let Some(v) = f.cdef_idx.get_mut(r * mi_cols + c) {
-                    *v = 0;
-                }
-            }
-        }
     }
 
     /// The CDEF search on the deblocked frame `planes`: the luma and the chroma error of every
