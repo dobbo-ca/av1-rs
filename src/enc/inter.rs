@@ -1234,16 +1234,13 @@ pub(crate) fn search_inter(te: &mut TileEncoder<'_>) -> Result<Option<InterBest>
         let save = reuse.then_some(i);
         let beat = model.then(|| {
             // The rate of skip of each candidate of this trial, as `cost_of` takes it.
-            let rates = cands
-                .iter()
-                .filter(|(e, _)| shared(e))
-                .map(|&(e, rate)| {
-                    if e.skip_mode {
-                        rate
-                    } else {
-                        inter_rate.saturating_add(rate).saturating_add(skip_rate[1])
-                    }
-                });
+            let rates = cands.iter().filter(|(e, _)| shared(e)).map(|&(e, rate)| {
+                if e.skip_mode {
+                    rate
+                } else {
+                    inter_rate.saturating_add(rate).saturating_add(skip_rate[1])
+                }
+            });
             let best = costs.iter().map(|c| c.0).min();
             (rates.min().unwrap_or(0), best.unwrap_or(u64::MAX))
         });
