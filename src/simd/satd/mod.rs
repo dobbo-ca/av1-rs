@@ -109,11 +109,7 @@ impl Diff<'_> {
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn shape(w: usize, h: usize) -> bool {
     let tile = if w.min(h) >= 8 { 8 } else { 4 };
-    w.min(h) >= 4
-        && w <= 64
-        && h <= 64
-        && w.is_multiple_of(tile)
-        && h.is_multiple_of(tile)
+    w.min(h) >= 4 && w <= 64 && h <= 64 && w.is_multiple_of(tile) && h.is_multiple_of(tile)
 }
 
 /// Whether the kernels take the residual `r` of a `w` x `h` block: [`shape`] and `r` long
