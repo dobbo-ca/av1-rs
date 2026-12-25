@@ -2784,6 +2784,31 @@ Measured against `Fast` at 9bcfa73, quality 85 (enc-bench runs 51780969522, 5176
 - Worst fall of a clip's minimum score at the same quality: 0.45 (8-bit synthetic); floors 60
   and 70 pass.
 
+`Fast` on the natural clips at quality 75, the check of 6.1, against dfbb9c6 (enc-bench runs
+51793735407 new and 51793738492 base, arm64; 60 frames, so the minimum is the 1st percentile).
+"Same mean" interpolates the new bytes linearly in log bytes, and the minimum linearly, between
+qualities 75 and 76 at the base's mean score:
+
+| clip | base bytes / mean / min | new bytes / mean / min | bytes, same quality | bytes, same mean | min change, same quality / same mean |
+|---|---|---|---|---|---|
+| pedestrian-area | 1665993 / 73.62 / 71.84 | 1680458 / 73.38 / 71.65 | +0.9% | +3.2% | -0.19 / +0.13 |
+| riverbed | 8434010 / 77.30 / 76.99 | 8431073 / 77.24 / 76.89 | 0.0% | +0.3% | -0.10 / -0.05 |
+| skater227 | 882416 / 80.87 / 78.19 | 892909 / 80.51 / 77.90 | +1.2% | +4.6% | -0.29 / +0.09 |
+
+It passes: every minimum is at least 70, none falls by more than 1.0, and the bytes at the same
+mean score are +2.7% on the mean of the clips and at most +4.6% on one.
+
+Bytes at the same mean score at higher qualities exceed 5% on some clips (runs 51782413389 new;
+51769799693, 51769803305 and 51769806734 base). At 83 the new bytes are interpolated between 83
+and 85, at 85 and 87 between 85 and 87; at 87 pedestrian-area and skater227 are extrapolated a
+little past 87:
+
+| clip | q83 | q85 | q87 |
+|---|---|---|---|
+| pedestrian-area | +5.4% | +5.0% | +4.1% |
+| riverbed | +0.1% | 0.0% | -0.2% |
+| skater227 | +5.2% | +5.0% | +4.1% |
+
 ### 6.2 Speed targets
 
 The caller's cost targets for one minute of 1080p30 10-bit (1800 frames) at `Speed::Default` on
