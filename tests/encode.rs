@@ -2295,9 +2295,19 @@ mod video {
         let (counted, _, c_off) = run(Speed::Fast, off, true);
         assert_eq!(counted, plain, "same units");
         let (units, r, c_on) = run(Speed::Fast, on, true);
-        check(&units, &[true, false, false, false, false, false], "tworefs");
-        assert!(c_on[3] > 0 && c_on[0] <= 12 * c_on[3], "candidates {c_on:?}");
-        assert!(c_on[0] * c_off[3] < c_off[0] * c_on[3], "{c_on:?} {c_off:?}");
+        check(
+            &units,
+            &[true, false, false, false, false, false],
+            "tworefs",
+        );
+        assert!(
+            c_on[3] > 0 && c_on[0] <= 12 * c_on[3],
+            "candidates {c_on:?}"
+        );
+        assert!(
+            c_on[0] * c_off[3] < c_off[0] * c_on[3],
+            "{c_on:?} {c_off:?}"
+        );
         assert_eq!(r[3], 0, "a dropped reference won {r:?}");
         assert_eq!(
             run(Speed::Default, on, false).0,
