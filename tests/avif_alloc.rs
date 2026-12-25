@@ -11,7 +11,10 @@
 //! thread count. For a batch of units: the peak stays within `max_alloc` plus the uncharged
 //! buffers at 2 and 4 threads.
 
+mod common;
+
 use av1::{AvifImage, Decoder, Error, Format, Frame, Limits, Options};
+use common::{decodable_unit, limits, unit};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering::Relaxed};
@@ -76,162 +79,6 @@ fn measured<T>(f: impl FnOnce() -> T) -> (T, isize) {
 /// Heap one decoder uses without charging it (see tests/alloc.rs: two CDF sets of about 16 KB
 /// each with the inter CDFs, the palette colour maps and small lists).
 const UNCHARGED: isize = 72 << 10;
-
-/// Writes bits high first.
-#[derive(Default)]
-struct Bits {
-    bytes: Vec<u8>,
-    n: usize,
-}
-
-impl Bits {
-    fn put(&mut self, bits: u32, value: u64) {
-        for i in (0..bits).rev() {
-            if self.n.is_multiple_of(8) {
-                self.bytes.push(0);
-            }
-            let last = self.bytes.len() - 1;
-            self.bytes[last] |= (((value >> i) & 1) as u8) << (7 - self.n % 8);
-            self.n += 1;
-        }
-    }
-
-    fn align(&mut self) {
-        while !self.n.is_multiple_of(8) {
-            self.put(1, 0);
-        }
-    }
-}
-
-/// A low-overhead OBU with a one byte size field.
-fn obu(obu_type: u8, payload: &[u8]) -> Vec<u8> {
-    let mut v = vec![(obu_type << 3) | 2, payload.len() as u8];
-    v.extend_from_slice(payload);
-    v
-}
-
-/// A reduced still picture sequence header: `width` x `height` (at most 4096x4096), 8-bit
-/// (10-bit when `high_bitdepth` is 1) 4:2:0, 64x64 superblocks, CDEF and loop restoration on.
-fn sequence_header(high_bitdepth: u64, width: u64, height: u64) -> Vec<u8> {
-    let mut w = Bits::default();
-    for (bits, value) in [
-        (3, 0),             // seq_profile
-        (1, 1),             // still_picture
-        (1, 1),             // reduced_still_picture_header
-        (5, 4),             // seq_level_idx[0]
-        (4, 11),            // frame_width_bits_minus_1
-        (4, 11),            // frame_height_bits_minus_1
-        (12, width - 1),    // max_frame_width_minus_1
-        (12, height - 1),   // max_frame_height_minus_1
-        (1, 0),             // use_128x128_superblock
-        (1, 1),             // enable_filter_intra
-        (1, 1),             // enable_intra_edge_filter
-        (1, 0),             // enable_superres
-        (1, 1),             // enable_cdef
-        (1, 1),             // enable_restoration
-        (1, high_bitdepth), // high_bitdepth
-        (1, 0),             // mono_chrome
-        (1, 0),             // color_description_present_flag
-        (1, 0),             // color_range
-        (2, 0),             // chroma_sample_position
-        (1, 0),             // separate_uv_delta_q
-        (1, 0),             // film_grain_params_present
-        (1, 1),             // trailing one bit
-    ] {
-        w.put(bits, value);
-    }
-    w.align();
-    w.bytes
-}
-
-/// The key frame header of that sequence (loop filter, CDEF, switchable loop restoration on U),
-/// byte aligned, then `tile` as the data of its one tile (of a `width` x `height` frame).
-fn frame(tile: &[u8], (width, height): (u64, u64)) -> Vec<u8> {
-    let mut w = Bits::default();
-    w.put(1, 0); // disable_cdf_update
-    w.put(1, 0); // allow_screen_content_tools
-    w.put(1, 0); // render_and_frame_size_different
-    w.put(1, 1); // uniform_tile_spacing_flag
-    if width > 64 {
-        w.put(1, 0); // increment_tile_cols_log2: one tile column
-    }
-    if height > 64 {
-        w.put(1, 0); // increment_tile_rows_log2: one tile row
-    }
-    w.put(8, 100); // base_q_idx
-    w.put(4, 0); // DeltaQYDc, DeltaQUDc, DeltaQUAc not coded; using_qmatrix 0
-    w.put(1, 0); // segmentation_enabled
-    w.put(1, 0); // delta_q_present
-    for level in [10, 11, 12, 13] {
-        w.put(6, level); // loop_filter_level[ i ]
-    }
-    w.put(3, 2); // loop_filter_sharpness
-    w.put(1, 0); // loop_filter_delta_enabled
-    w.put(2, 1); // cdef_damping_minus_3
-    w.put(2, 1); // cdef_bits
-    for i in 0..2 {
-        w.put(4, i + 1); // cdef_y_pri_strength
-        w.put(2, 3); // cdef_y_sec_strength
-        w.put(4, 5); // cdef_uv_pri_strength
-        w.put(2, 0); // cdef_uv_sec_strength
-    }
-    w.put(2, 0); // lr_type[0] = NONE
-    w.put(2, 1); // lr_type[1] = SWITCHABLE
-    w.put(2, 0); // lr_type[2] = NONE
-    w.put(1, 1); // lr_unit_shift
-    w.put(1, 0); // lr_unit_extra_shift
-    w.put(1, 1); // lr_uv_shift
-    w.put(1, 1); // tx_mode_select
-    w.put(1, 0); // reduced_tx_set
-    w.align();
-    let mut payload = w.bytes;
-    payload.extend_from_slice(tile);
-    payload
-}
-
-/// Temporal delimiter, sequence header (`high_bitdepth` as given) and one key frame with tile
-/// data `tile`.
-fn unit(tile: &[u8], high_bitdepth: u64, size: (u64, u64)) -> Vec<u8> {
-    [
-        obu(2, &[]),
-        obu(1, &sequence_header(high_bitdepth, size.0, size.1)),
-        obu(6, &frame(tile, size)),
-    ]
-    .concat()
-}
-
-fn limits(max_alloc: usize) -> Limits {
-    Limits {
-        max_alloc,
-        max_threads: 1,
-        ..Limits::default()
-    }
-}
-
-/// A unit that decodes to one frame (tile data is read as some syntax; the first candidate whose
-/// syntax is valid), with the frame.
-fn decodable_unit(high_bitdepth: u64, size: (u64, u64)) -> (Vec<u8>, Vec<Frame>) {
-    let cancel = AtomicBool::new(false);
-    let tiles: [&[u8]; 7] = [
-        &[1, 2, 3, 4],
-        &[0],
-        &[0x80, 0x00],
-        &[0x55; 16],
-        &[0x12, 0x34, 0x56, 0x78, 0x9a],
-        &[0; 64],
-        &[0xff; 8],
-    ];
-    for t in tiles {
-        let data = unit(t, high_bitdepth, size);
-        let mut d = Decoder::new(Options::default(), limits(64 << 20));
-        if let Ok(frames) = d.decode_temporal_unit(&data, Format::Section5, &cancel)
-            && frames.len() == 1
-        {
-            return (data, frames);
-        }
-    }
-    panic!("no candidate tile decodes");
-}
 
 fn bx(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
     let mut v = ((body.len() as u32) + 8).to_be_bytes().to_vec();
@@ -384,7 +231,7 @@ fn refs(kind: &[u8; 4], from: u8, to: &[u8]) -> Vec<u8> {
 /// item: it decodes with all the threads, and a frame whose threaded decode is refused decodes
 /// again on one thread, so its result is the one of a serial decode.
 fn files() -> Vec<(&'static str, Vec<u8>, usize)> {
-    let (data, _) = decodable_unit(0, (64, 32));
+    let (data, _) = decodable_unit(0, (64, 32), false);
     let plain = build(&[av01(1, &data, &[1, 0x82])], &props(), &[]);
     let alpha = build(
         &[av01(1, &data, &[1, 0x82]), av01(2, &data, &[1, 0x82, 3])],
@@ -438,7 +285,7 @@ fn files() -> Vec<(&'static str, Vec<u8>, usize)> {
         &props(),
         &[refs(b"dimg", 1, &[2, 3])],
     );
-    let (tile, _) = decodable_unit(0, (u64::from(BIG_TILE), u64::from(BIG_TILE)));
+    let (tile, _) = decodable_unit(0, (u64::from(BIG_TILE), u64::from(BIG_TILE)), false);
     // Rotated by 90 degrees, so the transform makes new planes.
     let big = build(&[av01(1, &tile, &[7, 0x82, 0x85])], &props(), &[]);
     // Every tile is rotated before it is pasted; the grid is mirrored after.
@@ -456,7 +303,7 @@ fn files() -> Vec<(&'static str, Vec<u8>, usize)> {
     };
     // 65280 references to one 2x2 tile (rotated, so each tile is transformed), mirrored after.
     let hostile = {
-        let (tiny, _) = decodable_unit(0, (u64::from(TINY), u64::from(TINY)));
+        let (tiny, _) = decodable_unit(0, (u64::from(TINY), u64::from(TINY)), false);
         let (w, h) = ((HOSTILE_COLS * TINY) as u16, (HOSTILE_ROWS * TINY) as u16);
         let (r, c) = ((HOSTILE_ROWS - 1) as u8, (HOSTILE_COLS - 1) as u8);
         let grid = Item {
@@ -636,7 +483,7 @@ fn decode_temporal_units_keeps_the_heap_within_max_alloc() {
     let cancel = AtomicBool::new(false);
     // Eight key frames, decoded several at once. Each output frame (384 KiB) is above the
     // slack at 4 threads (320 KiB), so one frame that is not charged fails the bound.
-    let (data, _) = decodable_unit(0, (u64::from(BIG_TILE), u64::from(BIG_TILE)));
+    let (data, _) = decodable_unit(0, (u64::from(BIG_TILE), u64::from(BIG_TILE)), false);
     let units: Vec<&[u8]> = vec![&data[..]; 8];
     let mut d = Decoder::new(Options::default(), limits(64 << 20));
     let mut want = Vec::new();
@@ -702,8 +549,8 @@ fn decode_temporal_unit_keeps_the_heap_within_max_alloc() {
     let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
     let cancel = AtomicBool::new(false);
     let size = (u64::from(BIG_TILE), u64::from(BIG_TILE));
-    let (good, _) = decodable_unit(0, size);
-    let empty = unit(&[], 0, size);
+    let (good, _) = decodable_unit(0, size, false);
+    let empty = unit(&[], 0, size, false);
     let roomy = Limits {
         max_alloc: 64 << 20,
         max_threads: 1,
@@ -718,7 +565,7 @@ fn decode_temporal_unit_keeps_the_heap_within_max_alloc() {
     );
     let mut units = vec![good, empty];
     for tile in [&[0xff_u8; 2][..], &[0xa5; 40], &[0x7f, 0xff, 0xff]] {
-        units.push(unit(tile, 0, size));
+        units.push(unit(tile, 0, size, false));
     }
     let (mut fitted, mut runs) = (0, 0);
     for (n, data) in units.iter().enumerate() {

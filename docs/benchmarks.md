@@ -131,8 +131,7 @@ first (the same as `-C target-cpu=znver5`; `znver4` and plain v4 have none). On 
 they changed nothing measurable (v4 builds with and without them on the self-hosted runner used
 before the move to hosted runners: the same to within 1 to 2 ms per class and the same 894/898 ms
 totals), so the build dropped them and has no
-warning. `tests/parity/v4-diag.sh` (workflow `v4-diag`, dispatch only) prints the toolchain's
-list and the asm, to recheck on a new rustc.
+warning.
 
 ## Classes
 
