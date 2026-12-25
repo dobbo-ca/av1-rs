@@ -126,7 +126,9 @@ at the values, so a residual outside the contract gives an unspecified sum, neve
 out-of-bounds access. After 5 of the 6 butterfly stages of an 8x8 tile
 `|v| <= 1023 * 32 = 32736`; the last stage is `2 * max( |a|, |b| )`, so no lane overflows, and
 the integer sums (`i32` lanes, below 2^28 for 64 x 64) equal the oracle's in any order.
-`satd::satd` checks the shape and the slice length in safe code before a kernel runs, and `satd::satd_pred` the shape and the lengths of the source and prediction; it clips both to the bit depth, and the encoder refuses source samples above it.
+`satd::satd` checks the shape and the slice length in safe code before a kernel runs, and
+`satd::satd_pred` the shape and the lengths of the source and prediction; it clips the source
+and an unclipped prediction to the bit depth, and the encoder refuses source samples above it.
 
 `mc` notes: a sample of at most 10 bits times the largest sum of positive taps (184, the sharp
 filter at phase 8) is 188232, and of negative ones 57288, so the horizontal `Round2( , 3 )` is
