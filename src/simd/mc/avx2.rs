@@ -1,9 +1,9 @@
 //! AVX2 `mc` kernel: strips of 8 columns, one `i32` lane per column. Each pass multiplies
 //! pairs of 16-bit samples by pairs of taps with `vpmaddwd`; the horizontal pass narrows its
 //! rows to `i16` with `vpackssdw` (exact, see the module doc of `mc`), the vertical pass keeps
-//! the last 8 of them in registers.
+//! the last 8 of them in registers. The pass of a whole-sample position is not run.
 
-use super::Block;
+use super::{Block, WHOLE};
 use crate::simd::x86::{load128_u16, store128_i32, store256_i32};
 use std::arch::x86_64::*;
 
@@ -71,32 +71,87 @@ fn vrow(v: &[__m128i; 8], f: &[__m256i; 4], round: __m256i, shift: __m128i) -> _
     _mm256_sra_epi32(acc, shift)
 }
 
+/// Writes the 8 columns from `c` of row `row` of `pred`; a 4-wide block keeps the first half.
+#[inline]
+#[target_feature(enable = "avx2")]
+fn store(pred: &mut [i32], b: &Block, row: usize, c: usize, out: __m256i) {
+    let at = row * b.w + c;
+    if b.w >= 8 {
+        if let Some(d) = pred.get_mut(at..).and_then(|s| s.first_chunk_mut()) {
+            store256_i32(d, out);
+        }
+    } else if let Some(d) = pred.get_mut(at..).and_then(|s| s.first_chunk_mut()) {
+        store128_i32(d, _mm256_castsi256_si128(out));
+    }
+}
+
+/// Both passes, or with `WX` (a whole horizontal position) the vertical one alone, on the
+/// samples: the horizontal pass would give them times 16, so it rounds by 4 bits less.
+#[inline]
+#[target_feature(enable = "avx2")]
+fn columns<const WX: bool>(b: &Block, pred: &mut [i32]) {
+    let [fx, fy] = &b.taps;
+    let (hx, hy) = (pairs(fx), pairs(fy));
+    let bits = if WX { b.round1 - 4 } else { b.round1 };
+    let round = _mm256_set1_epi32((1 << bits) >> 1);
+    let shift = _mm_cvtsi32_si128(bits as i32);
+    for c in (0..b.w).step_by(8) {
+        // Row `i` of the intermediate array, or of the samples under it.
+        let line = |i: usize| {
+            let at = i * b.stride + c;
+            if WX {
+                load8(b.src, at + 3)
+            } else {
+                hrow(b.src, at, &hx)
+            }
+        };
+        // `v[ 1.. ]`: the rows 0 to 6; each output row shifts in the next one.
+        let mut v = [_mm_setzero_si128(); 8];
+        for (i, r) in v.iter_mut().enumerate().skip(1) {
+            *r = line(i - 1);
+        }
+        for row in 0..b.h {
+            let last = line(row + 7);
+            v = [v[1], v[2], v[3], v[4], v[5], v[6], v[7], last];
+            store(pred, b, row, c, vrow(&v, &hy, round, shift));
+        }
+    }
+}
+
+/// No vertical pass (a whole vertical position): row `row + 3` of the horizontal pass, rounded
+/// by 7 bits less than the vertical pass, or with `WX` (a copy) the sample shifted up by
+/// `11 - round1`.
+#[inline]
+#[target_feature(enable = "avx2")]
+fn rows<const WX: bool>(b: &Block, pred: &mut [i32]) {
+    let [fx, _] = &b.taps;
+    let hx = pairs(fx);
+    let bits = if WX { 11 - b.round1 } else { b.round1 - 7 };
+    let round = _mm256_set1_epi32((1 << bits) >> 1);
+    let shift = _mm_cvtsi32_si128(bits as i32);
+    for c in (0..b.w).step_by(8) {
+        for row in 0..b.h {
+            let at = (row + 3) * b.stride + c;
+            let out = if WX {
+                _mm256_sll_epi32(_mm256_cvtepi16_epi32(load8(b.src, at + 3)), shift)
+            } else {
+                let v = _mm256_cvtepi16_epi32(hrow(b.src, at, &hx));
+                _mm256_sra_epi32(_mm256_add_epi32(v, round), shift)
+            };
+            store(pred, b, row, c, out);
+        }
+    }
+}
+
 /// `mc::block_inter_prediction` of the block `b` into `pred` (row stride `b.w`; at least
 /// `b.w * b.h` long, which `super::block` checked).
 #[target_feature(enable = "avx2")]
 pub(super) fn prep(b: &Block, pred: &mut [i32]) {
     let [fx, fy] = &b.taps;
-    let (hx, hy) = (pairs(fx), pairs(fy));
-    let round = _mm256_set1_epi32((1 << b.round1) >> 1);
-    let shift = _mm_cvtsi32_si128(b.round1 as i32);
-    for c in (0..b.w).step_by(8) {
-        // `v[ 1.. ]`: the intermediate rows 0 to 6; each output row shifts in the next one.
-        let mut v = [_mm_setzero_si128(); 8];
-        for (i, r) in v.iter_mut().enumerate().skip(1) {
-            *r = hrow(b.src, (i - 1) * b.stride + c, &hx);
-        }
-        for row in 0..b.h {
-            let last = hrow(b.src, (row + 7) * b.stride + c, &hx);
-            v = [v[1], v[2], v[3], v[4], v[5], v[6], v[7], last];
-            let out = vrow(&v, &hy, round, shift);
-            let at = row * b.w + c;
-            if b.w >= 8 {
-                if let Some(d) = pred.get_mut(at..).and_then(|s| s.first_chunk_mut()) {
-                    store256_i32(d, out);
-                }
-            } else if let Some(d) = pred.get_mut(at..).and_then(|s| s.first_chunk_mut()) {
-                store128_i32(d, _mm256_castsi256_si128(out));
-            }
-        }
+    match (*fx == WHOLE, *fy == WHOLE) {
+        (false, false) => columns::<false>(b, pred),
+        (true, false) => columns::<true>(b, pred),
+        (false, true) => rows::<false>(b, pred),
+        (true, true) => rows::<true>(b, pred),
     }
 }

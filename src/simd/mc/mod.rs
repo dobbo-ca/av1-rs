@@ -20,6 +20,9 @@
 //!   arithmetic shift (AVX2) or the rounding shift `vrshr` / `vrshl` (NEON), which computes
 //!   `( x + 2^( n - 1 ) ) >> n` too.
 //!
+//! A kernel skips the pass of a whole-sample position (phase 0, one filter tap of 128): a copy
+//! and shift for two, one pass for one, with the same result.
+//!
 //! The dispatch checks the shape, the steps, the rounding, the window and every read and write
 //! in safe code ([`block`]) before a kernel runs. A sample above 10 bits gives an unspecified
 //! (but memory safe) prediction on a SIMD tier.
@@ -32,6 +35,11 @@ use crate::simd::{Simd, Tier};
 mod avx2;
 #[cfg(target_arch = "aarch64")]
 mod neon;
+
+/// The filter row of a whole-sample position (every row of phase 0): its pass only scales by
+/// 128, so the kernels do not run it.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+const WHOLE: [i16; 8] = [0, 0, 0, 128, 0, 0, 0, 0];
 
 /// The largest side of a block the kernels take.
 const MAX_SIDE: usize = 64;
@@ -66,7 +74,7 @@ fn shape_ok(
         && pos.step_x == unit
         && pos.step_y == unit
         && round.round0 == 3
-        && round.round1 <= 11
+        && (7..=11).contains(&round.round1)
         && pred >= w * h
         && tmp >= (h + 7) * w
         && r.last_x < r.stride
@@ -337,6 +345,28 @@ mod tests {
         }
     }
 
+    /// Every block size at every position with a whole-sample component (the kernels' copy and
+    /// one-pass paths), 8 and 10 bit, with both roundings, inside the plane and across its edge.
+    #[test]
+    fn whole_sample_positions() {
+        let mut next = xorshift(0x7a11_c0de);
+        for (w, h) in SIDES.iter().flat_map(|&w| SIDES.map(|h| (w, h))) {
+            for k in 0..256 {
+                let p = i64::from(k / 8 % 16);
+                let f = (next() % 16) as usize;
+                let c = Case {
+                    size: (w, h),
+                    at: if k & 1 == 0 { (12, 12) } else { (-5, 30) },
+                    phase: if k & 2 == 0 { (p, 0) } else { (0, p) },
+                    filter: [FILTERS[f / 4], FILTERS[f % 4]],
+                    bd: if k & 4 == 0 { 8 } else { 10 },
+                    compound: k >= 128,
+                };
+                check(&c, &mut next);
+            }
+        }
+    }
+
     /// Every filter pair at every phase pair, with both roundings, on the 4-tap and 8-tap
     /// sides.
     #[test]
@@ -362,6 +392,7 @@ mod tests {
     /// Blocks at, across and past every edge of the plane: the oracle clamps those reads, so
     /// the tiers must give the oracle's prediction (the edge patch feeds the kernel those not
     /// inside).
+
     #[test]
     fn blocks_at_the_edges() {
         let mut next = xorshift(0x2468_ace1);
