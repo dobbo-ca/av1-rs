@@ -2020,7 +2020,7 @@ mod video {
     /// change of the inter search that is meant to be exact keeps these hashes.
     #[test]
     fn video_same_bytes_default_rules() {
-        const WANT: [u64; 4] = [0, 0, 0, 0];
+        const WANT: [u64; 4] = [ 0x72c6_c03b_4363_e940, 0xe11e_c224_f5cb_b830, 0x5274_6dc3_cff7_6a00, 0x5050_14c6_839e_1e44, ];
         let mut got = Vec::new();
         for speed in [Speed::Default, Speed::Fast] {
             for bit_depth in [8u8, 10] {
