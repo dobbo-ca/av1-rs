@@ -4,7 +4,11 @@
 # `toolchain`; every later stage builds offline. The fuzz crate's
 # dependency (libfuzzer-sys from crates.io) is fetched in `toolchain`, before the source is copied.
 FROM mirror.gcr.io/library/rust:1.99.1-bookworm@sha256:e6f2cff35d0f309acf8433b4f05878ed77092602c5065cc81801177da0bb3a9c AS toolchain
-RUN rustup component add rustfmt clippy
+# No rust:1.101.0-bookworm image is published yet, so rustup installs 1.101.0 (the channel of
+# rust-toolchain.toml) into the 1.99.1 image. 1.99.1 stays for an A/B base that pins it.
+RUN rustup component add rustfmt clippy \
+    && rustup toolchain install 1.101.0 --profile minimal --component rustfmt,clippy \
+    && rustup default 1.101.0
 WORKDIR /src
 COPY tests/fuzz/Cargo.toml tests/fuzz/Cargo.lock tests/fuzz/
 COPY Cargo.toml Cargo.lock ./
@@ -311,7 +315,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends valgrind \
 # Benchmark (bench.yml) and profile (profile.yml) binaries: av1-oracle (the default release
 # build), av1-oracle-v4 (x86_64 only, the release-binary flags: x86-64-v4,
 # fat LTO, panic=abort), av1-avifx (extracts AVIF items for the classes) and, with bench.yml
-# input `base`, av1-oracle-base (the default build of the base commit in ab-base/).
+# input `base`, av1-oracle-base (the default build of the base commit in ab-base/). The base is
+# built from inside ab-base/, so rustup takes the toolchain of its own rust-toolchain.toml.
 FROM bench-tools AS bench-bin
 COPY . .
 COPY --from=data /data.list /data.list
@@ -326,7 +331,7 @@ RUN --mount=type=cache,id=av1-rs-target-bench,sharing=locked,target=/src/target 
          && cp target/v4/release/examples/oracle /usr/local/bin/av1-oracle-v4; fi \
     && if [ -f ab-base/Cargo.toml ]; then \
          find ab-base/src ab-base/examples -name '*.rs' -exec touch {} + \
-         && cargo build --locked --release --example oracle --manifest-path ab-base/Cargo.toml --target-dir target/ab-base \
+         && (cd ab-base && rustc -V && cargo build --locked --release --example oracle --target-dir ../target/ab-base) \
          && cp target/ab-base/release/examples/oracle /usr/local/bin/av1-oracle-base \
          && cat ab-base/REV > /ab-base.rev; fi
 
@@ -390,7 +395,7 @@ RUN --mount=type=cache,id=av1-rs-target-bench,sharing=locked,target=/src/target 
     && if [ -f ab-base/Cargo.toml ]; then \
          { ! grep -q 'Quick,' ab-base/src/enc/api.rs || cp examples/encbench.rs ab-base/examples/encbench.rs; } \
          && find ab-base/src ab-base/examples -name '*.rs' -exec touch {} + \
-         && cargo build --locked --release --example encbench --manifest-path ab-base/Cargo.toml --target-dir target/ab-base \
+         && (cd ab-base && rustc -V && cargo build --locked --release --example encbench --target-dir ../target/ab-base) \
          && cp target/ab-base/release/examples/encbench /usr/local/bin/av1-encbench-base \
          && cat ab-base/REV > /ab-base.rev; fi
 ARG BENCH_RUN=0
