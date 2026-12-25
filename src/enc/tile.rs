@@ -106,6 +106,12 @@ struct ResidScratch {
     levels: [u8; ctx::LEVELS_LEN],
     /// The costs of the level symbols for the CDFs of the superblock being searched.
     tab: CostTab,
+    /// What the winning full trial of `mode::search_luma` left, for the depth-0 `DCT_DCT` trial
+    /// of `txfm::search_tx`, which is the same trial: its (squared error, rate), its context
+    /// entries (`trial_ctx`) and its samples.
+    win_res: Option<(u64, u32)>,
+    win_ctx: [[u8; 16]; 4],
+    win_px: [u16; 4096],
 }
 
 /// What [`TileEncoder::encode_tile`] returns: the bytes of one tile, the ledger bytes charged
@@ -435,6 +441,9 @@ impl<'a> TileEncoder<'a> {
                 mid: [0; fdct::MID_LEN],
                 levels: [0; ctx::LEVELS_LEN],
                 tab: CostTab::ZERO,
+                win_res: None,
+                win_ctx: [[0; 16]; 4],
+                win_px: [0; 4096],
             }),
             mi_row_start,
             mi_row_end,
@@ -1767,6 +1776,33 @@ impl<'a> TileEncoder<'a> {
         let rows = (NUM_4X4_BLOCKS_HIGH[plane_sz].min(16) * 4)
             .min((p.px.len() / p.stride.max(1)).saturating_sub(y0));
         ((y0 * p.stride + x0, p.stride), w, rows)
+    }
+
+    /// Keeps what the luma trial `plane_pass` just ran left, with its result `res`, as the
+    /// winner (`None`: no winner).
+    pub(crate) fn keep_luma_win(&mut self, res: Option<(u64, u32)>) {
+        self.rd.win_res = res;
+        if res.is_some() {
+            self.rd.win_ctx = self.trial_ctx;
+            let (at, w, rows) = self.block_px_area(0);
+            if let Some(p) = self.fs.curr_frame.first() {
+                copy_rect(&mut self.rd.win_px, (0, w), &p.px, at, (w, rows));
+            }
+        }
+    }
+
+    /// Takes the kept winner, if any: puts its samples, contexts and `BlockDecoded` in place
+    /// ([`TileEncoder::keep_trial`]) and returns its (squared error, rate). `tx_size` must be
+    /// the trial's.
+    pub(crate) fn take_luma_win(&mut self) -> Option<(u64, u32)> {
+        let res = self.rd.win_res.take()?;
+        let (at, w, rows) = self.block_px_area(0);
+        if let Some(p) = self.fs.curr_frame.first_mut() {
+            copy_rect(&mut p.px, at, &self.rd.win_px, (0, w), (w, rows));
+        }
+        let ctx = self.rd.win_ctx;
+        self.keep_trial(0, &ctx);
+        Some(res)
     }
 
     /// Copies the samples of `plane` over the current block's area (at most 64x64) into `buf`.

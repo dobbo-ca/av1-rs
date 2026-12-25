@@ -4,10 +4,10 @@
 //! SIMD kernels: Paeth, Smooth / Smooth_V / Smooth_H, directional zone 1 without upsampling,
 //! the intra edge filter, palette (rows of 8) and the CFL alpha step. On every SIMD tier V_PRED
 //! and H_PRED (pAngle 90 / 180) are row copies and fills instead of the per-sample directional
-//! loop, and the CFL luma average is computed once per sample instead of twice. On x86_64
-//! directional zones 2 and 3 and zone 1 with an upsampled edge use a clamped gather kernel.
-//! The rest (DC, those directional cases on NEON, filter intra) runs the scalar oracle
-//! (docs/safety.md says why).
+//! loop, and the CFL luma average is computed once per sample instead of twice. Directional
+//! zones 2 and 3 and zone 1 with an upsampled edge run as rows and columns of one weight
+//! (`dr_runs`: safe code the compiler vectorizes, built with AVX2 on x86_64).
+//! The rest (DC, filter intra) runs the scalar oracle (docs/safety.md says why).
 
 #[cfg(target_arch = "x86_64")]
 mod avx2;
@@ -144,7 +144,7 @@ pub(crate) fn directional(
             // SAFETY: a Simd of tier Avx2 or Avx512 is made only by simd::available() / best()
             // after detecting AVX2 (Avx512 includes it). pAngle 90 and 180 returned above.
             unsafe {
-                avx2::dr_gather(
+                avx2::dr_runs(
                     px,
                     stride,
                     x,
@@ -167,6 +167,23 @@ pub(crate) fn directional(
             // detecting NEON.
             unsafe { neon::dr_z1(px, stride, x, y, w, h, above, dx) }
         }
+        // pAngle 90 and 180 returned above. NEON is the aarch64 baseline: no feature wrapper.
+        #[cfg(target_arch = "aarch64")]
+        Tier::Neon if ok => dr_runs(
+            px,
+            stride,
+            x,
+            y,
+            w,
+            h,
+            above,
+            left,
+            p_angle,
+            dx,
+            dy,
+            upsample_above,
+            upsample_left,
+        ),
         _ => predict::directional_ref(
             px,
             stride,
@@ -182,6 +199,107 @@ pub(crate) fn directional(
             upsample_above,
             upsample_left,
         ),
+    }
+}
+
+/// `Round2( e[ b ] * ( 32 - s ) + e[ b + 1 ] * s, 5 )` for the interpolation pairs from `b =
+/// OFF + base` that lie `1 << up` entries apart (`up` 0 or 1), one per entry of `out`.
+#[inline(always)]
+fn dr_run(e: &Edge, base: i32, up: u32, s: i32, out: &mut [u16]) {
+    let n = out.len();
+    let b = (OFF as i32 + base) as usize;
+    let blend = |a0: i32, a1: i32| (((a0 << 5) + (a1 - a0) * s + 16) >> 5) as u16;
+    if up == 0 {
+        let (a0, a1) = (&e[b..b + n], &e[b + 1..b + 1 + n]);
+        // Fixed 4-sample steps, so short runs are vectorized too.
+        let (d4, d) = out.as_chunks_mut::<4>();
+        let ((p4, p), (q4, q)) = (a0.as_chunks::<4>(), a1.as_chunks::<4>());
+        for ((d, p), q) in d4.iter_mut().zip(p4).zip(q4) {
+            *d = std::array::from_fn(|k| blend(p[k], q[k]));
+        }
+        for ((d, &p), &q) in d.iter_mut().zip(p).zip(q) {
+            *d = blend(p, q);
+        }
+    } else {
+        for (d, p) in out.iter_mut().zip(e[b..b + 2 * n].as_chunks::<2>().0) {
+            *d = blend(p[0], p[1]);
+        }
+    }
+}
+
+/// [`predict::directional_ref`] for every pAngle but 90 and 180, by runs of samples with one
+/// weight: a row of `AboveRow` (the source advances by one per column) or a column of `LeftCol`
+/// (by one per row); upsampled edges advance by two. `w` and `h` are at most 64.
+#[inline(always)]
+fn dr_runs(
+    px: &mut [u16],
+    stride: usize,
+    x: usize,
+    y: usize,
+    w: usize,
+    h: usize,
+    above: &Edge,
+    left: &Edge,
+    p_angle: i32,
+    dx: i32,
+    dy: i32,
+    ua: u32,
+    ul: u32,
+) {
+    let weight = |idx: i32, up: u32| ((idx << up) >> 1) & 0x1f;
+    let mut col = [0u16; 64];
+    if p_angle < 90 {
+        let max = ((w + h - 1) as i32) << ua;
+        let fill = above[(OFF as i32 + max) as usize] as u16;
+        for i in 0..h {
+            let idx = (i as i32 + 1) * dx;
+            let base = idx >> (6 - ua);
+            // The columns with `base + ( j << ua ) < max`.
+            let n = ((max - base + (1 << ua) - 1) >> ua).clamp(0, w as i32) as usize;
+            let row = &mut px[(y + i) * stride + x..][..w];
+            if n > 0 {
+                dr_run(above, base, ua, weight(idx, ua), &mut row[..n]);
+            }
+            row[n..].fill(fill);
+        }
+    } else if p_angle < 180 {
+        // The first column of row `i` that reads AboveRow (`base >= -( 1 << ua )`); it does
+        // not decrease with `i`.
+        let first = |i: usize| {
+            let base = (-(i as i32 + 1) * dx) >> (6 - ua);
+            ((-base - 1) >> ua).clamp(0, w as i32) as usize
+        };
+        for i in 0..h {
+            let j = first(i);
+            if j < w {
+                let idx = -(i as i32 + 1) * dx;
+                let base = (idx >> (6 - ua)) + ((j as i32) << ua);
+                let row = &mut px[(y + i) * stride + x..][..w];
+                dr_run(above, base, ua, weight(idx, ua), &mut row[j..]);
+            }
+        }
+        // Left of `first( i )` the samples come from LeftCol: column `j` from the first row
+        // `top` that has `first( top ) > j` down.
+        let mut top = 0;
+        for j in 0..first(h - 1) {
+            while first(top) <= j {
+                top += 1;
+            }
+            let idx = -(j as i32 + 1) * dy;
+            let base = (idx >> (6 - ul)) + ((top as i32) << ul);
+            dr_run(left, base, ul, weight(idx, ul), &mut col[top..h]);
+            for (i, &v) in col.iter().enumerate().take(h).skip(top) {
+                px[(y + i) * stride + x + j] = v;
+            }
+        }
+    } else {
+        for j in 0..w {
+            let idx = (j as i32 + 1) * dy;
+            dr_run(left, idx >> (6 - ul), ul, weight(idx, ul), &mut col[..h]);
+            for (i, &v) in col.iter().enumerate().take(h) {
+                px[(y + i) * stride + x + j] = v;
+            }
+        }
     }
 }
 
@@ -636,10 +754,8 @@ mod tests {
     /// (0 or max) neighbours, with the smooth neighbour flag on and off (so the upsampled edges
     /// of the 4x4, 4x8, 8x4 and 8x8 blocks are covered), with and without `max_x` / `max_y`
     /// clipping, against the scalar oracle (zones 2 and 3, upsampled zone 1).
-    // x86 only: on other targets every tier here is the oracle itself.
-    #[cfg(target_arch = "x86_64")]
     #[test]
-    fn intra_directional_gather() {
+    fn intra_directional_runs() {
         const S: usize = 128;
         let mut next = rng(0x2468_ace0_1357_0005);
         let sizes = [

@@ -230,6 +230,8 @@ pub(crate) fn search_luma(
     let (mi_size, fixed, speed) = (te.mi_size, te.fixed_modes, te.speed);
     let mut best = (u64::MAX, DC);
     let mut last = None;
+    // No winner left over from an earlier block.
+    te.keep_luma_win(None);
     // One full RD trial of `m`, or its score; returns its cost. Luma is one transform block
     // here (the search runs at the largest transform size).
     let ran = staged_search(mi_size, fixed, speed, kept(speed), stop, |m, full| {
@@ -244,6 +246,8 @@ pub(crate) fn search_luma(
         let cost = rd_cost(sse, rate.saturating_add(r), te.lambda);
         if cost < best.0 {
             best = (cost, m);
+            // `search_tx` follows (not with `fixed_modes`) and starts with this trial.
+            te.keep_luma_win((!te.fixed_modes).then_some((sse, r)));
         }
         last = Some(m);
         #[cfg(test)]
