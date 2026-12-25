@@ -751,8 +751,13 @@ fn distinct_refs(te: &TileEncoder<'_>) -> ([usize; MAX_REFS], usize) {
 }
 
 /// What [`new_vectors`] gives for each reference of its `refs`, in order: the `NEWMV` vector,
-/// and whether the reference is kept, among the `Prune::new_refs` of least integer cost.
-type NewVectors = ([Option<[i16; 2]>; MAX_REFS], [bool; MAX_REFS]);
+/// whether the reference is kept, among the `Prune::new_refs` of least integer cost, and whether
+/// it is one of the two of `Prune::TWOREFS`: `LAST_FRAME` and the other one that ranks first.
+type NewVectors = (
+    [Option<[i16; 2]>; MAX_REFS],
+    [bool; MAX_REFS],
+    [bool; MAX_REFS],
+);
 
 /// The `NEWMV` vector of the current block of `te` on each reference of `refs` (stacks
 /// `stacks`), docs/inter-encoder.md 4.5: first the integer search of every reference
@@ -806,13 +811,16 @@ fn new_vectors(te: &mut TileEncoder<'_>, refs: &[usize], stacks: &[MvStack]) -> 
     };
     let mut out = [None; MAX_REFS];
     let mut kept = [false; MAX_REFS];
-    let lists = out.iter_mut().zip(&mut kept).zip(refs).zip(stacks);
-    for (k, (((new, is_kept), &r), st)) in lists.enumerate() {
+    let mut two = [false; MAX_REFS];
+    let lists = out.iter_mut().zip(&mut kept).zip(&mut two);
+    let lists = lists.zip(refs).zip(stacks);
+    for (k, ((((new, is_kept), is_two), &r), st)) in lists.enumerate() {
         let int = ints.get(k).copied().flatten();
         // The references that rank before this one: a lower cost, or the same and earlier; a
         // reference without a result ranks after every one with one, and after the earlier
         // ones without.
-        let mut before = 0;
+        // `others`: those of them other than `LAST_FRAME`.
+        let (mut before, mut others) = (0, 0);
         for (j, o) in ints.iter().enumerate().take(refs.len()) {
             let first = match (o, int) {
                 (Some((_, d)), Some((_, c))) => *d < c || (*d == c && j < k),
@@ -821,8 +829,10 @@ fn new_vectors(te: &mut TileEncoder<'_>, refs: &[usize], stacks: &[MvStack]) -> 
                 (None, Some(_)) => false,
             };
             before += usize::from(first);
+            others += usize::from(first && refs.get(j) != Some(&LAST_FRAME));
         }
         *is_kept = before < kept_refs;
+        *is_two = r == LAST_FRAME || others == 0;
         if let (Some(a), true) = (te.rank_counts, worst == Some(k)) {
             let hit = [true, *is_kept, before == 0];
             for (c, h) in a.iter().zip(hit) {
@@ -859,7 +869,7 @@ fn new_vectors(te: &mut TileEncoder<'_>, refs: &[usize], stacks: &[MvStack]) -> 
         }
         *new = found.map(|(v, _)| v);
     }
-    (out, kept)
+    (out, kept, two)
 }
 
 /// The reference of `refs` that `Prune::REFRANK` takes out of the second pass of
@@ -938,7 +948,8 @@ pub(crate) struct InterBest {
 ///   `NEARESTMV`, `NEARMV` at each `RefMvIdx` of [`ref_mv_idxs`], then `NEWMV` with the
 ///   reference's vector of [`new_vectors`] (none when its search finds none or
 ///   `Prune::NEWREFS` drops it) at the `RefMvIdx` whose mode info costs least, ties to the
-///   lower;
+///   lower; at `Fast` with `Prune::TWOREFS` only for `LAST_FRAME` and the other reference of
+///   least integer cost;
 /// - in a block that codes `comp_mode` ([`codes_comp_mode`]), for each pair of [`PAIRS`] whose
 ///   references are both distinct references (ALTREF only after a hidden frame) and both kept
 ///   by [`new_vectors`] with `Prune::COMPREFS`, on the pair's own stack: `GLOBAL_GLOBALMV`,
@@ -976,7 +987,8 @@ pub(crate) struct InterBest {
 /// keys of least score (the least score of a key's candidates that are not skip mode, ties
 /// to the earlier key), the others keep their skip cost and no residual cost; `REUSE` keeps
 /// the prediction of each trial in a slot ([`InterBest::slot`]); `NEWREFS` limits `NEWMV` and
-/// the sub-pixel searches ([`new_vectors`]); `COMPREFS` the compound pairs.
+/// the sub-pixel searches ([`new_vectors`]); `COMPREFS` the compound pairs; `TWOREFS`, at
+/// `Fast`, the references with single reference candidates.
 ///
 /// # Errors
 /// `AllocLimit` / `OutOfMemory`, `Invalid` from the prediction or the transform block path.
@@ -1031,13 +1043,17 @@ pub(crate) fn search_inter(te: &mut TileEncoder<'_>) -> Result<Option<InterBest>
     for (s, &rf) in stacks.iter_mut().zip(refs) {
         *s = te.mv_stack([rf as i8, NONE]);
     }
-    let (news, kept) = new_vectors(te, refs, &stacks);
+    let (news, kept, two) = new_vectors(te, refs, &stacks);
+    let two_only = te.speed == Speed::Fast && te.rule(Prune::TWOREFS);
 
     // The candidates in order, with the rates of their mode info.
     let none = dec([LAST_FRAME as i8, NONE], GLOBALMV, 0, [[0; 2]; 2]);
     let mut cands = [(none, 0); MAX_CANDS];
     let mut k = 0;
-    for ((&rf, st), new) in refs.iter().zip(&stacks).zip(news) {
+    for (((&rf, st), new), is_two) in refs.iter().zip(&stacks).zip(news).zip(two) {
+        if two_only && !is_two {
+            continue;
+        }
         let rfs = [rf as i8, NONE];
         let near = ref_mv_idxs(st, NEARMV).map(|i| (NEARMV, i));
         for (mode, idx) in [(GLOBALMV, 0), (NEARESTMV, 0)].into_iter().chain(near) {
@@ -1379,6 +1395,17 @@ pub(crate) fn search_inter(te: &mut TileEncoder<'_>) -> Result<Option<InterBest>
         }
         if let Some(a) = bin.and_then(|b| counts.get(5 + b)) {
             a.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    // `DebugHooks::rank_counts`: a single reference winner that `Prune::TWOREFS` would drop.
+    if let Some(a) = te.rank_counts
+        && let Some(b) = best
+        && !b.dec.skip_mode
+        && b.dec.ref_frame[1] <= INTRA_FRAME as i8
+    {
+        let i = refs.iter().position(|&q| q as i8 == b.dec.ref_frame[0]);
+        if i.and_then(|i| two.get(i)) == Some(&false) {
+            a[3].fetch_add(1, Ordering::Relaxed);
         }
     }
     Ok(best)

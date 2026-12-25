@@ -1032,8 +1032,8 @@ fn same_bytes_every_cpu() {
 /// `prune_spec`: `default`, a mask alone, a mask with one or both bounds, the prefix `scalar:`,
 /// the rule `MODEL` (32), the tool bits `CDFS` (512), `FILTERS` (2048) and `MFMV` (4096) of
 /// docs/inter-encoder.md step 10, the rules `RECT16` (8192), `REFRANK` (16384) and
-/// `INTRAPARENT` (32768), `SUBPEL5` (65536) and `BESTSUB` (131072; `DEFAULT` is 261049, `ALL`),
-/// and what it refuses (bits 2, 4, 64, 1024 and 262144, which no rule
+/// `INTRAPARENT` (32768), `SUBPEL5` (65536), `BESTSUB` (131072) and `TWOREFS` (262144; `DEFAULT`
+/// is 523193, `ALL`), and what it refuses (bits 2, 4, 64, 1024 and 524288, which no rule
 /// has, a `new_refs` outside 1 to 4, a spec of four fields, an overflow and an unknown prefix,
 /// among them).
 #[test]
@@ -1041,12 +1041,19 @@ fn prune_spec_parses() {
     let parse = |s: &str| prune_spec(s).map(|h| (h.prune, h.scalar_inter));
     assert_eq!(parse("default"), Some((None, false)));
     assert_eq!(parse("0"), Some((Some(Prune::OFF), false)));
-    assert_eq!(parse("261049"), Some((Some(Prune::DEFAULT), false)));
-    assert_eq!(parse("261049-8-3"), Some((Some(Prune::DEFAULT), false)));
-    assert_eq!(parse("scalar:261049"), Some((Some(Prune::DEFAULT), true)));
-    // 129977 is the default without `BESTSUB`.
+    assert_eq!(parse("523193"), Some((Some(Prune::DEFAULT), false)));
+    assert_eq!(parse("523193-8-3"), Some((Some(Prune::DEFAULT), false)));
+    assert_eq!(parse("scalar:523193"), Some((Some(Prune::DEFAULT), true)));
+    // 261049 is the default without `TWOREFS`.
+    let no_tworefs = Prune {
+        rules: Prune::DEFAULT.rules & !Prune::TWOREFS,
+        ..Prune::DEFAULT
+    };
+    assert_eq!(parse("261049"), Some((Some(no_tworefs), false)));
+    assert_eq!(parse("261049-8-3"), Some((Some(no_tworefs), false)));
+    // 129977 is that without `BESTSUB`.
     let no_bestsub = Prune {
-        rules: Prune::DEFAULT.rules & !Prune::BESTSUB,
+        rules: no_tworefs.rules & !Prune::BESTSUB,
         ..Prune::DEFAULT
     };
     assert_eq!(parse("129977"), Some((Some(no_bestsub), false)));
@@ -1164,8 +1171,8 @@ fn prune_spec_parses() {
         new_refs: 4,
         ..Prune::DEFAULT
     };
-    assert_eq!(parse("261049-8-4"), Some((Some(default4), false)));
-    assert_eq!(parse("scalar:261049-8-4"), Some((Some(default4), true)));
+    assert_eq!(parse("523193-8-4"), Some((Some(default4), false)));
+    assert_eq!(parse("scalar:523193-8-4"), Some((Some(default4), true)));
     let no_mfmv4 = Prune {
         new_refs: 4,
         ..no_mfmv
@@ -1181,8 +1188,13 @@ fn prune_spec_parses() {
         assert_eq!(parse(bad), None, "{bad}");
     }
     assert_eq!(parse("128-8-65536"), None);
-    // The mask is a `u32`: 262144 parses but no rule has it; 2^32 overflows.
-    assert_eq!(parse("262144"), None);
+    // The mask is a `u32`: 524288 parses but no rule has it; 2^32 overflows.
+    assert_eq!(parse("524288"), None);
+    let tworefs = Prune {
+        rules: Prune::TWOREFS,
+        ..Prune::DEFAULT
+    };
+    assert_eq!(parse("262144"), Some((Some(tworefs), false)));
     let bestsub = Prune {
         rules: Prune::BESTSUB,
         ..Prune::DEFAULT
@@ -1844,7 +1856,7 @@ mod video {
         assert_eq!(at(2), one, "two tile columns, 2 threads");
     }
 
-    /// docs/inter-encoder.md step 10 (b), `Prune::MFMV` on the default rules (261049): the stream
+    /// docs/inter-encoder.md step 10 (b), `Prune::MFMV` on the default rules (523193): the stream
     /// has `enable_ref_frame_mvs` and every inter frame codes `use_ref_frame_mvs` 1. K and 17 P
     /// (frame 17 is where LAST first projects) of the fractional shift (8 bit) and the pan (10
     /// bit) at 128x96 decode to the reconstructions, 17 frames code the tool, and the
@@ -2131,7 +2143,7 @@ mod video {
         let fmt = (128, 96, 8, Layout::Yuv420);
         let limits = [Limits::default()];
         let run = |rules, counted: bool| {
-            let rank: [AtomicU64; 3] = Default::default();
+            let rank: [AtomicU64; 4] = Default::default();
             let hooks = DebugHooks {
                 prune: Some(Prune {
                     rules,
@@ -2248,6 +2260,50 @@ mod video {
                 assert_eq!(on, off, "bestsub changed the units at Default");
             }
         }
+    }
+
+    /// `Prune::TWOREFS`, K and 5 P of `frac_noise` at 128x96 4:2:0 8-bit (from the fifth frame
+    /// on, four distinct references): at `Fast` with the bit off, `DebugHooks::rank_counts`
+    /// changes no unit; with it on the units decode, each block has at most 12 single reference
+    /// candidates (6 on each of 2 references), fewer per block than with it off, and no winner is
+    /// a dropped reference. At `Default` the bit changes nothing.
+    #[test]
+    fn video_tworefs() {
+        let fmt = (128, 96, 8, Layout::Yuv420);
+        let limits = [Limits::default()];
+        let run = |speed, rules, counted: bool| {
+            let rank: [AtomicU64; 4] = Default::default();
+            let cands: [AtomicU64; 4] = Default::default();
+            let hooks = DebugHooks {
+                prune: Some(Prune {
+                    rules,
+                    ..Prune::DEFAULT
+                }),
+                rank_counts: if counted { Some(&rank) } else { None },
+                cand_counts: if counted { Some(&cands) } else { None },
+                ..DebugHooks::default()
+            };
+            let units = encode_frames(fmt, (speed, 0), &hooks, &limits, 6, |t| {
+                moving_frame(frac_noise, t, fmt)
+            });
+            let rank = rank.map(AtomicU64::into_inner);
+            (units, rank, cands.map(AtomicU64::into_inner))
+        };
+        let on = Prune::DEFAULT.rules;
+        let off = on & !Prune::TWOREFS;
+        let (plain, ..) = run(Speed::Fast, off, false);
+        let (counted, _, c_off) = run(Speed::Fast, off, true);
+        assert_eq!(counted, plain, "same units");
+        let (units, r, c_on) = run(Speed::Fast, on, true);
+        check(&units, &[true, false, false, false, false, false], "tworefs");
+        assert!(c_on[3] > 0 && c_on[0] <= 12 * c_on[3], "candidates {c_on:?}");
+        assert!(c_on[0] * c_off[3] < c_off[0] * c_on[3], "{c_on:?} {c_off:?}");
+        assert_eq!(r[3], 0, "a dropped reference won {r:?}");
+        assert_eq!(
+            run(Speed::Default, on, false).0,
+            run(Speed::Default, off, false).0,
+            "tworefs changed the units at Default"
+        );
     }
 
     /// `DebugHooks::tdepth_counts`, `tdepth_cut` and `iparent_counts`, K and 5 P of `frac`

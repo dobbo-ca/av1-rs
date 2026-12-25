@@ -44,12 +44,13 @@
 //! `video` with prune specs (feature `fuzzing` too; the ablation of docs/inter-encoder.md step
 //! 5b): each spec is `default`, `<rules>`, `<rules>-<intra_margin>` or
 //! `<rules>-<intra_margin>-<new_refs>` (`av1::fuzzing::prune_spec`; `default` is
-//! `Prune::DEFAULT`, `261049-8-3`, `129977-8-3` without `BESTSUB`, `64441-8-3` without that
-//! and `SUBPEL5`, `31673-8-3` without those and `INTRAPARENT`, `15289-8-3` without those and
+//! `Prune::DEFAULT`, `523193-8-3`, `261049-8-3` without `TWOREFS`, `129977-8-3` without that and
+//! `BESTSUB`, `64441-8-3` without those and
+//! `SUBPEL5`, `31673-8-3` without those and `INTRAPARENT`, `15289-8-3` without those and
 //! `REFRANK`, `7097-8-3` without those and `RECT16`, `3001-8-3` without those and `MFMV`,
 //! `2489-8-3` without those and `CDFS` and `441-8-3` without those and the filters, whose
 //! bounds a spec of rules alone takes, so `25` is `NEWREFS`, `COMPREFS`, `MODEL`, `CDFS`,
-//! `FILTERS`, `MFMV`, `RECT16`, `REFRANK`, `INTRAPARENT`, `SUBPEL5` and `BESTSUB` off),
+//! `FILTERS`, `MFMV`, `RECT16`, `REFRANK`, `INTRAPARENT`, `SUBPEL5`, `BESTSUB` and `TWOREFS` off),
 //! the pruning rules
 //! of one variant (`DebugHooks::prune`); the prefix `scalar:` also puts the variant's inter frames
 //! on the scalar motion compensation and SATD (`DebugHooks::scalar_inter`; step 5c, the same bytes
@@ -79,8 +80,9 @@
 //! `DebugHooks::part_counts`), `rect <spec> <tested> <horz skipped> <horz won of them> <vert
 //! skipped> <vert won of them>` (the 16x16 squares of the `Prune::RECT16` test, with the bit off
 //! the winners the rule would lose, `DebugHooks::rect_counts`), `rank <spec> <tested> <taken
-//! out but kept> <taken out but first>` (the blocks of the `Prune::REFRANK` test, with the bit
-//! off the blocks the rule would change, `DebugHooks::rank_counts`), `tdepth <spec>` and 48
+//! out but kept> <taken out but first> <dropped won>` (the blocks of the `Prune::REFRANK` test,
+//! with the bit off the blocks the rule would change; then the blocks searched whose inter winner is a single
+//! reference `Prune::TWOREFS` drops at `Fast`, `DebugHooks::rank_counts`), `tdepth <spec>` and 48
 //! values (the 64x64 and 32x32 squares of the inter frames by the largest block side the
 //! previous frame had there, 64, 32, 16 and at most 8: squares, won by `PARTITION_NONE`, won by
 //! a rectangle, `PARTITION_NONE` ended the search, then the seconds of the `PARTITION_NONE`
@@ -650,7 +652,7 @@ mod video {
         // The squares of each variant's `Prune::RECT16` test (`DebugHooks::rect_counts`).
         let rects: Vec<[AtomicU64; 5]> = specs.iter().map(|_| Default::default()).collect();
         // The blocks of each variant's `Prune::REFRANK` test (`DebugHooks::rank_counts`).
-        let ranks: Vec<[AtomicU64; 3]> = specs.iter().map(|_| Default::default()).collect();
+        let ranks: Vec<[AtomicU64; 4]> = specs.iter().map(|_| Default::default()).collect();
         // The squares of each variant by the previous frame's block side there
         // (`DebugHooks::tdepth_counts`), by frame class (`DebugHooks::tdepth_cut`), and the
         // blocks of the intra search (`DebugHooks::iparent_counts`).
@@ -785,10 +787,10 @@ mod video {
             // won>` (`DebugHooks::rect_counts`).
             let [n, h, hw, v, vw] = rc.each_ref().map(|a| a.load(Ordering::Relaxed));
             println!("rect {spec} {n} {h} {hw} {v} {vw}");
-            // `rank <spec> <tested> <taken out but kept> <taken out but first>`
+            // `rank <spec> <tested> <taken out but kept> <taken out but first> <dropped won>`
             // (`DebugHooks::rank_counts`).
-            let [n, kept, first] = rk.each_ref().map(|a| a.load(Ordering::Relaxed));
-            println!("rank {spec} {n} {kept} {first}");
+            let [n, kept, first, won] = rk.each_ref().map(|a| a.load(Ordering::Relaxed));
+            println!("rank {spec} {n} {kept} {first} {won}");
             // `tdepth <spec> <48 values>`: per (side, bucket) the squares, `PARTITION_NONE` won,
             // a rectangle won, `PARTITION_NONE` ended the search, then the seconds of the
             // `PARTITION_NONE` trials and of the rectangle trials (`DebugHooks::tdepth_counts`).
