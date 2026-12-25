@@ -39,6 +39,9 @@ pub(crate) struct CoefCtx {
 
 /// Where the syntax goes: the range encoder, or a cost sum.
 trait Sink {
+    /// The sink only adds costs, so the order of the symbols does not matter: [`code_levels`]
+    /// then codes each sign and Golomb part with its level, in one pass.
+    const SUM_ONLY: bool = false;
     fn symbol(&mut self, s: usize, cdf: &mut [u16]);
     fn bool(&mut self, b: bool);
     /// A `coeff_base_eob`, `coeff_base` or `coeff_br` symbol, with the precomputed costs `cost`
@@ -61,6 +64,7 @@ impl Sink for SymbolEncoder {
 struct Cost(u32);
 
 impl Sink for Cost {
+    const SUM_ONLY: bool = true;
     fn symbol(&mut self, s: usize, cdf: &mut [u16]) {
         self.0 = self.0.saturating_add(symbol_cost(cdf, s));
     }
@@ -73,6 +77,7 @@ impl Sink for Cost {
 struct TabCost(u32);
 
 impl Sink for TabCost {
+    const SUM_ONLY: bool = true;
     fn symbol(&mut self, s: usize, cdf: &mut [u16]) {
         self.0 = self.0.saturating_add(symbol_cost(cdf, s));
     }
@@ -294,46 +299,64 @@ fn code<S: Sink>(
     // indices stay below `( h + TX_PAD ) * stride`; the rest of the scratch is never read.
     let used = (TX_HEIGHT[ADJUSTED_TX_SIZE[tx_sz]] + TX_PAD) * lc.stride;
     levels[..used].fill(0);
-    match tx_class {
-        TX_CLASS_2D => {
-            code_levels::<TX_CLASS_2D, S>(s, args, levels, eob_cdf, base_cdfs, br_cdfs, tabs)
-        }
-        TX_CLASS_HORIZ => {
-            code_levels::<TX_CLASS_HORIZ, S>(s, args, levels, eob_cdf, base_cdfs, br_cdfs, tabs)
-        }
-        _ => code_levels::<TX_CLASS_VERT, S>(s, args, levels, eob_cdf, base_cdfs, br_cdfs, tabs),
-    }
-    let mut cul_level = 0u32;
-    let mut dc_category = 0u8;
-    for &pos in scan {
-        let pos = usize::from(pos);
-        let level = level_at(coefs, pos);
-        if level == 0 {
-            continue;
-        }
-        let sign = coefs.get(pos).is_some_and(|&v| v < 0);
-        if pos == 0 {
-            s.symbol(usize::from(sign), &mut cdf.dc_sign_cdf[ptype][ctx.dc_sign]);
-            dc_category = if sign { 1 } else { 2 };
-        } else {
-            s.bool(sign);
-        }
-        let golomb_min = (NUM_BASE_LEVELS + COEFF_BASE_RANGE) as u32;
-        if level > golomb_min {
-            // golomb_length_bit zeros, a one, then the bits of x below its top bit.
-            let x = level - golomb_min;
-            let length = 32 - x.leading_zeros();
-            for _ in 1..length {
-                s.bool(false);
+    let dc_cdf = &mut cdf.dc_sign_cdf[ptype][ctx.dc_sign];
+    let (mut cul_level, mut dc_category) = match tx_class {
+        TX_CLASS_2D => code_levels::<TX_CLASS_2D, S>(
+            s, args, levels, eob_cdf, base_cdfs, br_cdfs, tabs, dc_cdf,
+        ),
+        TX_CLASS_HORIZ => code_levels::<TX_CLASS_HORIZ, S>(
+            s, args, levels, eob_cdf, base_cdfs, br_cdfs, tabs, dc_cdf,
+        ),
+        _ => code_levels::<TX_CLASS_VERT, S>(
+            s, args, levels, eob_cdf, base_cdfs, br_cdfs, tabs, dc_cdf,
+        ),
+    };
+    if !S::SUM_ONLY {
+        for &pos in scan {
+            let pos = usize::from(pos);
+            let level = level_at(coefs, pos);
+            if level == 0 {
+                continue;
             }
-            s.bool(true);
-            for i in (0..length - 1).rev() {
-                s.bool((x >> i) & 1 == 1);
-            }
+            let negative = coefs.get(pos).is_some_and(|&v| v < 0);
+            dc_category |= code_sign(s, dc_cdf, pos, negative, level);
+            cul_level = cul_level.saturating_add(level);
         }
-        cul_level = cul_level.saturating_add(level);
     }
     cul_level.min(63) as u8 | (dc_category << 6)
+}
+
+/// The sign of the nonzero level `level` at position `pos` (`dc_sign` with `dc_cdf` at position
+/// 0) and its Golomb part. Returns the `dcCategory` it gives: 0 but at position 0.
+#[inline(always)]
+fn code_sign<S: Sink>(
+    s: &mut S,
+    dc_cdf: &mut [u16],
+    pos: usize,
+    negative: bool,
+    level: u32,
+) -> u8 {
+    let mut dc_category = 0;
+    if pos == 0 {
+        s.symbol(usize::from(negative), dc_cdf);
+        dc_category = if negative { 1 } else { 2 };
+    } else {
+        s.bool(negative);
+    }
+    let golomb_min = (NUM_BASE_LEVELS + COEFF_BASE_RANGE) as u32;
+    if level > golomb_min {
+        // golomb_length_bit zeros, a one, then the bits of x below its top bit.
+        let x = level - golomb_min;
+        let length = 32 - x.leading_zeros();
+        for _ in 1..length {
+            s.bool(false);
+        }
+        s.bool(true);
+        for i in (0..length - 1).rev() {
+            s.bool((x >> i) & 1 == 1);
+        }
+    }
+    dc_category
 }
 
 /// `eob_pt`, `eob_extra` and the `eob_extra_bit` bools of `eob` (at least 1).
@@ -373,6 +396,8 @@ fn code_eob<S: Sink>(
 /// The `coeff_base_eob`, `coeff_base` and `coeff_br` symbols of `scan` (`eob` positions of
 /// `coefs`) from the last to the first, for the transform class `CLASS`: the mirror of
 /// `crate::coef::read_levels`, with the same padded levels for the contexts.
+/// With [`Sink::SUM_ONLY`] also codes the signs and Golomb parts (see [`code_sign`]) and returns
+/// the sum of the levels and the `dcCategory`; else returns zeros.
 fn code_levels<const CLASS: usize, S: Sink>(
     s: &mut S,
     (lc, scan, coefs): (&LevelCtx, &[u16], &[i32]),
@@ -381,11 +406,14 @@ fn code_levels<const CLASS: usize, S: Sink>(
     base_cdfs: &mut [[u16; 5]; 42],
     br_cdfs: &mut [[u16; 5]; 21],
     (eob_cost, base_costs, br_costs): (&[u16; 3], &[[u16; 4]; 42], &[[u16; 4]; 21]),
-) {
+    dc_cdf: &mut [u16],
+) -> (u32, u8) {
+    let (mut cul_level, mut dc_category) = (0u32, 0u8);
     let last = scan.len() - 1;
     for (c, &pos) in scan.iter().enumerate().rev() {
         let pos = usize::from(pos);
-        let level = level_at(coefs, pos).min(15) as usize;
+        let full = level_at(coefs, pos);
+        let level = full.min(15) as usize;
         let row = pos >> lc.bwl;
         let col = pos - (row << lc.bwl);
         let (s5, s3) = lc.neighbours(&levels[..], row, col);
@@ -415,7 +443,13 @@ fn code_levels<const CLASS: usize, S: Sink>(
             }
         }
         levels[row * lc.stride + col] = pack_level(level);
+        if S::SUM_ONLY && full != 0 {
+            let negative = coefs.get(pos).is_some_and(|&v| v < 0);
+            dc_category |= code_sign(s, dc_cdf, pos, negative, full);
+            cul_level = cul_level.saturating_add(full);
+        }
     }
+    (cul_level, dc_category)
 }
 
 /// Whether [`quantize_rd`] also runs in the search calls at `Slow` and `Default` (`false`: only
