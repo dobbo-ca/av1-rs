@@ -9,10 +9,6 @@ on:
       base:
         description: A/B mode, a commit or branch built and timed beside this one (default build; x86_64 and arm64, 1 and 4 threads, same host per cell; 1-thread cells count instructions)
         default: ''
-  push:
-    branches: [main]
-    # A push that changes nothing the bench builds or runs does not start it.
-    paths: ['src/**', 'examples/**', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'tests/parity/**', '.github/ci/Dockerfile', '.github/workflows/bench.yml']
 permissions:
   contents: read
 # A new run waits for the one before it; it never cancels it (a measurement).

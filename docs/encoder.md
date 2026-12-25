@@ -260,7 +260,7 @@ catch it.
   encoder's reconstruction: bit-exact.
 - CI oracle job: the same outputs decoded by dav1d and aomdec, bit-exact against the
   reconstruction. AVIF wrapping is tested once the isobmff-rs writer exists (libavif reads it).
-- Quality job (push to `main` and dispatch): the corpus encoded at the default and at a sweep of
+- Quality job (`/ci` on a PR and dispatch): the corpus encoded at the default and at a sweep of
   `quality` values; SSIMULACRA2 from libjxl's `ssimulacra2` tool; the job summary lists min,
   5th percentile and median per bit depth, and bytes per pixel against libaom at the same score.
 - Corpus: synthetic images made by a test example, plus openly licensed photographs (public
@@ -288,8 +288,8 @@ catch it.
   PSNR >= 45 dB against the source alpha. Alpha sources: synthetic masks (hard edges, soft
   gradients, text shapes) and the luma of the photographs.
 - **Failing checks:** the quality job is a failing check (exit status 1 under the bar), a job of `ci.yml` like `parity`. It runs on
-  push to `main` and on dispatch; a PR that changes any encoder decision runs it by dispatch on
-  its branch before merge, and its numbers go in the PR description. `bench.yml` and
+  `/ci` on a PR and on dispatch; a PR that changes any encoder decision puts its numbers in the PR
+  description. `bench.yml` and
   `enc-bench.yml` report only.
 
 ## Priorities when goals conflict
@@ -320,7 +320,7 @@ catch it.
 
 Target for `Speed::Default` on a GitHub-hosted `ubuntu-24.04` x86_64 runner: a 12 MP 8-bit 4:2:0
 photograph in at most 10 s with 1 thread and at most 3 s with 4 threads. `enc-bench.yml`
-measures it on push to `main` and reports libaom (`aomenc --allintra`) at a matched SSIMULACRA2
+measures it on dispatch and reports libaom (`aomenc --allintra`) at a matched SSIMULACRA2
 as information. The target is revised once after the first measurement. SIMD (the forward transform has `simd::ftx`, the SATD `simd::satd`;
 SSE/SAD next; intra prediction is already in the decoder) comes after the quality gate holds.
 

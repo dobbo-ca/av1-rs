@@ -32,10 +32,6 @@ on:
       threads:
         description: 'Thread counts to run, comma separated (for example 1,2,4,8; above the 4 vCPU of a runner the threads share cores); empty = 1,4'
         default: ''
-  push:
-    branches: [main]
-    # A push that changes nothing the bench builds or runs does not start it.
-    paths: ['src/**', 'examples/**', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'tests/parity/**', '.github/ci/Dockerfile', '.github/workflows/enc-bench.yml']
 permissions:
   contents: read
 # A new run waits for the one before it; it never cancels it (a measurement). Its own group, so
@@ -52,14 +48,14 @@ jobs:
     steps:
       - id: s
         env:
-          SPEEDS: ${{ github.event_name == 'push' && 'default,video' || inputs.speeds || 'default,fast,slow,video' }}
+          SPEEDS: ${{ inputs.speeds || 'default,fast,slow,video' }}
           THREADS: ${{ inputs.threads || '1,4' }}
         run: |
           echo "speeds=[\"$(echo "$SPEEDS" | tr -d ' ' | sed 's/,/","/g')\"]" >> "$GITHUB_OUTPUT"
           echo "threads=[$(echo "$THREADS" | tr -d ' ')]" >> "$GITHUB_OUTPUT"
   # The encoder (tests/parity/bench.sh enc, docs/benchmarks.md): one job per architecture, speed
-  # and thread count, because one 12 MP encode takes minutes. A push to main runs `default` and
-  # `video`; a dispatch runs the speeds of its `speeds` input (all four when empty). `video` is the
+  # and thread count, because one 12 MP encode takes minutes. A dispatch runs the speeds of its
+  # `speeds` input (all four when empty). `video` is the
   # video bench of docs/inter-encoder.md 6.2 (60 frames of 1080p 10-bit; it fetches one 16-bit
   # photograph, the others the 8-bit photographs, each into its own builder's cache mount; the
   # runner CPU is in the summary; `masks` times every listed prune spec of step 5b in each video

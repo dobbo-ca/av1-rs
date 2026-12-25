@@ -1,0 +1,71 @@
+# Default branch: saves what /ci restores, the BuildKit layers that do not depend on the source
+# (dependency fetch, C oracles, ssimulacra2) and the photographs of the quality jobs. It builds no
+# check stage. /ci never saves. GitHub removes a cache that nothing reads for 7 days: then run this
+# by hand (workflow_dispatch).
+name: ci-cache
+on:
+  push:
+    branches: [main]
+    paths:
+      - Cargo.toml
+      - Cargo.lock
+      - tests/fuzz/Cargo.toml
+      - tests/fuzz/Cargo.lock
+      - tests/parity/c/**
+      - tests/parity/enc-corpus.txt
+      - .github/ci/Dockerfile
+      - .github/workflows/ci-cache.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  warm:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { scope: test, target: toolchain, runner: ubuntu-24.04 }
+          - { scope: arm64, target: toolchain, runner: ubuntu-24.04-arm }
+          - { scope: parity, target: oracles, runner: ubuntu-24.04 }
+          - { scope: parity-arm64, target: oracles, runner: ubuntu-24.04-arm }
+          - { scope: transform, target: c-oracle, runner: ubuntu-24.04 }
+          - { scope: quality, target: quality-deps, runner: ubuntu-24.04 }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { lfs: false, persist-credentials: false }
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+        with: { driver-opts: "image=mirror.gcr.io/moby/buildkit:buildx-stable-1@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c" }
+      - uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          file: .github/ci/Dockerfile
+          target: ${{ matrix.target }}
+          push: false
+          outputs: type=cacheonly
+          cache-from: type=gha,scope=av1-rs-${{ matrix.scope }}
+          cache-to: type=gha,mode=max,scope=av1-rs-${{ matrix.scope }}
+
+  enc-corpus:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { lfs: false, persist-credentials: false }
+      - id: c
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/enc-data
+          key: enc-corpus-${{ hashFiles('tests/parity/enc-corpus.txt') }}
+          lookup-only: true
+      - if: steps.c.outputs.cache-hit != 'true'
+        run: sh tests/parity/fetch.sh tests/parity/enc-corpus.txt "$RUNNER_TEMP/enc-data"
+      - if: steps.c.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/enc-data
+          key: enc-corpus-${{ hashFiles('tests/parity/enc-corpus.txt') }}

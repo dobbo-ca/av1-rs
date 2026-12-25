@@ -171,6 +171,10 @@ COPY --from=ssimulacra2 /usr/local/bin/ssimulacra2 /ssimulacra2
 FROM scratch AS encdata
 FROM scratch AS shards
 
+# The parts of `quality` that do not depend on the source (ci-cache.yml saves them).
+FROM oracles AS quality-deps
+COPY --from=ssimulacra2 /usr/local/bin/ssimulacra2 /usr/local/bin/ssimulacra2
+
 # Quality gate (tests/parity/enc-quality.sh): examples/encq.rs, dav1d and aomenc (bookworm's
 # aom-tools 3.6.0, in `oracles`) and ssimulacra2 (above) on the photographs of
 # tests/parity/enc-corpus.txt, bound from the `encdata` context at /data (fetch.sh checks every
