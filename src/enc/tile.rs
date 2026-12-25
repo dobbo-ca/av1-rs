@@ -145,17 +145,15 @@ fn predict_list(
     simd: Simd,
 ) -> Result<(), Error> {
     let n = b.size.0 * b.size.1;
-    let shared = sums
-        .filter(|_| b.filter == [EIGHTTAP; 2])
-        .and_then(|s| {
-            let k = s.keys.iter().take(s.len).position(|&k| k == (r, mv))?;
-            let (at, len) = match b.plane {
-                0 => (0, 64 * 64),
-                i => (64 * 64 + (i - 1) * 32 * 32, 32 * 32),
-            };
-            let px = s.px.get_mut(k * SUM_LEN + at..)?.get_mut(..len)?;
-            Some((px.get_mut(..n)?, s.have.get_mut(k)?))
-        });
+    let shared = sums.filter(|_| b.filter == [EIGHTTAP; 2]).and_then(|s| {
+        let k = s.keys.iter().take(s.len).position(|&k| k == (r, mv))?;
+        let (at, len) = match b.plane {
+            0 => (0, 64 * 64),
+            i => (64 * 64 + (i - 1) * 32 * 32, 32 * 32),
+        };
+        let px = s.px.get_mut(k * SUM_LEN + at..)?.get_mut(..len)?;
+        Some((px.get_mut(..n)?, s.have.get_mut(k)?))
+    });
     let Some((sum, have)) = shared else {
         return predict_translation::<true>(b, r, mv, p, tmp, simd);
     };

@@ -1476,7 +1476,9 @@ fn shared_lists(cands: &[Cand], grid: u16) -> impl Iterator<Item = (i8, [i16; 2]
         .filter(|c| c.0.ref_frame[1] > INTRA_FRAME as i8)
         .flat_map(move |&(d, _)| lists(d).map(|list| (d, list)))
         .filter(move |&(d, list)| {
-            list.1.iter().any(|v| !v.unsigned_abs().is_multiple_of(grid))
+            list.1
+                .iter()
+                .any(|v| !v.unsigned_abs().is_multiple_of(grid))
                 && cands.iter().any(|&(e, _)| {
                     (e.ref_frame, e.mv) != (d.ref_frame, d.mv) && lists(e).contains(&list)
                 })
@@ -1515,7 +1517,10 @@ fn screen_filter(
     // The symbol value is the filter.
     let rates = [0, 1, 2].map(|f| symbol_cost(row, f));
     let grid = mv_grid(te);
-    let whole = d.mv.iter().flatten().all(|v| v.unsigned_abs().is_multiple_of(grid));
+    let whole =
+        d.mv.iter()
+            .flatten()
+            .all(|v| v.unsigned_abs().is_multiple_of(grid));
     let (w, h) = block_dims(te);
     let mut best = (u64::MAX, EIGHTTAP);
     for f in [EIGHTTAP, EIGHTTAP_SMOOTH, EIGHTTAP_SHARP] {
