@@ -61,6 +61,7 @@ use crate::tables::{
     SUBSAMPLED_SIZE, TX_HEIGHT, TX_HEIGHT_LOG2, TX_WIDTH, TX_WIDTH_LOG2,
 };
 use crate::tile::fill_rows;
+use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::Instant;
 
@@ -1406,21 +1407,21 @@ impl<'a> TileEncoder<'a> {
     /// `Invalid` for a chroma block size that is `BLOCK_INVALID`, a reference without the plane
     /// or a missing scratch.
     pub(crate) fn predict_inter_block(&mut self) -> Result<(), Error> {
-        self.predict_inter(false)
+        self.predict_inter(0..3)
     }
 
-    /// [`TileEncoder::predict_inter_block`], of the luma only with `luma_only` (the filter
-    /// screen of `crate::enc::inter`).
+    /// [`TileEncoder::predict_inter_block`], of the planes in `planes` only: the luma for the
+    /// filter screen of `crate::enc::inter`, the luma then the chroma for its first trial pass.
     ///
     /// # Errors
     /// As [`TileEncoder::predict_inter_block`].
-    pub(crate) fn predict_inter(&mut self, luma_only: bool) -> Result<(), Error> {
+    pub(crate) fn predict_inter(&mut self, planes: Range<usize>) -> Result<(), Error> {
         let (r, c, size) = (self.mi_row, self.mi_col, self.mi_size);
         let simd = self.simd;
         let bit_depth = u32::from(self.seq.bit_depth);
         let missing = Error::Invalid("inter prediction scratch missing");
-        let planes = if self.has_chroma && !luma_only { 3 } else { 1 };
-        for plane in 0..planes {
+        let end = planes.end.min(if self.has_chroma { 3 } else { 1 });
+        for plane in planes.start..end {
             let (sub_x, sub_y) = self.plane_subsampling(plane);
             let plane_sz = SUBSAMPLED_SIZE[size][sub_x][sub_y];
             if plane_sz >= BLOCK_SIZES {

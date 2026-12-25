@@ -583,6 +583,8 @@ Per block, in the partition search that exists today (`src/enc/partition.rs`), w
   its error is then at most `lambda` times a few bits over the block. No fixed threshold: a test
   on the mean error per sample lets an error confined to part of the block, or to its DC, skip
   where coding it is cheap. `Slow` takes no exit that changes the result.
+- **Chroma on demand (search only, exact).** With `MODEL` a first trial predicts the chroma only
+  where the candidate can still have the least cost, or the luma alone settles skip (record (m)).
 
 The quantizer, RDOQ, coefficient writer and reconstruction are today's: `get_tx_set`
 (`src/ctx.rs:591`) already takes `is_inter`, and `crate::recon::reconstruct` adds the residual to
@@ -2636,6 +2638,31 @@ The values of the existing bits and of `Prune::DEFAULT` (31673) do not change.
     at 82 to 89) no set, half or bit depth is more than 0.14 below (10 bit slide, minimum).
 - Decision: kept and in the default (more than 3% of time, the bench clip bytes down, every
   gate passed).
+
+(m) Chroma of the inter candidates only where it can matter (exact):
+- Rule: the first trial of a candidate predicts and measures the luma first. The chroma follows
+  only when the luma skip cost, at the least rate of the candidates that share the trial, is not
+  above the least skip cost so far, or when the luma alone settles skip. `rd_cost` never falls
+  as the error grows and the `MODEL` ranking reads the luma SATD only, so every decision is the
+  one made with all planes. A candidate left out here that the ranking still picks for a
+  residual trial is predicted in full then, and its prediction slot is filled then. Only where
+  `MODEL` is on (the first trials code no residual).
+- No bit in `Prune`: the output does not depend on it.
+- Test: `video_same_bytes_default_rules` holds the stream hashes of `Default` and `Fast` at 8
+  and 10 bit, taken before the change.
+- Results (with and without the rule in one process on the bench clip, min per min of 1080p30;
+  enc-bench runs 51732124315 and 51732137372; bytes and stream hash equal in every cell:
+  3516099, `0fa36205ab554b7e` at `Default` and 3172557, `91a7c7833726149c` at `Fast`):
+
+| Speed, CPU | 1 thread | 4 threads |
+|---|---|---|
+| `Default`, Neoverse-N2 | 149.04 to 136.36 (-8.5%) | 43.57 to 39.92 (-8.4%) |
+| `Default`, EPYC 7763 / 9V74 | 175.56 to 159.66 (-9.1%, 7763) | 63.20 to 57.39 (-9.2%, 9V74) |
+| `Fast`, Neoverse-N2 | 52.53 to 48.88 (-6.9%) | 14.68 to 13.70 (-6.7%) |
+| `Fast`, Xeon 8573C / EPYC 9V74 | 58.32 to 54.38 (-6.8%, 8573C) | 21.35 to 19.82 (-7.2%, 9V74) |
+
+  No x86 job drew a Xeon 6975P-C.
+- Decision: kept (more than 3% of time on the reference cells, no byte changes).
 
 **Step 11. Tuning and release.**
 Scope: the qindex offsets of 4.7 and the early-exit thresholds by the quality job; the tile

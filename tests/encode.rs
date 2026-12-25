@@ -2016,6 +2016,29 @@ mod video {
         assert_eq!(got, WANT, "hashes: [{}]", hex.join(", "));
     }
 
+    /// As `video_same_bytes_every_cpu` with the default rules, at `Default` and `Fast`: a
+    /// change of the inter search that is meant to be exact keeps these hashes.
+    #[test]
+    fn video_same_bytes_default_rules() {
+        const WANT: [u64; 4] = [
+            0x72c6_c03b_4363_e940,
+            0xe11e_c224_f5cb_b830,
+            0x5274_6dc3_cff7_6a00,
+            0x5050_14c6_839e_1e44,
+        ];
+        let mut got = Vec::new();
+        for speed in [Speed::Default, Speed::Fast] {
+            for bit_depth in [8u8, 10] {
+                let fmt = (256, 144, bit_depth, Layout::Yuv420);
+                let units = moving(fmt, (speed, 0), frac_noise, 6);
+                let data: Vec<u8> = units.iter().flat_map(|(u, _)| u.obus.clone()).collect();
+                got.push(fnv1a(&data));
+            }
+        }
+        let hex: Vec<String> = got.iter().map(|h| format!("{h:#018x}")).collect();
+        assert_eq!(got, WANT, "hashes: [{}]", hex.join(", "));
+    }
+
     /// Noise that comes back every 16 frames (the golden interval of docs/inter-encoder.md
     /// 4.1), a moving texture between.
     fn returning(t: usize, p: usize, x: usize, y: usize) -> u16 {
