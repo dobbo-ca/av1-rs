@@ -1411,7 +1411,7 @@ impl<'a> TileEncoder<'a> {
     }
 
     /// [`TileEncoder::predict_inter_block`], of the planes in `planes` only: the luma for the
-    /// filter screen of `crate::enc::inter`, the luma then the chroma for `Prune::LAZYCHROMA`.
+    /// filter screen of `crate::enc::inter`, the luma then the chroma for its first trial pass.
     ///
     /// # Errors
     /// As [`TileEncoder::predict_inter_block`].
