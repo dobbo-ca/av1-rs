@@ -220,7 +220,7 @@ if [ -n "$PERF" ]; then
       END { if (n) printf "%7.2f%%  intra search in inter frames (%d of %d inter-frame samples, DWARF record; at least: %d have no code_block)\n", 100 * i / n, i, n, c
         else print "intra search in inter frames: no inter-frame sample in the DWARF record (video.intra.err)" }' > "$REP/video.intra.txt"
     {
-      echo "### video encoder: encbench video, Speed::Default, 1 thread (199 Hz, call graphs)"
+      echo "### video encoder: encbench video, speed ${ENCBENCH_SPEED:-default}, 1 thread (199 Hz, call graphs)"
       echo
       echo "Clip: \`encq vy4m pan-noise\` 1920x1080 10-bit, 60 frames, over $(basename "$vp") ($(cat $W/clip.hash))."
       echo
