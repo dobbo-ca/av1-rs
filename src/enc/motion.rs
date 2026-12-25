@@ -17,7 +17,7 @@ use crate::mc::{self, RefPlane};
 use crate::mvpred::narrow_mv;
 use crate::simd::Simd;
 use crate::simd::mc::prep;
-use crate::simd::satd::satd;
+use crate::simd::satd::{Pred, satd, satd_pred};
 
 /// How far the reference block of a searched vector may reach outside the frame, in luma
 /// samples (docs/inter-encoder.md 4.5): the decoder clamps the reference position, so a farther
@@ -370,6 +370,16 @@ fn pred_satd(s: &Search<'_>, v: [i32; 2], pred: &mut [i32], tmp: &mut [i32]) -> 
     let pos = mc::scale_mv::<true>(s.pos, mv, (0, 0), size, size);
     let round = mc::rounding(u32::from(s.bit_depth), false);
     prep(s.simd, &r, pos, s.size, [s.filter; 2], round, pred, tmp);
+    // Inside the source image the kernels subtract as they transform.
+    let (x, y) = s.at;
+    if x.saturating_add(w) <= s.src.w && y.saturating_add(h) <= s.src.h {
+        let at = y.saturating_mul(s.src.stride).saturating_add(x);
+        let src = s.src.px.get(at..).unwrap_or_default();
+        let p = Pred::Unclipped(pred);
+        if let Some(d) = satd_pred(s.simd, src, s.src.stride, p, w, h, s.bit_depth) {
+            return Some(d);
+        }
+    }
     // Both terms in [ 0, 2^bd ), so |r| < 2^bd as `satd` requires.
     let max = (1i32 << s.bit_depth.min(16)) - 1;
     for (i, row) in pred.chunks_exact_mut(w.max(1)).enumerate() {

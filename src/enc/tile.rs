@@ -48,14 +48,15 @@ use crate::error::Error;
 use crate::frame::{Charged, FrameState};
 use crate::header::FrameHeader;
 use crate::intrabc::{PlaneBlock, pred_parts, predict_translation};
-use crate::mc::{INTERMEDIATE_LEN, PRED_LEN, compound, put_pred, rounding};
+use crate::mc::{INTERMEDIATE_LEN, PRED_LEN, Rounding, compound, put_pred, rounding};
 use crate::mvpred::{Block, MvStack, find_mv_stack, narrow_mv};
-use crate::predict::{IntraEdges, IntraParams, predict_cfl, predict_intra_simd};
+use crate::predict::{IntraEdges, IntraParams, predict_cfl, predict_intra_simd, round2};
 use crate::recon::{ItxScratch, reconstruct};
 use crate::scan::get_scan;
 use crate::seq::SequenceHeader;
 use crate::simd::Simd;
 use crate::simd::quant::quantize;
+use crate::simd::satd::{Pred, satd_pred};
 use crate::tables::{
     MAX_TX_DEPTH, MAX_TX_SIZE_RECT, NUM_4X4_BLOCKS_HIGH, NUM_4X4_BLOCKS_WIDE, SPLIT_TX_SIZE,
     SUBSAMPLED_SIZE, TX_HEIGHT, TX_HEIGHT_LOG2, TX_WIDTH, TX_WIDTH_LOG2,
@@ -110,6 +111,68 @@ struct ResidScratch {
 /// What [`TileEncoder::encode_tile`] returns: the bytes of one tile, the ledger bytes charged
 /// for them, its RD cost, its block records and the exit CDFs it kept.
 pub(crate) type TileOut = (Vec<u8>, usize, u64, Records, Option<Box<CdfContext>>);
+
+/// The lists [`Sums`] holds at most.
+const MAX_SUMS: usize = 8;
+
+/// The samples of one list of [`Sums`]: a 64x64 block of luma and two of 32x32 of chroma.
+const SUM_LEN: usize = 64 * 64 + 2 * 32 * 32;
+
+/// The unrounded predictions ([`Rounding::round1`] 0) of the lists that several trials of one
+/// block share ([`TileEncoder::share_predictions`]).
+struct Sums {
+    keys: [(i8, [i16; 2]); MAX_SUMS],
+    /// Per list, bit `plane` once its samples of the plane are in `px`.
+    have: [u8; MAX_SUMS],
+    /// The lists of `keys` in use.
+    len: usize,
+    /// [`SUM_LEN`] per list: the luma, then the two chroma planes.
+    px: Vec<i32>,
+}
+
+/// [`predict_translation`] of the list (`r`, `mv`) of the plane block `b` into `p`; a list of
+/// `sums` is predicted once and rounded from there for each trial: the same samples.
+///
+/// # Errors
+/// As [`predict_translation`].
+fn predict_list(
+    sums: Option<&mut Sums>,
+    b: &PlaneBlock,
+    r: i8,
+    mv: [i16; 2],
+    p: &mut [i32],
+    tmp: &mut [i32],
+    simd: Simd,
+) -> Result<(), Error> {
+    let n = b.size.0 * b.size.1;
+    let shared = sums.filter(|_| b.filter == [EIGHTTAP; 2]).and_then(|s| {
+        let k = s.keys.iter().take(s.len).position(|&k| k == (r, mv))?;
+        let (at, len) = match b.plane {
+            0 => (0, 64 * 64),
+            i => (64 * 64 + (i - 1) * 32 * 32, 32 * 32),
+        };
+        let px = s.px.get_mut(k * SUM_LEN + at..)?.get_mut(..len)?;
+        Some((px.get_mut(..n)?, s.have.get_mut(k)?))
+    });
+    let Some((sum, have)) = shared else {
+        return predict_translation::<true>(b, r, mv, p, tmp, simd);
+    };
+    if *have & (1 << b.plane) == 0 {
+        let raw = PlaneBlock {
+            round: Rounding {
+                round1: 0,
+                ..b.round
+            },
+            ..*b
+        };
+        predict_translation::<true>(&raw, r, mv, sum, tmp, simd)?;
+        *have |= 1 << b.plane;
+    }
+    for (o, &v) in p.iter_mut().zip(sum.iter()) {
+        *o = round2(v, b.round.round1);
+    }
+    Ok(())
+}
 
 /// The state of the encode of one tile.
 /// The (squared error, rate) of a plane pass that a search already ran, so the caller does not
@@ -223,6 +286,9 @@ pub(crate) struct TileEncoder<'a> {
     /// `Prune::REUSE` in an inter frame: the prediction of each trial of the inter search
     /// ([`TileEncoder::pred_slot`]), `inter::MAX_CANDS` slots of 3 planes of 64x64 samples.
     inter_saved: Option<Vec<u16>>,
+    /// `Prune::REUSE`: the predictions the trials of the inter search share
+    /// ([`TileEncoder::share_predictions`]).
+    inter_sums: Option<Sums>,
     /// `DebugHooks::inter_skip`: every block of the inter frame is `skip` with `GLOBALMV` on
     /// `LAST_FRAME`, with no search.
     inter_skip: bool,
@@ -411,6 +477,7 @@ impl<'a> TileEncoder<'a> {
             cdef_pending: None,
             inter_pred: None,
             inter_saved: None,
+            inter_sums: None,
             inter_skip: false,
             mv_cost,
             prepass: &[],
@@ -438,7 +505,7 @@ impl<'a> TileEncoder<'a> {
 
     /// Sets up this tile of an inter frame: books and makes the scratch of the inter prediction
     /// ([`TileEncoder::predict_inter_block`]), and with `Prune::REUSE` (set before) the slots
-    /// of [`TileEncoder::pred_slot`]. With `inter_skip` (`DebugHooks::inter_skip`) every block
+    /// of [`TileEncoder::pred_slot`] and of [`TileEncoder::share_predictions`]. With `inter_skip` (`DebugHooks::inter_skip`) every block
     /// is `skip` with `GLOBALMV` on `LAST_FRAME`, with no search.
     ///
     /// # Errors
@@ -447,9 +514,36 @@ impl<'a> TileEncoder<'a> {
         self.inter_pred = Some(self._charged.vec(2 * PRED_LEN + INTERMEDIATE_LEN)?);
         if self.rule(Prune::REUSE) {
             self.inter_saved = Some(self._charged.vec(inter::MAX_CANDS * 3 * 4096)?);
+            self.inter_sums = Some(Sums {
+                keys: [Default::default(); MAX_SUMS],
+                have: [0; MAX_SUMS],
+                len: 0,
+                px: self._charged.vec(MAX_SUMS * SUM_LEN)?,
+            });
         }
         self.inter_skip = inter_skip;
         Ok(())
+    }
+
+    /// The lists (reference and vector) that more than one trial of the current block predicts
+    /// with `EIGHTTAP`: until the next call (with none at the end of the search),
+    /// [`TileEncoder::predict_inter`] makes the prediction of each once per plane, before the
+    /// rounding of 7.11.3.2, and rounds it for each trial. The first [`MAX_SUMS`] are taken.
+    pub(crate) fn share_predictions(&mut self, keys: impl Iterator<Item = (i8, [i16; 2])>) {
+        let Some(sums) = self.inter_sums.as_mut() else {
+            return;
+        };
+        sums.len = 0;
+        for key in keys {
+            if sums.keys.iter().take(sums.len).any(|&k| k == key) {
+                continue;
+            }
+            let n = sums.len;
+            if let (Some(k), Some(have)) = (sums.keys.get_mut(n), sums.have.get_mut(n)) {
+                (*k, *have) = (key, 0);
+                sums.len += 1;
+            }
+        }
     }
 
     /// Whether the pruning rule `bit` (`Prune::INTRA` ...) is on in this tile.
@@ -1446,6 +1540,8 @@ impl<'a> TileEncoder<'a> {
                         .ok_or(missing)?;
                     let (p1, tmp) = rest.split_at_mut_checked(PRED_LEN).ok_or(missing)?;
                     let round = rounding(bit_depth, is_compound);
+                    // A part of a smaller block (sub8x8 chroma) shares nothing.
+                    let mut sums = self.inter_sums.as_mut().filter(|_| (pw, ph) == (w, h));
                     let b = PlaneBlock {
                         fs,
                         fh: self.fh,
@@ -1461,9 +1557,9 @@ impl<'a> TileEncoder<'a> {
                         round,
                         intrabc: false,
                     };
-                    predict_translation::<true>(&b, refs[0], mvs[0], p0, tmp, simd)?;
+                    predict_list(sums.as_deref_mut(), &b, refs[0], mvs[0], p0, tmp, simd)?;
                     if is_compound {
-                        predict_translation::<true>(&b, refs[1], mvs[1], p1, tmp, simd)?;
+                        predict_list(sums, &b, refs[1], mvs[1], p1, tmp, simd)?;
                         let n = pw.saturating_mul(ph);
                         let (Some(a0), Some(a1)) = (p0.get_mut(..n), p1.get(..n)) else {
                             return Err(missing);
@@ -1948,7 +2044,8 @@ impl<'a> TileEncoder<'a> {
     }
 
     /// [`crate::simd::satd::satd`] of the source minus `CurrFrame` over the `w` x `h` block at
-    /// (`x`, `y`) of `plane` ([`TileEncoder::load_residual`]).
+    /// (`x`, `y`) of `plane`: subtracted inside the kernel for a block inside the image, else
+    /// through [`TileEncoder::load_residual`].
     ///
     /// # Errors
     /// `Invalid` for a block above 64x64.
@@ -1958,6 +2055,19 @@ impl<'a> TileEncoder<'a> {
         (x, y): (usize, usize),
         (w, h): (usize, usize),
     ) -> Result<u64, Error> {
+        let (sub_x, sub_y) = self.plane_subsampling(plane);
+        let pw = (self.img.width as usize + sub_x) >> sub_x;
+        let ph = (self.img.height as usize + sub_y) >> sub_y;
+        if x + w <= pw && y + h <= ph {
+            let (stride, fp) = (self.img.strides[plane], &self.fs.curr_frame[plane]);
+            let src = self.img.planes[plane].get(y * stride + x..);
+            let pred = fp.px.get(y * fp.stride + x..);
+            let pred = Pred::Samples(pred.unwrap_or_default(), fp.stride);
+            let (simd, bd) = (self.simd, self.seq.bit_depth);
+            if let Some(s) = satd_pred(simd, src.unwrap_or_default(), stride, pred, w, h, bd) {
+                return Ok(s);
+            }
+        }
         self.load_residual(plane, x, y, w, h)?;
         // `load_residual`: the source and the clipped prediction are in `[0, 2^bit_depth)`.
         Ok(crate::simd::satd::satd(

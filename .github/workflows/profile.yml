@@ -14,6 +14,9 @@ on:
         type: choice
         options: [x86_64, arm64]
         default: x86_64
+      video_speed:
+        description: 'The speed of the video encoder profile (default, quick, fast or slow); empty = default'
+        default: ''
 permissions:
   contents: read
 concurrency:
@@ -59,8 +62,9 @@ jobs:
       # to callgrind when perf cannot record here either.
       - env:
           AV1_SIMD: ${{ inputs.simd }}
+          ENCBENCH_SPEED: ${{ inputs.video_speed }}
         run: |
-          docker create --privileged --name prof -e AV1_SIMD av1-profile:local sh tests/parity/profile.sh run /report
+          docker create --privileged --name prof -e AV1_SIMD -e ENCBENCH_SPEED av1-profile:local sh tests/parity/profile.sh run /report
           docker start -a prof
           docker cp prof:/report prof-out
       - if: always()

@@ -4,19 +4,17 @@
 //! transpose in registers (`trn1`/`trn2` on 16-, 32- and 64-bit lanes), then the rows; the last
 //! butterfly stage is not computed, since `|a + b| + |a - b| = 2 * max( |a|, |b| )`.
 
-use super::{chunk, tile_at};
-use crate::simd::arm::load_i32x4;
+use super::{Diff, chunk, offset, tile_at};
+use crate::simd::arm::{load_i32x4, load_u16x8};
 use std::arch::aarch64::*;
 
 type V = int16x8_t;
 
-/// The 4 samples at `r[ a.. ]` then the 4 at `r[ b.. ]` as `i16`, zeros past the end of `r`.
+/// The 4 residuals at `r[ at.. ]` as `i16`, zeros past the end of `r`.
 #[inline]
 #[target_feature(enable = "neon")]
-fn pair(r: &[i32], a: usize, b: usize) -> V {
-    let lo = vmovn_s32(load_i32x4(&chunk::<4>(r, a)));
-    let hi = vmovn_s32(load_i32x4(&chunk::<4>(r, b)));
-    vcombine_s16(lo, hi)
+fn narrow(r: &[i32], at: usize) -> int16x4_t {
+    vmovn_s32(load_i32x4(&chunk(r, at)))
 }
 
 /// `x[ i ] + x[ i + len ]` and `x[ i ] - x[ i + len ]` for every `i` with bit `len` clear.
@@ -61,19 +59,18 @@ fn trn64(a: V, b: V) -> (V, V) {
     )
 }
 
-/// The sum over the `w` x `h` block `r` (`w` and `h` multiples of 8, at most 64, `r` at least
-/// `w * h` long) of the absolute values of the 2D Walsh-Hadamard transform of each 8x8 tile.
-/// One tile at a time, a row per register.
+/// The sum over a `w` x `h` block (`w` and `h` multiples of 8, at most 64) of the absolute
+/// values of the 2D Walsh-Hadamard transform of each 8x8 tile; `row` gives the 8 residuals
+/// from `( x, y )`. One tile at a time, a row per register.
 #[inline]
 #[target_feature(enable = "neon")]
-fn tiles8(r: &[i32], w: usize, h: usize) -> u64 {
+fn tiles8(w: usize, h: usize, row: impl Fn((usize, usize)) -> V) -> u64 {
     let mut acc = vdupq_n_s32(0);
     for ty in (0..h).step_by(8) {
         for tx in (0..w).step_by(8) {
             let mut x = [vdupq_n_s16(0); 8];
             for (i, v) in x.iter_mut().enumerate() {
-                let at = (ty + i) * w + tx;
-                *v = pair(r, at, at + 4);
+                *v = row((tx, ty + i));
             }
             stage(&mut x, 1);
             stage(&mut x, 2);
@@ -107,12 +104,13 @@ fn tiles8(r: &[i32], w: usize, h: usize) -> u64 {
     2 * u64::from(vaddvq_s32(acc).unsigned_abs())
 }
 
-/// The sum over the `w` x `h` block `r` (`w` and `h` multiples of 4, at most 64, `r` at least
-/// `w * h` long) of the absolute values of the 2D Walsh-Hadamard transform of each 4x4 tile,
-/// doubled like the oracle. Two tiles at a time, one per 64-bit half.
+/// The sum over a `w` x `h` block (`w` and `h` multiples of 4, at most 64) of the absolute
+/// values of the 2D Walsh-Hadamard transform of each 4x4 tile, doubled like the oracle; `row`
+/// gives the 4 residuals from `( x, y )`, zeros for a row past the block. Two tiles at a time,
+/// one per 64-bit half.
 #[inline]
 #[target_feature(enable = "neon")]
-fn tiles4(r: &[i32], w: usize, h: usize) -> u64 {
+fn tiles4(w: usize, h: usize, row: impl Fn((usize, usize)) -> int16x4_t) -> u64 {
     let tw = w / 4;
     let nt = tw * (h / 4);
     if tw == 0 {
@@ -120,10 +118,11 @@ fn tiles4(r: &[i32], w: usize, h: usize) -> u64 {
     }
     let mut acc = vdupq_n_s32(0);
     for k in (0..nt).step_by(2) {
-        let (oa, ob) = (tile_at(k, nt, tw, 4, w), tile_at(k + 1, nt, tw, 4, w));
+        let (a, b) = (tile_at(k, nt, tw, 4), tile_at(k + 1, nt, tw, 4));
         let mut x = [vdupq_n_s16(0); 4];
         for (i, v) in x.iter_mut().enumerate() {
-            *v = pair(r, oa.saturating_add(i * w), ob.saturating_add(i * w));
+            let at = |(x, y): (usize, usize)| row((x, y.saturating_add(i)));
+            *v = vcombine_s16(at(a), at(b));
         }
         stage(&mut x, 1);
         stage(&mut x, 2);
@@ -149,8 +148,26 @@ fn tiles4(r: &[i32], w: usize, h: usize) -> u64 {
 #[target_feature(enable = "neon")]
 pub(super) fn satd(r: &[i32], w: usize, h: usize) -> u64 {
     if w.min(h) >= 8 {
-        tiles8(r, w, h)
+        tiles8(w, h, |at| {
+            let at = offset(at, w);
+            vcombine_s16(narrow(r, at), narrow(r, at.saturating_add(4)))
+        })
     } else {
-        tiles4(r, w, h)
+        tiles4(w, h, |at| narrow(r, offset(at, w)))
+    }
+}
+
+/// `rdo::satd` of the difference `d` of `d.w` x `h`, a shape the dispatch has checked as for
+/// [`satd`].
+#[target_feature(enable = "neon")]
+pub(super) fn satd_pred(d: Diff, h: usize) -> u64 {
+    if d.w.min(h) >= 8 {
+        tiles8(d.w, h, |at| vreinterpretq_s16_u16(load_u16x8(&d.row(at))))
+    } else {
+        tiles4(d.w, h, |at| {
+            let mut r = [0; 8];
+            r[..4].copy_from_slice(&d.row::<4>(at));
+            vget_low_s16(vreinterpretq_s16_u16(load_u16x8(&r)))
+        })
     }
 }

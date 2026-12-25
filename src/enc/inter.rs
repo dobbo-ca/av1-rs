@@ -986,7 +986,8 @@ pub(crate) struct InterBest {
 /// scores the winner ([`InterBest::score`]); `MODEL` runs the residual trial only for the 2
 /// keys of least score (the least score of a key's candidates that are not skip mode, ties
 /// to the earlier key), the others keep their skip cost and no residual cost; `REUSE` keeps
-/// the prediction of each trial in a slot ([`InterBest::slot`]); `NEWREFS` limits `NEWMV` and
+/// the prediction of each trial in a slot ([`InterBest::slot`]) and predicts a list that several
+/// trials take once ([`shared_lists`]); `NEWREFS` limits `NEWMV` and
 /// the sub-pixel searches ([`new_vectors`]); `COMPREFS` the compound pairs; `TWOREFS`, at
 /// `Fast`, the single reference candidates.
 ///
@@ -1172,6 +1173,8 @@ pub(crate) fn search_inter(te: &mut TileEncoder<'_>) -> Result<Option<InterBest>
             a.fetch_add(v, Ordering::Relaxed);
         }
     }
+    let grid = mv_grid(te);
+    te.share_predictions(shared_lists(cands, grid));
 
     // The first candidate with the references and vectors of each candidate: the one whose
     // trial it shares.
@@ -1372,6 +1375,7 @@ pub(crate) fn search_inter(te: &mut TileEncoder<'_>) -> Result<Option<InterBest>
             }
         }
     }
+    te.share_predictions(std::iter::empty());
     let mut best: Option<InterBest> = None;
     for (j, (&(d, _), &(skip_cost, res_cost, settled, score))) in
         cands.iter().zip(&costs).enumerate()
@@ -1451,6 +1455,37 @@ fn mode_rate(
     write_inter_block_mode_info(&mut te.enc, false, &mut te.cdf, fh, b, d, k).ok()
 }
 
+/// A vector component that is a multiple of this is on whole samples in every plane of `te`:
+/// a whole chroma sample is 16 eighths of a luma sample in 4:2:0.
+fn mv_grid(te: &TileEncoder<'_>) -> u16 {
+    let sub = if te.fs.num_planes > 1 {
+        te.fs.subsampling_x.max(te.fs.subsampling_y)
+    } else {
+        0
+    };
+    8u16 << sub
+}
+
+/// The lists (reference and vector) of the compound candidates of `cands` that a candidate of
+/// other references or vectors predicts too, with a vector off the whole-sample `grid`
+/// ([`mv_grid`]; a whole-sample prediction is a copy), for `TileEncoder::share_predictions`.
+fn shared_lists(cands: &[Cand], grid: u16) -> impl Iterator<Item = (i8, [i16; 2])> + '_ {
+    let lists = |d: InterDec| [(d.ref_frame[0], d.mv[0]), (d.ref_frame[1], d.mv[1])];
+    cands
+        .iter()
+        .filter(|c| c.0.ref_frame[1] > INTRA_FRAME as i8)
+        .flat_map(move |&(d, _)| lists(d).map(|list| (d, list)))
+        .filter(move |&(d, list)| {
+            list.1
+                .iter()
+                .any(|v| !v.unsigned_abs().is_multiple_of(grid))
+                && cands.iter().any(|&(e, _)| {
+                    (e.ref_frame, e.mv) != (d.ref_frame, d.mv) && lists(e).contains(&list)
+                })
+        })
+        .map(|(_, list)| list)
+}
+
 /// The context of `interp_filter[ 0 ]` (`crate::ctx::interp_filter_ctx`) of the current block
 /// of `te`, whose neighbours are `n`, with the references `ref_frame`.
 pub(crate) fn filter_ctx(te: &TileEncoder<'_>, n: &RefNeighbours, ref_frame: [i8; 2]) -> usize {
@@ -1481,14 +1516,11 @@ fn screen_filter(
     };
     // The symbol value is the filter.
     let rates = [0, 1, 2].map(|f| symbol_cost(row, f));
-    // A whole chroma sample is 16 eighths of a luma sample in 4:2:0.
-    let sub = if te.fs.num_planes > 1 {
-        te.fs.subsampling_x.max(te.fs.subsampling_y)
-    } else {
-        0
-    };
-    let on_grid = |v: &i16| v.unsigned_abs().is_multiple_of(8u16 << sub);
-    let whole = d.mv.iter().flatten().all(on_grid);
+    let grid = mv_grid(te);
+    let whole =
+        d.mv.iter()
+            .flatten()
+            .all(|v| v.unsigned_abs().is_multiple_of(grid));
     let (w, h) = block_dims(te);
     let mut best = (u64::MAX, EIGHTTAP);
     for f in [EIGHTTAP, EIGHTTAP_SMOOTH, EIGHTTAP_SHARP] {
