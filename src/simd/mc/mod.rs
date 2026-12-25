@@ -4,7 +4,8 @@
 //! not this family.
 //!
 //! One kernel, [`prep`]: the unscaled 2D sub-pixel prediction to `i32`, the horizontal pass
-//! into a 16-bit intermediate, then the vertical pass. The filter row is an argument, so the
+//! into a 16-bit intermediate, then the vertical pass. `InterRound1` 0 gives the unrounded
+//! prediction, which `enc::tile` rounds for each trial that shares it. The filter row is an argument, so the
 //! 4-tap rows of a side of 4 run the same kernel. It takes steps of 1024 only (the encoder never
 //! scales a reference), `InterRound0` 3 (8 and 10 bit), widths 4 and 8 to 64 by 8, heights 4 to
 //! 64, on a window inside the plane, so the clamp of the reference position never acts. A block
@@ -74,7 +75,7 @@ fn shape_ok(
         && pos.step_x == unit
         && pos.step_y == unit
         && round.round0 == 3
-        && (7..=11).contains(&round.round1)
+        && (round.round1 == 0 || (7..=11).contains(&round.round1))
         && pred >= w * h
         && tmp >= (h + 7) * w
         && r.last_x < r.stride
@@ -272,13 +273,16 @@ pub(crate) fn check(c: &Case, next: &mut dyn FnMut() -> u32) {
     };
     let round = mc::rounding(c.bd, c.compound);
     let mut tmp = vec![0; mc::INTERMEDIATE_LEN];
-    let mut want = vec![i32::MIN; w * h];
-    mc::block_inter_prediction::<true>(&r, pos, c.size, c.filter, round, &mut want, &mut tmp);
-    assert!(!want.contains(&i32::MIN), "the oracle wrote nothing: {c:?}");
-    for simd in crate::simd::available() {
-        let mut got = vec![i32::MIN; w * h];
-        prep(simd, &r, pos, c.size, c.filter, round, &mut got, &mut tmp);
-        assert_eq!(got, want, "{:?} {c:?}", simd.tier());
+    // The rounding of the case, then the unrounded prediction.
+    for round in [round, Rounding { round1: 0, ..round }] {
+        let mut want = vec![i32::MIN; w * h];
+        mc::block_inter_prediction::<true>(&r, pos, c.size, c.filter, round, &mut want, &mut tmp);
+        assert!(!want.contains(&i32::MIN), "the oracle wrote nothing: {c:?}");
+        for simd in crate::simd::available() {
+            let mut got = vec![i32::MIN; w * h];
+            prep(simd, &r, pos, c.size, c.filter, round, &mut got, &mut tmp);
+            assert_eq!(got, want, "{:?} {round:?} {c:?}", simd.tier());
+        }
     }
 }
 

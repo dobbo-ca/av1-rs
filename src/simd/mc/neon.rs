@@ -65,8 +65,9 @@ fn store(pred: &mut [i32], b: &Block, row: usize, c: usize, out: [int32x4_t; 2])
 #[target_feature(enable = "neon")]
 fn columns<const WX: bool>(b: &Block, pred: &mut [i32]) {
     let [fx, fy] = &b.taps;
-    let bits = if WX { b.round1 - 4 } else { b.round1 };
-    let shift = vdupq_n_s32(-(bits as i32));
+    // Negative (a left shift) for an unrounded prediction from the samples.
+    let bits = b.round1 as i32 - if WX { 4 } else { 0 };
+    let shift = vdupq_n_s32(-bits);
     for c in (0..b.w).step_by(8) {
         // Row `i` of the intermediate array, or of the samples under it.
         let line = |i: usize| {
@@ -91,8 +92,8 @@ fn columns<const WX: bool>(b: &Block, pred: &mut [i32]) {
 }
 
 /// No vertical pass (a whole vertical position): row `row + 3` of the horizontal pass, rounded
-/// by 7 bits less than the vertical pass, or with `WX` (a copy) the sample shifted up by
-/// `11 - round1`.
+/// by 7 bits less than the vertical pass (up, for an unrounded prediction), or with `WX` (a
+/// copy) the sample shifted up by `11 - round1`.
 #[inline]
 #[target_feature(enable = "neon")]
 fn rows<const WX: bool>(b: &Block, pred: &mut [i32]) {

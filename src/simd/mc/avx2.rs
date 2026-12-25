@@ -58,17 +58,26 @@ fn hrow(src: &[u16], at: usize, f: &[__m256i; 4]) -> __m128i {
     _mm_packs_epi32(_mm256_castsi256_si128(s), _mm256_extracti128_si256::<1>(s))
 }
 
-/// The vertical pass of one output row of 8 columns from the 8 intermediate rows `v`:
-/// `Round2( sum, round1 )` of each column's 8 taps `f`, with `round` the `2^round1 / 2` to add
-/// and `shift` `round1`.
+/// `Round2( v, bits )` for positive `bits`, else `v` shifted up by `-bits`, in every lane.
 #[inline]
 #[target_feature(enable = "avx2")]
-fn vrow(v: &[__m128i; 8], f: &[__m256i; 4], round: __m256i, shift: __m128i) -> __m256i {
-    let mut acc = round;
+fn scale(v: __m256i, bits: i32) -> __m256i {
+    let (up, down) = ((-bits).max(0), bits.max(0));
+    let v = _mm256_sll_epi32(v, _mm_cvtsi32_si128(up));
+    let v = _mm256_add_epi32(v, _mm256_set1_epi32((1 << down) >> 1));
+    _mm256_sra_epi32(v, _mm_cvtsi32_si128(down))
+}
+
+/// The vertical pass of one output row of 8 columns from the 8 intermediate rows `v`:
+/// [`scale`] by `bits` of each column's 8 taps `f`.
+#[inline]
+#[target_feature(enable = "avx2")]
+fn vrow(v: &[__m128i; 8], f: &[__m256i; 4], bits: i32) -> __m256i {
+    let mut acc = _mm256_setzero_si256();
     for (k, fk) in f.iter().enumerate() {
         acc = _mm256_add_epi32(acc, _mm256_madd_epi16(zip(v[2 * k], v[2 * k + 1]), *fk));
     }
-    _mm256_sra_epi32(acc, shift)
+    scale(acc, bits)
 }
 
 /// Writes the 8 columns from `c` of row `row` of `pred`; a 4-wide block keeps the first half.
@@ -92,9 +101,8 @@ fn store(pred: &mut [i32], b: &Block, row: usize, c: usize, out: __m256i) {
 fn columns<const WX: bool>(b: &Block, pred: &mut [i32]) {
     let [fx, fy] = &b.taps;
     let (hx, hy) = (pairs(fx), pairs(fy));
-    let bits = if WX { b.round1 - 4 } else { b.round1 };
-    let round = _mm256_set1_epi32((1 << bits) >> 1);
-    let shift = _mm_cvtsi32_si128(bits as i32);
+    // Negative (a left shift) for an unrounded prediction from the samples.
+    let bits = b.round1 as i32 - if WX { 4 } else { 0 };
     for c in (0..b.w).step_by(8) {
         // Row `i` of the intermediate array, or of the samples under it.
         let line = |i: usize| {
@@ -113,32 +121,29 @@ fn columns<const WX: bool>(b: &Block, pred: &mut [i32]) {
         for row in 0..b.h {
             let last = line(row + 7);
             v = [v[1], v[2], v[3], v[4], v[5], v[6], v[7], last];
-            store(pred, b, row, c, vrow(&v, &hy, round, shift));
+            store(pred, b, row, c, vrow(&v, &hy, bits));
         }
     }
 }
 
 /// No vertical pass (a whole vertical position): row `row + 3` of the horizontal pass, rounded
-/// by 7 bits less than the vertical pass, or with `WX` (a copy) the sample shifted up by
-/// `11 - round1`.
+/// by 7 bits less than the vertical pass (up, for an unrounded prediction), or with `WX` (a
+/// copy) the sample shifted up by `11 - round1`.
 #[inline]
 #[target_feature(enable = "avx2")]
 fn rows<const WX: bool>(b: &Block, pred: &mut [i32]) {
     let [fx, _] = &b.taps;
     let hx = pairs(fx);
-    let bits = if WX { 11 - b.round1 } else { b.round1 - 7 };
-    let round = _mm256_set1_epi32((1 << bits) >> 1);
-    let shift = _mm_cvtsi32_si128(bits as i32);
+    let bits = b.round1 as i32 - if WX { 11 } else { 7 };
     for c in (0..b.w).step_by(8) {
         for row in 0..b.h {
             let at = (row + 3) * b.stride + c;
-            let out = if WX {
-                _mm256_sll_epi32(_mm256_cvtepi16_epi32(load8(b.src, at + 3)), shift)
+            let v = if WX {
+                load8(b.src, at + 3)
             } else {
-                let v = _mm256_cvtepi16_epi32(hrow(b.src, at, &hx));
-                _mm256_sra_epi32(_mm256_add_epi32(v, round), shift)
+                hrow(b.src, at, &hx)
             };
-            store(pred, b, row, c, out);
+            store(pred, b, row, c, scale(_mm256_cvtepi16_epi32(v), bits));
         }
     }
 }
