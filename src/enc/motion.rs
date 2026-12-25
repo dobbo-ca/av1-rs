@@ -854,7 +854,8 @@ mod tests {
     }
 
     /// The pattern of period 17 of `tests/encode.rs` (`tex`) shifted 2 down and 3 across: its
-    /// SAD has a local minimum a sample from zero, where the small diamond alone stops.
+    /// SAD has a local minimum a sample from zero, where the small diamond alone stops. Not at
+    /// `Fast`, which has no window.
     #[test]
     fn search_crosses_local_minima() {
         let (w, h) = (64, 48);
@@ -863,7 +864,7 @@ mod tests {
         let src = plane(w, h, |x, y| tex(x + 3, y + 2));
         let case = Case::new(src, last, (w, h), 8);
         for at in [(0, 0), (16, 0), (16, 16), (32, 16)] {
-            for speed in [Speed::Slow, Speed::Default, Speed::Quick, Speed::Fast] {
+            for speed in [Speed::Slow, Speed::Default, Speed::Quick] {
                 let got = case.find(at, (16, 16), speed, Simd::scalar(), &[[0; 2]]);
                 assert_eq!(got, Some([16, 24]), "{at:?} {speed:?}");
             }

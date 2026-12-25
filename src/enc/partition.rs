@@ -111,8 +111,7 @@ fn search(te: &mut TileEncoder<'_>, r: usize, c: usize, b_size: usize) -> Result
         && !te.fh.frame_is_intra
         && n == 2
         && parts[0] == PARTITION_NONE
-        && prev_side(te, r, c, b_size)
-            .is_some_and(|s| usize::from(s) <= BLOCK_WIDTH[b_size] >> 2)
+        && prev_side(te, r, c, b_size).is_some_and(|s| usize::from(s) <= BLOCK_WIDTH[b_size] >> 2)
     {
         (parts[0], n) = (PARTITION_SPLIT, 1);
     }
