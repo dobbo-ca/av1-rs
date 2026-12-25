@@ -392,7 +392,7 @@ pub struct Prune {
     /// `NEWREFS` and `COMPREFS`: how many references of a block, the least integer search
     /// costs first, are kept: with `NEWREFS` they keep their `NEWMV` candidate and sub-pixel
     /// search, with `COMPREFS` only pairs of them are tried as compound references (0 keeps
-    /// none, 4 or more keeps every one).
+    /// none, 4 or more keeps every one). At `Speed::Fast` at most 2.
     pub new_refs: u16,
 }
 
@@ -427,7 +427,8 @@ impl Prune {
     /// projected candidates (measured). Decided once per stream, from `DebugHooks::prune` when
     /// the encoder is built, so it applies at every speed; no effect without `video`.
     pub const MFMV: u32 = 4096;
-    /// Only the 2 distinct residual trials of least SATD score code a residual (gated).
+    /// Only the 2 distinct residual trials of least SATD score code a residual, 1 at
+    /// `Speed::Fast` (gated).
     pub const MODEL: u32 = 32;
     /// At 16x16 in the gated search, after a split into four 8x8 inter blocks, `PARTITION_HORZ`
     /// is tried only where the top pair and the bottom pair each merge, `PARTITION_VERT` only

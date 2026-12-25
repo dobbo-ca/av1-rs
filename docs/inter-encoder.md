@@ -2757,6 +2757,21 @@ at 82 to 90). At 85, all clips, minimum / 1st percentile: 8-bit 75.68 / 76.03 (1
 bytes), 10-bit 77.21 / 77.61 (12,675,943 bytes). The trigger and the per-set comparison are those
 above, with this base in place of step 5c.
 
+**Compound lists shared across trials (2026-12-25, exact).** With `Prune::REUSE`, a list (a
+reference and a vector) off the whole-sample grid that a compound trial and another trial both
+predict is predicted once, before the rounding, and rounded for each. At most 8 lists of 6144
+samples per tile (192 KiB), charged to `Limits`. The samples are the same.
+
+**`Fast` levers (2026-12-25).** At `Speed::Fast`, inter frames only; key frames and the other
+speeds keep their bytes:
+- no `PARTITION_NONE` at 64x64 and 32x32 where the previous frame's blocks there were at most a
+  quarter of the side (so `Fast` keeps that frame's map, 2 bytes per 32x32 cell, charged to the
+  stream);
+- the residual trial of 1 key, not 2 (`Prune::MODEL`);
+- the integer motion search without the full window, its SAD on every other row, doubled;
+- `new_refs` 2, not 3;
+- the CDEF strength from the qindex (libaom `av1_pick_cdef_from_qp`), not searched.
+
 ### 6.2 Speed targets
 
 The caller's cost targets for one minute of 1080p30 10-bit (1800 frames) at `Speed::Default` on
