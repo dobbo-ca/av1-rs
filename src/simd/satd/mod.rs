@@ -18,6 +18,9 @@
 //!
 //! The dispatch checks the block shape and `r.len() >= w * h` in safe code; anything else
 //! (including a block the oracle zero-pads) takes the oracle.
+//!
+//! [`satd_pred`] is the same transform on the difference of the source and a prediction, taken
+//! a row at a time inside the kernel, so the caller writes no residual.
 
 use crate::enc::rdo;
 use crate::simd::Simd;
@@ -29,41 +32,147 @@ mod avx2;
 #[cfg(target_arch = "aarch64")]
 mod neon;
 
-/// The `N` samples at `r[ at.. ]`, zeros past the end of `r` (`at = usize::MAX` is an empty
-/// tile).
+/// The `N` values at `r[ at.. ]`, zeros past the end of `r`.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[inline]
-fn chunk<const N: usize>(r: &[i32], at: usize) -> [i32; N] {
+fn chunk<T: Copy + Default, const N: usize>(r: &[T], at: usize) -> [T; N] {
     r.get(at..)
         .and_then(|s| s.first_chunk::<N>())
         .copied()
-        .unwrap_or([0; N])
+        .unwrap_or([T::default(); N])
 }
 
-/// The offset of tile `k` of `nt` (`tw` per row of tiles, `n` x `n`) in a block of width `w`,
-/// `usize::MAX` for a tile past the last one.
+/// The offset of column `x` of row `y` in rows `stride` apart; past every slice for a row
+/// `usize::MAX`.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[inline]
-fn tile_at(k: usize, nt: usize, tw: usize, n: usize, w: usize) -> usize {
+fn offset((x, y): (usize, usize), stride: usize) -> usize {
+    y.saturating_mul(stride).saturating_add(x)
+}
+
+/// The top-left `( x, y )` of tile `k` of `nt` (`tw` per row of tiles, `n` x `n`), a row past
+/// every slice for a tile past the last one.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[inline]
+fn tile_at(k: usize, nt: usize, tw: usize, n: usize) -> (usize, usize) {
     if k < nt {
-        (k / tw) * n * w + (k % tw) * n
+        ((k % tw) * n, (k / tw) * n)
     } else {
-        usize::MAX
+        (0, usize::MAX)
     }
 }
 
-/// Whether the AVX2 and NEON kernels take the `w` x `h` block `r`: sides at most 64, tiles
-/// that fit (multiples of 8 when both sides are at least 8, else multiples of 4) and `r` long
-/// enough.
+/// The prediction [`satd_pred`] takes from the source.
+#[derive(Clone, Copy)]
+pub(crate) enum Pred<'a> {
+    /// Samples of the bit depth, rows this far apart.
+    Samples(&'a [u16], usize),
+    /// The output of `mc::block_inter_prediction`, rows of the block's width, to clip to the
+    /// samples of the bit depth.
+    Unclipped(&'a [i32]),
+}
+
+/// The source and prediction of one [`satd_pred`] block.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-fn fits(r: &[i32], w: usize, h: usize) -> bool {
+#[derive(Clone, Copy)]
+struct Diff<'a> {
+    src: &'a [u16],
+    stride: usize,
+    pred: Pred<'a>,
+    w: usize,
+    /// The largest sample of the bit depth, at most 1023.
+    max: u16,
+}
+
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+impl Diff<'_> {
+    /// Source minus prediction of the `N` samples from `( x, y )`, each an `i16` in the bits of
+    /// a `u16` (exact: both are at most 1023); zeros for a row past the block.
+    // Inlined into the kernels, so it is compiled with their features.
+    #[inline(always)]
+    fn row<const N: usize>(&self, at: (usize, usize)) -> [u16; N] {
+        let src: [u16; N] = chunk(self.src, offset(at, self.stride));
+        let pred: [u16; N] = match self.pred {
+            Pred::Samples(p, stride) => chunk(p, offset(at, stride)),
+            Pred::Unclipped(p) => chunk::<i32, N>(p, offset(at, self.w))
+                .map(|v| v.clamp(0, i32::from(self.max)) as u16),
+        };
+        std::array::from_fn(|i| {
+            let s = src.get(i).copied().unwrap_or(0).min(self.max);
+            s.wrapping_sub(pred.get(i).copied().unwrap_or(0))
+        })
+    }
+}
+
+/// Whether the AVX2 and NEON kernels take a `w` x `h` block: sides at most 64 and tiles that
+/// fit (multiples of 8 when both sides are at least 8, else multiples of 4).
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn shape(w: usize, h: usize) -> bool {
     let tile = if w.min(h) >= 8 { 8 } else { 4 };
     w.min(h) >= 4
         && w <= 64
         && h <= 64
         && w.is_multiple_of(tile)
         && h.is_multiple_of(tile)
-        && w.checked_mul(h).is_some_and(|n| n <= r.len())
+}
+
+/// Whether the kernels take the residual `r` of a `w` x `h` block: [`shape`] and `r` long
+/// enough.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn fits(r: &[i32], w: usize, h: usize) -> bool {
+    shape(w, h) && r.len() >= w * h
+}
+
+/// `rdo::satd` of the `w` x `h` block of `src` (rows `stride` apart) minus `pred`, the source
+/// samples at most `2^bd - 1`; `None` where no kernel takes it (the scalar tier, `bd > 10`, a
+/// shape or a short slice), for the caller to write the residual and call [`satd`].
+#[allow(unsafe_code)]
+pub(crate) fn satd_pred(
+    simd: Simd,
+    src: &[u16],
+    stride: usize,
+    pred: Pred<'_>,
+    w: usize,
+    h: usize,
+    bd: u8,
+) -> Option<u64> {
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    {
+        let holds = |len: usize, stride: usize| {
+            len >= h.saturating_sub(1).saturating_mul(stride).saturating_add(w)
+        };
+        let long = holds(src.len(), stride)
+            && match pred {
+                Pred::Samples(p, s) => holds(p.len(), s),
+                Pred::Unclipped(p) => holds(p.len(), w),
+            };
+        if bd > 10 || !shape(w, h) || !long {
+            return None;
+        }
+        let max = (1u16 << bd) - 1;
+        let d = Diff {
+            src,
+            stride,
+            pred,
+            w,
+            max,
+        };
+        #[cfg(target_arch = "x86_64")]
+        if matches!(simd.tier(), Tier::Avx2 | Tier::Avx512) {
+            // SAFETY: `simd` is a detected tier (only `simd::available`/`best` make one), which
+            // guarantees AVX2 (the kernel's feature); AVX-512 implies AVX2.
+            return Some(unsafe { avx2::satd_pred(d, h) });
+        }
+        #[cfg(target_arch = "aarch64")]
+        if matches!(simd.tier(), Tier::Neon) {
+            // SAFETY: `simd` is a `Simd` of tier NEON, which only `simd::available()` and
+            // `simd::best()` make after detecting NEON (the kernel's feature).
+            return Some(unsafe { neon::satd_pred(d, h) });
+        }
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    let _ = (simd, src, stride, pred, w, h, bd);
+    None
 }
 
 /// `rdo::satd` of the `w` x `h` residual `r` on the tier `simd`, for residuals of `bd` bits
@@ -127,7 +236,51 @@ pub(crate) fn check(w: usize, h: usize, bd: u8, mode: u32, next: &mut dyn FnMut(
     }
 }
 
-/// [`check`] with every parameter taken from `next`.
+/// Checks [`satd_pred`] on every available tier against the scalar residual and `rdo::satd` on
+/// one `w` x `h` block of samples of `bd` bits (8 or 10): the source from `next` (some blocks
+/// only 0 and the largest value) in rows up to 3 samples longer than the block, against a
+/// prediction of samples and against an unclipped one that goes past both ends of the range.
+#[cfg(any(test, feature = "fuzzing"))]
+pub(crate) fn check_pred(w: usize, h: usize, bd: u8, next: &mut dyn FnMut() -> u32) {
+    let max = (1u32 << bd) - 1;
+    let (stride, pstride) = (w + (next() % 4) as usize, w + (next() % 4) as usize);
+    let extremes = next().is_multiple_of(3);
+    let mut sample = |len: usize| -> Vec<u16> {
+        (0..len)
+            .map(|_| {
+                let v = next();
+                (if extremes { (v & 1) * max } else { v & max }) as u16
+            })
+            .collect()
+    };
+    // The last rows end with the block: a kernel reads no further.
+    let src = sample((h - 1) * stride + w);
+    let pred = sample((h - 1) * pstride + w);
+    let wide: Vec<i32> = (0..w * h)
+        .map(|_| (next() % (3 * max + 1)) as i32 - max as i32)
+        .collect();
+    let want = |p: &dyn Fn(usize, usize) -> i32| {
+        let r: Vec<i32> = (0..w * h)
+            .map(|i| i32::from(src[i / w * stride + i % w]) - p(i % w, i / w))
+            .collect();
+        rdo::satd(&r, w, h)
+    };
+    let samples = want(&|x, y| i32::from(pred[y * pstride + x]));
+    let unclipped = want(&|x, y| wide[y * w + x].clamp(0, max as i32));
+    for simd in crate::simd::available() {
+        let cases = [
+            (Pred::Samples(&pred, pstride), samples),
+            (Pred::Unclipped(&wide), unclipped),
+        ];
+        for (p, want) in cases {
+            if let Some(got) = satd_pred(simd, &src, stride, p, w, h, bd) {
+                assert_eq!(got, want, "{:?} {w}x{h} bd {bd}", simd.tier());
+            }
+        }
+    }
+}
+
+/// [`check`] and [`check_pred`] with every parameter taken from `next`.
 #[cfg(any(test, feature = "fuzzing"))]
 pub(crate) fn check_random(next: &mut dyn FnMut() -> u32) {
     let sides = [4, 8, 16, 32, 64];
@@ -136,6 +289,7 @@ pub(crate) fn check_random(next: &mut dyn FnMut() -> u32) {
     let bd = [8, 10, 12][next() as usize % 3];
     let mode = next() % 5;
     check(w, h, bd, mode, next);
+    check_pred(w, h, bd.min(10), next);
 }
 
 #[cfg(test)]
@@ -172,6 +326,28 @@ mod tests {
                             check(w, h, bd, mode, &mut next);
                         }
                     }
+                }
+            }
+        }
+    }
+
+    /// Source and prediction of every size pair and both bit depths; every SIMD tier takes
+    /// every one of them.
+    #[test]
+    fn fused_every_size_and_depth() {
+        let mut next = xorshift(0x51f7_ed01);
+        for w in [4, 8, 16, 32, 64] {
+            for h in [4, 8, 16, 32, 64] {
+                for bd in [8, 10] {
+                    for _ in 0..12 {
+                        check_pred(w, h, bd, &mut next);
+                    }
+                }
+                let z = [0u16; 64 * 64];
+                for simd in crate::simd::available() {
+                    let got = satd_pred(simd, &z, 64, Pred::Samples(&z, 64), w, h, 10);
+                    let scalar = simd.tier() == crate::simd::Tier::Scalar;
+                    assert_eq!(got, (!scalar).then_some(0), "{:?} {w}x{h}", simd.tier());
                 }
             }
         }

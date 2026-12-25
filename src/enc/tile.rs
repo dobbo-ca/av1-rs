@@ -56,6 +56,7 @@ use crate::scan::get_scan;
 use crate::seq::SequenceHeader;
 use crate::simd::Simd;
 use crate::simd::quant::quantize;
+use crate::simd::satd::{Pred, satd_pred};
 use crate::tables::{
     MAX_TX_DEPTH, MAX_TX_SIZE_RECT, NUM_4X4_BLOCKS_HIGH, NUM_4X4_BLOCKS_WIDE, SPLIT_TX_SIZE,
     SUBSAMPLED_SIZE, TX_HEIGHT, TX_HEIGHT_LOG2, TX_WIDTH, TX_WIDTH_LOG2,
@@ -1948,7 +1949,8 @@ impl<'a> TileEncoder<'a> {
     }
 
     /// [`crate::simd::satd::satd`] of the source minus `CurrFrame` over the `w` x `h` block at
-    /// (`x`, `y`) of `plane` ([`TileEncoder::load_residual`]).
+    /// (`x`, `y`) of `plane`: subtracted inside the kernel for a block inside the image, else
+    /// through [`TileEncoder::load_residual`].
     ///
     /// # Errors
     /// `Invalid` for a block above 64x64.
@@ -1958,6 +1960,19 @@ impl<'a> TileEncoder<'a> {
         (x, y): (usize, usize),
         (w, h): (usize, usize),
     ) -> Result<u64, Error> {
+        let (sub_x, sub_y) = self.plane_subsampling(plane);
+        let pw = (self.img.width as usize + sub_x) >> sub_x;
+        let ph = (self.img.height as usize + sub_y) >> sub_y;
+        if x + w <= pw && y + h <= ph {
+            let (stride, fp) = (self.img.strides[plane], &self.fs.curr_frame[plane]);
+            let src = self.img.planes[plane].get(y * stride + x..);
+            let pred = fp.px.get(y * fp.stride + x..);
+            let pred = Pred::Samples(pred.unwrap_or_default(), fp.stride);
+            let (simd, bd) = (self.simd, self.seq.bit_depth);
+            if let Some(s) = satd_pred(simd, src.unwrap_or_default(), stride, pred, w, h, bd) {
+                return Ok(s);
+            }
+        }
         self.load_residual(plane, x, y, w, h)?;
         // `load_residual`: the source and the clipped prediction are in `[0, 2^bit_depth)`.
         Ok(crate::simd::satd::satd(
