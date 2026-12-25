@@ -529,9 +529,11 @@ candidate), so every SIMD tier and CPU picks the same vector.
    frame only (the pre-pass never runs against another reference).
 2. **Seeds (per block and reference).** The `find_mv_stack` candidates, zero, and the pre-pass
    vector (for LAST; for the other references scaled by the order hint distance).
-3. **Integer search.** By SAD plus the MV rate: every whole sample within 4 of the best seed,
-   then a small diamond from the best of those, radius by speed: `Slow` 32, `Default` 16,
-   `Quick` 8, `Fast` 4 full samples around the seed, stopping when the centre wins.
+3. **Integer search.** By SAD plus the MV rate: every whole sample within 4 of the best seed
+   (not at `Fast`), then a small diamond from the best of those, radius by speed: `Slow` 32,
+   `Default` 16, `Quick` 8, `Fast` 4 full samples around the seed, stopping when the centre wins.
+   At `Fast` the diamond starts at the best seed, and the SAD is that of every other row,
+   doubled.
 4. **Sub-pixel.** Half then quarter sample: the 8 neighbours at each step, each predicted with
    `block_inter_prediction` and the frame's filter, costed by SATD (`crate::simd::satd`) plus the
    MV rate. `Fast` stops at half sample. With `Prune::SUBPEL5` (step 10 (j), in the default) 5
@@ -664,7 +666,8 @@ distinct frames, not 8. A test pins the ledger peak per size, and a `max_alloc` 
 
 The stream charge at depth `d` (0 or 1) is `(4 + d)` reference frames at the `CurrFrame` size
 (each side rounded up to 128), `d` source frames at the exact size (the held frame, rows
-packed), the quarter-scale planes and the two rings. The fifth frame is the hidden frame held
+packed), the quarter-scale planes and the two rings; at `Speed::Fast` also `2 + d` maps of the
+largest block side, 1 byte per 32x32 cell each. The fifth frame is the hidden frame held
 beside the slot's old frame while the frame shown after it is coded (or, for a pair the grain gate
 leaves ungrouped, the first of the two while the second is coded, with a second quarter-scale
 luma plane charged in that frame). 200x120 10-bit 4:2:0 at depth
@@ -2756,6 +2759,55 @@ change that acts at `Fast` runs the same two-part check against `Fast` with `Pru
 at 82 to 90). At 85, all clips, minimum / 1st percentile: 8-bit 75.68 / 76.03 (10,386,024
 bytes), 10-bit 77.21 / 77.61 (12,675,943 bytes). The trigger and the per-set comparison are those
 above, with this base in place of step 5c.
+
+**Compound lists shared across trials (2026-12-25, exact).** With `Prune::REUSE`, a list (a
+reference and a vector) off the whole-sample grid that a compound trial and another trial both
+predict is predicted once, before the rounding, and rounded for each. At most 8 lists of 6144
+samples per tile (192 KiB), charged to `Limits`. The samples are the same.
+
+**`Fast` levers (2026-12-25).** At `Speed::Fast`, inter frames only; key frames and the other
+speeds keep their bytes:
+- no `PARTITION_NONE` at 64x64 and 32x32 where the previous frame's blocks there were at most a
+  quarter of the side (so `Fast` keeps that frame's map, 1 byte per 32x32 cell, charged to the
+  stream);
+- the residual trial of 1 key, not 2 (`Prune::MODEL`);
+- the integer motion search without the full window, its SAD on every other row, doubled;
+- `new_refs` 2, not 3;
+- the CDEF strength from the qindex (libaom `av1_pick_cdef_from_qp`), not searched.
+
+Measured against `Fast` at 9bcfa73, quality 85 (enc-bench runs 51780969522, 51769799693,
+51769803305 and 51769806734; ci.yml dispatches 51782320056 and 51782323303):
+- Bench clip, minutes per minute at 1 / 4 threads, arm64 Neoverse-N2: 42.88 / 12.13 to
+  25.57 / 7.36 (targets 15 / 5, not reached); bytes -3.9%.
+- Bytes at the same mean score: natural clips (10-bit) pedestrian-area +5.0%, riverbed 0.0%,
+  skater227 +5.0%; synthetic clips 8-bit +2.7%, 10-bit +2.0%.
+- Worst fall of a clip's minimum score at the same quality: 0.45 (8-bit synthetic); floors 60
+  and 70 pass.
+
+`Fast` on the natural clips at quality 75, the check of 6.1, against dfbb9c6 (enc-bench runs
+51793735407 new and 51793738492 base, arm64; 60 frames, so the minimum is the 1st percentile).
+"Same mean" interpolates the new bytes linearly in log bytes, and the minimum linearly, between
+qualities 75 and 76 at the base's mean score:
+
+| clip | base bytes / mean / min | new bytes / mean / min | bytes, same quality | bytes, same mean | min change, same quality / same mean |
+|---|---|---|---|---|---|
+| pedestrian-area | 1665993 / 73.62 / 71.84 | 1680458 / 73.38 / 71.65 | +0.9% | +3.2% | -0.19 / +0.13 |
+| riverbed | 8434010 / 77.30 / 76.99 | 8431073 / 77.24 / 76.89 | 0.0% | +0.3% | -0.10 / -0.05 |
+| skater227 | 882416 / 80.87 / 78.19 | 892909 / 80.51 / 77.90 | +1.2% | +4.6% | -0.29 / +0.09 |
+
+It passes: every minimum is at least 70, none falls by more than 1.0, and the bytes at the same
+mean score are +2.7% on the mean of the clips and at most +4.6% on one.
+
+Bytes at the same mean score at higher qualities exceed 5% on some clips (runs 51782413389 new;
+51769799693, 51769803305 and 51769806734 base). At 83 the new bytes are interpolated between 83
+and 85, at 85 and 87 between 85 and 87; at 87 pedestrian-area and skater227 are extrapolated a
+little past 87:
+
+| clip | q83 | q85 | q87 |
+|---|---|---|---|
+| pedestrian-area | +5.4% | +5.0% | +4.1% |
+| riverbed | +0.1% | 0.0% | -0.2% |
+| skater227 | +5.2% | +5.0% | +4.1% |
 
 ### 6.2 Speed targets
 

@@ -186,8 +186,9 @@ pub struct VideoEncoder {
     /// at every commit that keeps a frame.
     last_quarter: Vec<u16>,
     /// That frame's partition by 32x32 cell, the largest block side in samples of any block
-    /// that overlaps it (`DebugHooks::tdepth_counts`); empty without that hook. For measuring
-    /// only: it is not booked on any ledger.
+    /// that overlaps it, for the partition search at `Speed::Fast` and
+    /// `DebugHooks::tdepth_counts`; empty without either. Booked in `stream_charge` at `Fast`
+    /// (for the hook alone it is not booked).
     last_sides: Vec<u8>,
     /// That frame was a key frame.
     last_key: bool,
@@ -890,7 +891,7 @@ impl VideoEncoder {
             };
             let (encoded, out) =
                 encode_frame_in(&job.img, &opts, job.metadata, limits, cancel, hooks, &ctx)?;
-            let mut d = finish_frame(encoded.obus, out, hooks)?;
+            let mut d = finish_frame(encoded.obus, out, opts.speed, hooks)?;
             for (i, slot) in store.iter_mut().enumerate() {
                 if (d.fh.refresh_frame_flags >> i) & 1 != 0 {
                     *slot = Some(Arc::clone(&d.frame));
@@ -1063,8 +1064,13 @@ impl VideoEncoder {
 /// it.
 ///
 /// # Errors
-/// `AllocLimit` / `OutOfMemory` (the map of `DebugHooks::tdepth_counts`).
-fn finish_frame(obus: Vec<u8>, out: FrameOut, hooks: &DebugHooks) -> Result<Done, Error> {
+/// `AllocLimit` / `OutOfMemory` (the map of [`largest_sides`]).
+fn finish_frame(
+    obus: Vec<u8>,
+    out: FrameOut,
+    speed: Speed,
+    hooks: &DebugHooks,
+) -> Result<Done, Error> {
     #[cfg(test)]
     let rd_cost = out.rd_cost;
     let FrameOut { mut fs, fh, fp, .. } = out;
@@ -1080,9 +1086,9 @@ fn finish_frame(obus: Vec<u8>, out: FrameOut, hooks: &DebugHooks) -> Result<Done
         p.width = (fs.upscaled_width + sx) >> sx;
         p.height = (fs.frame_height + sy) >> sy;
     }
-    // The map of `DebugHooks::tdepth_counts` for the next frame; none (nothing held) without
-    // the hook.
-    let sides = if hooks.tdepth_counts.is_some() {
+    // The map for the next frame's partition search (`Fast`) and `DebugHooks::tdepth_counts`;
+    // none (nothing held) without either.
+    let sides = if speed == Speed::Fast || hooks.tdepth_counts.is_some() {
         largest_sides(&fs)?
     } else {
         Vec::new()
@@ -1319,8 +1325,9 @@ fn planes_bytes(w: usize, h: usize, layout: Layout, round: usize) -> Option<usiz
 /// Bytes of a stream's buffers at `depth` (docs/inter-encoder.md 4.11): [`HELD_FRAMES`] reference
 /// frames, one more at depth 1, at the size of `CurrFrame` (rounded up to 128), at depth 1 the
 /// source frame that waits (exact size), the quarter-scale planes of the latest frame, the `pts`
-/// of 1 s of frames and, with a rate cap, the `(pts, bytes)` of the frames of its window; `None`
-/// on overflow.
+/// of 1 s of frames, with a rate cap the `(pts, bytes)` of the frames of its window and, at
+/// `Speed::Fast`, the maps of [`largest_sides`] of the last frame and the next one, at depth 1
+/// also that of the frame between them in a call; `None` on overflow.
 fn stream_charge(format: &VideoFormat, opts: &VideoOptions, depth: u8) -> Option<usize> {
     let (w, h, layout) = (format.width as usize, format.height as usize, format.layout);
     let d = usize::from(depth);
@@ -1330,9 +1337,17 @@ fn stream_charge(format: &VideoFormat, opts: &VideoOptions, depth: u8) -> Option
     let fps = opts.timing.max_frames_per_second as usize;
     let cap = cap_entries(opts)?.checked_mul(16)?;
     let rings = fps.checked_mul(8)?.checked_add(cap)?;
+    let sides = if opts.speed == Speed::Fast {
+        w.div_ceil(32)
+            .checked_mul(h.div_ceil(32))?
+            .checked_mul(2 + d)?
+    } else {
+        0
+    };
     refs.checked_add(source)?
         .checked_add(quarter)?
-        .checked_add(rings)
+        .checked_add(rings)?
+        .checked_add(sides)
 }
 
 /// The stream's `enable_ref_frame_mvs`: the `MFMV` bit of the `prune` of `hooks`
@@ -2740,6 +2755,13 @@ mod tests {
         let hooks = DebugHooks::default();
         let mut e = VideoEncoder::new_hierarchy(&f, &o, &DEEP, &one).unwrap();
         assert_eq!(e.stream_bytes, 491_520 + 72_000 + 4_500 + 240);
+        // At `Fast`, 3 maps of 7 x 4 cells of 32x32.
+        let fast = VideoOptions {
+            speed: Speed::Fast,
+            ..o
+        };
+        let f1 = VideoEncoder::new_hierarchy(&f, &fast, &DEEP, &one).unwrap();
+        assert_eq!(f1.stream_bytes, e.stream_bytes + 3 * 28);
         let frames = [Some(0), Some(1), Some(2), Some(3), None];
         let (mut units, mut peak) = (Vec::new(), 0);
         for t in frames {

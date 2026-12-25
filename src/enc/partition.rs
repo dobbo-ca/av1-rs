@@ -20,7 +20,8 @@
 //! inside (spec 5.11.4). Except
 //! at `Slow`, a block whose `PARTITION_NONE` is an inter block coded as a settled `GLOBALMV`,
 //! `NEARESTMV`, `GLOBAL_GLOBALMV` or `NEAREST_NEARESTMV` skip tries no other partition
-//! (docs/inter-encoder.md 4.6).
+//! (docs/inter-encoder.md 4.6). At `Fast` in an inter frame, a square of side 64 or 32 whose
+//! blocks in the previous frame were at most a quarter of its side tries no `PARTITION_NONE`.
 
 use super::Speed;
 use super::api::Prune;
@@ -102,7 +103,18 @@ fn search(te: &mut TileEncoder<'_>, r: usize, c: usize, b_size: usize) -> Result
     let half = NUM_4X4_BLOCKS_WIDE[b_size] >> 1;
     let has_rows = r + half < te.fs.mi_rows;
     let has_cols = c + half < te.fs.mi_cols;
-    let (parts, n, gated) = candidates(te.speed, te.fixed_partition, b_size, has_rows, has_cols);
+    let (mut parts, mut n, gated) =
+        candidates(te.speed, te.fixed_partition, b_size, has_rows, has_cols);
+    // At `Fast` in an inter frame, a square of side 64 or 32 whose blocks in the previous frame
+    // were at most a quarter of its side tries no `PARTITION_NONE`.
+    if te.speed == Speed::Fast
+        && !te.fh.frame_is_intra
+        && n == 2
+        && parts[0] == PARTITION_NONE
+        && prev_side(te, r, c, b_size).is_some_and(|s| usize::from(s) <= BLOCK_WIDTH[b_size] >> 2)
+    {
+        (parts[0], n) = (PARTITION_SPLIT, 1);
+    }
     let snap = (n > 1).then(|| Snapshot::take(te, r, c, b_size));
     let start = te.n_steps;
     // `DebugHooks::tdepth_counts`: the first slot of this square and whether the rule fires.
@@ -282,6 +294,28 @@ fn search(te: &mut TileEncoder<'_>, r: usize, c: usize, b_size: usize) -> Result
     Ok(best.0)
 }
 
+/// The largest block side of the previous frame in the square of side 64 or 32 at (`r`, `c`);
+/// `None` for another size or without the previous frame's map.
+fn prev_side(te: &TileEncoder<'_>, r: usize, c: usize, b_size: usize) -> Option<u8> {
+    let n = match b_size {
+        BLOCK_64X64 => 2,
+        BLOCK_32X32 => 1,
+        _ => return None,
+    };
+    // The map is the frame's: frame coordinates (the tile's origin added) and the frame's stride.
+    let cols = usize::try_from(te.fh.mi_cols).ok()?.div_ceil(8);
+    let (r, c) = (r + te.fs.mi_row0, c + te.fs.mi_col0);
+    let mut prev: Option<u8> = None;
+    for y in (r >> 3)..(r >> 3) + n {
+        for x in ((c >> 3)..(c >> 3) + n).filter(|&x| x < cols) {
+            if let Some(&v) = te.last_sides.get(y * cols + x) {
+                prev = prev.max(Some(v));
+            }
+        }
+    }
+    prev
+}
+
 /// `DebugHooks::tdepth_counts`: for a square of side 64 or 32 whose search tries
 /// `PARTITION_NONE` first, in an inter frame not at `Slow` with the previous frame's map, the
 /// first of its 6 slots (`(side * 4 + bucket) * 6`, side 0 for 64 and 1 for 32, bucket 0 to 3 for
@@ -297,19 +331,7 @@ fn tdepth_base(te: &TileEncoder<'_>, r: usize, c: usize, b_size: usize) -> Optio
     if te.tdepth_counts.is_none() || te.speed == Speed::Slow || te.fh.frame_is_intra {
         return None;
     }
-    // The map is the frame's: frame coordinates (the tile's origin added) and the frame's stride.
-    let cols = usize::try_from(te.fh.mi_cols).ok()?.div_ceil(8);
-    let (r, c) = (r + te.fs.mi_row0, c + te.fs.mi_col0);
-    let n = 2 - s;
-    let mut prev: Option<u8> = None;
-    for y in (r >> 3)..(r >> 3) + n {
-        for x in ((c >> 3)..(c >> 3) + n).filter(|&x| x < cols) {
-            if let Some(&v) = te.last_sides.get(y * cols + x) {
-                prev = prev.max(Some(v));
-            }
-        }
-    }
-    let b = match prev? {
+    let b = match prev_side(te, r, c, b_size)? {
         64.. => 0,
         32.. => 1,
         16.. => 2,

@@ -113,7 +113,7 @@ fn inside(p: usize, (lo, hi): (i32, i32), len: usize, n: usize, margin: isize) -
 /// The SAD of the `w` x `h` block of `src` at `at` (cut to `src`) against the block of `r` whose
 /// top-left is `(x, y)`, the reads of `r` clamped to the plane as 7.11.3.3 clamps the reference
 /// position, so it is the SAD of the prediction of a whole-sample vector. It stops once the sum
-/// is above `limit`.
+/// is above `limit`. With `step` above 1 it sums every `step`th row only and scales by `step`.
 fn sad(
     src: Luma<'_>,
     at: (usize, usize),
@@ -121,13 +121,16 @@ fn sad(
     (x, y): (isize, isize),
     (w, h): (usize, usize),
     limit: u64,
+    step: usize,
 ) -> u64 {
+    let scale = step.max(1) as u64;
+    let limit = limit / scale;
     let (Some(last_x), Some(last_y)) = (r.w.checked_sub(1), r.h.checked_sub(1)) else {
         return u64::MAX;
     };
     let (last_x, last_y) = (last_x as isize, last_y as isize);
     let mut sum = 0u64;
-    for i in 0..h {
+    for i in (0..h).step_by(step.max(1)) {
         let s = src.row((at.0, at.1.saturating_add(i)), w);
         let rrow = r.row((0, (y + i as isize).clamp(0, last_y) as usize), r.w);
         // At most 128 x 65535 per row.
@@ -148,7 +151,7 @@ fn sad(
             break;
         }
     }
-    sum
+    sum.saturating_mul(scale)
 }
 
 /// The cheapest of `seeds` mapped by `round`, each scored by `score( v, best )`: `None` for a
@@ -269,7 +272,7 @@ pub(crate) fn prepass(
                 return None;
             }
             let p = (x + v[1] as isize, y + v[0] as isize);
-            Some(sad(src4, at, last4, p, size, best.saturating_sub(1)))
+            Some(sad(src4, at, last4, p, size, best.saturating_sub(1), 1))
         };
         // The neighbours' results at the quarter scale; a missing one repeats zero.
         let seed = |m: Option<&[i16; 2]>| m.map_or([0; 2], |m| m.map(|x| i32::from(x) >> 5));
@@ -397,12 +400,13 @@ fn pred_satd(s: &Search<'_>, v: [i32; 2], pred: &mut [i32], tmp: &mut [i32]) -> 
 /// pre-pass):
 /// - the seeds rounded to whole samples (ties up), each scored by `satd_cost( 8 * SAD, rate,
 ///   satd_mult )` with the rate of [`Search::rate`]; the cheapest, ties to the earlier;
-/// - every whole sample within [`WINDOW`] of it ([`window`]), then from the best of those the
-///   small diamond of whole samples within a radius by speed (`Slow` 32, `Default` 16, `Quick`
-///   8, `Fast` 4 samples of the best seed), until the centre wins.
+/// - every whole sample within [`WINDOW`] of it ([`window`]; not at `Fast`), then from the best
+///   of those the small diamond of whole samples within a radius by speed (`Slow` 32, `Default`
+///   16, `Quick` 8, `Fast` 4 samples of the best seed), until the centre wins.
 ///
-/// The score is exact (a SAD is cut short only once it cannot win). `None` when no seed is in
-/// range or the block is empty. [`search_seed`] then [`search_refine`].
+/// At `Fast` the SAD is that of every other row, doubled. A SAD is cut short only once it cannot
+/// win. `None` when no seed is in range or the block is empty. [`search_seed`] then
+/// [`search_refine`].
 #[cfg(test)]
 pub(crate) fn search_int(s: &Search<'_>, seeds: &[[i32; 2]]) -> Option<Scored> {
     search_seed(s, seeds).map(|start| search_refine(s, start))
@@ -419,8 +423,8 @@ pub(crate) fn search_seed(s: &Search<'_>, seeds: &[[i32; 2]]) -> Option<Scored> 
     best_seed(seeds, round, &mut |v, best| sad_score(s, v, best))
 }
 
-/// The rest of `search_int` from the seed `start` of [`search_seed`]: the window, then the
-/// diamond.
+/// The rest of `search_int` from the seed `start` of [`search_seed`]: the window (not at
+/// `Fast`), then the diamond.
 pub(crate) fn search_refine(s: &Search<'_>, start: Scored) -> Scored {
     let radius = match s.speed {
         Speed::Slow => 32,
@@ -429,7 +433,11 @@ pub(crate) fn search_refine(s: &Search<'_>, start: Scored) -> Scored {
         Speed::Fast => 4,
     };
     let mut score = |v, best| sad_score(s, v, best);
-    let from = window(start, WINDOW.min(radius), &mut score);
+    let from = if s.speed == Speed::Fast {
+        start
+    } else {
+        window(start, WINDOW.min(radius), &mut score)
+    };
     diamond(from, 8, (start.0, radius * 8), &mut score)
 }
 
@@ -446,7 +454,8 @@ fn sad_score(s: &Search<'_>, v: [i32; 2], best: u64) -> Option<u64> {
     let limit = (best - base - 1) >> SAD_SHIFT;
     let (x, y) = (s.pos.0 as isize, s.pos.1 as isize);
     let p = (x + (v[1] >> 3) as isize, y + (v[0] >> 3) as isize);
-    let sum = sad(s.src, s.at, s.reference, p, s.size, limit);
+    let step = if s.speed == Speed::Fast { 2 } else { 1 };
+    let sum = sad(s.src, s.at, s.reference, p, s.size, limit, step);
     Some(satd_cost(sum.saturating_mul(8), rate, s.satd_mult))
 }
 
@@ -845,7 +854,8 @@ mod tests {
     }
 
     /// The pattern of period 17 of `tests/encode.rs` (`tex`) shifted 2 down and 3 across: its
-    /// SAD has a local minimum a sample from zero, where the small diamond alone stops.
+    /// SAD has a local minimum a sample from zero, where the small diamond alone stops. Not at
+    /// `Fast`, which has no window.
     #[test]
     fn search_crosses_local_minima() {
         let (w, h) = (64, 48);
@@ -854,7 +864,7 @@ mod tests {
         let src = plane(w, h, |x, y| tex(x + 3, y + 2));
         let case = Case::new(src, last, (w, h), 8);
         for at in [(0, 0), (16, 0), (16, 16), (32, 16)] {
-            for speed in [Speed::Slow, Speed::Default, Speed::Quick, Speed::Fast] {
+            for speed in [Speed::Slow, Speed::Default, Speed::Quick] {
                 let got = case.find(at, (16, 16), speed, Simd::scalar(), &[[0; 2]]);
                 assert_eq!(got, Some([16, 24]), "{at:?} {speed:?}");
             }

@@ -15,7 +15,7 @@
 //! motion search of `crate::enc::motion` ([`new_vectors`], fewer with `Prune::NEWREFS`); from
 //! step 7 the average compound candidates of the pairs [`PAIRS`] (fewer with
 //! `Prune::COMPREFS`) and skip mode; and the skip exit of 4.6 ([`skip_settled`]); with
-//! `Prune::MODEL` only the 2 keys of least SATD score code a residual. The CDFs are
+//! `Prune::MODEL` only the 2 keys of least SATD score (1 at `Fast`) code a residual. The CDFs are
 //! frozen while a superblock is searched, so the writers without `write` and [`MvCost`] are its
 //! mode and vector cost tables.
 
@@ -787,7 +787,9 @@ fn new_vectors(te: &mut TileEncoder<'_>, refs: &[usize], stacks: &[MvStack]) -> 
         *int = with_search(te, r, pred, |s, _, _| motion::search_seed(s, from));
         partition::add_ns(te, if r == LAST_FRAME { 60 } else { 61 }, t0);
     }
-    let kept_refs = usize::from(te.prune.new_refs);
+    // `Prune::new_refs`, at most 2 at `Fast`.
+    let most = if te.speed == Speed::Fast { 2 } else { MAX_REFS };
+    let kept_refs = usize::from(te.prune.new_refs).min(most);
     let ranked = (te.rule(Prune::REFRANK) || te.rank_counts.is_some()) && refs.len() > kept_refs;
     let worst = worst_seed(refs, &ints).filter(|_| ranked);
     for (k, ((int, &r), st)) in ints.iter_mut().zip(refs).zip(stacks).enumerate() {
@@ -805,7 +807,7 @@ fn new_vectors(te: &mut TileEncoder<'_>, refs: &[usize], stacks: &[MvStack]) -> 
     }
     // Without the rule every reference ranks below `keep` (at most 3 others rank before it).
     let keep = if te.rule(Prune::NEWREFS) {
-        usize::from(te.prune.new_refs)
+        kept_refs
     } else {
         MAX_REFS
     };
@@ -1275,8 +1277,8 @@ pub(crate) fn search_inter(te: &mut TileEncoder<'_>) -> Result<Option<InterBest>
         }
     }
     if model {
-        // `Prune::MODEL`: the residual trial of the 2 keys of least score (the least score of
-        // the key's candidates that are not skip mode; ties to the earlier key).
+        // `Prune::MODEL`: the residual trial of the 2 keys of least score (1 at `Fast`; the
+        // least score of the key's candidates that are not skip mode; ties to the earlier key).
         let mut rank = [(u64::MAX, usize::MAX); MAX_CANDS];
         for (j, (&(e, _), c)) in cands.iter().zip(&costs).enumerate() {
             let i = first.get(j).copied().unwrap_or(j);
@@ -1288,7 +1290,8 @@ pub(crate) fn search_inter(te: &mut TileEncoder<'_>) -> Result<Option<InterBest>
             }
         }
         rank.sort_unstable();
-        for &(_, i) in rank.iter().take(2).filter(|r| r.1 < MAX_CANDS) {
+        let keys = if te.speed == Speed::Fast { 1 } else { 2 };
+        for &(_, i) in rank.iter().take(keys).filter(|r| r.1 < MAX_CANDS) {
             let Some(&(d, _)) = cands.get(i) else {
                 continue;
             };
