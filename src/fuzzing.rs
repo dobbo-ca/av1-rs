@@ -275,10 +275,10 @@ pub fn satd(data: &[u8]) {
     crate::simd::satd::check_random(&mut next);
 }
 
-/// Kernel family `mc`: one block of the encoder's motion compensation (size, position inside,
-/// across or past the edges of the plane, phases, filters, bit depth, rounding, samples within
-/// the bit depth) built from the bytes, every tier against scalar. Bytes past the end read as
-/// zero.
+/// Kernel family `mc`: one block of the translational motion compensation (size, position
+/// inside, across or past the edges of the plane, phases, filters, bit depth, rounding, samples
+/// within the bit depth) built from the bytes, every tier against scalar. Bytes past the end
+/// read as zero.
 pub fn mc(data: &[u8]) {
     let mut bytes = data.iter().copied();
     let mut next = move || {

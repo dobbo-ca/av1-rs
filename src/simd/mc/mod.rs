@@ -1,13 +1,12 @@
-//! Kernel family `mc`: the translational block prediction of 7.11.3.4 for the encoder
-//! (docs/inter-encoder.md step 5c, part 3). The scalar oracle and fallback is
-//! `mc::block_inter_prediction::<true>`; the decoder calls its own instance (`<false>`) and
-//! not this family.
+//! Kernel family `mc`: the translational block prediction of 7.11.3.4 for the decoder and the
+//! encoder (docs/inter-encoder.md step 5c, part 3). The scalar oracle and fallback is
+//! `mc::block_inter_prediction::<true>`.
 //!
 //! One kernel, [`prep`]: the unscaled 2D sub-pixel prediction to `i32`, the horizontal pass
 //! into a 16-bit intermediate, then the vertical pass. `InterRound1` 0 gives the unrounded
 //! prediction, which `enc::tile` rounds for each trial that shares it. The filter row is an argument, so the
-//! 4-tap rows of a side of 4 run the same kernel. It takes steps of 1024 only (the encoder never
-//! scales a reference), `InterRound0` 3 (8 and 10 bit), widths 4 and 8 to 64 by 8, heights 4 to
+//! 4-tap rows of a side of 4 run the same kernel. It takes steps of 1024 only (an unscaled
+//! reference), `InterRound0` 3 (8 and 10 bit), widths 4 and 8 to 64 by 8, heights 4 to
 //! 64, on a window inside the plane, so the clamp of the reference position never acts. A block
 //! whose window is not inside is first copied with the clamp into a patch ([`prep_edge`]) that
 //! the kernel reads. Anything else, and the scalar tier, run the oracle. The kernels work in

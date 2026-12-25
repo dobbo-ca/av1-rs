@@ -314,7 +314,8 @@ impl TileDecoder<'_> {
             .ok_or(missing)?;
         let (_, rest) = rest.split_at_mut_checked(PRED_LEN).ok_or(missing)?;
         let (mask, tmp) = rest.split_at_mut_checked(PRED_LEN).ok_or(missing)?;
-        mc::block_inter_prediction::<false>(&src, pos, (w, h), filter, round, p, tmp);
+        let simd = crate::simd::best();
+        crate::simd::mc::prep(simd, &src, pos, (w, h), filter, round, p, tmp);
         // The mask blend of an inter-intra block is the blend of 7.11.3.10, with Clip1, given the
         // weights as a w x h mask.
         let weights = mc::obmc_mask(if left { w } else { h });
@@ -484,7 +485,7 @@ impl TileDecoder<'_> {
                 let (src, _) = reference(fs, r, plane).ok_or(missing)?;
                 block_warp(&src, &params, (pos_x, pos_y), sub, (w, h), round, pred);
             } else {
-                predict_translation::<false>(&block, r, mv, pred, tmp, Simd::scalar())?;
+                predict_translation::<false>(&block, r, mv, pred, tmp, crate::simd::best())?;
             }
         }
         let n = w * h;
@@ -592,9 +593,9 @@ pub(crate) struct PlaneBlock<'a> {
 /// `w x h` prediction `pred` (row stride `w`), before any compound step, mask or `Clip1`. `tmp`
 /// is the `intermediate` scratch of [`mc::block_inter_prediction`]. The warp, the masks and OBMC
 /// are the decoder's (`TileDecoder::predict_inter`); an encoder calls this without them. `ENC`
-/// is true for the encoder's calls, so the decoder's instance is compiled as before
-/// (docs/benchmarks.md, "Speed rule for decoder changes"). The encoder's instance predicts on
-/// the tier `simd` (`simd::mc::prep`); the decoder's does not read it.
+/// is true for the encoder's calls (see [`mc::scale_mv`]). Both predict on the tier `simd`
+/// (`simd::mc::prep`), which runs the scalar prediction for 12-bit and scaled references; the
+/// samples of the reference are at most the frame's bit depth.
 ///
 /// # Errors
 /// `Invalid` for a reference without the plane.
@@ -626,11 +627,7 @@ pub(crate) fn predict_translation<const ENC: bool>(
     };
     let frame_size = (fh.frame_width, fh.frame_height);
     let pos = mc::scale_mv::<ENC>(b.pos, mv, b.sub, ref_size, frame_size);
-    if ENC {
-        crate::simd::mc::prep(simd, &src, pos, b.size, b.filter, b.round, pred, tmp);
-    } else {
-        mc::block_inter_prediction::<false>(&src, pos, b.size, b.filter, b.round, pred, tmp);
-    }
+    crate::simd::mc::prep(simd, &src, pos, b.size, b.filter, b.round, pred, tmp);
     Ok(())
 }
 
@@ -928,6 +925,97 @@ mod tests {
                 samples.extend(pred[..n * n].iter().map(|&v| v.clamp(0, max) as u16));
             }
             assert_eq!(samples, predict_at(tile, SIMPLE, NEWMV).0, "tile {tile}");
+        }
+    }
+
+    /// The translational prediction of every tier this CPU has is the scalar tier's, inside the
+    /// reference and at and past each of its edges: 8 and 10 bit (the kernels, but the sides 2
+    /// and 128), 12 bit and a scaled reference (the scalar fallback), from a reference frame and
+    /// from `CurrFrame` (intra block copy).
+    #[test]
+    fn predict_translation_is_the_same_on_every_tier_at_the_edges() {
+        for bit_depth in [8, 10, 12] {
+            let (mut h, _, mut fs) = two_frame_state(false);
+            let ledger = Arc::new(Ledger::default());
+            ledger.reset(64 << 20, 0).unwrap();
+            let mut seed = 0x1357_9bdf_u32;
+            let mut sample = move || {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                (seed & ((1 << bit_depth) - 1)) as u16
+            };
+            let planes = [128, 64, 64]
+                .map(|n| {
+                    let mut plane = Plane::new(n, n, &ledger).unwrap();
+                    plane.px.iter_mut().for_each(|v| *v = sample());
+                    plane
+                })
+                .into_iter()
+                .collect();
+            let saved = Saved::default();
+            let last = Arc::new(RefFrame { planes, saved });
+            fs.refs = std::array::from_fn(|_| Some(last.clone()));
+            for plane in fs.curr_frame.iter_mut() {
+                plane.px.iter_mut().for_each(|v| *v = sample());
+            }
+            let (mut want, mut got) = (vec![0; PRED_LEN], vec![0; PRED_LEN]);
+            let mut tmp = vec![0; mc::INTERMEDIATE_LEN];
+            let sizes = [(2, 2), (4, 8), (8, 4), (16, 16), (64, 64), (128, 128)];
+            // In 1/8 luma sample: whole, then fractions past the top left, past the bottom
+            // right, and far outside.
+            let mvs = [
+                ([0, 0], false),
+                ([-83, -85], true),
+                ([85, 83], false),
+                ([-2001, 1999], true),
+                ([1999, -2001], false),
+            ];
+            // A frame of 96 reads the 128 wide reference scaled.
+            for frame in [128, 96] {
+                (h.frame_width, h.frame_height, h.upscaled_width) = (frame, frame, frame);
+                for (intrabc, plane, size) in [false, true]
+                    .into_iter()
+                    .flat_map(|i| [0, 1].map(|p| (i, p)))
+                    .flat_map(|(i, p)| sizes.map(|s| (i, p, s)))
+                {
+                    let s = usize::from(plane > 0);
+                    let n = 128 >> s;
+                    for (x, y) in [(0, 0), (n - size.0.min(n), n - size.1.min(n))] {
+                        for (mv, compound) in mvs {
+                            let block = PlaneBlock {
+                                fs: &fs,
+                                fh: &h,
+                                plane,
+                                sub: (s, s),
+                                pos: (x, y),
+                                size,
+                                filter: [EIGHTTAP, EIGHTTAP_SHARP],
+                                round: mc::rounding(bit_depth, compound),
+                                intrabc,
+                            };
+                            let mut predict = |simd, pred: &mut [i32]| {
+                                let r = LAST_FRAME as i8;
+                                predict_translation::<false>(&block, r, mv, pred, &mut tmp, simd)
+                                    .unwrap();
+                            };
+                            predict(Simd::scalar(), &mut want);
+                            for simd in crate::simd::available() {
+                                got.fill(i32::MIN);
+                                predict(simd, &mut got);
+                                let len = size.0 * size.1;
+                                assert_eq!(
+                                    got[..len],
+                                    want[..len],
+                                    "{:?} {bit_depth} {frame} {intrabc} {plane} {size:?} {x} {y} \
+                                     {mv:?}",
+                                    simd.tier()
+                                );
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }
