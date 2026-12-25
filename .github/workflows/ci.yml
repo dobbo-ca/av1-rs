@@ -1,3 +1,4 @@
+# PR CI runs from a /ci comment (pr.yml), which runs every job here on the PR head.
 name: ci
 on:
   pull_request: {}
@@ -15,10 +16,17 @@ on:
       video_half:
         description: 'quality-video only: the clips of even or odd index (docs/inter-encoder.md 6.1); empty = all'
         default: ''
+  workflow_call:
+    inputs:
+      ref:
+        description: PR head to test (set by pr.yml)
+        type: string
+        required: true
 permissions:
   contents: read
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  # In a /ci run github.ref is main and github.workflow is the caller: group by PR number.
+  group: ci-run-${{ github.event.issue.number || github.ref }}
   cancel-in-progress: true
 jobs:
   # The checks run inside .github/ci/Dockerfile, built with BuildKit (setup-buildx, the default
@@ -34,7 +42,7 @@ jobs:
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with: { lfs: false }
+        with: { lfs: false, ref: '${{ inputs.ref }}', persist-credentials: false }
       # Every shell script is POSIX sh (dash on this runner); a syntax error fails the job here,
       # not hours later in a dispatch run.
       - name: Shell syntax
@@ -54,9 +62,8 @@ jobs:
           push: false
           outputs: type=cacheonly
           cache-from: type=gha,scope=av1-rs-test
-          # Only main and dispatch runs export: a PR's cache is scoped to its ref, so no other PR
-          # could read it, and the export takes about two minutes.
-          cache-to: ${{ github.event_name != 'pull_request' && 'type=gha,mode=max,scope=av1-rs-test' || '' }}
+          # Only main and dispatch runs export. A /ci run only reads, and so do all the jobs below.
+          cache-to: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && 'type=gha,mode=max,scope=av1-rs-test' || '' }}
 
   # The AVX-512 tier under Intel SDE, which emulates a Sapphire Rapids CPU (-spr): a hosted runner
   # can lack AVX-512, and then `test` never runs that tier. The unit tests hold the cross-tier
@@ -71,7 +78,7 @@ jobs:
       SDE_SHA256: 94e97d623fec54385686e1e7ba65ebc9941748c05ee451423948334892bf2b50
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with: { lfs: false }
+        with: { lfs: false, ref: '${{ inputs.ref }}', persist-credentials: false }
       - name: Install Intel SDE
         run: |
           curl -fsSL --retry 3 -o "$RUNNER_TEMP/sde.tar.xz" "$SDE_URL"
@@ -106,7 +113,7 @@ jobs:
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with: { lfs: false }
+        with: { lfs: false, ref: '${{ inputs.ref }}', persist-credentials: false }
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
         with: { driver-opts: "image=mirror.gcr.io/moby/buildkit:buildx-stable-1@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c" }
       - uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
@@ -117,7 +124,7 @@ jobs:
           push: false
           outputs: type=cacheonly
           cache-from: type=gha,scope=av1-rs-arm64
-          cache-to: ${{ github.event_name != 'pull_request' && 'type=gha,mode=max,scope=av1-rs-arm64' || '' }}
+          cache-to: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && 'type=gha,mode=max,scope=av1-rs-arm64' || '' }}
 
   # dav1d, aomdec and examples/oracle.rs decode the same public corpus
   # (tests/parity/corpus.txt); every output plane must be equal, and the headers of every stream
@@ -130,7 +137,7 @@ jobs:
     timeout-minutes: 150
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with: { lfs: false }
+        with: { lfs: false, ref: '${{ inputs.ref }}', persist-credentials: false }
       # The `tiers` gate reaches AVX-512 only on a CPU that has it.
       - name: CPU
         run: |
@@ -146,7 +153,7 @@ jobs:
           push: false
           outputs: type=local,dest=parity-out
           cache-from: type=gha,scope=av1-rs-parity
-          cache-to: type=gha,mode=max,scope=av1-rs-parity
+          cache-to: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && 'type=gha,mode=max,scope=av1-rs-parity' || '' }}
       - if: always()
         uses: ./.github/actions/report
         with:
@@ -163,7 +170,7 @@ jobs:
           push: false
           outputs: type=local,dest=transform-out
           cache-from: type=gha,scope=av1-rs-transform
-          cache-to: type=gha,mode=max,scope=av1-rs-transform
+          cache-to: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && 'type=gha,mode=max,scope=av1-rs-transform' || '' }}
       - if: always()
         uses: ./.github/actions/report
         with:
@@ -178,7 +185,7 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with: { lfs: false }
+        with: { lfs: false, ref: '${{ inputs.ref }}', persist-credentials: false }
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
         with: { driver-opts: "image=mirror.gcr.io/moby/buildkit:buildx-stable-1@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c" }
       - uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
@@ -189,7 +196,7 @@ jobs:
           push: false
           outputs: type=local,dest=enc-out
           cache-from: type=gha,scope=av1-rs-enc-oracle
-          cache-to: type=gha,mode=max,scope=av1-rs-enc-oracle
+          cache-to: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && 'type=gha,mode=max,scope=av1-rs-enc-oracle' || '' }}
       - if: always()
         uses: ./.github/actions/report
         with:
@@ -208,7 +215,7 @@ jobs:
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with: { lfs: false }
+        with: { lfs: false, ref: '${{ inputs.ref }}', persist-credentials: false }
       - id: c
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -217,11 +224,19 @@ jobs:
           lookup-only: true
       - if: steps.c.outputs.cache-hit != 'true'
         run: sh tests/parity/fetch.sh tests/parity/enc-corpus.txt "$RUNNER_TEMP/enc-data"
-      - if: steps.c.outputs.cache-hit != 'true'
+      - if: steps.c.outputs.cache-hit != 'true' && !inputs.ref
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/enc-data
           key: enc-corpus-${{ hashFiles('tests/parity/enc-corpus.txt') }}
+      # A /ci run saves no cache: on a miss the quality jobs take the files from this artifact.
+      - if: steps.c.outputs.cache-hit != 'true' && inputs.ref
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: enc-corpus
+          path: ${{ runner.temp }}/enc-data
+          compression-level: 0
+          retention-days: 1
 
   # The quality gate (tests/parity/enc-quality.sh): the public-domain and CC0 photographs of
   # tests/parity/enc-corpus.txt encoded by examples/encq.rs, decoded by dav1d and scored by
@@ -235,12 +250,18 @@ jobs:
     timeout-minutes: 300
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with: { lfs: false }
-      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with: { lfs: false, ref: '${{ inputs.ref }}', persist-credentials: false }
+      - id: enc
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/enc-data
           key: enc-corpus-${{ hashFiles('tests/parity/enc-corpus.txt') }}
-          fail-on-cache-miss: true
+          fail-on-cache-miss: ${{ !inputs.ref }}
+      - if: steps.enc.outputs.cache-hit != 'true'
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: enc-corpus
+          path: ${{ runner.temp }}/enc-data
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
         with: { driver-opts: "image=mirror.gcr.io/moby/buildkit:buildx-stable-1@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c" }
       - uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
@@ -252,7 +273,7 @@ jobs:
           push: false
           outputs: type=local,dest=quality-out
           cache-from: type=gha,scope=av1-rs-quality
-          cache-to: type=gha,mode=max,scope=av1-rs-quality
+          cache-to: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && 'type=gha,mode=max,scope=av1-rs-quality' || '' }}
       - if: always()
         uses: ./.github/actions/report
         with:
@@ -268,12 +289,18 @@ jobs:
     timeout-minutes: 300
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with: { lfs: false }
-      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with: { lfs: false, ref: '${{ inputs.ref }}', persist-credentials: false }
+      - id: enc
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/enc-data
           key: enc-corpus-${{ hashFiles('tests/parity/enc-corpus.txt') }}
-          fail-on-cache-miss: true
+          fail-on-cache-miss: ${{ !inputs.ref }}
+      - if: steps.enc.outputs.cache-hit != 'true'
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: enc-corpus
+          path: ${{ runner.temp }}/enc-data
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
         with: { driver-opts: "image=mirror.gcr.io/moby/buildkit:buildx-stable-1@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c" }
       - uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
@@ -334,12 +361,18 @@ jobs:
     timeout-minutes: 300
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with: { lfs: false }
-      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with: { lfs: false, ref: '${{ inputs.ref }}', persist-credentials: false }
+      - id: enc
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/enc-data
           key: enc-corpus-${{ hashFiles('tests/parity/enc-corpus.txt') }}
-          fail-on-cache-miss: true
+          fail-on-cache-miss: ${{ !inputs.ref }}
+      - if: steps.enc.outputs.cache-hit != 'true'
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: enc-corpus
+          path: ${{ runner.temp }}/enc-data
       - name: CPU
         run: lscpu | grep -E '^(Model name|CPU\(s\))' || true
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
@@ -379,12 +412,18 @@ jobs:
     timeout-minutes: 300
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with: { lfs: false }
-      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with: { lfs: false, ref: '${{ inputs.ref }}', persist-credentials: false }
+      - id: enc
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/enc-data
           key: enc-corpus-${{ hashFiles('tests/parity/enc-corpus.txt') }}
-          fail-on-cache-miss: true
+          fail-on-cache-miss: ${{ !inputs.ref }}
+      - if: steps.enc.outputs.cache-hit != 'true'
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: enc-corpus
+          path: ${{ runner.temp }}/enc-data
       # A shard that left no artifact is a FAIL line of the gate, not a failed download.
       # One matching artifact lands flat in shards/, more land in shards/<name>/; the script reads both.
       - run: mkdir -p "$RUNNER_TEMP/shards"
@@ -426,7 +465,7 @@ jobs:
     timeout-minutes: 150
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with: { lfs: false }
+        with: { lfs: false, ref: '${{ inputs.ref }}', persist-credentials: false }
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
         with: { driver-opts: "image=mirror.gcr.io/moby/buildkit:buildx-stable-1@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c" }
       - uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
@@ -437,7 +476,7 @@ jobs:
           push: false
           outputs: type=local,dest=parity-out
           cache-from: type=gha,scope=av1-rs-parity-arm64
-          cache-to: type=gha,mode=max,scope=av1-rs-parity-arm64
+          cache-to: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && 'type=gha,mode=max,scope=av1-rs-parity-arm64' || '' }}
       - if: always()
         uses: ./.github/actions/report
         with:
