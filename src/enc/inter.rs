@@ -948,8 +948,8 @@ pub(crate) struct InterBest {
 ///   `NEARESTMV`, `NEARMV` at each `RefMvIdx` of [`ref_mv_idxs`], then `NEWMV` with the
 ///   reference's vector of [`new_vectors`] (none when its search finds none or
 ///   `Prune::NEWREFS` drops it) at the `RefMvIdx` whose mode info costs least, ties to the
-///   lower; at `Fast` with `Prune::TWOREFS` only for `LAST_FRAME` and the other reference of
-///   least integer cost;
+///   lower; at `Fast` with `Prune::TWOREFS` all of these only for `LAST_FRAME` and the other
+///   reference of least integer cost, `NEARESTMV` alone for the rest;
 /// - in a block that codes `comp_mode` ([`codes_comp_mode`]), for each pair of [`PAIRS`] whose
 ///   references are both distinct references (ALTREF only after a hidden frame) and both kept
 ///   by [`new_vectors`] with `Prune::COMPREFS`, on the pair's own stack: `GLOBAL_GLOBALMV`,
@@ -988,7 +988,7 @@ pub(crate) struct InterBest {
 /// to the earlier key), the others keep their skip cost and no residual cost; `REUSE` keeps
 /// the prediction of each trial in a slot ([`InterBest::slot`]); `NEWREFS` limits `NEWMV` and
 /// the sub-pixel searches ([`new_vectors`]); `COMPREFS` the compound pairs; `TWOREFS`, at
-/// `Fast`, the references with single reference candidates.
+/// `Fast`, the single reference candidates.
 ///
 /// # Errors
 /// `AllocLimit` / `OutOfMemory`, `Invalid` from the prediction or the transform block path.
@@ -1051,12 +1051,13 @@ pub(crate) fn search_inter(te: &mut TileEncoder<'_>) -> Result<Option<InterBest>
     let mut cands = [(none, 0); MAX_CANDS];
     let mut k = 0;
     for (((&rf, st), new), is_two) in refs.iter().zip(&stacks).zip(news).zip(two) {
-        if two_only && !is_two {
-            continue;
-        }
+        let nearest_only = two_only && !is_two;
         let rfs = [rf as i8, NONE];
         let near = ref_mv_idxs(st, NEARMV).map(|i| (NEARMV, i));
         for (mode, idx) in [(GLOBALMV, 0), (NEARESTMV, 0)].into_iter().chain(near) {
+            if nearest_only && mode != NEARESTMV {
+                continue;
+            }
             let Ok(mv) = narrow_mv(pred_mv(st, mode, idx, 0)) else {
                 continue;
             };
@@ -1067,7 +1068,9 @@ pub(crate) fn search_inter(te: &mut TileEncoder<'_>) -> Result<Option<InterBest>
             }
         }
         let mut best_new: Option<Cand> = None;
-        if let Some(mv) = new {
+        if let Some(mv) = new
+            && !nearest_only
+        {
             for idx in ref_mv_idxs(st, NEWMV) {
                 let d = dec(rfs, NEWMV, idx, [mv, [0; 2]]);
                 if let Some(rate) = mode_rate(te, &n, st, &d)
@@ -1402,6 +1405,7 @@ pub(crate) fn search_inter(te: &mut TileEncoder<'_>) -> Result<Option<InterBest>
         && let Some(b) = best
         && !b.dec.skip_mode
         && b.dec.ref_frame[1] <= INTRA_FRAME as i8
+        && usize::from(b.dec.mode) != NEARESTMV
     {
         let i = refs.iter().position(|&q| q as i8 == b.dec.ref_frame[0]);
         if i.and_then(|i| two.get(i)) == Some(&false) {

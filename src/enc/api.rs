@@ -348,9 +348,8 @@ pub struct DebugHooks<'a> {
     /// `[0]` how many, `[1]` of them where the reference it takes out ranks among the `new_refs`
     /// kept and `[2]` where it ranks first. With the bit off nothing is taken out, so `[1]` and
     /// `[2]` count the blocks the rule would change. `[3]` counts every block searched (not only
-    /// those of the test) whose inter winner is a single reference other than `LAST_FRAME` and
-    /// the other one of least integer cost, which `Prune::TWOREFS` drops at `Fast` (0 there with
-    /// the bit on). The output is the same.
+    /// those of the test) whose inter winner is a single reference candidate that
+    /// `Prune::TWOREFS` drops at `Fast` (0 there with the bit on). The output is the same.
     pub rank_counts: Option<&'a [AtomicU64; 4]>,
     /// The squares of side 64 and 32 of the inter frames, not at `Slow`, that try
     /// `PARTITION_NONE` first, with the largest block side the previous frame had in the same
@@ -452,9 +451,9 @@ impl Prune {
     /// search, with the quarter step too; the other searched references keep their integer
     /// vector for `NEWMV` (gated; no effect at the other speeds).
     pub const BESTSUB: u32 = 131072;
-    /// At `Speed::Fast` single reference candidates only on `LAST_FRAME` and the other reference
-    /// of least integer search cost; compound pairs and skip mode do not change (gated; no
-    /// effect at the other speeds).
+    /// At `Speed::Fast` every single reference candidate only on `LAST_FRAME` and the other
+    /// reference of least integer search cost, `NEARESTMV` alone on the rest; compound pairs and
+    /// skip mode do not change (gated; no effect at the other speeds).
     pub const TWOREFS: u32 = 262144;
     /// Every rule (2, 4, 64 and 1024 are free: `SPLIT` of step 5b, `KEEP`, `REFS` of step 6 and
     /// the split bit of step 10 (a1); 32, once `FLOOR` of step 5c, is `MODEL`; the bits from

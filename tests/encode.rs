@@ -2264,9 +2264,9 @@ mod video {
 
     /// `Prune::TWOREFS`, K and 5 P of `frac_noise` at 128x96 4:2:0 8-bit (from the fifth frame
     /// on, four distinct references): at `Fast` with the bit off, `DebugHooks::rank_counts`
-    /// changes no unit; with it on the units decode, each block has at most 12 single reference
-    /// candidates (6 on each of 2 references), fewer per block than with it off, and no winner is
-    /// a dropped reference. At `Default` the bit changes nothing.
+    /// changes no unit; with it on the units decode, each block has at most 14 single reference
+    /// candidates (6 on each of 2 references, `NEARESTMV` on 2 more), fewer per block than with it
+    /// off, and no winner is a dropped candidate. At `Default` the bit changes nothing.
     #[test]
     fn video_tworefs() {
         let fmt = (128, 96, 8, Layout::Yuv420);
@@ -2301,14 +2301,14 @@ mod video {
             "tworefs",
         );
         assert!(
-            c_on[3] > 0 && c_on[0] <= 12 * c_on[3],
+            c_on[3] > 0 && c_on[0] <= 14 * c_on[3],
             "candidates {c_on:?}"
         );
         assert!(
             c_on[0] * c_off[3] < c_off[0] * c_on[3],
             "{c_on:?} {c_off:?}"
         );
-        assert_eq!(r[3], 0, "a dropped reference won {r:?}");
+        assert_eq!(r[3], 0, "a dropped candidate won {r:?}");
         assert_eq!(
             run(Speed::Default, on, false).0,
             run(Speed::Default, off, false).0,
