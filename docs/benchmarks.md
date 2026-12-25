@@ -2,7 +2,7 @@
 
 Information only: there is no speed bar (decoder changes not made for speed follow the
 [speed rule](#speed-rule-for-decoder-changes)). `.github/workflows/bench.yml` runs
-`tests/parity/bench.sh` in the `bench` image (push to `main` and dispatch). dav1d 1.0.0, aomdec
+`tests/parity/bench.sh` in the `bench` image (dispatch only). dav1d 1.0.0, aomdec
 3.6.0 and av1-rs (`examples/oracle.rs --null`) decode the same frames of each bench class, once
 with one thread and once with the default threads (`nproc`). av1-rs runs twice: the default
 release build (runtime SIMD dispatch) and a release-binary build
@@ -503,9 +503,9 @@ dependency chain, so unchecked indexing can give at most about 1%; the stop rule
 Job `enc` of `enc-bench.yml` runs `tests/parity/bench.sh enc` in the `enc-bench` image, one job
 per architecture (`ubuntu-24.04`, `ubuntu-24.04-arm`), `Speed` and thread count (1 and 4, or
 the dispatch input `threads`, below): a 12 MP encode takes minutes. It is its own workflow
-with its own concurrency group, so the decoder bench (`bench.yml`) on a push to `main` does not
-wait for it. A push to `main` runs `Speed::Default` and the video bench ("Video" below; 8
-jobs); a dispatch without `speeds` runs three speeds and the video bench (16 jobs).
+with its own concurrency group, so the decoder bench (`bench.yml`) does not wait for it. It is
+dispatch only; a dispatch without `speeds` runs three speeds and the video bench ("Video" below;
+16 jobs).
 
 `examples/encbench.rs` encodes 5 of the 8-bit photographs of `tests/parity/enc-corpus.txt` with
 11 to 13 million pixels (the first 5 by name; the job fails when fewer than 5 exist), full size,
@@ -545,8 +545,8 @@ graphs; about 75 minutes): `enc.symbol.txt` and `enc.srcfile.txt` (self time), i
 ### Video
 
 The speed value `video` (docs/inter-encoder.md section 6.2) times the video encoder
-(`unstable-video`) instead: a push to `main` runs it beside `default` (4 more jobs: both
-architectures, 1 and 4 threads), a dispatch runs it when `speeds` is empty or names it. Its jobs
+(`unstable-video`) instead: 4 jobs (both
+architectures, 1 and 4 threads), which a dispatch runs when `speeds` is empty or names it. Its jobs
 fetch only the first `enc/16` photograph of `tests/parity/enc-corpus.txt`. `encq vy4m pan-noise`
 builds from it a 2 s clip, 60 frames of 1920x1080 10-bit 4:2:0 at 30 fps: a window moved by 3.25
 and 1.25 samples per frame plus new uniform noise every frame (standard deviation 8 code values

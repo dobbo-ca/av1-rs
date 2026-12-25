@@ -37,7 +37,7 @@ bit for bit. CI checks this five ways:
   prints it), so the AVX-512 tier is exercised only on a runner that has it. A job on a runner
   without it gets a "No AVX-512" warning annotation: such a run of the required check, and of
   the `tiers` gate, passes without the AVX-512 tier having run natively; `avx512-sde` (below)
-  runs its unit tests on every event.
+  runs its unit tests in every run of `ci.yml`.
 - SIMD tiers in CI: scalar, AVX2 (x86_64) and NEON (aarch64) natively; the AVX-512 tier under
   Intel SDE (job `avx512-sde`: the unit tests on `-spr` with `AV1_SIMD=avx512`, which fails on a
   CPU without AVX-512), and natively when the hosted runner has AVX-512.
