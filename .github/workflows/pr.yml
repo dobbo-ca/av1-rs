@@ -12,6 +12,10 @@ jobs:
     permissions: { contents: read, pull-requests: read, statuses: write }
     with:
       runner: ubuntu-latest
+      # What the quality jobs of ci.yml read: the crate and the examples, the manifests and the
+      # toolchain, the gate's scripts and photograph list, and the CI files that build and run it.
+      # tests/fuzz/seeds: src/decoder.rs includes one. Any other change skips those jobs.
+      filters: '{"quality": "^(src/|examples/|Cargo\\.(toml|lock)$|rust-toolchain|\\.cargo/|build\\.rs$|\\.dockerignore$|tests/fuzz/seeds/|tests/parity/(enc-quality\\.sh|enc-corpus\\.txt|fetch\\.sh)$|\\.github/(ci/|actions/|workflows/(ci|pr)\\.yml$))"}'
 
   checks:
     needs: gate
@@ -23,6 +27,7 @@ jobs:
     uses: ./.github/workflows/ci.yml
     with:
       ref: ${{ needs.gate.outputs.sha }}
+      quality: ${{ fromJSON(needs.gate.outputs.hit).quality }}
 
   semgrep:
     needs: gate

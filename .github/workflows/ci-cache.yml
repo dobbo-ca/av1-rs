@@ -1,5 +1,5 @@
 # Default branch: saves what /ci restores, the BuildKit layers that do not depend on the source
-# (dependency fetch, C oracles, ssimulacra2) and the photographs of the quality jobs. It builds no
+# (dependency fetch, C oracles, ssimulacra2, the parity corpus) and the photographs of the quality jobs. It builds no
 # check stage. /ci never saves. GitHub removes a cache that nothing reads for 7 days: then run this
 # by hand (workflow_dispatch).
 name: ci-cache
@@ -13,6 +13,8 @@ on:
       - tests/fuzz/Cargo.lock
       - tests/parity/c/**
       - tests/parity/enc-corpus.txt
+      - tests/parity/corpus.txt
+      - tests/parity/fetch.sh
       - .github/ci/Dockerfile
       - .github/workflows/ci-cache.yml
   workflow_dispatch:
@@ -32,6 +34,8 @@ jobs:
           - { scope: parity, target: oracles, runner: ubuntu-24.04 }
           - { scope: parity-arm64, target: oracles, runner: ubuntu-24.04-arm }
           - { scope: transform, target: c-oracle, runner: ubuntu-24.04 }
+          - { scope: corpus, target: data, runner: ubuntu-24.04 }
+          - { scope: corpus-arm64, target: data, runner: ubuntu-24.04-arm }
           - { scope: quality, target: quality-deps, runner: ubuntu-24.04 }
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
