@@ -1338,7 +1338,9 @@ fn stream_charge(format: &VideoFormat, opts: &VideoOptions, depth: u8) -> Option
     let cap = cap_entries(opts)?.checked_mul(16)?;
     let rings = fps.checked_mul(8)?.checked_add(cap)?;
     let sides = if opts.speed == Speed::Fast {
-        w.div_ceil(32).checked_mul(h.div_ceil(32))?.checked_mul(2 + d)?
+        w.div_ceil(32)
+            .checked_mul(h.div_ceil(32))?
+            .checked_mul(2 + d)?
     } else {
         0
     };
