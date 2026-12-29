@@ -50,6 +50,12 @@ with `tests/fuzz/restore-corpus.sh` (test: `sh tests/fuzz/restore-corpus-test.sh
 target with none of its own starts from the x86_64 corpus of the same target. After 90 days
 without a run a target starts from the seeds again, with a `No corpus` warning.
 
+`max_total_time` (default 600 s) is mutation time: it counts from `INITED`, when every seed and
+corpus input has run once, so a larger corpus makes a job longer and takes no mutation time. The
+job then ends libFuzzer with SIGUSR1 (test: `sh tests/fuzz/mutate-time-test.sh`). The job summary
+gives the seconds to `INITED`; from 1800 s on the run warns `Slow seeds`: minimize the corpus or
+the seeds before it reaches the job's time limit. The `plan` job runs both script tests first.
+
 Before the move to hosted runners the arm64 jobs ran under qemu-user, without a sanitizer, and
 `simd_threads` restarted every 1800 execs because qemu-user 7.2 kept about 280 KB of RSS per
 exited guest thread (fuzz runs 45490215220 and 45519136759). Native runs need neither.
