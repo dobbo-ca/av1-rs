@@ -23,7 +23,7 @@ concurrency:
 jobs:
   # One matrix entry per target on x86_64 (ubuntu-24.04), and one more per cross-tier target
   # (simd_*) on aarch64 (ubuntu-24.04-arm), so the NEON tier is compared with scalar. p is the
-  # name prefix of the arm64 corpus cache and artifacts.
+  # name prefix of the arm64 artifacts.
   plan:
     runs-on: ubuntu-24.04
     outputs:
@@ -53,6 +53,10 @@ jobs:
       max-parallel: 8
       matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
     timeout-minutes: 60
+    # actions: read to restore the corpus artifact of an earlier run.
+    permissions:
+      contents: read
+      actions: read
     env:
       # frames_threads decodes each input five times: its seeds alone take about 600 s, so it gets
       # 1200 s, about 600 s of mutation after them.
@@ -84,16 +88,13 @@ jobs:
           tags: av1-fuzz:local
           cache-from: type=gha,scope=av1-rs-fuzz-${{ matrix.arch }}
           cache-to: type=gha,mode=max,scope=av1-rs-fuzz-${{ matrix.arch }}
-      # The corpus is kept between runs: restored here, copied into the container, copied back
-      # out and saved, so a run goes on from where the last one stopped. One cache per target
-      # and architecture; a first arm64 run starts from the x86_64 corpus of the same target.
-      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: corpus
-          key: fuzz-corpus-${{ matrix.p }}${{ matrix.target }}-${{ github.run_id }}
-          restore-keys: |
-            fuzz-corpus-${{ matrix.p }}${{ matrix.target }}-
-            fuzz-corpus-${{ matrix.target }}-
+      # The corpus is kept between runs: restored here from the artifact of an earlier run,
+      # copied into the container, copied back out and uploaded, so a run goes on from where the
+      # last one stopped. One artifact per target and architecture; a first arm64 run starts from
+      # the x86_64 corpus of the same target.
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: sh tests/fuzz/restore-corpus.sh ${{ matrix.target }} ${{ matrix.p }}
       # docker create + start, not a RUN layer: a BuildKit cache hit would skip the fuzzing.
       # Seeds: the parity corpus (tests/fuzz/seeds, copied in the image build) and the
       # fuzz-grown files; new inputs go to the first corpus dir.
@@ -140,16 +141,11 @@ jobs:
       - if: always()
         run: docker cp fuzz:/src/tests/fuzz/corpus/${{ matrix.target }}/. corpus/${{ matrix.target }}/ || true
       - if: always()
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: corpus
-          key: fuzz-corpus-${{ matrix.p }}${{ matrix.target }}-${{ github.run_id }}
-      - if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: corpus-${{ matrix.p }}${{ matrix.target }}
           path: corpus/${{ matrix.target }}
-          retention-days: 14
+          retention-days: 90
           if-no-files-found: ignore
 
   # A failed, cancelled or timed-out scheduled run opens one issue, "Scheduled <workflow> run

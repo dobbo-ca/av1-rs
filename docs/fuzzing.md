@@ -41,9 +41,14 @@ aarch64 (`ubuntu-24.04-arm`; the same Dockerfile stage `fuzz`, ASan included), s
 is compared with scalar. The dispatch input `only` picks one target. A hosted x86_64 runner does
 not always have AVX-512, and a `simd_*` target compares the AVX-512 tier only where the CPU has
 it: each job prints the CPU first, and the dispatch input `avx512` stops an x86_64 job at once
-on a runner without AVX-512 (dispatch again). The arm64 corpus cache
-(`fuzz-corpus-arm64-<target>`) starts from the x86_64 corpus of the same target; its artifacts
-are `crashers-arm64-<target>` and `corpus-arm64-<target>`.
+on a runner without AVX-512 (dispatch again). The arm64 artifacts are
+`crashers-arm64-<target>` and `corpus-arm64-<target>`.
+
+The corpus builds up across runs in the `corpus-<target>` artifacts, kept 90 days (the Actions
+cache evicted it between weekly runs). Each job restores the newest one of its branch or `main`
+with `tests/fuzz/restore-corpus.sh` (test: `sh tests/fuzz/restore-corpus-test.sh`); an arm64
+target with none of its own starts from the x86_64 corpus of the same target. After 90 days
+without a run a target starts from the seeds again, with a `No corpus` warning.
 
 Before the move to hosted runners the arm64 jobs ran under qemu-user, without a sanitizer, and
 `simd_threads` restarted every 1800 execs because qemu-user 7.2 kept about 280 KB of RSS per
