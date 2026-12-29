@@ -226,7 +226,8 @@ pub(crate) fn search_type(
     let tx_set = ctx::get_tx_set(tx_sz, te.is_inter, te.fh.reduced_tx_set);
     let types = type_candidates(te.speed, tx_set, te.is_inter);
     if types.len() < 2 {
-        return Ok(None);
+        // The winner of the mode search, if kept, is this block with `DCT_DCT`.
+        return Ok(te.take_luma_win().map(|(sse, rate)| (DCT_DCT, sse, rate)));
     }
     // A set other than DCT only is at most 32x32 (get_tx_set; 16x16 for intra), so 8 context
     // entries a side.
@@ -248,7 +249,12 @@ pub(crate) fn search_type(
     let mut best_ctx = [[0u8; 8]; 4];
     let mut best_tt = DCT_DCT as u8;
     for &t in types {
-        let (sse, rate) = te.code_residual(0, start_x, start_y, tx_sz, t, intra_dir, false)?;
+        // `DCT_DCT` (the first type) of the mode search's winner was coded there already.
+        let kept = (t == DCT_DCT).then(|| te.take_luma_win()).flatten();
+        let (sse, rate) = match kept {
+            Some(r) => r,
+            None => te.code_residual(0, start_x, start_y, tx_sz, t, intra_dir, false)?,
+        };
         let cost = rd_cost(sse, rate, te.lambda);
         if cost < best.0 {
             best = (cost, (t, sse, rate));
