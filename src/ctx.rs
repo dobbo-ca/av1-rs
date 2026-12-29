@@ -478,7 +478,7 @@ pub(crate) struct LevelCtx {
     /// The row stride of the padded levels.
     pub stride: usize,
     /// `Sig_Ref_Diff_Offset[ txClass ]` as offsets into the levels.
-    base_offs: [usize; 5],
+    pub base_offs: [usize; 5],
     /// `Coeff_Base_Ctx_Offset[ txSz ]`.
     base_ctx_offset: [[u8; 5]; 5],
 }

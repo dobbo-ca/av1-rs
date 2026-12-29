@@ -3,6 +3,8 @@
 //! `crate::ctx`, so every symbol has the context the decoder derives. [`write_coeffs`] codes
 //! it; [`coeff_cost`] walks the same syntax and sums the symbol costs instead.
 
+use std::sync::OnceLock;
+
 use super::cost::{MAX_COST, symbol_cost};
 use super::quantize::{dq_err, tdist};
 use super::symbol::SymbolEncoder;
@@ -17,7 +19,9 @@ use crate::error::Error;
 use crate::recon::dq_shift;
 use crate::scan::get_scan;
 use crate::simd::quant::quantize;
-use crate::tables::{ADJUSTED_TX_SIZE, TX_HEIGHT, TX_HEIGHT_LOG2, TX_SIZE_SQR, TX_WIDTH_LOG2};
+use crate::tables::{
+    ADJUSTED_TX_SIZE, TX_HEIGHT, TX_HEIGHT_LOG2, TX_SIZE_SQR, TX_WIDTH, TX_WIDTH_LOG2,
+};
 
 /// What `coeffs( )` reads besides the levels: the contexts the caller derives from its above
 /// and left arrays, and the inputs of `transform_type( )` (spec 5.11.47).
@@ -41,11 +45,6 @@ pub(crate) struct CoefCtx {
 trait Sink {
     fn symbol(&mut self, s: usize, cdf: &mut [u16]);
     fn bool(&mut self, b: bool);
-    /// A `coeff_base_eob`, `coeff_base` or `coeff_br` symbol, with the precomputed costs `cost`
-    /// of the symbols of `cdf` (only [`TabCost`] reads them).
-    fn level(&mut self, s: usize, cdf: &mut [u16], _cost: &[u16]) {
-        self.symbol(s, cdf);
-    }
 }
 
 impl Sink for SymbolEncoder {
@@ -69,40 +68,22 @@ impl Sink for Cost {
     }
 }
 
-/// As [`Cost`], but the level symbols are read from a [`CostTab`].
-struct TabCost(u32);
-
-impl Sink for TabCost {
-    fn symbol(&mut self, s: usize, cdf: &mut [u16]) {
-        self.0 = self.0.saturating_add(symbol_cost(cdf, s));
-    }
-    fn bool(&mut self, _: bool) {
-        self.0 = self.0.saturating_add(512);
-    }
-    fn level(&mut self, s: usize, _cdf: &mut [u16], cost: &[u16]) {
-        self.0 = self
-            .0
-            .saturating_add(cost.get(s).map_or(MAX_COST, |&c| u32::from(c)));
-    }
-}
-
 /// The cost in 1/512 bit of every symbol of the level CDFs, laid out as the CDF arrays but
 /// without the counter entry: the search reads these while the CDFs are frozen, instead of
 /// working out a logarithm per symbol.
 pub(crate) struct CostTab {
     base_eob: [[[[u16; 3]; 4]; 2]; 5],
     base: [[[[u16; 4]; 42]; 2]; 5],
-    br: [[[[u16; 4]; 21]; 2]; 5],
+    /// `br[ .. ][ l ]`: all the `coeff_br` symbols of the level `l` (at most 15) together,
+    /// 0 up to `NUM_BASE_LEVELS`.
+    br: [[[[u16; 16]; 21]; 2]; 5],
 }
-
-/// What [`write_coeffs`] and the live [`coeff_cost`] pass: never read.
-static NO_TAB: CostTab = CostTab::ZERO;
 
 impl CostTab {
     pub(crate) const ZERO: CostTab = CostTab {
         base_eob: [[[[0; 3]; 4]; 2]; 5],
         base: [[[[0; 4]; 42]; 2]; 5],
-        br: [[[[0; 4]; 21]; 2]; 5],
+        br: [[[[0; 16]; 21]; 2]; 5],
     };
 
     /// Fills the table from the CDFs as they are now. Call it again after they adapt.
@@ -112,7 +93,14 @@ impl CostTab {
         let base = self.base.iter_mut().flatten().flatten();
         fill(base.zip(cdf.coeff_base_cdf.iter().flatten().flatten()));
         let br = self.br.iter_mut().flatten().flatten();
-        fill(br.zip(cdf.coeff_br_cdf.iter().flatten().flatten()));
+        for (sums, cdf) in br.zip(cdf.coeff_br_cdf.iter().flatten().flatten()) {
+            let cost: [u16; BR_CDF_SIZE] =
+                std::array::from_fn(|s| u16::try_from(symbol_cost(cdf, s)).unwrap_or(u16::MAX));
+            for (l, sum) in sums.iter_mut().enumerate().skip(NUM_BASE_LEVELS + 1) {
+                *sum = 0;
+                br_symbols(l, |k| *sum = sum.saturating_add(cost[k]));
+            }
+        }
     }
 }
 
@@ -178,13 +166,14 @@ pub(crate) fn write_coeffs(
         return Err(Error::Invalid("level above the Golomb limit"));
     }
     Ok(code(
-        enc, &NO_TAB, cdf, ctx, coefs, eob, tx_sz, tx_type, plane, levels,
+        enc, cdf, ctx, coefs, eob, tx_sz, tx_type, plane, levels,
     ))
 }
 
 /// The cost in 1/512 bit of [`write_coeffs`] with the same arguments, from the current CDFs,
 /// and the context word it would return. `cdf` is not changed. With `tab`, the level symbols
-/// cost what it holds, which must have been built from `cdf` as it is now.
+/// cost what it holds, which must have been built from `cdf` as it is now, and `coefs` must be 0
+/// outside the first `eob` positions of the scan.
 pub(crate) fn coeff_cost(
     tab: Option<&CostTab>,
     cdf: &mut CdfContext,
@@ -196,18 +185,248 @@ pub(crate) fn coeff_cost(
     plane: usize,
     levels: &mut [u8; LEVELS_LEN],
 ) -> (u32, u8) {
-    if let Some(tab) = tab {
-        let mut cost = TabCost(0);
+    let mut cost = Cost(0);
+    // The fallback scan of a type the size has no table for (never one the encoder picks: a
+    // 1-D type on a side of 64) is not in the order `cost_levels` relies on. `tab` holds the
+    // costs of `cdf`, so the live walk gives the same sum.
+    let coded = ADJUSTED_TX_SIZE[tx_sz];
+    let full = get_scan(tx_sz, tx_type).len() == TX_WIDTH[coded] * TX_HEIGHT[coded];
+    let Some(tab) = tab.filter(|_| full) else {
         let word = code(
-            &mut cost, tab, cdf, ctx, coefs, eob, tx_sz, tx_type, plane, levels,
+            &mut cost, cdf, ctx, coefs, eob, tx_sz, tx_type, plane, levels,
         );
         return (cost.0, word);
+    };
+    let Some(scan) = code_head(&mut cost, cdf, ctx, eob, tx_sz, tx_type, plane) else {
+        return (cost.0, 0);
+    };
+    let (rate, mut word) = cost_levels(tab, scan, coefs, tx_sz, tx_type, plane, levels);
+    // The DC sign has its own CDF; `cost_levels` counts 512 for every sign.
+    let dc = coefs.first().copied().unwrap_or(0);
+    let mut rate = cost.0.saturating_add(rate);
+    if dc != 0 {
+        let neg = dc < 0;
+        let row = &cdf.dc_sign_cdf[usize::from(plane > 0)][ctx.dc_sign];
+        rate = rate
+            .saturating_add(symbol_cost(row, usize::from(neg)))
+            .saturating_sub(512);
+        word |= if neg { 1 << 6 } else { 2 << 6 };
     }
-    let mut cost = Cost(0);
-    let word = code(
-        &mut cost, &NO_TAB, cdf, ctx, coefs, eob, tx_sz, tx_type, plane, levels,
+    (rate, word)
+}
+
+/// The level symbols, signs and Golomb parts of the `eob` positions `scan` of `coefs` as
+/// [`code`] codes them, summed from `tab`; every sign costs one bit. Returns the cost and the
+/// `culLevel`.
+///
+/// `coefs` must be 0 outside `scan`, and `scan` the start of a scan that covers the coded block,
+/// as the quantizers leave them. Every neighbour a context reads then comes later in the scan, so
+/// the contexts depend only on the levels: they are worked out for the whole block at once, in
+/// byte loops the compiler vectorizes, and the costs are summed in any order.
+fn cost_levels(
+    tab: &CostTab,
+    scan: &[u16],
+    coefs: &[i32],
+    tx_sz: usize,
+    tx_type: usize,
+    plane: usize,
+    levels: &mut [u8; LEVELS_LEN],
+) -> (u32, u8) {
+    let Some((&last, rest)) = scan.split_last() else {
+        return (0, 0);
+    };
+    let tsc = tx_sz_ctx(tx_sz);
+    let ptype = usize::from(plane > 0);
+    let base = &tab.base[tsc][ptype];
+    let br = &tab.br[tsc.min(TX_32X32)][ptype];
+    let tx_class = get_tx_class(tx_type);
+    let lc = LevelCtx::new(tx_sz, tx_class);
+    // Only the rows down to the lowest position of `scan` are worked on: a small `eob` in a
+    // large block stays cheap.
+    let h = 1 + (usize::from(scan.iter().fold(0, |m, &p| m.max(p))) >> lc.bwl);
+    levels[..(h + TX_PAD) * lc.stride].fill(0);
+    // The levels (at most 15) in the padded layout, row by row so it vectorizes, with the
+    // count of signs and the `culLevel` (a level of 63 or more saturates it alone).
+    let golomb_min = (NUM_BASE_LEVELS + COEFF_BASE_RANGE) as u32;
+    let (mut signs, mut cul, mut max) = (0u32, 0u32, 0u32);
+    let rows = levels.chunks_exact_mut(lc.stride).take(h);
+    for (row, coefs) in rows.zip(coefs.chunks_exact(1 << lc.bwl)) {
+        for (l, &v) in row.iter_mut().zip(coefs) {
+            let a = v.unsigned_abs();
+            signs += u32::from(a != 0);
+            cul += a.min(63);
+            max = max.max(a);
+            *l = a.min(15) as u8;
+        }
+    }
+    debug_assert_eq!(
+        signs as usize,
+        scan.iter()
+            .filter(|&&p| level_at(coefs, usize::from(p)) != 0)
+            .count(),
+        "a level outside the scan"
     );
-    (cost.0, word)
+    let mut rate = 512 * signs;
+    if max > golomb_min {
+        for &p in scan {
+            let a = level_at(coefs, usize::from(p));
+            if a > golomb_min {
+                rate += 512 * (2 * (32 - (a - golomb_min).leading_zeros()) - 1);
+            }
+        }
+    }
+
+    // Zeroed arrays of the block's size: most blocks are 16x16 or less.
+    let sum = if (h + TX_PAD) * lc.stride <= SMALL_LEN {
+        sum_levels::<SMALL_LEN>
+    } else {
+        sum_levels::<LEVELS_LEN>
+    };
+    let base_eob = &tab.base_eob[tsc][ptype][coeff_base_eob_ctx(tx_sz, rest.len())];
+    rate += sum(
+        (&lc, h, tx_sz, tx_class),
+        (last, rest),
+        levels,
+        (base_eob, base.as_flattened(), br.as_flattened()),
+    );
+    (rate, cul.min(63) as u8)
+}
+
+/// The padded levels of a 16x16 block.
+const SMALL_LEN: usize = (16 + TX_PAD) * (16 + TX_PAD);
+
+/// The costs of the `coeff_base_eob`, `coeff_base` and `coeff_br` symbols of the positions
+/// `rest` and `last` (the end of block) from their padded `levels`, for a block of which the
+/// first `rows` rows, padded, fit in `N`.
+fn sum_levels<const N: usize>(
+    (lc, rows, tx_sz, tx_class): (&LevelCtx, usize, usize, usize),
+    (last, rest): (u16, &[u16]),
+    levels: &[u8; LEVELS_LEN],
+    (eob_cost, base, br): (&[u16; 3], &[u16], &[u16]),
+) -> u32 {
+    let (mut base_key, mut br_ctx) = ([0u8; N], [0u8; N]);
+    contexts::<N>(
+        lc,
+        rows,
+        tx_sz,
+        tx_class,
+        levels,
+        &mut base_key,
+        &mut br_ctx,
+    );
+    // `min` drops the bounds checks of the three arrays.
+    let at = |p: u16| {
+        let pos = usize::from(p);
+        (pos + (pos >> lc.bwl) * TX_PAD).min(N - 1)
+    };
+    let br_cost = |br_ctx: u8, level: u8| br[usize::from(br_ctx) * 16 + usize::from(level & 15)];
+
+    // The end of block has its own base CDF.
+    let i = at(last);
+    let mut rate = u32::from(eob_cost[usize::from(levels[i]).clamp(1, 3) - 1])
+        + u32::from(br_cost(br_ctx[i], levels[i]));
+    for &p in rest {
+        let i = at(p);
+        rate +=
+            u32::from(base[usize::from(base_key[i])]) + u32::from(br_cost(br_ctx[i], levels[i]));
+    }
+    rate
+}
+
+/// The part of [`LevelCtx::base_ctx`] and [`LevelCtx::br_ctx`] that depends on the position
+/// only, in the padded layout of `levels`.
+struct PosCtx {
+    base: [u8; LEVELS_LEN],
+    br: [u8; LEVELS_LEN],
+}
+
+/// The [`PosCtx`] of each transform size and class, filled on first use.
+static POS_CTX: [[OnceLock<PosCtx>; 3]; TX_SIZES_ALL] =
+    [const { [const { OnceLock::new() }; 3] }; TX_SIZES_ALL];
+
+fn pos_ctx<const CLASS: usize>(lc: &LevelCtx, tx_sz: usize) -> PosCtx {
+    let mut t = PosCtx {
+        base: [0; LEVELS_LEN],
+        br: [0; LEVELS_LEN],
+    };
+    for row in 0..TX_HEIGHT[ADJUSTED_TX_SIZE[tx_sz]] {
+        for col in 0..1 << lc.bwl {
+            let i = row * lc.stride + col;
+            t.base[i] = lc.base_ctx::<CLASS>(0, row, col) as u8;
+            t.br[i] = lc.br_ctx::<CLASS>(0, row, col) as u8;
+        }
+    }
+    t
+}
+
+/// For every position of the first `rows` rows of the coded block, from its padded `levels`
+/// (at most 15 each):
+/// `base_key` = 4 [`LevelCtx::base_ctx`] + `Min( 3, level )`, the index of its `coeff_base` cost
+/// in the flattened table, with the DC of a 2D class at context 0, and `br_ctx`
+/// ([`LevelCtx::br_ctx`]).
+fn contexts<const N: usize>(
+    lc: &LevelCtx,
+    rows: usize,
+    tx_sz: usize,
+    tx_class: usize,
+    levels: &[u8; LEVELS_LEN],
+    base_key: &mut [u8; N],
+    br_ctx: &mut [u8; N],
+) {
+    let n = rows * lc.stride;
+    let pos = POS_CTX[tx_sz][tx_class].get_or_init(|| match tx_class {
+        TX_CLASS_2D => pos_ctx::<TX_CLASS_2D>(lc, tx_sz),
+        TX_CLASS_HORIZ => pos_ctx::<TX_CLASS_HORIZ>(lc, tx_sz),
+        _ => pos_ctx::<TX_CLASS_VERT>(lc, tx_sz),
+    });
+    let mut min3 = [0u8; N];
+    let used = n + TX_PAD * lc.stride;
+    for (m, &l) in min3[..used].iter_mut().zip(&levels[..used]) {
+        *m = l.min(3);
+    }
+    // The part from the neighbours: `( sum + 1 ) >> 1` of the five `Min( 3, level )`, at most
+    // 4, and of the first three levels, at most 6.
+    let [a, b, c, d, e] = lc.base_offs;
+    let (ma, mb, mc) = (&min3[a..][..n], &min3[b..][..n], &min3[c..][..n]);
+    let (md, me) = (&min3[d..][..n], &min3[e..][..n]);
+    let (out, at, own) = (&mut base_key[..n], &pos.base[..n], &min3[..n]);
+    for i in 0..n {
+        let ctx = at[i] + ((ma[i] + mb[i] + mc[i] + md[i] + me[i] + 1) >> 1).min(4);
+        out[i] = 4 * ctx + own[i];
+    }
+    let (la, lb, lc3) = (&levels[a..][..n], &levels[b..][..n], &levels[c..][..n]);
+    let (out, at) = (&mut br_ctx[..n], &pos.br[..n]);
+    for i in 0..n {
+        out[i] = at[i] + ((la[i] + lb[i] + lc3[i] + 1) >> 1).min(6);
+    }
+    if tx_class == TX_CLASS_2D {
+        base_key[0] = min3[0];
+    }
+}
+
+/// Clears the part of the scratch the contexts of a block read. The levels read at most
+/// `TX_PAD` rows and columns past a position of the coded `stride x h` block
+/// (`SIG_REF_DIFF_OFFSET`: one axis at a time, up to 4, or (1, 1)), so indices stay below
+/// `( h + TX_PAD ) * stride`; the rest of the scratch is never read.
+fn clear_levels(levels: &mut [u8; LEVELS_LEN], lc: &LevelCtx, tx_sz: usize) {
+    let used = (TX_HEIGHT[ADJUSTED_TX_SIZE[tx_sz]] + TX_PAD) * lc.stride;
+    levels[..used].fill(0);
+}
+
+/// Calls `f` with each `coeff_br` symbol of the level `level` (at most 15): steps of at most 3
+/// up to 15 (`COEFF_BASE_RANGE / ( BR_CDF_SIZE - 1 )`), none up to `NUM_BASE_LEVELS`.
+fn br_symbols(level: usize, mut f: impl FnMut(usize)) {
+    let Some(mut rem) = level.checked_sub(NUM_BASE_LEVELS + 1) else {
+        return;
+    };
+    for _ in 0..COEFF_BASE_RANGE / (BR_CDF_SIZE - 1) {
+        let k = rem.min(BR_CDF_SIZE - 1);
+        f(k);
+        rem -= k;
+        if k < BR_CDF_SIZE - 1 {
+            break;
+        }
+    }
 }
 
 /// The `inter_tx_type` symbol of `tx_type` in the inter set `tx_set` (its index in
@@ -229,28 +448,23 @@ fn level_at(coefs: &[i32], pos: usize) -> u32 {
     coefs.get(pos).map_or(0, |v| v.unsigned_abs())
 }
 
-fn code<S: Sink>(
+/// `all_zero`, `transform_type( )` and the end of block of `coeffs( )`. Returns the `eob`
+/// positions of the scan, `None` when there are none.
+fn code_head<S: Sink>(
     s: &mut S,
-    tab: &CostTab,
     cdf: &mut CdfContext,
     ctx: &CoefCtx,
-    coefs: &[i32],
     eob: usize,
     tx_sz: usize,
     tx_type: usize,
     plane: usize,
-    levels: &mut [u8; LEVELS_LEN],
-) -> u8 {
-    let tx_sz_ctx = tx_sz_ctx(tx_sz);
-    let ptype = usize::from(plane > 0);
+) -> Option<&'static [u16]> {
     s.symbol(
         usize::from(eob == 0),
-        &mut cdf.txb_skip_cdf[tx_sz_ctx][ctx.all_zero],
+        &mut cdf.txb_skip_cdf[tx_sz_ctx(tx_sz)][ctx.all_zero],
     );
     let scan = get_scan(tx_sz, tx_type);
-    let Some(scan) = scan.get(..eob).filter(|v| !v.is_empty()) else {
-        return 0;
-    };
+    let scan = scan.get(..eob).filter(|v| !v.is_empty())?;
 
     // transform_type( ) for luma (spec 5.11.47). Set 1 is only chosen for 4x4 and 8x8
     // squares, set 2 for at most 16x16 (get_tx_set); inter set 1 for a `TX_SIZE_SQR` of at most
@@ -274,34 +488,42 @@ fn code<S: Sink>(
         }
     }
 
-    let tx_class = get_tx_class(tx_type);
-    code_eob(s, cdf, eob, tx_sz, tx_class, ptype);
+    let ptype = usize::from(plane > 0);
+    code_eob(s, cdf, eob, tx_sz, get_tx_class(tx_type), ptype);
+    Some(scan)
+}
 
+fn code<S: Sink>(
+    s: &mut S,
+    cdf: &mut CdfContext,
+    ctx: &CoefCtx,
+    coefs: &[i32],
+    eob: usize,
+    tx_sz: usize,
+    tx_type: usize,
+    plane: usize,
+    levels: &mut [u8; LEVELS_LEN],
+) -> u8 {
+    let Some(scan) = code_head(s, cdf, ctx, eob, tx_sz, tx_type, plane) else {
+        return 0;
+    };
+    let tx_sz_ctx = tx_sz_ctx(tx_sz);
+    let ptype = usize::from(plane > 0);
+    let tx_class = get_tx_class(tx_type);
     // The levels, last to first, then the signs and Golomb parts first to last.
     let lc = LevelCtx::new(tx_sz, tx_class);
     let eob_ctx = coeff_base_eob_ctx(tx_sz, eob - 1);
     let eob_cdf = &mut cdf.coeff_base_eob_cdf[tx_sz_ctx][ptype][eob_ctx];
     let base_cdfs = &mut cdf.coeff_base_cdf[tx_sz_ctx][ptype];
     let br_cdfs = &mut cdf.coeff_br_cdf[tx_sz_ctx.min(TX_32X32)][ptype];
-    let tabs = (
-        &tab.base_eob[tx_sz_ctx][ptype][eob_ctx],
-        &tab.base[tx_sz_ctx][ptype],
-        &tab.br[tx_sz_ctx.min(TX_32X32)][ptype],
-    );
     let args = (&lc, scan, coefs);
-    // The levels read at most `TX_PAD` rows and columns past a position of the coded
-    // `stride x h` block (`SIG_REF_DIFF_OFFSET`: one axis at a time, up to 4, or (1, 1)), so
-    // indices stay below `( h + TX_PAD ) * stride`; the rest of the scratch is never read.
-    let used = (TX_HEIGHT[ADJUSTED_TX_SIZE[tx_sz]] + TX_PAD) * lc.stride;
-    levels[..used].fill(0);
+    clear_levels(levels, &lc, tx_sz);
     match tx_class {
-        TX_CLASS_2D => {
-            code_levels::<TX_CLASS_2D, S>(s, args, levels, eob_cdf, base_cdfs, br_cdfs, tabs)
-        }
+        TX_CLASS_2D => code_levels::<TX_CLASS_2D, S>(s, args, levels, eob_cdf, base_cdfs, br_cdfs),
         TX_CLASS_HORIZ => {
-            code_levels::<TX_CLASS_HORIZ, S>(s, args, levels, eob_cdf, base_cdfs, br_cdfs, tabs)
+            code_levels::<TX_CLASS_HORIZ, S>(s, args, levels, eob_cdf, base_cdfs, br_cdfs)
         }
-        _ => code_levels::<TX_CLASS_VERT, S>(s, args, levels, eob_cdf, base_cdfs, br_cdfs, tabs),
+        _ => code_levels::<TX_CLASS_VERT, S>(s, args, levels, eob_cdf, base_cdfs, br_cdfs),
     }
     let mut cul_level = 0u32;
     let mut dc_category = 0u8;
@@ -336,6 +558,18 @@ fn code<S: Sink>(
     cul_level.min(63) as u8 | (dc_category << 6)
 }
 
+/// The `eob_pt` of `eob` (at least 1) and, from `eob_pt` 3 on, the offset the `eob_extra` bits
+/// code (0 below).
+fn eob_pt_extra(eob: usize) -> (usize, usize) {
+    let pt = (usize::BITS - (eob - 1).leading_zeros()) as usize + 1;
+    let extra = if pt >= 3 {
+        eob - (1 << (pt - 2)) - 1
+    } else {
+        0
+    };
+    (pt, extra)
+}
+
 /// `eob_pt`, `eob_extra` and the `eob_extra_bit` bools of `eob` (at least 1).
 fn code_eob<S: Sink>(
     s: &mut S,
@@ -347,7 +581,7 @@ fn code_eob<S: Sink>(
 ) {
     let eob_multisize = TX_WIDTH_LOG2[tx_sz].min(5) + TX_HEIGHT_LOG2[tx_sz].min(5) - 4;
     let ectx = usize::from(tx_class != TX_CLASS_2D);
-    let eob_pt = (usize::BITS - (eob - 1).leading_zeros()) as usize + 1;
+    let (eob_pt, extra) = eob_pt_extra(eob);
     let sym = eob_pt - 1;
     match eob_multisize {
         0 => s.symbol(sym, &mut cdf.eob_pt_16_cdf[ptype][ectx]),
@@ -359,7 +593,6 @@ fn code_eob<S: Sink>(
         _ => s.symbol(sym, &mut cdf.eob_pt_1024_cdf[ptype]),
     }
     if eob_pt >= 3 {
-        let extra = eob - (1 << (eob_pt - 2)) - 1;
         s.symbol(
             (extra >> (eob_pt - 3)) & 1,
             &mut cdf.eob_extra_cdf[tx_sz_ctx(tx_sz)][ptype][eob_pt - 3],
@@ -380,7 +613,6 @@ fn code_levels<const CLASS: usize, S: Sink>(
     eob_cdf: &mut [u16; 4],
     base_cdfs: &mut [[u16; 5]; 42],
     br_cdfs: &mut [[u16; 5]; 21],
-    (eob_cost, base_costs, br_costs): (&[u16; 3], &[[u16; 4]; 42], &[[u16; 4]; 21]),
 ) {
     let last = scan.len() - 1;
     for (c, &pos) in scan.iter().enumerate().rev() {
@@ -390,7 +622,7 @@ fn code_levels<const CLASS: usize, S: Sink>(
         let col = pos - (row << lc.bwl);
         let (s5, s3) = lc.neighbours(&levels[..], row, col);
         if c == last {
-            s.level(level.clamp(1, 3) - 1, eob_cdf, eob_cost);
+            s.symbol(level.clamp(1, 3) - 1, eob_cdf);
         } else {
             // The DC of a 2D class has context 0.
             let ctx = if c == 0 && CLASS == TX_CLASS_2D {
@@ -398,21 +630,11 @@ fn code_levels<const CLASS: usize, S: Sink>(
             } else {
                 lc.base_ctx::<CLASS>(s5, row, col)
             };
-            s.level(level.min(3), &mut base_cdfs[ctx], &base_costs[ctx]);
+            s.symbol(level.min(3), &mut base_cdfs[ctx]);
         }
         if level > NUM_BASE_LEVELS {
-            // coeff_br in steps of at most 3 up to 15 (COEFF_BASE_RANGE / ( BR_CDF_SIZE - 1 )).
-            let br_ctx = lc.br_ctx::<CLASS>(s3, row, col);
-            let (br_cdf, br_cost) = (&mut br_cdfs[br_ctx], &br_costs[br_ctx]);
-            let mut rem = level - NUM_BASE_LEVELS - 1;
-            for _ in 0..COEFF_BASE_RANGE / (BR_CDF_SIZE - 1) {
-                let k = rem.min(BR_CDF_SIZE - 1);
-                s.level(k, br_cdf, br_cost);
-                rem -= k;
-                if k < BR_CDF_SIZE - 1 {
-                    break;
-                }
-            }
+            let br_cdf = &mut br_cdfs[lc.br_ctx::<CLASS>(s3, row, col)];
+            br_symbols(level, |k| s.symbol(k, br_cdf));
         }
         levels[row * lc.stride + col] = pack_level(level);
     }
@@ -514,16 +736,22 @@ pub(crate) fn rdoq(
     };
 
     let tx_class = get_tx_class(tx_type);
-    let eob_rate = |cdf: &mut CdfContext, e: usize| {
-        let mut cost = Cost(0);
-        code_eob(&mut cost, cdf, e, tx_sz, tx_class, ptype);
-        cost.0
+    // The rate depends on `eob_pt` and on the `eob_extra` bit only (the bits below are raw),
+    // so each pair is costed once; `u32::MAX` is not yet.
+    let mut eob_rates = [u32::MAX; 24];
+    let mut eob_rate = |cdf: &mut CdfContext, e: usize| {
+        let (pt, extra) = eob_pt_extra(e);
+        let at = 2 * pt + ((extra >> pt.saturating_sub(3)) & 1);
+        let slot = &mut eob_rates[at.min(23)];
+        if *slot == u32::MAX {
+            let mut cost = Cost(0);
+            code_eob(&mut cost, cdf, e, tx_sz, tx_class, ptype);
+            *slot = cost.0;
+        }
+        *slot
     };
     let lc = LevelCtx::new(tx_sz, tx_class);
-    let used = (TX_HEIGHT[ADJUSTED_TX_SIZE[tx_sz]] + TX_PAD) * lc.stride;
-    if let Some(l) = levels.get_mut(..used) {
-        l.fill(0);
-    }
+    clear_levels(levels, &lc, tx_sz);
     let (eob_costs, base_costs) = (&tab.base_eob[tsc][ptype], &tab.base[tsc][ptype]);
     let br_costs = &tab.br[tsc.min(TX_32X32)][ptype];
     let dc_neg = coefs.first().is_some_and(|&v| v < 0);
@@ -538,15 +766,7 @@ pub(crate) fn rdoq(
             None => tab_cost(base_costs, base_ctx, l.min(3)),
         };
         if l > NUM_BASE_LEVELS {
-            let mut rem = l - NUM_BASE_LEVELS - 1;
-            for _ in 0..COEFF_BASE_RANGE / (BR_CDF_SIZE - 1) {
-                let s = rem.min(BR_CDF_SIZE - 1);
-                r = r.saturating_add(tab_cost(br_costs, br_ctx, s));
-                rem -= s;
-                if s < BR_CDF_SIZE - 1 {
-                    break;
-                }
-            }
+            r = r.saturating_add(tab_cost(br_costs, br_ctx, l));
         }
         if k > 0 {
             r = r.saturating_add(sign);
@@ -829,7 +1049,7 @@ mod tests {
         let mut shared = [0xffu8; LEVELS_LEN];
         for round in 0..3 {
             for tx_sz in (0..TX_SIZES_ALL).rev() {
-                for tx_type in [DCT_DCT, IDTX, V_DCT, H_DCT] {
+                for tx_type in 0..TX_TYPES {
                     let scan = get_scan(tx_sz, tx_type);
                     let eob = 1 + rng.next_u32() as usize % scan.len();
                     let mut coefs = vec![0i32; scan.len()];
@@ -925,7 +1145,7 @@ mod tests {
         for (i, cdf) in states.iter_mut().enumerate() {
             tab.build(cdf);
             for tx_sz in 0..TX_SIZES_ALL {
-                for tx_type in [DCT_DCT, IDTX, V_DCT, H_DCT] {
+                for tx_type in 0..TX_TYPES {
                     for plane in 0..3 {
                         let scan = get_scan(tx_sz, tx_type);
                         let eob = 1 + rng.next_u32() as usize % scan.len();
