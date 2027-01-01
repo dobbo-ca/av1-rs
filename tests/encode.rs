@@ -532,6 +532,28 @@ fn invalid_input_is_an_error() {
 }
 
 #[test]
+fn one_row_plane_takes_any_stride() {
+    // No row starts at `stride` in a plane of one row, so a stride up to `usize::MAX` is valid
+    // input and changes nothing.
+    let cancel = AtomicBool::new(false);
+    let (opts, limits) = (EncodeOptions::default(), Limits::default());
+    // (2, 4:2:0) has one chroma row under two luma rows.
+    for (h, layout) in [(1, Layout::Mono), (1, Layout::Yuv444), (2, Layout::Yuv420)] {
+        let planes = make_planes(16, h, layout, |p, x, y| ((p + x + y) * 77 % 91) as u16);
+        let packed = image(16, h, 8, layout, &planes);
+        let want = encode(&packed, &opts, &limits, &cancel).unwrap();
+        let mut wide = packed;
+        for (stride, (_, rows)) in wide.strides.iter_mut().zip(plane_dims(16, h, layout)) {
+            if rows == 1 {
+                *stride = usize::MAX;
+            }
+        }
+        let got = encode(&wide, &opts, &limits, &cancel).unwrap();
+        assert!(got.obus == want.obus, "height {h} {layout:?}");
+    }
+}
+
+#[test]
 fn limits_checked_before_alloc() {
     let cancel = AtomicBool::new(false);
     let opts = EncodeOptions::default();

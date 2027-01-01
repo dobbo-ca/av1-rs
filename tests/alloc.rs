@@ -5,7 +5,7 @@
 
 mod common;
 
-use av1::{Decoder, Error, Format, Frame, Options};
+use av1::{Decoder, Error, Format, Frame, Limits, Options};
 use common::{decodable_unit, limits};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
@@ -216,5 +216,66 @@ fn decode_of_many_tiny_frames_keeps_the_heap_within_max_alloc() {
     assert_eq!(
         decode_repeated(&data, 400, max_alloc).map(|f| f.len()),
         Ok(400)
+    );
+}
+
+/// A temporal delimiter and the sequence header of a 16x16 8-bit 4:2:0 video sequence (profile
+/// 0, not a still picture, every optional tool off).
+const VIDEO_START: &[u8] = &[
+    0x12, 0x00, // temporal delimiter
+    0x0a, 0x0a, // sequence header
+    0x00, 0x00, 0x00, 0x23, 0xb0, 0x78, 0xf0, 0x00, 0x00, 0x20,
+];
+
+/// An `OBU_FRAME` with a hidden, showable intra only frame of that sequence, which refreshes
+/// slot 0.
+const HIDDEN_FRAME: &[u8] = &[
+    0x32, 0x0b, // OBU header and size
+    0x48, 0x01, 0x2c, 0x80, 0x00, 0x00, 0x40, // frame header
+    0x01, 0x02, 0x03, 0x04, // tile data
+];
+
+/// An `OBU_FRAME_HEADER` with `show_existing_frame` 1 and `frame_to_show_map_idx` 0.
+const SHOW_SLOT_0: &[u8] = &[0x1a, 0x01, 0x88];
+
+#[test]
+fn probe_of_many_frames_keeps_the_heap_within_max_alloc() {
+    // Every 3-byte OBU is one more frame in the list `probe` collects.
+    let stream = |n: usize| [VIDEO_START, HIDDEN_FRAME, &SHOW_SLOT_0.repeat(n)].concat();
+    let max_alloc = 1 << 20;
+    // A short stream fits, and every header in it parses.
+    let p = av1::probe(&stream(1000), Format::Section5, &limits(max_alloc)).unwrap();
+    assert_eq!((p.frames.len(), p.stopped), (1001, None));
+
+    let long = stream(200_000);
+    let (p, _, peak) = measured(|| av1::probe(&long, Format::Section5, &limits(max_alloc)));
+    let p = p.unwrap();
+    assert!(
+        peak <= max_alloc as isize + UNCHARGED,
+        "{peak} bytes held for {} input bytes, {} frames, stopped {:?}",
+        long.len(),
+        p.frames.len(),
+        p.stopped
+    );
+    assert_eq!(p.stopped, Some(Error::AllocLimit));
+}
+
+#[test]
+fn queued_batch_frames_keep_the_heap_within_max_alloc() {
+    // The frames a batch queues before it decodes them live on this thread's heap. Without a
+    // cap on the threads the queue must still stay within `max_alloc`.
+    let unit = [VIDEO_START, &HIDDEN_FRAME.repeat(5000)].concat();
+    let limits = Limits {
+        max_threads: usize::MAX,
+        ..limits(8 << 20)
+    };
+    let cancel = AtomicBool::new(false);
+    let mut d = Decoder::new(Options::default(), limits);
+    let (r, _, peak) = measured(|| d.decode_temporal_units(&[&unit], Format::Section5, &cancel));
+    assert_eq!(r.map(|f| f.len()), Ok(0));
+    assert!(
+        peak <= limits.max_alloc as isize + UNCHARGED,
+        "{peak} bytes held for {} input bytes",
+        unit.len()
     );
 }
