@@ -361,7 +361,8 @@ pub fn decode(
 /// [`FrameInfo::frame_type`] to know whether [`decode`] can decode the stream.
 ///
 /// The frame size limits of `limits` apply to every frame header (a frame over them stops the
-/// probe with the limit error); nothing is allocated for pixels.
+/// probe with the limit error); nothing is allocated for pixels. The frame list is charged to
+/// `max_alloc`: when it no longer fits, the probe ends with `stopped: Some(Error::AllocLimit)`.
 ///
 /// # Errors
 /// Only a broken framing of the whole stream (`Truncated`, `Invalid` from

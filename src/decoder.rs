@@ -307,7 +307,7 @@ pub struct Decoder {
     metadata_bytes: usize,
     /// Charge the kept metadata to `ledger` (set with a shared ledger, so `max_metadata` is not
     /// counted per frame and per decoder on top of it). Also set for the decoder of a
-    /// [`HeaderReader`](crate::HeaderReader), which charges its frame facts too.
+    /// [`HeaderReader`](crate::HeaderReader).
     charge_metadata: bool,
     /// Output frames of the current temporal unit, before the layer selection.
     ready: Vec<Frame>,
@@ -316,7 +316,7 @@ pub struct Decoder {
     ready_bytes: usize,
     /// The frame facts collected in probe mode.
     facts: Vec<FrameFacts>,
-    /// Ledger bytes held by `facts` (only with `charge_metadata`).
+    /// Ledger bytes held by `facts`.
     facts_bytes: usize,
     /// The frame state of the last frame (mode-info arrays, tile buffers, frame CDFs; its planes
     /// are in the ledger's pool), reused by the next frame of the same shape.
@@ -613,8 +613,9 @@ impl Decoder {
     }
 
     /// The parallel half of [`Decoder::decode_temporal_units`]: parses every OBU in order and
-    /// queues the frames, flushing the queue when it holds `max_threads` frames and before
-    /// anything that reads a decoded frame.
+    /// queues the frames, flushing the queue when it holds `max_threads` frames (or as many as
+    /// can decode at once in what is left of `max_alloc`) and before anything that reads a
+    /// decoded frame.
     fn units_batched(
         &mut self,
         units: &[&[u8]],
@@ -659,7 +660,11 @@ impl Decoder {
         self.handle_obu(unit, obu, cancel)?;
         // An inter frame decodes alone: the barrier flushed the frames before it.
         let inter = self.jobs.last().is_some_and(|j| !j.header.frame_is_intra);
-        if inter || self.jobs.len() >= self.limits.max_threads {
+        // The queue is on the heap uncharged: no longer than `plan` can run at once.
+        let fit = self.jobs.last().map_or(usize::MAX, |j| {
+            self.ledger.left() / frame_estimate(&j.header, &j.seq).max(1)
+        });
+        if inter || self.jobs.len() >= self.limits.max_threads.min(fit) {
             self.flush(units, cancel, b)?;
         }
         Ok(())
@@ -1122,12 +1127,10 @@ impl Decoder {
         };
         let ti = &h.tile_info;
         let starts = ti.mi_col_starts.len() + ti.mi_row_starts.len();
-        if self.charge_metadata {
-            // Two slots of `facts` (a growing `Vec` doubles) and the start lists.
-            let cost = 2 * size_of::<FrameFacts>() + starts.saturating_mul(size_of::<u32>());
-            self.ledger.reserve(cost)?;
-            self.facts_bytes += cost;
-        }
+        // Two slots of `facts` (a growing `Vec` doubles) and the start lists.
+        let cost = 2 * size_of::<FrameFacts>() + starts.saturating_mul(size_of::<u32>());
+        self.ledger.reserve(cost)?;
+        self.facts_bytes += cost;
         // `probe` reports only `info`: it keeps no start lists, so its frames hold no heap.
         let keep = self.charge_metadata;
         let list = |v: &[u32]| -> Result<Vec<u32>, Error> {

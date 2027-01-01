@@ -2144,6 +2144,10 @@ impl<'a> TileEncoder<'a> {
         }
         let rows = h.min(ph.saturating_sub(start_y));
         let n = w.min(pw.saturating_sub(start_x));
+        // Below the image `start_y * src_stride` can overflow: a one-row plane takes any stride.
+        if rows == 0 {
+            return Ok(());
+        }
         let (s, p) = (
             src.get(start_y * src_stride + start_x..)
                 .unwrap_or_default(),
