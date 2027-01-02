@@ -12,8 +12,8 @@ dependencies = [
 
 [[package]]
 name = "deflate"
-version = "0.1.0"
-source = "git+https://github.com/dobbo-ca/deflate-rs?rev=211232f521f4378efd74f224df2fc05213cec94a#211232f521f4378efd74f224df2fc05213cec94a"
+version = "0.2.0"
+source = "git+https://github.com/dobbo-ca/deflate-rs?rev=f18e5ab07997522a8e77b7e275de79e57e76f77a#f18e5ab07997522a8e77b7e275de79e57e76f77a"
 
 [[package]]
 name = "isobmff"
@@ -23,7 +23,7 @@ source = "git+https://github.com/dobbo-ca/isobmff-rs?rev=3234df9063cacce1d728731
 [[package]]
 name = "png"
 version = "0.1.0"
-source = "git+https://github.com/dobbo-ca/png-rs?rev=31aa8d98dc1b6c5c7c5fab8f94149095520a183a#31aa8d98dc1b6c5c7c5fab8f94149095520a183a"
+source = "git+https://github.com/dobbo-ca/png-rs?rev=212132b3b925299b1a405dd69f05ee02f30dd8bd#212132b3b925299b1a405dd69f05ee02f30dd8bd"
 dependencies = [
  "deflate",
 ]
